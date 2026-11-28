@@ -272,7 +272,10 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
     } else {
         "Muqun Gateway".to_string()
     };
-    let gateway_result = match &s.gateway_update {
+    let remote_state = is_remote
+        .then(|| s.remote_computers.get(current_computer))
+        .flatten();
+    let legacy_gateway_result = match &s.gateway_update {
         GatewayStatus::Idle => String::new(),
         GatewayStatus::Checking => tr(language, "Checking…"),
         GatewayStatus::Standalone => tr(language, "Standalone mode (embedded)"),
@@ -318,6 +321,151 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             }
         }
     };
+    let gateway_result = if let Some(rs) = remote_state {
+        use super::remote_computer::RemoteLifecycleState;
+        if rs.inspecting {
+            tr(language, "Checking…")
+        } else if rs.lifecycle == RemoteLifecycleState::Updating {
+            tr(language, "Updating Gateway…")
+        } else if rs.lifecycle == RemoteLifecycleState::Restarting {
+            tr(language, "Restarting Gateway…")
+        } else if let Some(err) = &rs.action_error {
+            format!("{}: {err}", tr_ref(language, "Gateway update failed"))
+        } else if let Some(insp) = &rs.inspection {
+            if insp.upgrade_required {
+                let prefix = match &insp.fallback_release_status {
+                    Some(GatewayStatus::Available {
+                        installed, latest, ..
+                    })
+                    | Some(GatewayStatus::Manual {
+                        installed, latest, ..
+                    }) => format!("v{installed} → {latest}"),
+                    Some(GatewayStatus::Current { installed })
+                    | Some(GatewayStatus::NoRelease { installed }) => format!("v{installed}"),
+                    _ => insp
+                        .gateway_version
+                        .as_ref()
+                        .map(|v| format!("v{v}"))
+                        .unwrap_or_default(),
+                };
+                if prefix.is_empty() {
+                    tr(language, "Remote Gateway update is unavailable")
+                } else {
+                    format!(
+                        "{prefix} · {}",
+                        tr_ref(language, "Remote Gateway update is unavailable")
+                    )
+                }
+            } else if let Some(upd) = &insp.update {
+                if let Some(err) = &upd.check_error {
+                    format!(
+                        "v{} · {}: {err}",
+                        upd.current_version,
+                        tr_ref(language, "Check failed")
+                    )
+                } else if upd.update_available {
+                    match &upd.latest_version {
+                        Some(latest) => format!(
+                            "v{} → {latest} {}",
+                            upd.current_version,
+                            tr_ref(language, "available")
+                        ),
+                        None => format!(
+                            "v{} · {}",
+                            upd.current_version,
+                            tr_ref(language, "Update available")
+                        ),
+                    }
+                } else {
+                    format!(
+                        "v{} · {}",
+                        upd.current_version,
+                        tr_ref(language, "Up to date")
+                    )
+                }
+            } else {
+                insp.gateway_version
+                    .as_ref()
+                    .map(|v| format!("v{v}"))
+                    .unwrap_or_default()
+            }
+        } else if let Some(err) = &rs.inspect_error {
+            format!("{}: {err}", tr_ref(language, "Check failed"))
+        } else {
+            legacy_gateway_result
+        }
+    } else {
+        legacy_gateway_result
+    };
+
+    let primary_gateway_button = if is_remote {
+        use super::remote_computer::RemoteLifecycleState;
+        let remote_id_check = current_computer.to_owned();
+        let remote_id_upd = current_computer.to_owned();
+        match remote_state {
+            Some(rs) if rs.inspecting => button(tr_ref(language, "Checking…")).disabled(true),
+            Some(rs) if rs.lifecycle == RemoteLifecycleState::Updating => {
+                button(tr_ref(language, "Updating…")).disabled(true)
+            }
+            Some(rs) if rs.lifecycle == RemoteLifecycleState::Restarting => {
+                button(tr_ref(language, "Restarting…")).disabled(true)
+            }
+            Some(rs)
+                if rs.inspection.as_ref().is_some_and(|insp| {
+                    insp.supports_remote_update
+                        && insp
+                            .update
+                            .as_ref()
+                            .is_some_and(|u| u.update_available && u.can_self_update)
+                }) =>
+            {
+                button(tr_ref(language, "Update Gateway"))
+                    .on_press(move |s: &mut UiState| s.trigger_remote_update(&remote_id_upd, false))
+            }
+            Some(rs) => {
+                let checked_before = rs.inspection.is_some() || rs.inspect_error.is_some();
+                button(tr_ref(
+                    language,
+                    if checked_before {
+                        "Check again"
+                    } else {
+                        "Check for updates"
+                    },
+                ))
+                .on_press(move |s: &mut UiState| {
+                    s.inspect_remote_computer(&remote_id_check, None, true)
+                })
+            }
+            None => {
+                button(tr_ref(language, "Check for updates")).on_press(move |s: &mut UiState| {
+                    s.inspect_remote_computer(&remote_id_check, None, true)
+                })
+            }
+        }
+    } else {
+        match &s.gateway_update {
+            GatewayStatus::Available {
+                can_install: true, ..
+            } => button(tr_ref(language, "Update Gateway")).on_press(UiState::start_gateway_update),
+            GatewayStatus::InstallFailed { .. } => {
+                button(tr_ref(language, "Retry")).on_press(UiState::start_gateway_update)
+            }
+            GatewayStatus::Installing { .. } => {
+                button(tr_ref(language, "Updating…")).disabled(true)
+            }
+            other => button(tr_ref(
+                language,
+                if matches!(other, GatewayStatus::Idle | GatewayStatus::Checking) {
+                    "Check for updates"
+                } else {
+                    "Check again"
+                },
+            ))
+            .disabled(*other == GatewayStatus::Checking)
+            .on_press(UiState::check_gateway_update),
+        }
+    };
+
     let gateway_row = row(
         k,
         "update-gateway",
@@ -328,32 +476,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             .gap(6.0)
             .center_y()
             .flex_wrap()
-            .child(
-                match &s.gateway_update {
-                    GatewayStatus::Available {
-                        can_install: true, ..
-                    } => button(tr_ref(language, "Update Gateway"))
-                        .on_press(UiState::start_gateway_update),
-                    GatewayStatus::InstallFailed { .. } => {
-                        button(tr_ref(language, "Retry")).on_press(UiState::start_gateway_update)
-                    }
-                    GatewayStatus::Installing { .. } => {
-                        button(tr_ref(language, "Updating…")).disabled(true)
-                    }
-                    other => button(tr_ref(
-                        language,
-                        if matches!(other, GatewayStatus::Idle | GatewayStatus::Checking) {
-                            "Check for updates"
-                        } else {
-                            "Check again"
-                        },
-                    ))
-                    .disabled(*other == GatewayStatus::Checking)
-                    .on_press(UiState::check_gateway_update),
-                }
-                .build(k)
-                .key("gateway-update-action"),
-            )
+            .child(primary_gateway_button.build(k).key("gateway-update-action"))
             .child(link_button(
                 k,
                 "gateway-downloads",
@@ -361,13 +484,31 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                 update::GATEWAY_INSTALL_URL,
             )),
     );
+    let mut update_rows = vec![update_row, gateway_row];
+    if let Some(rs) = remote_state {
+        if rs.inspection.as_ref().is_some_and(|i| i.upgrade_required) {
+            update_rows.push(super::remote_computer::manual_upgrade_banner(
+                k,
+                language,
+                current_computer,
+            ));
+        }
+        if let Some(confirm) = &rs.busy_confirm {
+            update_rows.push(super::remote_computer::busy_confirmation_banner(
+                k,
+                language,
+                current_computer,
+                confirm,
+            ));
+        }
+    }
     vec![
         hero(s, k),
         group(
             k,
             "about-updates",
             tr_ref(language, "Updates"),
-            vec![update_row, gateway_row],
+            update_rows,
         ),
         group(
             k,

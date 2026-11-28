@@ -649,6 +649,8 @@ pub struct UiState {
     pub plugin_fields: HashMap<(String, String), HashMap<(String, String), TextEdit>>,
     pub diagnostic_filter: settings::DiagnosticFilter,
     pub computer_unpair: settings::computers::Unpair,
+    pub(crate) managed_remote_computer: Option<String>,
+    pub(crate) remote_computers: HashMap<String, settings::remote_computer::RemoteComputerState>,
     forgotten_computers: HashSet<String>,
     pub local_revoke: settings::revoke_device::State,
     pub(crate) local_invite: Option<settings::local_devices::InvitePanel>,
@@ -944,6 +946,8 @@ impl UiState {
             local_pairings: Default::default(),
             local_revoke: Default::default(),
             computer_unpair: Default::default(),
+            managed_remote_computer: None,
+            remote_computers: HashMap::new(),
             forgotten_computers: HashSet::new(),
             plugin_packages: Default::default(),
             theme_query: TextEdit::new(""),
@@ -4492,6 +4496,15 @@ impl UiState {
                     diff_summary,
                     files,
                 } => orchestration::on_review_ready(self, &run_id, diff_summary, files),
+                Update::RemoteComputerInspected {
+                    computer_id,
+                    result,
+                } => self.on_remote_computer_inspected(computer_id, result),
+                Update::RemoteComputerAction {
+                    computer_id,
+                    action,
+                    result,
+                } => self.on_remote_computer_action(computer_id, action, result),
             }
         }
         if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {

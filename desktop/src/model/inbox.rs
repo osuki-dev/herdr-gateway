@@ -348,6 +348,36 @@ pub enum Update {
         tool: String,
         result: Result<crate::hub::McpToolCallResult, String>,
     },
+    /// Remote Gateway administrative inspection completed.
+    RemoteComputerInspected {
+        computer_id: String,
+        result: Result<crate::hub::RemoteComputerInspection, String>,
+    },
+    /// Remote Gateway administrative action completed.
+    RemoteComputerAction {
+        computer_id: String,
+        action: RemoteComputerActionKind,
+        result: Result<RemoteActionOutcome, String>,
+    },
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteComputerActionKind {
+    Update { channel: Option<String> },
+    Restart,
+    Rename,
+    SetAcceptDelegations(bool),
+    RevokeDevice(String),
+    MintPairingCode,
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteActionOutcome {
+    GatewayOp(crate::hub::RemoteGatewayOpResult),
+    Renamed(String),
+    AcceptDelegations(bool),
+    DeviceRevoked(String),
+    PairingCode(crate::hub::RemotePairingInvite),
 }
 
 impl Update {
@@ -432,6 +462,8 @@ impl Inbox {
                 | Update::RuntimeInstalled { .. }
                 | Update::ComputerPairingRequested { .. }
                 | Update::ComputerPairingOutcome { .. }
+                | Update::RemoteComputerInspected { .. }
+                | Update::RemoteComputerAction { .. }
         ) {
             if let Some(origin) = crate::hub::connection_origin() {
                 let kept = self.computers.lock().unwrap().accept(origin, update);

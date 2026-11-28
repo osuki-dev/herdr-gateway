@@ -91,6 +91,10 @@ impl UiState {
         }
         self.forgotten_computers.insert(id.into());
         self.computer_data.remove(id);
+        self.remote_computers.remove(id);
+        if self.managed_remote_computer.as_deref() == Some(id) {
+            self.managed_remote_computer = None;
+        }
         self.on_fleet_attention(crate::model::fleet_attention::Change {
             computer: id.into(),
             pending: vec![],
@@ -222,11 +226,20 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                 .build(k)
         };
         let action = if saved {
-            rune::row()
-                .flex_wrap()
-                .center_y()
-                .gap(6.0)
+            let manage_id = id.clone();
+            let managing = s.managed_remote_computer.as_deref() == Some(id.as_str());
+            let mut controls = rune::row().flex_wrap().center_y().gap(6.0);
+            for badge in super::remote_computer::row_badges(s, k, &id) {
+                controls = controls.child(badge);
+            }
+            controls
                 .child(action)
+                .child(
+                    button(tr_ref(lang, if managing { "Close" } else { "Manage" }))
+                        .on_press(move |s: &mut UiState| s.manage_remote_computer(&manage_id))
+                        .build(k)
+                        .key(format!("manage-{id}")),
+                )
                 .child(unpair_control(s, k, &id))
         } else {
             action
@@ -247,6 +260,13 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         tr_ref(lang, "Paired computers"),
         paired,
     )];
+    if let Some(managed_id) = s
+        .managed_remote_computer
+        .as_deref()
+        .filter(|id| s.is_computer_paired(id))
+    {
+        groups.extend(super::remote_computer::groups(s, k, managed_id));
+    }
     if !discovered.is_empty() {
         groups.push(group(
             k,

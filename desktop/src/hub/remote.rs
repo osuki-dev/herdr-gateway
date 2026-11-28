@@ -216,6 +216,13 @@ impl RemoteHub {
         Ok(hub)
     }
 
+    /// Build a one-shot HTTP client for `gateway` without opening a streaming
+    /// event WebSocket (used for background admin operations against any
+    /// configured computer).
+    pub fn for_gateway(gateway: LocalGateway) -> anyhow::Result<Arc<Self>> {
+        Self::client(gateway, reqwest::redirect::Policy::default())
+    }
+
     fn client(
         gateway: LocalGateway,
         redirects: reqwest::redirect::Policy,
@@ -442,14 +449,14 @@ impl RemoteHub {
         super::is_local_connection() && self.is_loopback_base()
     }
 
-    /// The whole JSON answer of one call.
-    async fn call(
+    /// Raw HTTP status + parsed JSON value (or `Value::Null`) + raw body text.
+    async fn call_raw_json(
         &self,
         method: Method,
         segments: &[&str],
         query: &[(&str, &str)],
         body: Option<Value>,
-    ) -> Result<Value, HubError> {
+    ) -> Result<(u16, Value, String), HubError> {
         let (body_bytes, ct) = if let Some(body) = body {
             (
                 Some(serde_json::to_vec(&body).unwrap_or_default()),
@@ -463,6 +470,18 @@ impl RemoteHub {
             .await?;
         let text = String::from_utf8(bytes).unwrap_or_default();
         let json: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
+        Ok((status, json, text))
+    }
+
+    /// The whole JSON answer of one call.
+    async fn call(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<Value, HubError> {
+        let (status, json, text) = self.call_raw_json(method, segments, query, body).await?;
         if (200..300).contains(&status) {
             return Ok(json);
         }
@@ -794,14 +813,7 @@ impl SessionHub for RemoteHub {
     fn gateway_version(&self) -> HubFuture<'_, Option<String>> {
         Box::pin(async move {
             let json = self.call(Method::GET, &["api", "meta"], &[], None).await?;
-            let version = json
-                .get("version")
-                .and_then(Value::as_str)
-                .or_else(|| json.pointer("/data/version").and_then(Value::as_str))
-                .map(|v| v.trim().trim_start_matches('v'))
-                .filter(|v| !v.is_empty())
-                .map(str::to_owned);
-            Ok(version)
+            Ok(extract_gateway_version(&json))
         })
     }
 
@@ -2471,6 +2483,398 @@ impl RemoteHub {
             .ok()
             .and_then(|info| info.directory)
     }
+
+    /// Inspect one remote Gateway's version, capabilities, update readiness,
+    /// fleet delegation setting, and paired devices.
+    ///
+    /// Older Gateways without [`super::REMOTE_GATEWAY_UPDATE_CAPABILITY`]
+    /// degrade cleanly: `upgrade_required` is set to `true` and the client
+    /// falls back to the cached/fresh release check for display.
+    pub async fn inspect_computer_admin(
+        &self,
+        computer_id: &str,
+        channel: Option<&str>,
+        force_check: bool,
+    ) -> Result<super::RemoteComputerInspection, HubError> {
+        let meta = self.call(Method::GET, &["api", "meta"], &[], None).await?;
+        let gateway_version = extract_gateway_version(&meta);
+        let label = meta
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let server_id = meta
+            .get("serverId")
+            .or_else(|| meta.get("server_id"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let capabilities: Vec<String> = meta
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .into_iter()
+            .flatten()
+            .filter_map(Value::as_str)
+            .map(str::to_owned)
+            .collect();
+        *self.capabilities.lock().await = Some((std::time::Instant::now(), capabilities.clone()));
+
+        let supports_remote_update = capabilities
+            .iter()
+            .any(|cap| cap == super::REMOTE_GATEWAY_UPDATE_CAPABILITY);
+
+        let (update, fallback_release_status, upgrade_required) = if supports_remote_update {
+            let query: Vec<(&str, &str)> = channel
+                .map(str::trim)
+                .filter(|c| !c.is_empty())
+                .map(|c| vec![("channel", c)])
+                .unwrap_or_default();
+            match self
+                .call_raw_json(Method::GET, &["api", "system", "update"], &query, None)
+                .await
+            {
+                Ok((status, json, _)) if (200..300).contains(&status) => {
+                    let parsed: super::RemoteUpdateStatus = decode(json)?;
+                    (Some(parsed), None, false)
+                }
+                Ok((404 | 405 | 501, _, _)) => {
+                    let fallback =
+                        fallback_gateway_release_check(gateway_version.clone(), force_check).await;
+                    (None, Some(fallback), true)
+                }
+                Ok((status, json, text)) => return Err(map_error(status, &json, "", &text)),
+                Err(err) => return Err(err),
+            }
+        } else {
+            let fallback =
+                fallback_gateway_release_check(gateway_version.clone(), force_check).await;
+            (None, Some(fallback), true)
+        };
+
+        let (accept_delegations, fleet_settings_error) = match self
+            .call_raw_json(Method::GET, &["api", "fleet", "settings"], &[], None)
+            .await
+        {
+            Ok((status, json, _)) if (200..300).contains(&status) => (
+                json.get("accept_delegations").and_then(Value::as_bool),
+                None,
+            ),
+            Ok((404 | 405, _, _)) => {
+                if capabilities.iter().any(|cap| cap == "fleet_peers") {
+                    match self
+                        .call_raw_json(Method::GET, &["api", "peers"], &[], None)
+                        .await
+                    {
+                        Ok((s, json, _)) if (200..300).contains(&s) => (
+                            json.get("accept_delegations").and_then(Value::as_bool),
+                            None,
+                        ),
+                        Ok((s, json, text)) => {
+                            (None, Some(map_error(s, &json, "", &text).to_string()))
+                        }
+                        Err(err) => (None, Some(err.to_string())),
+                    }
+                } else {
+                    (None, None)
+                }
+            }
+            Ok((status, json, text)) => {
+                (None, Some(map_error(status, &json, "", &text).to_string()))
+            }
+            Err(err) => (None, Some(err.to_string())),
+        };
+
+        let (paired_devices, paired_devices_error) = match self
+            .call_raw_json(Method::GET, &["api", "pairings"], &[], None)
+            .await
+        {
+            Ok((status, json, _)) if (200..300).contains(&status) => {
+                let raw = json
+                    .get("devices")
+                    .cloned()
+                    .unwrap_or_else(|| Value::Array(Vec::new()));
+                match decode::<Vec<super::RemotePairedDevice>>(raw) {
+                    Ok(mut devices) => {
+                        devices.sort_by(|a, b| {
+                            b.current
+                                .cmp(&a.current)
+                                .then_with(|| b.last_seen_unix_ms.cmp(&a.last_seen_unix_ms))
+                                .then_with(|| a.name.cmp(&b.name))
+                        });
+                        (devices, None)
+                    }
+                    Err(err) => (Vec::new(), Some(err.to_string())),
+                }
+            }
+            Ok((status, json, text)) => (
+                Vec::new(),
+                Some(map_error(status, &json, "", &text).to_string()),
+            ),
+            Err(err) => (Vec::new(), Some(err.to_string())),
+        };
+
+        Ok(super::RemoteComputerInspection {
+            computer_id: computer_id.to_owned(),
+            label,
+            server_id,
+            gateway_version,
+            capabilities,
+            supports_remote_update,
+            upgrade_required,
+            update,
+            fallback_release_status,
+            accept_delegations,
+            fleet_settings_error,
+            paired_devices,
+            paired_devices_error,
+        })
+    }
+
+    /// Trigger self-update on a remote Gateway (`POST /api/system/update`).
+    pub async fn update_remote_gateway(
+        &self,
+        channel: Option<&str>,
+        confirm_busy: bool,
+    ) -> Result<super::RemoteGatewayOpResult, HubError> {
+        if !self
+            .has_capability(super::REMOTE_GATEWAY_UPDATE_CAPABILITY)
+            .await?
+        {
+            return Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs a manual upgrade before supporting remote updates (remote_gateway_update_v1)."
+                    .into(),
+            )));
+        }
+        let body = json!({
+            "channel": channel.map(str::trim).filter(|c| !c.is_empty()),
+            "confirm_busy": confirm_busy,
+        });
+        let (status, json, text) = self
+            .call_raw_json(Method::POST, &["api", "system", "update"], &[], Some(body))
+            .await?;
+        parse_gateway_op_result(status, &json, &text)
+    }
+
+    /// Restart a remote Gateway (`POST /api/system/restart`).
+    pub async fn restart_remote_gateway(
+        &self,
+        confirm_busy: bool,
+    ) -> Result<super::RemoteGatewayOpResult, HubError> {
+        if !self
+            .has_capability(super::REMOTE_GATEWAY_UPDATE_CAPABILITY)
+            .await?
+        {
+            return Err(HubError::Agent(AgentError::Unsupported(
+                "This Gateway needs a manual upgrade before supporting remote restarts (remote_gateway_update_v1)."
+                    .into(),
+            )));
+        }
+        let body = json!({ "confirm_busy": confirm_busy });
+        let (status, json, text) = self
+            .call_raw_json(Method::POST, &["api", "system", "restart"], &[], Some(body))
+            .await?;
+        parse_gateway_op_result(status, &json, &text)
+    }
+
+    /// Rename a remote Gateway label via `PATCH /api/meta`.
+    pub async fn rename_remote_gateway(&self, new_name: &str) -> Result<String, HubError> {
+        let trimmed = new_name.trim();
+        if trimmed.is_empty() {
+            return Err(HubError::Agent(AgentError::InvalidRequest(
+                "Enter a computer name".into(),
+            )));
+        }
+        let json = self
+            .call(
+                Method::PATCH,
+                &["api", "meta"],
+                &[],
+                Some(json!({ "label": trimmed })),
+            )
+            .await?;
+        Ok(json
+            .get("label")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(trimmed)
+            .to_owned())
+    }
+
+    /// Update `accept_delegations` via `PUT /api/fleet/settings`.
+    pub async fn set_remote_accept_delegations(&self, accept: bool) -> Result<bool, HubError> {
+        let json = self
+            .call(
+                Method::PUT,
+                &["api", "fleet", "settings"],
+                &[],
+                Some(json!({ "accept_delegations": accept })),
+            )
+            .await?;
+        Ok(json
+            .get("accept_delegations")
+            .and_then(Value::as_bool)
+            .unwrap_or(accept))
+    }
+
+    /// Revoke one paired device on a remote Gateway (`DELETE /api/pairings/{id}`).
+    pub async fn revoke_remote_device(&self, device_id: &str) -> Result<String, HubError> {
+        let trimmed = device_id.trim();
+        if matches!(trimmed, "" | "." | "..") {
+            return Err(HubError::Agent(AgentError::InvalidRequest(
+                "Invalid device ID".into(),
+            )));
+        }
+        let (status, json, text) = self
+            .call_raw_json(Method::DELETE, &["api", "pairings", trimmed], &[], None)
+            .await?;
+        if status == 404
+            && json.pointer("/error/code").and_then(Value::as_str) == Some("device_not_found")
+        {
+            return Ok(trimmed.to_owned());
+        }
+        if !(200..300).contains(&status) {
+            return Err(map_error(status, &json, "", &text));
+        }
+        if json.get("ok").and_then(Value::as_bool) != Some(true) {
+            return Err(HubError::Agent(AgentError::Protocol(
+                "Gateway did not confirm device revocation".into(),
+            )));
+        }
+        Ok(trimmed.to_owned())
+    }
+
+    /// Mint a short-lived pairing code on a remote Gateway (`POST /api/pair/pending`).
+    pub async fn mint_remote_pairing_code(
+        &self,
+        device_name: Option<&str>,
+    ) -> Result<super::RemotePairingInvite, HubError> {
+        let name = device_name
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("New Gateway");
+        let json = self
+            .call(
+                Method::POST,
+                &["api", "pair", "pending"],
+                &[],
+                Some(json!({
+                    "device_name": name,
+                    "kind": "gateway",
+                })),
+            )
+            .await?;
+        decode(json)
+    }
+}
+
+fn extract_gateway_version(json: &Value) -> Option<String> {
+    json.get("gatewayVersion")
+        .and_then(Value::as_str)
+        .or_else(|| json.get("serverVersion").and_then(Value::as_str))
+        .or_else(|| json.get("version").and_then(Value::as_str))
+        .or_else(|| json.pointer("/data/version").and_then(Value::as_str))
+        .map(|v| v.trim().trim_start_matches('v'))
+        .filter(|v| !v.is_empty())
+        .map(str::to_owned)
+}
+
+async fn fallback_gateway_release_check(
+    version: Option<String>,
+    force_check: bool,
+) -> crate::platform::update::GatewayStatus {
+    if force_check {
+        crate::platform::update::check_gateway_fresh(version, false).await
+    } else {
+        crate::platform::update::check_gateway(version, false).await
+    }
+}
+
+fn parse_gateway_op_result(
+    status: u16,
+    json: &Value,
+    text: &str,
+) -> Result<super::RemoteGatewayOpResult, HubError> {
+    if (200..300).contains(&status) {
+        let accepted = json
+            .get("accepted")
+            .and_then(Value::as_bool)
+            .unwrap_or(status == 202);
+        let op_status = json
+            .get("status")
+            .and_then(Value::as_str)
+            .unwrap_or(if accepted { "accepted" } else { "up_to_date" })
+            .to_owned();
+        let current_version = json
+            .get("current_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let target_version = json
+            .get("target_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let latest_version = json
+            .get("latest_version")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        let channel = json
+            .get("channel")
+            .and_then(Value::as_str)
+            .map(str::to_owned);
+        if accepted {
+            return Ok(super::RemoteGatewayOpResult::Accepted {
+                status: op_status,
+                current_version,
+                target_version,
+                channel,
+            });
+        }
+        return Ok(super::RemoteGatewayOpResult::UpToDate {
+            current_version,
+            latest_version,
+            channel,
+        });
+    }
+
+    if matches!(status, 400 | 409) {
+        let err_tag = json
+            .get("error")
+            .and_then(Value::as_str)
+            .or_else(|| json.pointer("/error/code").and_then(Value::as_str));
+        let can_confirm = json
+            .get("can_confirm")
+            .and_then(Value::as_bool)
+            .unwrap_or(false);
+        let message = json
+            .get("blocker_reason")
+            .and_then(Value::as_str)
+            .or_else(|| json.get("message").and_then(Value::as_str))
+            .or_else(|| json.pointer("/error/message").and_then(Value::as_str))
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| format!("HTTP {status}"));
+        if err_tag == Some("busy") && can_confirm {
+            return Ok(super::RemoteGatewayOpResult::Busy(
+                super::RemoteBusyConflict {
+                    message,
+                    active_tasks: json
+                        .get("active_tasks")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                    active_pty_sessions: json
+                        .get("active_pty_sessions")
+                        .and_then(Value::as_u64)
+                        .unwrap_or(0),
+                },
+            ));
+        }
+        return Ok(super::RemoteGatewayOpResult::Blocked { reason: message });
+    }
+
+    Err(map_error(status, json, "", text))
 }
 
 fn rand_suffix() -> String {
@@ -3590,5 +3994,330 @@ mod tests {
         assert!(is_loopback_url(&u("http://127.0.0.1:23847")));
         assert!(is_loopback_url(&u("http://localhost:23847")));
         assert!(!is_loopback_url(&u("http://100.83.99.56:23847")));
+    }
+
+    async fn spawn_http_mock<F, Fut>(handler: F) -> (String, tokio::task::JoinHandle<()>)
+    where
+        F: Fn(String, String, String) -> Fut + Send + Sync + 'static,
+        Fut: std::future::Future<Output = (u16, String)> + Send + 'static,
+    {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base_url = format!("http://{}", listener.local_addr().unwrap());
+        let handler = Arc::new(handler);
+        let handle = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let handler = handler.clone();
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    let mut request_line = String::new();
+                    if reader.read_line(&mut request_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = request_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut content_len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                content_len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    let mut body_buf = vec![0u8; content_len];
+                    if content_len > 0 {
+                        let _ = reader.read_exact(&mut body_buf).await;
+                    }
+                    let body = String::from_utf8_lossy(&body_buf).into_owned();
+                    let (status, resp_json) = handler(method, path, body).await;
+                    let reason = match status {
+                        200 => "OK",
+                        202 => "Accepted",
+                        400 => "Bad Request",
+                        404 => "Not Found",
+                        409 => "Conflict",
+                        _ => "Mock",
+                    };
+                    let response = format!(
+                        "HTTP/1.1 {status} {reason}\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{resp_json}",
+                        resp_json.len()
+                    );
+                    let _ = stream.write_all(response.as_bytes()).await;
+                });
+            }
+        });
+        (base_url, handle)
+    }
+
+    #[tokio::test]
+    async fn inspect_computer_admin_reads_modern_gateway_endpoints() {
+        let (url, server) = spawn_http_mock(|method, path, _| async move {
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/meta") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "gatewayVersion": "0.14.2",
+                        "serverId": "mini-server",
+                        "label": "Mac mini",
+                        "capabilities": ["remote_gateway_update_v1", "fleet_peers"]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/system/update") => (
+                    200,
+                    json!({
+                        "current_version": "0.14.2",
+                        "latest_version": "0.14.3",
+                        "update_available": true,
+                        "channel": "stable",
+                        "can_self_update": true,
+                        "can_restart": true,
+                        "blocker_reason": null,
+                        "release_url": "https://muqun.dev/releases/v0.14.3",
+                        "check_error": null,
+                        "active_tasks": 1,
+                        "active_pty_sessions": 2
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/fleet/settings") => {
+                    (200, json!({ "accept_delegations": true }).to_string())
+                }
+                ("GET", "/api/pairings") => (
+                    200,
+                    json!({
+                        "devices": [
+                            { "id": "d1", "name": "Other Phone", "paired_unix_ms": 100, "last_seen_unix_ms": 200, "kind": "app", "current": false },
+                            { "id": "d2", "name": "This Desktop", "paired_unix_ms": 150, "last_seen_unix_ms": 180, "kind": "app", "current": true }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                _ => (404, json!({ "error": { "code": "not_found" } }).to_string()),
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "test-token".into(),
+            device_id: Some("d2".into()),
+            transport_key: None,
+        })
+        .unwrap();
+        let inspection = hub
+            .inspect_computer_admin("mini-server", None, false)
+            .await
+            .unwrap();
+        assert_eq!(inspection.computer_id, "mini-server");
+        assert_eq!(inspection.label.as_deref(), Some("Mac mini"));
+        assert_eq!(inspection.gateway_version.as_deref(), Some("0.14.2"));
+        assert!(inspection.supports_remote_update);
+        assert!(!inspection.upgrade_required);
+        let update = inspection.update.unwrap();
+        assert!(update.update_available);
+        assert_eq!(update.latest_version.as_deref(), Some("0.14.3"));
+        assert_eq!(update.active_tasks, 1);
+        assert_eq!(update.active_pty_sessions, 2);
+        assert_eq!(inspection.accept_delegations, Some(true));
+        assert_eq!(inspection.paired_devices.len(), 2);
+        assert!(inspection.paired_devices[0].current);
+        assert_eq!(inspection.paired_devices[0].id, "d2");
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn inspect_computer_admin_degrades_gracefully_for_older_gateway() {
+        let (url, server) = spawn_http_mock(|method, path, _| async move {
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/meta") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "gatewayVersion": "0.13.9",
+                        "serverId": "legacy-box",
+                        "label": "Legacy Box",
+                        "capabilities": ["fleet_peers"]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/fleet/settings") => (404, "{}".into()),
+                ("GET", "/api/peers") => (
+                    200,
+                    json!({ "accept_delegations": false, "peers": [] }).to_string(),
+                ),
+                ("GET", "/api/pairings") => (200, json!({ "devices": [] }).to_string()),
+                _ => (404, "{}".into()),
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "test-token".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+        let inspection = hub
+            .inspect_computer_admin("legacy-box", None, false)
+            .await
+            .unwrap();
+        assert!(!inspection.supports_remote_update);
+        assert!(inspection.upgrade_required);
+        assert!(inspection.update.is_none());
+        assert_eq!(inspection.accept_delegations, Some(false));
+        assert!(matches!(
+            hub.update_remote_gateway(None, false).await,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn remote_gateway_update_handles_busy_conflict_then_confirmed_retry_and_admin_ops() {
+        let requests = Arc::new(Mutex::new(Vec::<(String, String, String)>::new()));
+        let reqs_srv = requests.clone();
+        let (url, server) = spawn_http_mock(move |method, path, body| {
+            let reqs_srv = reqs_srv.clone();
+            async move {
+                reqs_srv
+                    .lock()
+                    .unwrap()
+                    .push((method.clone(), path.clone(), body.clone()));
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/meta") => (
+                        200,
+                        json!({
+                            "gatewayVersion": "0.14.1",
+                            "capabilities": ["remote_gateway_update_v1"]
+                        })
+                        .to_string(),
+                    ),
+                    ("POST", "/api/system/update") => {
+                        let parsed: Value = serde_json::from_str(&body).unwrap_or(Value::Null);
+                        if parsed["confirm_busy"].as_bool() == Some(true) {
+                            (
+                                202,
+                                json!({
+                                    "accepted": true,
+                                    "status": "updating",
+                                    "current_version": "0.14.1",
+                                    "target_version": "0.14.2",
+                                    "channel": "stable"
+                                })
+                                .to_string(),
+                            )
+                        } else {
+                            (
+                                409,
+                                json!({
+                                    "error": "busy",
+                                    "message": "Gateway has active workloads",
+                                    "active_tasks": 2,
+                                    "active_pty_sessions": 3,
+                                    "can_confirm": true
+                                })
+                                .to_string(),
+                            )
+                        }
+                    }
+                    ("POST", "/api/system/restart") => (
+                        400,
+                        json!({
+                            "can_confirm": false,
+                            "blocker_reason": "Managed launchd service missing"
+                        })
+                        .to_string(),
+                    ),
+                    ("PATCH", "/api/meta") => (200, json!({ "label": "Studio Mac" }).to_string()),
+                    ("PUT", "/api/fleet/settings") => {
+                        (200, json!({ "accept_delegations": true }).to_string())
+                    }
+                    ("DELETE", "/api/pairings/dev-9") => (
+                        200,
+                        json!({ "ok": true, "revoked": "dev-9", "device_count": 1 }).to_string(),
+                    ),
+                    ("POST", "/api/pair/pending") => (
+                        200,
+                        json!({
+                            "request_id": "mint-123",
+                            "code": "ABCD-EFGH",
+                            "expires_in_ms": 300000
+                        })
+                        .to_string(),
+                    ),
+                    _ => (404, "{}".into()),
+                }
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "test-token".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+
+        // Initial update hits 409 busy gate cleanly.
+        let busy = hub
+            .update_remote_gateway(Some("stable"), false)
+            .await
+            .unwrap();
+        assert_eq!(
+            busy,
+            crate::hub::RemoteGatewayOpResult::Busy(crate::hub::RemoteBusyConflict {
+                message: "Gateway has active workloads".into(),
+                active_tasks: 2,
+                active_pty_sessions: 3,
+            })
+        );
+
+        // Retrying with confirm_busy: true succeeds with Accepted.
+        let accepted = hub
+            .update_remote_gateway(Some("stable"), true)
+            .await
+            .unwrap();
+        assert_eq!(
+            accepted,
+            crate::hub::RemoteGatewayOpResult::Accepted {
+                status: "updating".into(),
+                current_version: Some("0.14.1".into()),
+                target_version: Some("0.14.2".into()),
+                channel: Some("stable".into()),
+            }
+        );
+
+        // Restart with can_confirm: false returns Blocked reason.
+        assert_eq!(
+            hub.restart_remote_gateway(false).await.unwrap(),
+            crate::hub::RemoteGatewayOpResult::Blocked {
+                reason: "Managed launchd service missing".into()
+            }
+        );
+
+        // Rename, fleet settings, revoke, and pairing code mint.
+        assert_eq!(
+            hub.rename_remote_gateway("Studio Mac").await.unwrap(),
+            "Studio Mac"
+        );
+        assert!(hub.set_remote_accept_delegations(true).await.unwrap());
+        assert_eq!(hub.revoke_remote_device("dev-9").await.unwrap(), "dev-9");
+        let minted = hub.mint_remote_pairing_code(None).await.unwrap();
+        assert_eq!(minted.request_id, "mint-123");
+        assert_eq!(minted.code, "ABCD-EFGH");
+
+        server.abort();
     }
 }

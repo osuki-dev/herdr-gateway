@@ -4,11 +4,12 @@ use super::installer::{self, Phase};
 use anyhow::{ensure, Context as _};
 use muqun_gateway::ReleaseVersion;
 use std::{
+    collections::HashMap,
     io::Read as _,
     os::{fd::OwnedFd, unix::net::UnixStream},
     path::{Path, PathBuf},
     process::{Command, Stdio},
-    sync::{atomic::AtomicBool, OnceLock},
+    sync::{atomic::AtomicBool, Mutex, OnceLock},
     time::{Duration, Instant},
 };
 
@@ -18,7 +19,41 @@ pub const GATEWAY_INSTALL_URL: &str = "https://muqun.dev/#install";
 const GATEWAY_RELEASE_API: &str = "https://muqun.dev/api/releases/gateway";
 const GATEWAY_INSTALL_TIMEOUT: Duration = Duration::from_secs(180);
 const GATEWAY_OUTPUT_LIMIT: usize = 32 * 1024;
+pub const RELEASE_CACHE_TTL: Duration = Duration::from_secs(600);
 const INSTALLED: &str = env!("CARGO_PKG_VERSION");
+
+#[derive(Default)]
+struct ReleaseVersionCache {
+    entries: HashMap<(String, String), (Instant, Option<String>)>,
+}
+
+impl ReleaseVersionCache {
+    fn key(base: &str, channel: &str) -> (String, String) {
+        (base.trim_end_matches('/').to_owned(), channel.to_owned())
+    }
+
+    fn get(&mut self, base: &str, channel: &str, now: Instant) -> Option<Option<String>> {
+        let key = Self::key(base, channel);
+        if let Some((fetched_at, value)) = self.entries.get(&key) {
+            if now.saturating_duration_since(*fetched_at) < RELEASE_CACHE_TTL {
+                return Some(value.clone());
+            }
+            self.entries.remove(&key);
+        }
+        None
+    }
+
+    fn insert(&mut self, base: &str, channel: &str, value: Option<String>, now: Instant) {
+        let key = Self::key(base, channel);
+        self.entries.insert(key, (now, value));
+    }
+}
+
+static RELEASE_VERSION_CACHE: OnceLock<Mutex<ReleaseVersionCache>> = OnceLock::new();
+
+fn release_cache() -> &'static Mutex<ReleaseVersionCache> {
+    RELEASE_VERSION_CACHE.get_or_init(|| Mutex::new(ReleaseVersionCache::default()))
+}
 
 #[derive(Default, Clone, Debug, PartialEq, Eq)]
 pub enum GatewayStatus {
@@ -88,7 +123,7 @@ pub fn installed_package() -> bool {
 }
 
 pub async fn check() -> Status {
-    match check_endpoint(RELEASE_API, INSTALLED).await {
+    match check_endpoint(RELEASE_API, INSTALLED, false).await {
         Ok(Status::Available(version)) if Package::current().is_err() => Status::Manual(version),
         Ok(status) => status,
         Err(error) => {
@@ -98,7 +133,30 @@ pub async fn check() -> Status {
     }
 }
 
-async fn fetch_release_version(base: &str, channel: &str) -> anyhow::Result<Option<String>> {
+async fn fetch_release_version(
+    base: &str,
+    channel: &str,
+    force_refresh: bool,
+) -> anyhow::Result<Option<String>> {
+    if !force_refresh {
+        let now = Instant::now();
+        if let Ok(mut cache) = release_cache().lock() {
+            if let Some(cached) = cache.get(base, channel, now) {
+                return Ok(cached);
+            }
+        }
+    }
+    let value = fetch_release_version_uncached(base, channel).await?;
+    if let Ok(mut cache) = release_cache().lock() {
+        cache.insert(base, channel, value.clone(), Instant::now());
+    }
+    Ok(value)
+}
+
+async fn fetch_release_version_uncached(
+    base: &str,
+    channel: &str,
+) -> anyhow::Result<Option<String>> {
     let client = reqwest::Client::builder()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(8))
@@ -130,14 +188,18 @@ async fn fetch_release_version(base: &str, channel: &str) -> anyhow::Result<Opti
     Ok(Some(value.to_owned()))
 }
 
-async fn check_endpoint(base: &str, installed: &str) -> anyhow::Result<Status> {
+async fn check_endpoint(
+    base: &str,
+    installed: &str,
+    force_refresh: bool,
+) -> anyhow::Result<Status> {
     let current = ReleaseVersion::parse(installed)?;
     let channel = if current.is_preview() {
         "preview"
     } else {
         "stable"
     };
-    let Some(value) = fetch_release_version(base, channel).await? else {
+    let Some(value) = fetch_release_version(base, channel, force_refresh).await? else {
         return Ok(Status::NoRelease);
     };
     let latest = ReleaseVersion::parse(&value)?;
@@ -159,6 +221,19 @@ pub async fn check_gateway(installed: Option<String>, is_local: bool) -> Gateway
         is_local,
         is_preview_build(),
         gateway_installer_script().is_some(),
+        false,
+    )
+    .await
+}
+
+pub async fn check_gateway_fresh(installed: Option<String>, is_local: bool) -> GatewayStatus {
+    check_gateway_endpoint(
+        GATEWAY_RELEASE_API,
+        installed,
+        is_local,
+        is_preview_build(),
+        gateway_installer_script().is_some(),
+        true,
     )
     .await
 }
@@ -169,6 +244,7 @@ async fn check_gateway_endpoint(
     is_local: bool,
     prefer_preview: bool,
     has_installer: bool,
+    force_refresh: bool,
 ) -> GatewayStatus {
     let Some(raw_installed) = installed else {
         return GatewayStatus::Standalone;
@@ -182,7 +258,7 @@ async fn check_gateway_endpoint(
     } else {
         "stable"
     };
-    let value = match fetch_release_version(base, channel).await {
+    let value = match fetch_release_version(base, channel, force_refresh).await {
         Ok(Some(value)) => value,
         Ok(None) => return GatewayStatus::NoRelease { installed },
         Err(error) => {
@@ -619,7 +695,7 @@ mod tests {
             }
             stream.write_all(response.as_bytes()).await.unwrap();
         });
-        let result = check_endpoint(&url, installed).await;
+        let result = check_endpoint(&url, installed, true).await;
         server.await?;
         result
     }
@@ -759,6 +835,7 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
             is_local,
             prefer_preview,
             has_installer,
+            true,
         )
         .await;
         server.await.unwrap();
@@ -768,7 +845,7 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
     #[tokio::test]
     async fn gateway_release_check_compares_versions_and_respects_local_vs_remote() {
         assert_eq!(
-            check_gateway_endpoint("http://127.0.0.1:1", None, true, false, true).await,
+            check_gateway_endpoint("http://127.0.0.1:1", None, true, false, true, true).await,
             GatewayStatus::Standalone
         );
         assert_eq!(
@@ -777,6 +854,7 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
                 Some("not-a-version".into()),
                 true,
                 false,
+                true,
                 true
             )
             .await,
@@ -988,5 +1066,113 @@ exit 1
                 error: "Error: simulated download failure".into(),
             }
         );
+    }
+
+    #[test]
+    fn release_version_cache_respects_ttl_and_keys() {
+        let mut cache = ReleaseVersionCache::default();
+        let t0 = Instant::now();
+        assert_eq!(
+            cache.get("https://muqun.dev/api/releases/gateway/", "stable", t0),
+            None
+        );
+
+        cache.insert(
+            "https://muqun.dev/api/releases/gateway/",
+            "stable",
+            Some("0.14.2".into()),
+            t0,
+        );
+        // Trailing slash normalizes cleanly; hits within 600s TTL.
+        assert_eq!(
+            cache.get(
+                "https://muqun.dev/api/releases/gateway",
+                "stable",
+                t0 + Duration::from_secs(599),
+            ),
+            Some(Some("0.14.2".into()))
+        );
+        // Different channel is a cache miss.
+        assert_eq!(
+            cache.get("https://muqun.dev/api/releases/gateway", "preview", t0),
+            None
+        );
+        // Expires cleanly at or past RELEASE_CACHE_TTL (600s).
+        assert_eq!(
+            cache.get(
+                "https://muqun.dev/api/releases/gateway",
+                "stable",
+                t0 + RELEASE_CACHE_TTL,
+            ),
+            None
+        );
+    }
+
+    #[tokio::test]
+    async fn release_version_fetch_caches_within_ttl_and_bypasses_when_forced() {
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!(
+            "http://{}/api/releases/gateway",
+            listener.local_addr().unwrap()
+        );
+        let hits = std::sync::Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let hits_srv = hits.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let hit = hits_srv.fetch_add(1, std::sync::atomic::Ordering::SeqCst) + 1;
+                let mut input = tokio::io::BufReader::new(&mut stream);
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    if input.read_line(&mut line).await.unwrap() == 0 || line == "\r\n" {
+                        break;
+                    }
+                }
+                let version = if hit == 1 { "0.14.2" } else { "0.14.3" };
+                let json = format!(r#"{{"channel":"stable","version":"{version}"}}"#);
+                let response = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json}",
+                    json.len()
+                );
+                stream.write_all(response.as_bytes()).await.unwrap();
+            }
+        });
+
+        let first =
+            check_gateway_endpoint(&url, Some("0.14.1".into()), true, false, false, false).await;
+        assert_eq!(
+            first,
+            GatewayStatus::Manual {
+                installed: "0.14.1".into(),
+                latest: "0.14.2".into(),
+                channel: "stable".into(),
+                remote: false,
+            }
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Cached check does NOT make a second HTTP request.
+        let cached =
+            check_gateway_endpoint(&url, Some("0.14.1".into()), true, false, false, false).await;
+        assert_eq!(cached, first);
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 1);
+
+        // Forced check bypasses the cache and reads the new version.
+        let forced =
+            check_gateway_endpoint(&url, Some("0.14.1".into()), true, false, false, true).await;
+        assert_eq!(
+            forced,
+            GatewayStatus::Manual {
+                installed: "0.14.1".into(),
+                latest: "0.14.3".into(),
+                channel: "stable".into(),
+                remote: false,
+            }
+        );
+        assert_eq!(hits.load(std::sync::atomic::Ordering::SeqCst), 2);
+        server.abort();
     }
 }

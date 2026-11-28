@@ -313,6 +313,35 @@ pub enum Command {
         request: uuid::Uuid,
         gateway: crate::hub::LocalGateway,
     },
+    InspectRemoteComputer {
+        computer_id: String,
+        channel: Option<String>,
+        force_check: bool,
+    },
+    UpdateRemoteGateway {
+        computer_id: String,
+        channel: Option<String>,
+        confirm_busy: bool,
+    },
+    RestartRemoteGateway {
+        computer_id: String,
+        confirm_busy: bool,
+    },
+    RenameRemoteGateway {
+        computer_id: String,
+        name: String,
+    },
+    SetRemoteAcceptDelegations {
+        computer_id: String,
+        accept: bool,
+    },
+    RevokeRemoteDevice {
+        computer_id: String,
+        device_id: String,
+    },
+    MintRemotePairingCode {
+        computer_id: String,
+    },
     /// Measure what the desktop keeps on disk (Settings → Storage).
     ScanStorage,
     /// Delete the rebuildable caches (theme previews, gallery index), then measure again.

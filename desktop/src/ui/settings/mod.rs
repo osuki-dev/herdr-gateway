@@ -13,6 +13,7 @@ pub(super) mod computers;
 mod diagnostics;
 pub(crate) mod local_devices;
 pub(crate) mod local_gateway;
+pub(crate) mod remote_computer;
 pub(super) mod revoke_device;
 pub use diagnostics::DiagnosticFilter;
 mod agents;

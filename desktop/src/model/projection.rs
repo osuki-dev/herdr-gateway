@@ -685,6 +685,13 @@ impl Core {
                     | Command::MaoPrepareReview { .. }
                     | Command::OpenUserConfig
                     | Command::ReloadUserConfig
+                    | Command::InspectRemoteComputer { .. }
+                    | Command::UpdateRemoteGateway { .. }
+                    | Command::RestartRemoteGateway { .. }
+                    | Command::RenameRemoteGateway { .. }
+                    | Command::SetRemoteAcceptDelegations { .. }
+                    | Command::RevokeRemoteDevice { .. }
+                    | Command::MintRemotePairingCode { .. }
             )
         {
             if let Command::OpenSession(asid) | Command::OpenTile(asid) = &command {
@@ -1407,7 +1414,9 @@ impl Core {
             Command::CheckGatewayUpdate => {
                 let is_local = crate::hub::is_local_connection();
                 let status = match self.hub.gateway_version().await {
-                    Ok(version) => crate::platform::update::check_gateway(version, is_local).await,
+                    Ok(version) => {
+                        crate::platform::update::check_gateway_fresh(version, is_local).await
+                    }
                     Err(err) => {
                         tracing::debug!(%err, "failed to read Gateway version from /api/meta");
                         crate::platform::update::GatewayStatus::Failed(
@@ -1478,6 +1487,146 @@ impl Core {
                 self.inbox.push(Update::Ui(
                     crate::model::inbox::UiAction::LocalGatewayControlApplied(result),
                 ));
+            }
+            Command::InspectRemoteComputer {
+                computer_id,
+                channel,
+                force_check,
+            } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .inspect_computer_admin(&computer_id, channel.as_deref(), force_check)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                self.inbox.push(Update::RemoteComputerInspected {
+                    computer_id,
+                    result,
+                });
+            }
+            Command::UpdateRemoteGateway {
+                computer_id,
+                channel,
+                confirm_busy,
+            } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .update_remote_gateway(channel.as_deref(), confirm_busy)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                let accepted = matches!(
+                    result,
+                    Ok(crate::hub::RemoteGatewayOpResult::Accepted { .. })
+                );
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id: computer_id.clone(),
+                    action: crate::model::inbox::RemoteComputerActionKind::Update {
+                        channel: channel.clone(),
+                    },
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::GatewayOp),
+                });
+                if accepted {
+                    tokio::spawn(self.clone().poll_remote_after_restart(computer_id, channel));
+                }
+            }
+            Command::RestartRemoteGateway {
+                computer_id,
+                confirm_busy,
+            } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .restart_remote_gateway(confirm_busy)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                let accepted = matches!(
+                    result,
+                    Ok(crate::hub::RemoteGatewayOpResult::Accepted { .. })
+                );
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id: computer_id.clone(),
+                    action: crate::model::inbox::RemoteComputerActionKind::Restart,
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::GatewayOp),
+                });
+                if accepted {
+                    tokio::spawn(self.clone().poll_remote_after_restart(computer_id, None));
+                }
+            }
+            Command::RenameRemoteGateway { computer_id, name } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .rename_remote_gateway(&name)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                if let Ok(updated_name) = &result {
+                    let target_id = computer_id.clone();
+                    let label = updated_name.clone();
+                    self.config.change_targets(SaveTargets::COMPUTERS, |cfg| {
+                        cfg.computers.entry(target_id).or_default().name = label;
+                    });
+                    self.edited();
+                }
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id,
+                    action: crate::model::inbox::RemoteComputerActionKind::Rename,
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::Renamed),
+                });
+            }
+            Command::SetRemoteAcceptDelegations {
+                computer_id,
+                accept,
+            } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .set_remote_accept_delegations(accept)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id,
+                    action: crate::model::inbox::RemoteComputerActionKind::SetAcceptDelegations(
+                        accept,
+                    ),
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::AcceptDelegations),
+                });
+            }
+            Command::RevokeRemoteDevice {
+                computer_id,
+                device_id,
+            } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .revoke_remote_device(&device_id)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id,
+                    action: crate::model::inbox::RemoteComputerActionKind::RevokeDevice(device_id),
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::DeviceRevoked),
+                });
+            }
+            Command::MintRemotePairingCode { computer_id } => {
+                let result = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => hub
+                        .mint_remote_pairing_code(None)
+                        .await
+                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                    Err(err) => Err(err),
+                };
+                self.inbox.push(Update::RemoteComputerAction {
+                    computer_id,
+                    action: crate::model::inbox::RemoteComputerActionKind::MintPairingCode,
+                    result: result.map(crate::model::inbox::RemoteActionOutcome::PairingCode),
+                });
             }
             Command::ScanStorage => {
                 if let Ok(report) = tokio::task::spawn_blocking(super::storage::scan).await {
@@ -3179,6 +3328,79 @@ impl Core {
         self.edits.send_modify(|n| *n += 1);
     }
 
+    fn remote_gateway_for(&self, computer_id: &str) -> Result<Arc<crate::hub::RemoteHub>, String> {
+        let trimmed = computer_id.trim();
+        if matches!(trimmed, "" | "local" | "self" | "all") {
+            return Err("Select a paired remote computer".into());
+        }
+        let cfg = self.config.get();
+        let profile = cfg
+            .computers
+            .get(trimmed)
+            .ok_or_else(|| format!("Computer '{trimmed}' is not configured"))?;
+        let url = profile
+            .url
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("Computer '{trimmed}' has no Gateway URL"))?;
+        let token = profile
+            .token
+            .as_deref()
+            .filter(|s| !s.trim().is_empty())
+            .ok_or_else(|| format!("Computer '{trimmed}' has no pairing credential"))?;
+        crate::hub::RemoteHub::for_gateway(crate::hub::LocalGateway {
+            url: url.to_owned(),
+            token: token.to_owned(),
+            device_id: profile.device_id.clone(),
+            transport_key: profile.transport_key.clone(),
+        })
+        .map_err(|err| err.to_string())
+    }
+
+    async fn poll_remote_after_restart(
+        self: Arc<Self>,
+        computer_id: String,
+        channel: Option<String>,
+    ) {
+        const REMOTE_RESTART_POLL_DELAYS: [Duration; 3] = [
+            Duration::from_secs(2),
+            Duration::from_secs(4),
+            Duration::from_secs(8),
+        ];
+        self.poll_remote_after_restart_with_delays(
+            computer_id,
+            channel,
+            &REMOTE_RESTART_POLL_DELAYS,
+        )
+        .await;
+    }
+
+    async fn poll_remote_after_restart_with_delays(
+        &self,
+        computer_id: String,
+        channel: Option<String>,
+        delays: &[Duration],
+    ) {
+        for (idx, delay) in delays.iter().enumerate() {
+            tokio::time::sleep(*delay).await;
+            let result = match self.remote_gateway_for(&computer_id) {
+                Ok(hub) => hub
+                    .inspect_computer_admin(&computer_id, channel.as_deref(), true)
+                    .await
+                    .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
+                Err(err) => Err(err),
+            };
+            let last = idx + 1 >= delays.len();
+            if result.is_ok() || last {
+                self.inbox.push(Update::RemoteComputerInspected {
+                    computer_id,
+                    result,
+                });
+                return;
+            }
+        }
+    }
+
     /// Write the configuration once edits have stood still for
     /// [`SAVE_DEBOUNCE`]: dragging the sidebar or typing in a setting is
     /// many edits and one write.
@@ -3618,5 +3840,130 @@ mod tests {
         assert_eq!(store.get().general.language, crate::config::Language::Ja);
         // Preserves UI state across reload!
         assert_eq!(store.get().ui.sidebar_width, 330.0);
+    }
+
+    #[tokio::test]
+    async fn rename_and_delayed_reinspect_update_config_and_inbox() {
+        use tokio::io::{AsyncBufReadExt as _, AsyncReadExt as _, AsyncWriteExt as _};
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}", listener.local_addr().unwrap());
+        let version_after_restart = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let version_flag = version_after_restart.clone();
+        let server = tokio::spawn(async move {
+            loop {
+                let Ok((mut stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let version_flag = version_flag.clone();
+                tokio::spawn(async move {
+                    let mut reader = tokio::io::BufReader::new(&mut stream);
+                    let mut req_line = String::new();
+                    if reader.read_line(&mut req_line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let mut parts = req_line.split_whitespace();
+                    let method = parts.next().unwrap_or("").to_owned();
+                    let path = parts.next().unwrap_or("").to_owned();
+                    let mut len = 0usize;
+                    loop {
+                        let mut line = String::new();
+                        if reader.read_line(&mut line).await.unwrap_or(0) == 0 || line == "\r\n" {
+                            break;
+                        }
+                        if let Some((k, v)) = line.split_once(':') {
+                            if k.eq_ignore_ascii_case("content-length") {
+                                len = v.trim().parse::<usize>().unwrap_or(0);
+                            }
+                        }
+                    }
+                    if len > 0 {
+                        let mut buf = vec![0u8; len];
+                        let _ = reader.read_exact(&mut buf).await;
+                    }
+                    let (status, json_body) = match (method.as_str(), path.as_str()) {
+                        ("PATCH", "/api/meta") => (200, r#"{"label":"Renamed Box"}"#.to_owned()),
+                        ("GET", "/api/meta") => {
+                            let ver = if version_flag.load(std::sync::atomic::Ordering::SeqCst) {
+                                "0.14.2"
+                            } else {
+                                "0.14.1"
+                            };
+                            (
+                                200,
+                                format!(
+                                    r#"{{"gatewayVersion":"{ver}","label":"Renamed Box","capabilities":["remote_gateway_update_v1"]}}"#
+                                ),
+                            )
+                        }
+                        ("GET", "/api/system/update") => (
+                            200,
+                            r#"{"current_version":"0.14.2","latest_version":"0.14.2","update_available":false,"channel":"stable","can_self_update":true,"can_restart":true,"active_tasks":0,"active_pty_sessions":0}"#.to_owned(),
+                        ),
+                        ("GET", "/api/fleet/settings") => (200, r#"{"accept_delegations":true}"#.to_owned()),
+                        ("GET", "/api/pairings") => (200, r#"{"devices":[]}"#.to_owned()),
+                        _ => (404, "{}".to_owned()),
+                    };
+                    let resp = format!(
+                        "HTTP/1.1 {status} OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{json_body}",
+                        json_body.len()
+                    );
+                    let _ = stream.write_all(resp.as_bytes()).await;
+                });
+            }
+        });
+
+        let core = test_core();
+        core.connected.store(false, Ordering::Release);
+        core.config.change_targets(SaveTargets::COMPUTERS, |cfg| {
+            cfg.computers.insert(
+                "mini".into(),
+                crate::config::ComputerProfile {
+                    name: "Old Mini".into(),
+                    url: Some(url),
+                    token: Some("tok".into()),
+                    ..Default::default()
+                },
+            );
+        });
+
+        // Rename works even while active hub is disconnected (`!self.connected`),
+        // and updates ConfigStore profile name.
+        core.clone()
+            .run(Command::RenameRemoteGateway {
+                computer_id: "mini".into(),
+                name: "Renamed Box".into(),
+            })
+            .await;
+        assert_eq!(
+            core.config.get().computers.get("mini").unwrap().name,
+            "Renamed Box"
+        );
+        let drained = core.inbox.take();
+        assert!(drained.iter().any(|u| matches!(
+            u,
+            Update::RemoteComputerAction {
+                computer_id,
+                action: crate::model::inbox::RemoteComputerActionKind::Rename,
+                result: Ok(crate::model::inbox::RemoteActionOutcome::Renamed(name)),
+            } if computer_id == "mini" && name == "Renamed Box"
+        )));
+
+        // Delayed re-inspect picks up bumped version and routes globally via Inbox.
+        version_after_restart.store(true, std::sync::atomic::Ordering::SeqCst);
+        core.poll_remote_after_restart_with_delays(
+            "mini".into(),
+            None,
+            &[Duration::from_millis(15)],
+        )
+        .await;
+        let drained = core.inbox.take();
+        assert!(drained.iter().any(|u| matches!(
+            u,
+            Update::RemoteComputerInspected {
+                computer_id,
+                result: Ok(insp),
+            } if computer_id == "mini" && insp.gateway_version.as_deref() == Some("0.14.2")
+        )));
+        server.abort();
     }
 }

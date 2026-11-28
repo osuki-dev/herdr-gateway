@@ -33,6 +33,119 @@ pub(crate) use remote::{
 };
 pub use remote::{discover_local_gateway, LocalGateway, RemoteHub};
 
+/// Capability advertised by Gateways implementing `/api/system/{update,restart}`
+/// and remote admin management endpoints.
+pub const REMOTE_GATEWAY_UPDATE_CAPABILITY: &str = "remote_gateway_update_v1";
+
+/// Copyable shell command shown when a Gateway must be upgraded manually once.
+pub const REMOTE_GATEWAY_MANUAL_UPGRADE_CMD: &str = "curl -fsSL https://muqun.dev/gateway.sh | sh";
+
+/// Response from `GET /api/system/update` on a Gateway supporting
+/// [`REMOTE_GATEWAY_UPDATE_CAPABILITY`].
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteUpdateStatus {
+    pub current_version: String,
+    #[serde(default)]
+    pub latest_version: Option<String>,
+    #[serde(default)]
+    pub update_available: bool,
+    #[serde(default)]
+    pub channel: String,
+    #[serde(default)]
+    pub can_self_update: bool,
+    #[serde(default)]
+    pub can_restart: bool,
+    #[serde(default)]
+    pub blocker_reason: Option<String>,
+    #[serde(default)]
+    pub release_url: Option<String>,
+    #[serde(default)]
+    pub check_error: Option<String>,
+    #[serde(default)]
+    pub active_tasks: u64,
+    #[serde(default)]
+    pub active_pty_sessions: u64,
+}
+
+/// Active work reported by `409 Conflict` (`error == "busy"`) when updating or
+/// restarting a remote Gateway without `confirm_busy: true`.
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemoteBusyConflict {
+    pub message: String,
+    #[serde(default)]
+    pub active_tasks: u64,
+    #[serde(default)]
+    pub active_pty_sessions: u64,
+}
+
+/// Outcome of `POST /api/system/update` or `POST /api/system/restart`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RemoteGatewayOpResult {
+    Accepted {
+        status: String,
+        current_version: Option<String>,
+        target_version: Option<String>,
+        channel: Option<String>,
+    },
+    UpToDate {
+        current_version: Option<String>,
+        latest_version: Option<String>,
+        channel: Option<String>,
+    },
+    Busy(RemoteBusyConflict),
+    Blocked {
+        reason: String,
+    },
+}
+
+/// Paired device entry returned by a remote Gateway (`GET /api/pairings`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemotePairedDevice {
+    pub id: String,
+    pub name: String,
+    #[serde(default)]
+    pub paired_unix_ms: u64,
+    #[serde(default)]
+    pub last_seen_unix_ms: Option<u64>,
+    #[serde(default)]
+    pub kind: Option<String>,
+    #[serde(default)]
+    pub server_id: Option<String>,
+    #[serde(default)]
+    pub current: bool,
+}
+
+/// Short-lived pairing code minted on a remote Gateway (`POST /api/pair/pending`).
+#[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
+pub struct RemotePairingInvite {
+    pub request_id: String,
+    pub code: String,
+    #[serde(default)]
+    pub expires_in_ms: u64,
+    #[serde(default)]
+    pub pairing_key: Option<String>,
+    #[serde(default)]
+    pub invite_url: Option<String>,
+}
+
+/// Aggregated administrative inspection for one configured remote computer.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct RemoteComputerInspection {
+    pub computer_id: String,
+    pub label: Option<String>,
+    pub server_id: Option<String>,
+    pub gateway_version: Option<String>,
+    pub capabilities: Vec<String>,
+    pub supports_remote_update: bool,
+    pub upgrade_required: bool,
+    pub update: Option<RemoteUpdateStatus>,
+    pub fallback_release_status: Option<crate::platform::update::GatewayStatus>,
+    pub accept_delegations: Option<bool>,
+    pub fleet_settings_error: Option<String>,
+    pub paired_devices: Vec<RemotePairedDevice>,
+    pub paired_devices_error: Option<String>,
+}
+
 /// One file read over a remote Gateway (`/api/agent-sessions/{asid}/file-asset`
 /// + `/api/assets/{id}/content`).
 #[derive(Debug, Clone)]

@@ -652,13 +652,42 @@ fn format_credits_state(language: Language, credits: &Value) -> String {
         return t("Unlimited").to_string();
     }
     if let Some(balance) = credits.get("balance").and_then(Value::as_str) {
-        return format_credits(balance);
+        let formatted = format_credits(balance);
+        if let Some(currency) = credits
+            .get("currency")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|c| !c.is_empty())
+        {
+            return format!("{formatted} {currency}");
+        }
+        return formatted;
     }
     match credits.get("has_credits").and_then(Value::as_bool) {
         Some(true) => t("Available").to_string(),
         Some(false) => t("Not available").to_string(),
         None => t("Not reported").to_string(),
     }
+}
+
+fn single_plan_badge<'a>(available: Option<&'a Value>, buckets: &[&'a Value]) -> Option<&'a str> {
+    if buckets.len() == 1 {
+        return buckets[0]
+            .get("plan_type")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+    }
+    if buckets.is_empty() {
+        return available
+            .and_then(|l| l.get("limits").and_then(Value::as_array))
+            .filter(|arr| arr.len() == 1)
+            .and_then(|arr| arr[0].get("plan_type"))
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|p| !p.is_empty());
+    }
+    None
 }
 
 fn plan_badge(k: &Kit, plan: &str) -> El {
@@ -695,15 +724,7 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
         .and_then(|l| l.get("limits").and_then(Value::as_array))
         .map(|arr| arr.iter().filter(|b| has_account_limit_values(b)).collect())
         .unwrap_or_default();
-    let single_plan = if buckets.len() == 1 {
-        buckets[0]
-            .get("plan_type")
-            .and_then(Value::as_str)
-            .map(str::trim)
-            .filter(|p| !p.is_empty())
-    } else {
-        None
-    };
+    let single_plan = single_plan_badge(available, &buckets);
 
     let refresh_agent = agent.to_string();
     let refresh_control = if loading {
@@ -1465,5 +1486,56 @@ mod tests {
         let k = Kit::neutral(true);
         assert!(content(&s, &k, "s1").is_some());
         assert!(limits_section(&s, &k, "codex").is_some());
+    }
+
+    #[test]
+    fn credits_state_includes_optional_currency_and_metadata_only_bucket_keeps_plan_badge() {
+        assert_eq!(
+            format_credits_state(
+                Language::En,
+                &json!({"has_credits": true, "unlimited": false, "balance": "42.50"})
+            ),
+            "42.5"
+        );
+        assert_eq!(
+            format_credits_state(
+                Language::En,
+                &json!({"has_credits": true, "unlimited": false, "balance": "42.50", "currency": "CNY"})
+            ),
+            "42.5 CNY"
+        );
+
+        let limits = json!({
+            "status": "available",
+            "reason": null,
+            "observed_at_ms": now_ms(),
+            "limits": [{
+                "id": "antigravity",
+                "plan_type": "google-ai-pro",
+                "windows": []
+            }]
+        });
+        let raw_buckets: Vec<&Value> = limits["limits"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .filter(|b| has_account_limit_values(b))
+            .collect();
+        assert!(raw_buckets.is_empty());
+        assert_eq!(
+            single_plan_badge(Some(&limits), &raw_buckets),
+            Some("google-ai-pro")
+        );
+
+        let (tx, _) = commands::channel();
+        let mut s = UiState::new(tx);
+        let mut agy = mk_codex_agent(false, true);
+        agy.id = "antigravity".into();
+        agy.kind = "antigravity".into();
+        agy.name = "Antigravity".into();
+        s.agents.push(agy);
+        s.account_limits.insert("antigravity".into(), Some(limits));
+        let k = Kit::neutral(true);
+        assert!(limits_section(&s, &k, "antigravity").is_some());
     }
 }

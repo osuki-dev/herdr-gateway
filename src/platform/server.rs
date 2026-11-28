@@ -213,6 +213,8 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         task_events,
         home_overview: Default::default(),
         search,
+        #[cfg(test)]
+        system_ops: None,
         db,
     };
     // A registration handed to a session agent's service outlives a switch
@@ -253,6 +255,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
 
     let app = Router::new();
     let app = platform::routes::mount(app);
+    let app = platform::system_routes::mount(app);
     let app = connectivity::routes::mount(app);
     let app = agents::session_routes::mount(app);
     let app = agents::routes::mount(app);

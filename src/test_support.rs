@@ -215,6 +215,8 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         task_events,
         home_overview: Default::default(),
         search: Arc::new(crate::search::SearchService::disabled()),
+        #[cfg(test)]
+        system_ops: None,
         db,
     }
 }

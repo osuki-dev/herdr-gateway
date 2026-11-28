@@ -100,13 +100,58 @@ struct Asset {
 }
 
 impl Channel {
-    fn name(self) -> &'static str {
+    pub(crate) fn parse(value: &str) -> Result<Self> {
+        match value {
+            "stable" => Ok(Self::Stable),
+            "preview" => Ok(Self::Preview),
+            other => {
+                anyhow::bail!("invalid release channel '{other}': expected 'stable' or 'preview'")
+            }
+        }
+    }
+
+    pub(crate) const fn name(self) -> &'static str {
         match self {
             Self::Stable => "stable",
             Self::Preview => "preview",
         }
     }
+
+    pub(crate) fn for_version(version: &str) -> Self {
+        if Version::parse(version).is_ok_and(Version::is_preview) {
+            Self::Preview
+        } else {
+            Self::Stable
+        }
+    }
 }
+
+/// Structured preflight result returned by [`preflight_local_update`].
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct UpdatePreflight {
+    pub(crate) current_version: String,
+    pub(crate) latest_version: Option<String>,
+    pub(crate) update_available: bool,
+    pub(crate) channel: Channel,
+    pub(crate) running_channel: Channel,
+    pub(crate) can_self_update: bool,
+    pub(crate) can_restart: bool,
+    pub(crate) blocker_reason: Option<String>,
+    pub(crate) release_url: Option<String>,
+    pub(crate) check_error: Option<String>,
+}
+
+/// Rejection when a caller supplies an unrecognized release channel string.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub(crate) struct InvalidChannelError(pub(crate) String);
+
+impl std::fmt::Display for InvalidChannelError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.0)
+    }
+}
+
+impl std::error::Error for InvalidChannelError {}
 
 pub(crate) struct Plan {
     current: String,
@@ -215,6 +260,17 @@ fn client() -> Result<reqwest::Client> {
         .map_err(|_| anyhow::anyhow!("cannot initialize secure update HTTP client"))
 }
 
+fn metadata_client() -> Result<reqwest::Client> {
+    reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(5))
+        .timeout(Duration::from_secs(10))
+        .user_agent(concat!("muqun-gateway/", env!("CARGO_PKG_VERSION")))
+        .redirect(reqwest::redirect::Policy::none())
+        .build()
+        .map_err(|_| anyhow::anyhow!("cannot initialize secure update HTTP client"))
+}
+
 async fn response(client: &reqwest::Client, url: &str, max: u64) -> Result<reqwest::Response> {
     let response = client.get(url).send().await.map_err(|_| {
         anyhow::anyhow!(
@@ -263,6 +319,129 @@ pub(crate) async fn check_channel(channel: Channel) -> Result<Plan> {
         env!("CARGO_PKG_VERSION").into()
     };
     check_at(&client()?, RELEASE_API, &current, channel).await
+}
+
+async fn resolve_current_version() -> String {
+    let Ok(exe) = super::setup::executable_path() else {
+        return env!("CARGO_PKG_VERSION").into();
+    };
+    if exe.is_file()
+        && exe.file_name().and_then(|name| name.to_str()) == Some(crate::GATEWAY_PROCESS_NAME)
+    {
+        if let Ok(version) = executable_version(&exe).await {
+            return version;
+        }
+    }
+    env!("CARGO_PKG_VERSION").into()
+}
+
+#[cfg(unix)]
+fn check_local_update_eligibility() -> (bool, Result<PathBuf>) {
+    let restart_exe = match super::lifecycle::preflight_restart() {
+        Ok(exe) => exe,
+        Err(error) => return (false, Err(error)),
+    };
+    let check = || -> Result<PathBuf> {
+        target()?;
+        let exe = super::setup::executable_path()?;
+        anyhow::ensure!(
+            exe == restart_exe,
+            "lifecycle executable does not match current executable"
+        );
+        let home = dirs::home_dir().context("cannot resolve HOME")?;
+        let install_dir = std::env::var_os("MUQUN_GATEWAY_INSTALL_DIR")
+            .map(PathBuf::from)
+            .unwrap_or_else(|| home.join(".local/bin"));
+        validate_destination(&exe, &home, &install_dir)?;
+        let backup = install_dir.join(BACKUP);
+        anyhow::ensure!(
+            !backup.try_exists()? && fs::symlink_metadata(&backup).is_err(),
+            "an interrupted update backup exists; inspect .muqun-gateway.update-backup and recover with your original installer before retrying"
+        );
+        drop(update_lock(&install_dir)?);
+        ensure_running_executable(&exe)?;
+        Ok(exe)
+    };
+    (true, check())
+}
+
+#[cfg(not(unix))]
+fn check_local_update_eligibility() -> (bool, Result<PathBuf>) {
+    let can_restart = super::lifecycle::preflight_restart().is_ok();
+    (
+        can_restart,
+        Err(anyhow::anyhow!(
+            "self-update is only supported on macOS and Linux"
+        )),
+    )
+}
+
+/// Inspect local update/restart eligibility and query the release endpoint for
+/// `channel_override` (defaulting to the running binary's channel).
+///
+/// Only returns `Err` for an invalid channel override; offline/network errors
+/// and local preflight blockers are surfaced in the returned [`UpdatePreflight`].
+pub(crate) async fn preflight_local_update(
+    channel_override: Option<&str>,
+) -> std::result::Result<UpdatePreflight, InvalidChannelError> {
+    let current_version = resolve_current_version().await;
+    let eligibility = check_local_update_eligibility();
+    let client = metadata_client().map_err(|e| format!("{e:#}"));
+    preflight_local_update_with(
+        channel_override,
+        &current_version,
+        eligibility,
+        client.as_ref().map_err(String::as_str),
+        RELEASE_API,
+    )
+    .await
+}
+
+async fn preflight_local_update_with(
+    channel_override: Option<&str>,
+    current_version: &str,
+    (can_restart, update_eligibility): (bool, Result<PathBuf>),
+    client: std::result::Result<&reqwest::Client, &str>,
+    release_api: &str,
+) -> std::result::Result<UpdatePreflight, InvalidChannelError> {
+    let running_channel = Channel::for_version(current_version);
+    let channel = match channel_override {
+        Some(raw) => Channel::parse(raw).map_err(|err| InvalidChannelError(err.to_string()))?,
+        None => running_channel,
+    };
+    let (can_self_update, blocker_reason) = match update_eligibility {
+        Ok(_) => (true, None),
+        Err(error) => (false, Some(format!("{error:#}"))),
+    };
+    let remote = match client {
+        Ok(client) => check_at(client, release_api, current_version, channel)
+            .await
+            .map_err(|err| format!("{err:#}")),
+        Err(err) => Err((*err).to_owned()),
+    };
+    let (latest_version, update_available, release_url, check_error) = match remote {
+        Ok(plan) => {
+            let latest = plan.tag.trim_start_matches('v').to_owned();
+            let release_url = format!(
+                "https://github.com/osuki-dev/muqun-gateway/releases/tag/{}",
+                plan.tag
+            );
+            (Some(latest), plan.available(), Some(release_url), None)
+        }
+        Err(error) => (None, false, None, Some(error)),
+    };
+    Ok(UpdatePreflight {
+        current_version: current_version.to_owned(),
+        latest_version,
+        update_available,
+        channel,
+        running_channel,
+        can_self_update,
+        can_restart,
+        blocker_reason,
+        release_url,
+        check_error,
+    })
 }
 
 async fn check_at(
@@ -1666,5 +1845,107 @@ mod tests {
         assert_eq!(fs::read(config.join("pairing.json")).unwrap(), identity);
         assert_eq!(fs::read(config.join("config.json")).unwrap(), config_before);
         assert!(!parent.join(BACKUP).exists());
+    }
+
+    #[test]
+    fn channel_parser_accepts_only_explicit_channels() {
+        assert_eq!(Channel::parse("stable").unwrap(), Channel::Stable);
+        assert_eq!(Channel::parse("preview").unwrap(), Channel::Preview);
+        assert_eq!(Channel::for_version("0.14.0"), Channel::Stable);
+        assert_eq!(Channel::for_version("0.14.1-preview.2"), Channel::Preview);
+        for bad in ["", "canary", "STABLE", "stable --yes", "../preview"] {
+            assert!(Channel::parse(bad).is_err(), "{bad:?}");
+        }
+    }
+
+    #[tokio::test]
+    async fn preflight_local_update_with_covers_available_uptodate_offline_and_blockers() {
+        let server = Server::new().await;
+        server.set(
+            "/stable",
+            StatusCode::OK,
+            serde_json::to_vec(&serde_json::json!({"channel":"stable","version":"0.14.1"}))
+                .unwrap(),
+        );
+        server.set(
+            "/v0.14.1/manifest.json",
+            StatusCode::OK,
+            serde_json::to_vec(&manifest("0.14.1", Channel::Stable)).unwrap(),
+        );
+        let client = test_client();
+
+        // Update available + eligible.
+        let got = preflight_local_update_with(
+            None,
+            "0.14.0",
+            (true, Ok(PathBuf::from("/tmp/muqun-gateway"))),
+            Ok(&client),
+            &server.url,
+        )
+        .await
+        .unwrap();
+        assert_eq!(got.channel, Channel::Stable);
+        assert_eq!(got.latest_version.as_deref(), Some("0.14.1"));
+        assert!(got.update_available);
+        assert!(got.can_self_update);
+        assert!(got.can_restart);
+        assert_eq!(got.blocker_reason, None);
+        assert_eq!(
+            got.release_url.as_deref(),
+            Some("https://github.com/osuki-dev/muqun-gateway/releases/tag/v0.14.1")
+        );
+        assert_eq!(got.check_error, None);
+
+        // Already up to date.
+        let uptodate = preflight_local_update_with(
+            Some("stable"),
+            "0.14.1",
+            (true, Ok(PathBuf::from("/tmp/muqun-gateway"))),
+            Ok(&client),
+            &server.url,
+        )
+        .await
+        .unwrap();
+        assert!(!uptodate.update_available);
+        assert_eq!(uptodate.latest_version.as_deref(), Some("0.14.1"));
+
+        // Offline / server error + local blocker still constructs preflight.
+        let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let closed = format!("http://{}", listener.local_addr().unwrap());
+        drop(listener);
+        let offline = preflight_local_update_with(
+            Some("preview"),
+            "0.14.0",
+            (
+                true,
+                Err(anyhow::anyhow!("not a standalone user installation")),
+            ),
+            Ok(&client),
+            &closed,
+        )
+        .await
+        .unwrap();
+        assert_eq!(offline.channel, Channel::Preview);
+        assert_eq!(offline.running_channel, Channel::Stable);
+        assert!(!offline.can_self_update);
+        assert!(offline.can_restart);
+        assert_eq!(
+            offline.blocker_reason.as_deref(),
+            Some("not a standalone user installation")
+        );
+        assert_eq!(offline.latest_version, None);
+        assert!(!offline.update_available);
+        assert!(offline.check_error.is_some());
+
+        // Invalid channel rejected before remote check.
+        assert!(preflight_local_update_with(
+            Some("invalid"),
+            "0.14.0",
+            (true, Ok(PathBuf::from("/tmp/muqun-gateway"))),
+            Ok(&client),
+            &server.url,
+        )
+        .await
+        .is_err());
     }
 }

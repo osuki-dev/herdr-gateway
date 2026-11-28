@@ -1503,6 +1503,9 @@ fn set_config_keys(
     file: &std::path::Path,
     edits: &[(&[&str], Option<Value>)],
 ) -> anyhow::Result<crate::Config> {
+    let _writer = crate::platform::store::CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
     let text = std::fs::read_to_string(file)?;
     // Read in written order at every depth (serde_json's own maps sort).
     let mut doc: Ordered = serde_json::from_str(&text)?;
@@ -4482,5 +4485,41 @@ mod tests {
         assert!(unreachable_listen_warning("127.0.0.1:23847", "http://127.0.0.1:23847").is_none());
         assert!(unreachable_listen_warning("127.0.0.1:23847", "http://localhost:23847").is_none());
         assert!(unreachable_listen_warning("127.0.0.1:23847", "https://y.ts.net").is_none());
+    }
+
+    #[test]
+    fn config_write_lock_serializes_edit_config_and_set_config_keys() {
+        let dir = std::env::temp_dir().join(format!("muqun-config-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        write_config(&file, &layout_config()).unwrap();
+
+        let file_a = file.clone();
+        let file_b = file.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..20 {
+                crate::platform::store::edit_config(&file_a, |cfg| {
+                    cfg.label = format!("srv-{i}");
+                })
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..20 {
+                super::set_config_key(
+                    &file_b,
+                    &["agent_trust_folders"],
+                    Some(serde_json::Value::Bool(i % 2 == 0)),
+                )
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_cfg: Config = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(final_cfg.label, "srv-19");
+        assert!(!final_cfg.agent_trust_folders);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

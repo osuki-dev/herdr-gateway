@@ -116,6 +116,29 @@ pub(crate) fn control(action: Action, verbose: bool) -> anyhow::Result<()> {
     Ok(())
 }
 
+/// Verify that restarting the gateway via a detached `restart` CLI subprocess
+/// is supported and safe right now, without stopping or starting anything.
+#[cfg(unix)]
+pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
+    let controller = Controller::acquire(Action::Restart)?;
+    anyhow::ensure!(
+        controller.was_running,
+        "gateway is not running with an active lifecycle lock; restart it manually"
+    );
+    let exe = controller.exe().to_path_buf();
+    anyhow::ensure!(
+        exe.is_file(),
+        "gateway executable {} does not exist",
+        exe.display()
+    );
+    Ok(exe)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
+    anyhow::bail!("gateway lifecycle restart is supported on macOS and Linux only")
+}
+
 enum Owner {
     Installed,
     External(String),
@@ -397,5 +420,11 @@ mod tests {
         assert_eq!(probes, 1);
         drop(held);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preflight_restart_rejects_unconfigured_test_environment() {
+        let err = preflight_restart().unwrap_err();
+        assert!(!err.to_string().is_empty());
     }
 }

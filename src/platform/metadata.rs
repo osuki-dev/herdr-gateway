@@ -231,6 +231,10 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Desktop/App devices (Unix hosts only).
     #[cfg(unix)]
     "remote_pty_v1",
+    // `GET/POST /api/system/update`, `POST /api/system/restart`, and
+    // `GET /api/fleet/settings`: remote Gateway update, restart, and fleet
+    // settings readback.
+    "remote_gateway_update_v1",
 ];
 
 /// Handing a task to an agent the app did not start, and following it home.

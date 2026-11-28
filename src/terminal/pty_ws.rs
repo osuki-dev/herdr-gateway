@@ -90,7 +90,15 @@ impl Drop for PtySlot {
 }
 
 impl PtyRegistry {
-    fn admit(self: &Arc<Self>, device_id: &str) -> Option<PtySlot> {
+    /// Return the number of currently active interactive PTY sessions.
+    pub(crate) fn active_count(&self) -> usize {
+        self.active
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .total
+    }
+
+    pub(crate) fn admit(self: &Arc<Self>, device_id: &str) -> Option<PtySlot> {
         let mut counts = self.active.lock().unwrap_or_else(|e| e.into_inner());
         if counts.total >= MAX_PTYS_TOTAL {
             return None;
@@ -1186,5 +1194,23 @@ mod tests {
             "expected resized stty size '33 111' in output, got: {output:?}"
         );
         assert_eq!(saw_exit, Some(0));
+    }
+}
+
+#[cfg(test)]
+mod registry_tests {
+    use super::*;
+
+    #[test]
+    fn active_count_tracks_live_pty_slots() {
+        let registry = Arc::new(PtyRegistry::default());
+        assert_eq!(registry.active_count(), 0);
+        let s1 = registry.admit("dev-1").unwrap();
+        let s2 = registry.admit("dev-2").unwrap();
+        assert_eq!(registry.active_count(), 2);
+        drop(s1);
+        assert_eq!(registry.active_count(), 1);
+        drop(s2);
+        assert_eq!(registry.active_count(), 0);
     }
 }

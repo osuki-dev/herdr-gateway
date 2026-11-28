@@ -136,6 +136,8 @@ pub(crate) struct AppState {
     pub(crate) home_overview: Arc<fleet::home_overview::OverviewCache>,
     /// Full-text search over agent session content. See `search`.
     pub(crate) search: Arc<search::SearchService>,
+    #[cfg(test)]
+    pub(crate) system_ops: Option<Arc<dyn platform::system_routes::SystemOps>>,
 }
 
 /// A fresh instance generation. Opaque to clients: they compare it for

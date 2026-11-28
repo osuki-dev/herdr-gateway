@@ -1666,19 +1666,146 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
         ),
         (
             "/api/fleet/settings",
-            json!({ "put": {
-                "summary": "The accept switch: whether linked gateways may open tasks here. Written to config.json (fleet.accept_delegations). Requires the fleet_peers capability and the admin token or an app device",
-                "requestBody": json_body(json!({
-                    "type": "object",
-                    "required": ["accept_delegations"],
-                    "properties": { "accept_delegations": { "type": "boolean" } }
-                })),
-                "responses": with_errors(json_ok("The switch as it now stands", json!({
-                    "type": "object",
-                    "required": ["accept_delegations"],
-                    "properties": { "accept_delegations": { "type": "boolean" } }
-                })), &[("400", "invalid_request")])
-            }}),
+            json!({
+                "get": {
+                    "summary": "Read the accept switch: whether linked gateways may open tasks here. Requires the fleet_peers capability and the admin token or an app device",
+                    "responses": json_ok("The switch as it currently stands", json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    }))
+                },
+                "put": {
+                    "summary": "The accept switch: whether linked gateways may open tasks here. Written to config.json (fleet.accept_delegations). Requires the fleet_peers capability and the admin token or an app device",
+                    "requestBody": json_body(json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    })),
+                    "responses": with_errors(json_ok("The switch as it now stands", json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    })), &[("400", "invalid_request")])
+                }
+            }),
+        ),
+        (
+            "/api/system/update",
+            json!({
+                "get": {
+                    "summary": "Inspect gateway self-update preflight status, latest channel version, and live busy activity. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "parameters": [
+                        query_param("channel", "Optional release channel override: stable or preview")
+                    ],
+                    "responses": {
+                        "200": { "description": "Preflight and update availability", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": [
+                                "current_version",
+                                "latest_version",
+                                "update_available",
+                                "channel",
+                                "can_self_update",
+                                "can_restart",
+                                "blocker_reason",
+                                "release_url",
+                                "check_error",
+                                "active_tasks",
+                                "active_pty_sessions"
+                            ],
+                            "properties": {
+                                "current_version": { "type": "string" },
+                                "latest_version": { "type": ["string", "null"] },
+                                "update_available": { "type": "boolean" },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] },
+                                "can_self_update": { "type": "boolean" },
+                                "can_restart": { "type": "boolean" },
+                                "blocker_reason": { "type": ["string", "null"] },
+                                "release_url": { "type": ["string", "null"] },
+                                "check_error": { "type": ["string", "null"] },
+                                "active_tasks": { "type": "integer" },
+                                "active_pty_sessions": { "type": "integer" }
+                            }
+                        } } } },
+                        "400": { "description": "invalid_channel" },
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" }
+                    }
+                },
+                "post": {
+                    "summary": "Start a detached gateway self-update after verifying preflight and busy confirmation. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "requestBody": {
+                        "required": false,
+                        "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "properties": {
+                                "channel": { "type": "string", "enum": ["stable", "preview"] },
+                                "confirm_busy": { "type": "boolean" }
+                            }
+                        } } }
+                    },
+                    "responses": {
+                        "200": { "description": "Already up to date", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status", "current_version", "latest_version", "channel"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "up_to_date" },
+                                "current_version": { "type": "string" },
+                                "latest_version": { "type": ["string", "null"] },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] }
+                            }
+                        } } } },
+                        "202": { "description": "Detached self-update scheduled", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status", "current_version", "target_version", "channel"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "updating" },
+                                "current_version": { "type": "string" },
+                                "target_version": { "type": ["string", "null"] },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] }
+                            }
+                        } } } },
+                        "400": { "description": "invalid_channel or invalid_request" },
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" },
+                        "409": { "description": "preflight_failed or busy (can_confirm indicates whether confirm_busy retries)" }
+                    }
+                }
+            }),
+        ),
+        (
+            "/api/system/restart",
+            json!({
+                "post": {
+                    "summary": "Start a detached gateway restart after verifying lifecycle preflight and busy confirmation. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "requestBody": {
+                        "required": false,
+                        "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "properties": {
+                                "confirm_busy": { "type": "boolean" }
+                            }
+                        } } }
+                    },
+                    "responses": {
+                        "202": { "description": "Detached restart scheduled", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "restarting" }
+                            }
+                        } } } },
+                        "400": { "description": "invalid_request" },
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" },
+                        "409": { "description": "preflight_failed or busy (can_confirm indicates whether confirm_busy retries)" }
+                    }
+                }
+            }),
         ),
     ]
 }
@@ -2810,10 +2937,15 @@ mod history_contract_tests {
             ("/api/peers", "post"),
             ("/api/peers/{id}", "patch"),
             ("/api/peers/{id}", "delete"),
+            ("/api/fleet/settings", "get"),
             ("/api/fleet/settings", "put"),
+            ("/api/system/update", "get"),
+            ("/api/system/update", "post"),
+            ("/api/system/restart", "post"),
         ] {
             assert!(spec["paths"][path][method].is_object(), "{method} {path}");
         }
+        assert!(crate::API_CAPABILITIES.contains(&"remote_gateway_update_v1"));
         assert_eq!(
             spec["paths"]["/api/mcp/tokens/{id}"]["delete"]["responses"]["204"]["description"],
             "Revoked; /mcp refuses the token from the next call"

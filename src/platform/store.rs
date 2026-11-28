@@ -758,6 +758,34 @@ pub(crate) fn lock_down_secret_file(_path: &std::path::Path) -> anyhow::Result<(
     Ok(())
 }
 
+/// Open or create an append-only owner-only (`0600`) log file under a `0700`
+/// directory, refusing symlinks on Unix.
+pub(crate) fn open_private_append_log(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        ensure_secret_dir(dir)?;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to open log file {}", path.display()))?;
+        lock_down_secret_file(path)?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open log file {}", path.display()))?;
+    Ok(file)
+}
+
 /// Replace a secret file's contents in one step, never leaving it short.
 ///
 /// Truncating the real file and writing into it is what loses pairings. It
@@ -915,16 +943,20 @@ pub(crate) fn hostname_label() -> String {
     "Server".into()
 }
 
+/// Shared lock serializing all `config.json` read-modify-write operations
+/// (`edit_config` and `manage::set_config_keys`).
+pub(crate) static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
 /// Read the config file at `path`, change it, and write it back, one writer
-/// at a time: a running gateway changes its label (`PATCH /api/meta`) and its
-/// accept switch (`PUT /api/fleet/settings`) this way, and neither may lose
-/// the other's write. Written through `Config`, so the file keeps its order.
+/// at a time: a running gateway changes its label (`PATCH /api/meta`), its
+/// accept switch (`PUT /api/fleet/settings`), and manager settings this way,
+/// and none may lose another's write. Written through `Config`, so the file
+/// keeps its order.
 pub(crate) fn edit_config(
     path: &std::path::Path,
     edit: impl FnOnce(&mut Config),
 ) -> anyhow::Result<()> {
-    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writer = WRITER
+    let _writer = CONFIG_WRITE_LOCK
         .lock()
         .unwrap_or_else(std::sync::PoisonError::into_inner);
     let bytes =
@@ -1573,5 +1605,49 @@ mod tests {
         assert!(revoke_device_at(&dir, "tablet").unwrap());
         assert!(read_devices_at(&dir.join(DEVICES_FILE)).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_append_log_enforces_0600_under_0700_dir_and_refuses_symlinks() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root = test_state_dir().join(format!("private-log-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("logs");
+        let log_path = dir.join("gateway.log");
+        let mut f1 = open_private_append_log(&log_path).unwrap();
+        writeln!(f1, "first").unwrap();
+        drop(f1);
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Pre-existing permissive mode is tightened back to 0600 on reopen and appends.
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut f2 = open_private_append_log(&log_path).unwrap();
+        writeln!(f2, "second").unwrap();
+        drop(f2);
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "first\nsecond\n"
+        );
+
+        // Symlink destination is refused via O_NOFOLLOW.
+        let link_path = dir.join("link.log");
+        symlink(&log_path, &link_path).unwrap();
+        assert!(open_private_append_log(&link_path).is_err());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

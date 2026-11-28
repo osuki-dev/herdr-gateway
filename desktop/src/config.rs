@@ -1,4 +1,4 @@
-//! `<config>/config.json`: what the owner chose, in one file.
+//! Configuration types and 3-file persistence (`config.json`, `ui-state.json`, `computers.json`).
 //!
 //! Every struct is `#[serde(default)]`, so a file written by an older build --
 //! or one the owner trimmed by hand -- still loads, with the missing keys at
@@ -7,7 +7,7 @@
 //! names it, so the two files read the same.
 
 use std::collections::{BTreeMap, BTreeSet, HashMap};
-use std::io::Write as _;
+use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
 use muqun_gateway::agents::compose::RuntimeSettings;
@@ -17,10 +17,60 @@ use muqun_gateway::agents::{
     FxConfig, OpencodeConfig, PiConfig, QoderConfig, T3Config,
 };
 use serde::{Deserialize, Serialize};
+use sha2::Digest as _;
 
 use crate::model::projects::ProjectPrefs;
 
 pub const CONFIG_FILE: &str = "config.json";
+pub const UI_STATE_FILE: &str = "ui-state.json";
+pub const COMPUTERS_FILE: &str = "computers.json";
+pub const MAX_USER_CONFIG_BYTES: u64 = 1024 * 1024;
+
+const USER_CONFIG_HEADER: &str = "\
+// Muqun Desktop configuration (JSONC — // line comments, /* block */ comments, and trailing commas are supported).\n\
+// Edits saved to this file are reloaded automatically.\n";
+
+pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
+// Muqun Desktop configuration (JSONC — // line comments, /* block */ comments, and trailing commas are supported).
+// Edits saved to this file are reloaded automatically.
+{
+  // General preferences (language, default folder, editor, tray behavior)
+  \"general\": {
+    // \"language\": \"en\",
+    // \"default_cwd\": \"/path/to/projects\",
+    // \"editor\": \"vs-code\", // \"vs-code\" | \"zed\" | \"cursor\" | \"neovim\" | \"terminal\" | \"file-manager\"
+    // \"editor_command\": \"code\",
+    // \"files_in_editor\": false,
+    // \"close_to_tray\": false,
+    // \"gateway_local_only\": false,
+    // \"terminal_open_mode\": \"docked\" // \"docked\" | \"split\" | \"floating\"
+  },
+  // Theme, color scheme, density, corner shape, motion & transparency
+  \"appearance\": {
+    \"scheme\": \"system\",
+    \"theme_id\": \"cover-courier\",
+    \"density\": \"comfortable\",
+    \"shape\": \"soft\",
+    \"text_scale\": 1.0,
+    \"reduced_motion\": false,
+    \"reduced_transparency\": false
+  },
+  // Local coding agent binaries, enablement, and timeouts
+  \"agents\": {},
+  // Desktop notifications for background sessions
+  \"notifications\": {
+    \"enabled\": true
+  },
+  // Voice dictation endpoint and mode (\"file\" or \"realtime\")
+  \"voice\": {},
+  // Leader key and custom keyboard shortcut overrides
+  \"keymap\": {
+    \"leader\": \"ctrl+space\"
+  },
+  // Multi-Agent Orchestration (MAO) defaults
+  \"mao\": {}
+}
+";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
@@ -1037,6 +1087,105 @@ pub enum ConfigEdit {
     Mao(MaoPrefs),
 }
 
+/// Which persisted config file(s) a [`ConfigEdit`] or state change dirties.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub struct SaveTargets(u8);
+
+impl SaveTargets {
+    pub const NONE: Self = Self(0);
+    pub const USER_CONFIG: Self = Self(1 << 0);
+    pub const UI_STATE: Self = Self(1 << 1);
+    pub const COMPUTERS: Self = Self(1 << 2);
+    pub const ALL: Self = Self(Self::USER_CONFIG.0 | Self::UI_STATE.0 | Self::COMPUTERS.0);
+
+    pub const fn contains(self, other: Self) -> bool {
+        (self.0 & other.0) == other.0
+    }
+
+    pub const fn union(self, other: Self) -> Self {
+        Self(self.0 | other.0)
+    }
+
+    pub const fn without(self, other: Self) -> Self {
+        Self(self.0 & !other.0)
+    }
+
+    pub const fn is_empty(self) -> bool {
+        self.0 == 0
+    }
+}
+
+impl std::ops::BitOr for SaveTargets {
+    type Output = Self;
+
+    fn bitor(self, rhs: Self) -> Self::Output {
+        self.union(rhs)
+    }
+}
+
+impl std::ops::BitOrAssign for SaveTargets {
+    fn bitor_assign(&mut self, rhs: Self) {
+        *self = self.union(rhs);
+    }
+}
+
+impl ConfigEdit {
+    /// Return the exact persistence file(s) affected by this edit.
+    pub fn save_targets(&self) -> SaveTargets {
+        match self {
+            // UI state, layout, active computer, recents, drafts, and dismissed prompts.
+            Self::Window(_)
+            | Self::SidebarWidth(_)
+            | Self::RightWidth(_)
+            | Self::TerminalWidth(_)
+            | Self::Tiles { .. }
+            | Self::TileMode(_)
+            | Self::Project { .. }
+            | Self::Welcomed
+            | Self::AnnouncedDesktopUpdate(_)
+            | Self::RecentCommands(_)
+            | Self::RememberSubagent(_)
+            | Self::Remember { .. }
+            | Self::RememberRecentModel { .. }
+            | Self::TogglePin(_)
+            | Self::RunningOpen(_)
+            | Self::Draft { .. }
+            | Self::CurrentComputer(_) => SaveTargets::UI_STATE,
+
+            // Saved computer connection credentials and tokens.
+            Self::ForgetComputer(_) | Self::ComputerToken { .. } => SaveTargets::COMPUTERS,
+
+            // Human-editable user preferences (`<config_dir>/config.json`).
+            Self::TerminalOpenMode(_)
+            | Self::Editor(_)
+            | Self::FilesInEditor(_)
+            | Self::Scheme(_)
+            | Self::Language(_)
+            | Self::Density(_)
+            | Self::TextScale(_)
+            | Self::Shape(_)
+            | Self::GatewayLocalOnly(_)
+            | Self::ReducedMotion(_)
+            | Self::ReducedTransparency(_)
+            | Self::WindowOpacity(_)
+            | Self::Notifications(_)
+            | Self::CloseToTray(_)
+            | Self::Voice(_)
+            | Self::EditorCommand(_)
+            | Self::DefaultCwd(_)
+            | Self::AgentEnabled { .. }
+            | Self::AgentValue { .. }
+            | Self::ComputerTheme { .. }
+            | Self::ComputerAccent { .. }
+            | Self::SetLeader(_)
+            | Self::SetKeybind { .. }
+            | Self::ResetKeymap
+            | Self::PluginEnabled { .. }
+            | Self::Mao(_) => SaveTargets::USER_CONFIG,
+        }
+    }
+}
+
 impl DesktopConfig {
     /// Fold one edit in.
     pub fn apply(&mut self, edit: ConfigEdit) {
@@ -1380,13 +1529,681 @@ pub(crate) fn sanitize_subagent_contexts(contexts: &mut Vec<SubagentContext>) {
     }
 }
 
-impl DesktopConfig {
-    /// Read `path`. A missing file is the defaults; a file that does not
-    /// parse is an error, so a typo is reported instead of silently reset.
+/// Human-editable general settings persisted in `<config_dir>/config.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserGeneral {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub default_cwd: Option<PathBuf>,
+    pub language: Language,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub editor_command: Option<String>,
+    pub editor: crate::platform::editors::Editor,
+    pub files_in_editor: bool,
+    pub close_to_tray: bool,
+    pub gateway_local_only: bool,
+    pub terminal_open_mode: TerminalOpenMode,
+}
+
+/// Per-computer user preferences (theme, accent, agent overrides) persisted in
+/// `<config_dir>/config.json` separately from connection tokens.
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerUserPrefs {
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub theme_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub accent: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub agents: Option<AgentConfigs>,
+}
+
+impl ComputerUserPrefs {
+    pub fn is_empty(&self) -> bool {
+        self.theme_id.is_none() && self.accent.is_none() && self.agents.is_none()
+    }
+}
+
+/// User-editable JSONC settings file (`<config_dir>/config.json`).
+#[derive(Debug, Clone, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UserConfigFile {
+    pub agents: AgentConfigs,
+    pub general: UserGeneral,
+    pub appearance: Appearance,
+    pub notifications: Notifications,
+    pub voice: VoiceConfig,
+    pub keymap: KeymapConfig,
+    pub mao: MaoPrefs,
+    #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
+    pub plugins_disabled: BTreeSet<String>,
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
+    pub computer_profiles: BTreeMap<String, ComputerUserPrefs>,
+}
+
+impl UserConfigFile {
+    pub fn to_pretty_jsonc(&self) -> anyhow::Result<Vec<u8>> {
+        let mut out = String::from(USER_CONFIG_HEADER);
+        out.push_str(&serde_json::to_string_pretty(self)?);
+        out.push('\n');
+        Ok(out.into_bytes())
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
+        let bytes = self.to_pretty_jsonc()?;
+        crate::platform::write_atomic(path, &bytes)
+            .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))?;
+        Ok(bytes)
+    }
+}
+
+/// Persisted UI panel & tiling state inside `<state_dir>/ui-state.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiStatePrefs {
+    pub sidebar_width: f32,
+    #[serde(default = "UiPrefs::right_default")]
+    pub right_width: f32,
+    #[serde(default = "UiPrefs::terminal_default")]
+    pub terminal_width: f32,
+    #[serde(skip_serializing_if = "BTreeMap::is_empty")]
+    pub projects: BTreeMap<String, ProjectPrefs>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub recent_commands: Vec<String>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub subagent_contexts: Vec<SubagentContext>,
+    #[serde(skip_serializing_if = "Vec::is_empty")]
+    pub tiles: Vec<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub tile_layout: Option<TileNode>,
+    #[serde(default)]
+    pub tile_mode: TileLayoutMode,
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub running_open: bool,
+}
+
+impl Default for UiStatePrefs {
+    fn default() -> Self {
+        Self {
+            sidebar_width: UiPrefs::SIDEBAR_DEFAULT,
+            right_width: UiPrefs::RIGHT_DEFAULT,
+            terminal_width: UiPrefs::TERMINAL_DEFAULT,
+            projects: BTreeMap::new(),
+            recent_commands: Vec::new(),
+            subagent_contexts: Vec::new(),
+            tiles: Vec::new(),
+            tile_layout: None,
+            tile_mode: TileLayoutMode::Dwindle,
+            running_open: false,
+        }
+    }
+}
+
+/// Ephemeral UI geometry, recent lists, drafts, active computer, and dismissed
+/// prompts persisted in `<state_dir>/ui-state.json`.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UiStateFile {
+    pub ui: UiStatePrefs,
+    pub window: WindowGeometry,
+    #[serde(default = "default_computer")]
+    pub current_computer: String,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub last_cwd: HashMap<String, PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_agent: Option<String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub last_model: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub recent_models: HashMap<String, Vec<String>>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub last_mode: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub drafts: HashMap<String, String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub pinned: Vec<String>,
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub welcomed: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub announced_desktop_update: Option<String>,
+}
+
+impl Default for UiStateFile {
+    fn default() -> Self {
+        Self {
+            ui: UiStatePrefs::default(),
+            window: WindowGeometry::default(),
+            current_computer: default_computer(),
+            last_cwd: HashMap::new(),
+            last_agent: None,
+            last_model: HashMap::new(),
+            recent_models: HashMap::new(),
+            last_mode: HashMap::new(),
+            drafts: HashMap::new(),
+            pinned: Vec::new(),
+            welcomed: false,
+            announced_desktop_update: None,
+        }
+    }
+}
+
+impl UiStateFile {
     pub fn load(path: &Path) -> anyhow::Result<Self> {
         match std::fs::read(path) {
             Ok(bytes) => {
-                let mut cfg: Self = serde_json::from_slice(&bytes)
+                let raw = std::str::from_utf8(&bytes)
+                    .map_err(|err| anyhow::anyhow!("{} is not UTF-8: {err}", path.display()))?;
+                let mut state: Self = crate::jsonc::parse_jsonc(raw)
+                    .map_err(|err| anyhow::anyhow!("{} is not valid: {err}", path.display()))?;
+                sanitize_subagent_contexts(&mut state.ui.subagent_contexts);
+                Ok(state)
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(anyhow::anyhow!("cannot read {}: {err}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let mut json = serde_json::to_vec_pretty(self)?;
+        json.push(b'\n');
+        crate::platform::write_atomic(path, &json)
+            .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))
+    }
+}
+
+/// Connection credentials and identity for one remote computer (`<state_dir>/computers.json`).
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct ComputerCredentials {
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub name: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub url: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub token: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub device_id: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub transport_key: Option<String>,
+}
+
+impl ComputerCredentials {
+    pub fn is_empty(&self) -> bool {
+        self.name.is_empty()
+            && self.url.is_none()
+            && self.token.is_none()
+            && self.device_id.is_none()
+            && self.transport_key.is_none()
+    }
+}
+
+/// Paired remote computers and auth tokens persisted privately (`0600`) in
+/// `<state_dir>/computers.json`.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct CredentialsFile {
+    #[serde(default, skip_serializing_if = "HashMap::is_empty")]
+    pub computers: HashMap<String, ComputerCredentials>,
+}
+
+impl CredentialsFile {
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let raw = std::str::from_utf8(&bytes)
+                    .map_err(|err| anyhow::anyhow!("{} is not UTF-8: {err}", path.display()))?;
+                crate::jsonc::parse_jsonc(raw)
+                    .map_err(|err| anyhow::anyhow!("{} is not valid: {err}", path.display()))
+            }
+            Err(err) if err.kind() == std::io::ErrorKind::NotFound => Ok(Self::default()),
+            Err(err) => Err(anyhow::anyhow!("cannot read {}: {err}", path.display())),
+        }
+    }
+
+    pub fn save(&self, path: &Path) -> anyhow::Result<()> {
+        let mut json = serde_json::to_vec_pretty(self)?;
+        json.push(b'\n');
+        crate::platform::write_private_atomic(path, &json)
+            .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct SplitPaths {
+    pub user_config: PathBuf,
+    pub ui_state: PathBuf,
+    pub computers: PathBuf,
+}
+
+impl SplitPaths {
+    pub fn new(config_dir: &Path, state_dir: &Path) -> Self {
+        Self {
+            user_config: config_dir.join(CONFIG_FILE),
+            ui_state: state_dir.join(UI_STATE_FILE),
+            computers: state_dir.join(COMPUTERS_FILE),
+        }
+    }
+
+    #[cfg(test)]
+    pub fn from_single_path(path: PathBuf) -> Self {
+        let dir = path
+            .parent()
+            .map(Path::to_path_buf)
+            .filter(|p| !p.as_os_str().is_empty());
+        match dir {
+            Some(dir) => Self {
+                user_config: path,
+                ui_state: dir.join(UI_STATE_FILE),
+                computers: dir.join(COMPUTERS_FILE),
+            },
+            None => Self {
+                user_config: path,
+                ui_state: PathBuf::new(),
+                computers: PathBuf::new(),
+            },
+        }
+    }
+}
+
+pub struct LoadedSplit {
+    pub config: DesktopConfig,
+    pub user_config_broken: Option<String>,
+    pub user_config_digest: Option<[u8; 32]>,
+}
+
+pub(crate) fn sha256_bytes(bytes: &[u8]) -> [u8; 32] {
+    sha2::Sha256::digest(bytes).into()
+}
+
+pub(crate) fn read_bounded_file(path: &Path, limit: u64) -> Result<Option<Vec<u8>>, String> {
+    let file = match std::fs::File::open(path) {
+        Ok(file) => file,
+        Err(err) if err.kind() == std::io::ErrorKind::NotFound => return Ok(None),
+        Err(err) => return Err(format!("cannot read {}: {err}", path.display())),
+    };
+    let mut bytes = Vec::new();
+    file.take(limit + 1)
+        .read_to_end(&mut bytes)
+        .map_err(|err| format!("cannot read {}: {err}", path.display()))?;
+    if bytes.len() as u64 > limit {
+        return Err(format!(
+            "{} exceeds the {} byte size limit",
+            path.display(),
+            limit
+        ));
+    }
+    Ok(Some(bytes))
+}
+
+pub(crate) fn parse_user_config_bytes(bytes: &[u8]) -> Result<UserConfigFile, String> {
+    let raw = std::str::from_utf8(bytes)
+        .map_err(|err| format!("invalid UTF-8 in {CONFIG_FILE}: {err}"))?;
+    crate::jsonc::parse_jsonc::<UserConfigFile>(raw).map_err(|err| err.to_string())
+}
+
+fn is_legacy_monolithic(value: &serde_json::Value) -> bool {
+    let Some(obj) = value.as_object() else {
+        return false;
+    };
+    if obj.contains_key("computers")
+        || obj.contains_key("ui")
+        || obj.contains_key("window")
+        || obj.contains_key("current_computer")
+    {
+        return true;
+    }
+    obj.get("general")
+        .and_then(|v| v.as_object())
+        .is_some_and(|g| {
+            [
+                "last_cwd",
+                "last_agent",
+                "last_model",
+                "recent_models",
+                "last_mode",
+                "drafts",
+                "pinned",
+                "welcomed",
+                "announced_desktop_update",
+            ]
+            .iter()
+            .any(|key| g.contains_key(*key))
+        })
+}
+
+/// Open the 3-file configuration store from `(config_dir, state_dir)`.
+///
+/// Performs lossless one-time migration from a monolithic `<config_dir>/config.json`,
+/// creates a documented JSONC template on fresh install, and preserves `ui-state.json`
+/// and `computers.json` even when `config.json` contains a syntax error.
+pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
+    let paths = SplitPaths::new(config_dir, state_dir);
+    let mut user_config_broken = None;
+    let mut user_config_digest = None;
+    let mut user_cfg = UserConfigFile::default();
+
+    match read_bounded_file(&paths.user_config, MAX_USER_CONFIG_BYTES) {
+        Ok(None) => {
+            // Fresh install: write documented JSONC template.
+            let template_bytes = DEFAULT_USER_CONFIG_TEMPLATE.as_bytes();
+            match crate::platform::write_atomic(&paths.user_config, template_bytes) {
+                Ok(()) => {
+                    user_config_digest = Some(sha256_bytes(template_bytes));
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        path = %paths.user_config.display(),
+                        "could not write default config.json template: {err}"
+                    );
+                }
+            }
+            if let Ok(parsed) = parse_user_config_bytes(template_bytes) {
+                user_cfg = parsed;
+            }
+        }
+        Ok(Some(bytes)) => {
+            user_config_digest = Some(sha256_bytes(&bytes));
+            match std::str::from_utf8(&bytes) {
+                Err(err) => {
+                    user_config_broken = Some(format!("invalid UTF-8: {err}"));
+                }
+                Ok(raw) => match crate::jsonc::parse_jsonc::<serde_json::Value>(raw) {
+                    Err(err) => {
+                        user_config_broken = Some(err.to_string());
+                    }
+                    Ok(value) => {
+                        let needs_migration = is_legacy_monolithic(&value)
+                            && (!paths.ui_state.exists() || !paths.computers.exists());
+                        if needs_migration {
+                            match crate::jsonc::parse_jsonc::<DesktopConfig>(raw) {
+                                Ok(mut legacy) => {
+                                    sanitize_subagent_contexts(&mut legacy.ui.subagent_contexts);
+                                    let (migrated_user, migrated_ui, migrated_creds) =
+                                        legacy.to_parts();
+                                    let has_computers_key = value
+                                        .as_object()
+                                        .is_some_and(|o| o.contains_key("computers"));
+                                    let creds_ok = if !paths.computers.exists()
+                                        && (has_computers_key
+                                            || !migrated_creds.computers.is_empty())
+                                    {
+                                        migrated_creds
+                                            .save(&paths.computers)
+                                            .inspect_err(|err| {
+                                                tracing::warn!("migration could not write computers.json: {err:#}");
+                                            })
+                                            .is_ok()
+                                    } else {
+                                        true
+                                    };
+                                    let ui_ok = if creds_ok && !paths.ui_state.exists() {
+                                        migrated_ui
+                                            .save(&paths.ui_state)
+                                            .inspect_err(|err| {
+                                                tracing::warn!("migration could not write ui-state.json: {err:#}");
+                                            })
+                                            .is_ok()
+                                    } else {
+                                        creds_ok
+                                    };
+                                    if creds_ok && ui_ok {
+                                        if let Ok(written) = migrated_user.save(&paths.user_config)
+                                        {
+                                            user_config_digest = Some(sha256_bytes(&written));
+                                        }
+                                    }
+                                    user_cfg = migrated_user;
+                                }
+                                Err(err) => {
+                                    user_config_broken = Some(err.to_string());
+                                }
+                            }
+                        } else {
+                            match crate::jsonc::parse_jsonc::<UserConfigFile>(raw) {
+                                Ok(parsed) => user_cfg = parsed,
+                                Err(err) => user_config_broken = Some(err.to_string()),
+                            }
+                        }
+                    }
+                },
+            }
+        }
+        Err(err) => {
+            user_config_broken = Some(err);
+        }
+    }
+
+    let ui_state = match UiStateFile::load(&paths.ui_state) {
+        Ok(state) => state,
+        Err(err) => {
+            tracing::warn!("ui-state.json unreadable ({err:#}); using defaults");
+            UiStateFile::default()
+        }
+    };
+    let creds = match CredentialsFile::load(&paths.computers) {
+        Ok(creds) => creds,
+        Err(err) => {
+            tracing::warn!("computers.json unreadable ({err:#}); using defaults");
+            CredentialsFile::default()
+        }
+    };
+
+    LoadedSplit {
+        config: DesktopConfig::from_parts(user_cfg, ui_state, creds),
+        user_config_broken,
+        user_config_digest,
+    }
+}
+
+impl DesktopConfig {
+    /// Merge the 3 persisted files back into the unified in-memory [`DesktopConfig`].
+    pub fn from_parts(user: UserConfigFile, ui_state: UiStateFile, creds: CredentialsFile) -> Self {
+        let mut computers: HashMap<String, ComputerProfile> = creds
+            .computers
+            .into_iter()
+            .map(|(id, c)| {
+                (
+                    id,
+                    ComputerProfile {
+                        name: c.name,
+                        url: c.url,
+                        token: c.token,
+                        theme_id: None,
+                        accent: None,
+                        agents: None,
+                        device_id: c.device_id,
+                        transport_key: c.transport_key,
+                    },
+                )
+            })
+            .collect();
+
+        for (id, prefs) in user.computer_profiles {
+            let entry = computers.entry(id).or_default();
+            entry.theme_id = prefs.theme_id;
+            entry.accent = prefs.accent;
+            entry.agents = prefs.agents;
+        }
+
+        let mut subagent_contexts = ui_state.ui.subagent_contexts;
+        sanitize_subagent_contexts(&mut subagent_contexts);
+
+        Self {
+            agents: user.agents,
+            general: General {
+                default_cwd: user.general.default_cwd,
+                last_cwd: ui_state.last_cwd,
+                last_agent: ui_state.last_agent,
+                last_model: ui_state.last_model,
+                recent_models: ui_state.recent_models,
+                last_mode: ui_state.last_mode,
+                drafts: ui_state.drafts,
+                pinned: ui_state.pinned,
+                language: user.general.language,
+                editor_command: user.general.editor_command,
+                editor: user.general.editor,
+                files_in_editor: user.general.files_in_editor,
+                close_to_tray: user.general.close_to_tray,
+                welcomed: ui_state.welcomed,
+                gateway_local_only: user.general.gateway_local_only,
+                announced_desktop_update: ui_state.announced_desktop_update,
+            },
+            appearance: user.appearance,
+            ui: UiPrefs {
+                sidebar_width: ui_state.ui.sidebar_width,
+                right_width: ui_state.ui.right_width,
+                terminal_width: ui_state.ui.terminal_width,
+                terminal_open_mode: user.general.terminal_open_mode,
+                projects: ui_state.ui.projects,
+                recent_commands: ui_state.ui.recent_commands,
+                subagent_contexts,
+                tiles: ui_state.ui.tiles,
+                tile_layout: ui_state.ui.tile_layout,
+                tile_mode: ui_state.ui.tile_mode,
+                running_open: ui_state.ui.running_open,
+                mao: user.mao,
+            },
+            window: ui_state.window,
+            notifications: user.notifications,
+            voice: user.voice,
+            keymap: user.keymap,
+            computers,
+            current_computer: ui_state.current_computer,
+            plugins_disabled: user.plugins_disabled,
+        }
+    }
+
+    /// Split the unified in-memory [`DesktopConfig`] into the 3 persisted files.
+    pub fn to_parts(&self) -> (UserConfigFile, UiStateFile, CredentialsFile) {
+        let mut computer_profiles = BTreeMap::new();
+        let mut cred_computers = HashMap::new();
+
+        for (id, profile) in &self.computers {
+            let prefs = ComputerUserPrefs {
+                theme_id: profile.theme_id.clone(),
+                accent: profile.accent.clone(),
+                agents: profile.agents.clone(),
+            };
+            if !prefs.is_empty() {
+                computer_profiles.insert(id.clone(), prefs);
+            }
+            let creds = ComputerCredentials {
+                name: profile.name.clone(),
+                url: profile.url.clone(),
+                token: profile.token.clone(),
+                device_id: profile.device_id.clone(),
+                transport_key: profile.transport_key.clone(),
+            };
+            if !creds.is_empty() {
+                cred_computers.insert(id.clone(), creds);
+            }
+        }
+
+        let user = UserConfigFile {
+            agents: self.agents.clone(),
+            general: UserGeneral {
+                default_cwd: self.general.default_cwd.clone(),
+                language: self.general.language,
+                editor_command: self.general.editor_command.clone(),
+                editor: self.general.editor,
+                files_in_editor: self.general.files_in_editor,
+                close_to_tray: self.general.close_to_tray,
+                gateway_local_only: self.general.gateway_local_only,
+                terminal_open_mode: self.ui.terminal_open_mode,
+            },
+            appearance: self.appearance.clone(),
+            notifications: self.notifications.clone(),
+            voice: self.voice.clone(),
+            keymap: self.keymap.clone(),
+            mao: self.ui.mao.clone(),
+            plugins_disabled: self.plugins_disabled.clone(),
+            computer_profiles,
+        };
+
+        let ui_state = UiStateFile {
+            ui: UiStatePrefs {
+                sidebar_width: self.ui.sidebar_width,
+                right_width: self.ui.right_width,
+                terminal_width: self.ui.terminal_width,
+                projects: self.ui.projects.clone(),
+                recent_commands: self.ui.recent_commands.clone(),
+                subagent_contexts: self.ui.subagent_contexts.clone(),
+                tiles: self.ui.tiles.clone(),
+                tile_layout: self.ui.tile_layout.clone(),
+                tile_mode: self.ui.tile_mode,
+                running_open: self.ui.running_open,
+            },
+            window: self.window,
+            current_computer: self.current_computer.clone(),
+            last_cwd: self.general.last_cwd.clone(),
+            last_agent: self.general.last_agent.clone(),
+            last_model: self.general.last_model.clone(),
+            recent_models: self.general.recent_models.clone(),
+            last_mode: self.general.last_mode.clone(),
+            drafts: self.general.drafts.clone(),
+            pinned: self.general.pinned.clone(),
+            welcomed: self.general.welcomed,
+            announced_desktop_update: self.general.announced_desktop_update.clone(),
+        };
+
+        let creds = CredentialsFile {
+            computers: cred_computers,
+        };
+
+        (user, ui_state, creds)
+    }
+
+    /// Apply a freshly loaded [`UserConfigFile`] onto the unified in-memory
+    /// config while preserving all UI state and computer credentials.
+    pub fn apply_user_config(&mut self, user: UserConfigFile) {
+        self.agents = user.agents;
+        self.general.default_cwd = user.general.default_cwd;
+        self.general.language = user.general.language;
+        self.general.editor_command = user.general.editor_command;
+        self.general.editor = user.general.editor;
+        self.general.files_in_editor = user.general.files_in_editor;
+        self.general.close_to_tray = user.general.close_to_tray;
+        self.general.gateway_local_only = user.general.gateway_local_only;
+        self.ui.terminal_open_mode = user.general.terminal_open_mode;
+        self.appearance = user.appearance;
+        self.notifications = user.notifications;
+        self.voice = user.voice;
+        self.keymap = user.keymap;
+        self.ui.mao = user.mao;
+        self.plugins_disabled = user.plugins_disabled;
+
+        for profile in self.computers.values_mut() {
+            profile.theme_id = None;
+            profile.accent = None;
+            profile.agents = None;
+        }
+        for (id, prefs) in user.computer_profiles {
+            let entry = self.computers.entry(id).or_default();
+            entry.theme_id = prefs.theme_id;
+            entry.accent = prefs.accent;
+            entry.agents = prefs.agents;
+        }
+        self.computers.retain(|_, p| {
+            !p.name.is_empty()
+                || p.url.is_some()
+                || p.token.is_some()
+                || p.device_id.is_some()
+                || p.transport_key.is_some()
+                || p.theme_id.is_some()
+                || p.accent.is_some()
+                || p.agents.is_some()
+        });
+    }
+
+    /// Read `path` (supports JSONC). A missing file is the defaults; a file that
+    /// does not parse is an error, so a typo is reported instead of silently reset.
+    pub fn load(path: &Path) -> anyhow::Result<Self> {
+        match std::fs::read(path) {
+            Ok(bytes) => {
+                let raw = std::str::from_utf8(&bytes).map_err(|err| {
+                    anyhow::anyhow!("{} is not valid UTF-8: {err}", path.display())
+                })?;
+                let mut cfg: Self = crate::jsonc::parse_jsonc(raw)
                     .map_err(|err| anyhow::anyhow!("{} is not valid: {err}", path.display()))?;
                 sanitize_subagent_contexts(&mut cfg.ui.subagent_contexts);
                 Ok(cfg)
@@ -1400,22 +2217,10 @@ impl DesktopConfig {
     /// renamed over the old one, so a crash mid-write leaves the previous
     /// file and never half of a new one.
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
-        let dir = path
-            .parent()
-            .ok_or_else(|| anyhow::anyhow!("{} has no parent directory", path.display()))?;
-        std::fs::create_dir_all(dir)?;
         let mut json = serde_json::to_vec_pretty(self)?;
         json.push(b'\n');
-        let result = (|| -> std::io::Result<()> {
-            // Profiles include bearer tokens and device transport keys. A fresh
-            // NamedTempFile is owner-only on Unix, including after the rename.
-            let mut tmp = tempfile::NamedTempFile::new_in(dir)?;
-            tmp.write_all(&json)?;
-            tmp.as_file().sync_all()?;
-            tmp.persist(path)?;
-            Ok(())
-        })();
-        result.map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))
+        crate::platform::write_private_atomic(path, &json)
+            .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))
     }
 }
 
@@ -1866,5 +2671,319 @@ mod tests {
             .subagent_contexts
             .iter()
             .any(|c| c.asid == "01a207c1-root"));
+    }
+
+    #[test]
+    fn default_user_config_template_parses_cleanly_as_defaults() {
+        let parsed = parse_user_config_bytes(DEFAULT_USER_CONFIG_TEMPLATE.as_bytes()).unwrap();
+        let expected = UserConfigFile::default();
+        assert_eq!(parsed.general, expected.general);
+        assert_eq!(parsed.appearance.theme_id, expected.appearance.theme_id);
+        assert_eq!(parsed.appearance.scheme, expected.appearance.scheme);
+        assert_eq!(parsed.notifications, expected.notifications);
+        assert_eq!(parsed.keymap, expected.keymap);
+        assert_eq!(parsed.mao, expected.mao);
+    }
+
+    #[test]
+    fn config_edit_save_targets_classify_every_variant_cleanly() {
+        assert_eq!(
+            ConfigEdit::SidebarWidth(280.0).save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::Window(WindowGeometry::default()).save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(ConfigEdit::Welcomed.save_targets(), SaveTargets::UI_STATE);
+        assert_eq!(
+            ConfigEdit::AnnouncedDesktopUpdate("1.2.3".into()).save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::CurrentComputer("mini".into()).save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::Draft {
+                key: "start".into(),
+                text: "hi".into(),
+            }
+            .save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::RecentCommands(vec!["palette".into()]).save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::RememberRecentModel {
+                agent: "codex".into(),
+                model: "openai/gpt-5".into(),
+            }
+            .save_targets(),
+            SaveTargets::UI_STATE
+        );
+        assert_eq!(
+            ConfigEdit::ComputerToken {
+                computer: "mini".into(),
+                label: "Mini".into(),
+                url: "https://mini.example".into(),
+                token: "secret".into(),
+                device_id: Some("dev-1".into()),
+                transport_key: Some("tk-1".into()),
+            }
+            .save_targets(),
+            SaveTargets::COMPUTERS
+        );
+        assert_eq!(
+            ConfigEdit::ForgetComputer("mini".into()).save_targets(),
+            SaveTargets::COMPUTERS
+        );
+        assert_eq!(
+            ConfigEdit::Scheme(Scheme::Dark).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::Language(Language::ZhCn).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::TerminalOpenMode(TerminalOpenMode::Split).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::Mao(MaoPrefs::default()).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::SetLeader("ctrl+a".into()).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::ComputerTheme {
+                computer: "mini".into(),
+                theme_id: "jade-tempest".into(),
+            }
+            .save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+    }
+
+    #[test]
+    fn lossless_three_file_migration_moves_credentials_and_ui_out_of_config_json() {
+        let root = scratch();
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&config_dir).unwrap();
+
+        let mut legacy = DesktopConfig::default();
+        legacy.general.language = Language::Ja;
+        legacy.general.default_cwd = Some(PathBuf::from("/work"));
+        legacy.general.welcomed = true;
+        legacy
+            .general
+            .drafts
+            .insert("start".into(), "keep draft".into());
+        legacy
+            .general
+            .last_cwd
+            .insert("codex".into(), PathBuf::from("/repo"));
+        legacy.general.pinned = vec!["sess-1".into()];
+        legacy.general.announced_desktop_update = Some("0.9.0".into());
+        legacy.appearance.scheme = Scheme::Dark;
+        legacy.ui.sidebar_width = 310.0;
+        legacy.ui.terminal_open_mode = TerminalOpenMode::Split;
+        legacy.ui.mao.enabled = true;
+        legacy.window.w = 1440;
+        legacy.current_computer = "mini".into();
+        legacy.computers.insert(
+            "mini".into(),
+            ComputerProfile {
+                name: "Mac mini".into(),
+                url: Some("https://mini.example".into()),
+                token: Some("super-secret-bearer".into()),
+                theme_id: Some("jade-tempest".into()),
+                accent: Some("emerald".into()),
+                agents: None,
+                device_id: Some("dev-42".into()),
+                transport_key: Some("key-99".into()),
+            },
+        );
+        std::fs::write(
+            config_dir.join(CONFIG_FILE),
+            serde_json::to_vec_pretty(&legacy).unwrap(),
+        )
+        .unwrap();
+
+        let loaded = open_split(&config_dir, &state_dir);
+        assert!(loaded.user_config_broken.is_none());
+        assert_eq!(loaded.config.general.language, Language::Ja);
+        assert_eq!(
+            loaded.config.general.default_cwd,
+            Some(PathBuf::from("/work"))
+        );
+        assert!(loaded.config.general.welcomed);
+        assert_eq!(loaded.config.general.drafts["start"], "keep draft");
+        assert_eq!(loaded.config.ui.sidebar_width, 310.0);
+        assert_eq!(loaded.config.ui.terminal_open_mode, TerminalOpenMode::Split);
+        assert!(loaded.config.ui.mao.enabled);
+        assert_eq!(loaded.config.window.w, 1440);
+        assert_eq!(loaded.config.current_computer, "mini");
+        assert_eq!(
+            loaded.config.computers["mini"].token.as_deref(),
+            Some("super-secret-bearer")
+        );
+        assert_eq!(
+            loaded.config.computers["mini"].theme_id.as_deref(),
+            Some("jade-tempest")
+        );
+
+        let user_raw = std::fs::read_to_string(config_dir.join(CONFIG_FILE)).unwrap();
+        assert!(!user_raw.contains("super-secret-bearer"));
+        assert!(!user_raw.contains("key-99"));
+        assert!(!user_raw.contains("keep draft"));
+        assert!(!user_raw.contains("\"computers\""));
+        assert!(!user_raw.contains("\"ui\""));
+
+        let ui_raw = std::fs::read_to_string(state_dir.join(UI_STATE_FILE)).unwrap();
+        assert!(ui_raw.contains("keep draft"));
+        assert!(ui_raw.contains("310.0"));
+
+        let computers_path = state_dir.join(COMPUTERS_FILE);
+        let creds_raw = std::fs::read_to_string(&computers_path).unwrap();
+        assert!(creds_raw.contains("super-secret-bearer"));
+        assert!(creds_raw.contains("key-99"));
+        assert!(!creds_raw.contains("jade-tempest"));
+        if let Some(mode) = crate::platform::unix_mode(&computers_path) {
+            assert_eq!(mode, 0o600);
+        }
+        if let Some(dir_mode) = crate::platform::unix_mode(&state_dir) {
+            assert_eq!(dir_mode, 0o700);
+        }
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn shared_macos_style_directory_uses_three_distinct_files() {
+        let shared_dir = scratch();
+        let initial = open_split(&shared_dir, &shared_dir);
+        assert!(initial.user_config_broken.is_none());
+        assert!(shared_dir.join(CONFIG_FILE).is_file());
+
+        let mut cfg = initial.config;
+        cfg.apply(ConfigEdit::ComputerToken {
+            computer: "lab".into(),
+            label: "Lab".into(),
+            url: "https://lab.local".into(),
+            token: "tok-123".into(),
+            device_id: None,
+            transport_key: None,
+        });
+        cfg.apply(ConfigEdit::SidebarWidth(295.0));
+        let (user, ui_state, creds) = cfg.to_parts();
+        user.save(&shared_dir.join(CONFIG_FILE)).unwrap();
+        ui_state.save(&shared_dir.join(UI_STATE_FILE)).unwrap();
+        creds.save(&shared_dir.join(COMPUTERS_FILE)).unwrap();
+
+        let reloaded = open_split(&shared_dir, &shared_dir);
+        assert_eq!(reloaded.config.ui.sidebar_width, 295.0);
+        assert_eq!(
+            reloaded.config.computers["lab"].token.as_deref(),
+            Some("tok-123")
+        );
+        let _ = std::fs::remove_dir_all(&shared_dir);
+    }
+
+    #[test]
+    fn broken_config_json_still_loads_ui_state_and_computers_without_overwriting() {
+        let root = scratch();
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+        std::fs::create_dir_all(&config_dir).unwrap();
+        std::fs::create_dir_all(&state_dir).unwrap();
+
+        let broken_content = "{\n  \"general\": {\n    \"language\": broken\n  }\n}\n";
+        std::fs::write(config_dir.join(CONFIG_FILE), broken_content).unwrap();
+
+        let mut ui = UiStateFile::default();
+        ui.ui.sidebar_width = 340.0;
+        ui.current_computer = "mini".into();
+        ui.save(&state_dir.join(UI_STATE_FILE)).unwrap();
+
+        let mut creds = CredentialsFile::default();
+        creds.computers.insert(
+            "mini".into(),
+            ComputerCredentials {
+                name: "Mini".into(),
+                url: Some("https://mini.local".into()),
+                token: Some("tok".into()),
+                device_id: None,
+                transport_key: None,
+            },
+        );
+        creds.save(&state_dir.join(COMPUTERS_FILE)).unwrap();
+
+        let loaded = open_split(&config_dir, &state_dir);
+        let err = loaded.user_config_broken.expect("expected parse error");
+        assert!(err.contains("line 3"), "unexpected error: {err}");
+        assert_eq!(loaded.config.ui.sidebar_width, 340.0);
+        assert_eq!(loaded.config.current_computer, "mini");
+        assert_eq!(
+            loaded.config.computers["mini"].token.as_deref(),
+            Some("tok")
+        );
+        assert_eq!(
+            std::fs::read_to_string(config_dir.join(CONFIG_FILE)).unwrap(),
+            broken_content
+        );
+
+        let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn apply_user_config_updates_preferences_while_preserving_ui_and_credentials() {
+        let mut cfg = DesktopConfig::default();
+        cfg.apply(ConfigEdit::SidebarWidth(322.0));
+        cfg.apply(ConfigEdit::Draft {
+            key: "start".into(),
+            text: "unsent".into(),
+        });
+        cfg.apply(ConfigEdit::CurrentComputer("mini".into()));
+        cfg.apply(ConfigEdit::ComputerToken {
+            computer: "mini".into(),
+            label: "Mini".into(),
+            url: "https://mini.local".into(),
+            token: "secret-tok".into(),
+            device_id: Some("d1".into()),
+            transport_key: Some("k1".into()),
+        });
+
+        let mut user = UserConfigFile::default();
+        user.general.language = Language::De;
+        user.appearance.scheme = Scheme::Light;
+        user.mao.enabled = true;
+        user.computer_profiles.insert(
+            "mini".into(),
+            ComputerUserPrefs {
+                theme_id: Some("eclipse-archivist".into()),
+                accent: None,
+                agents: None,
+            },
+        );
+
+        cfg.apply_user_config(user);
+        assert_eq!(cfg.general.language, Language::De);
+        assert_eq!(cfg.appearance.scheme, Scheme::Light);
+        assert!(cfg.ui.mao.enabled);
+        assert_eq!(cfg.ui.sidebar_width, 322.0);
+        assert_eq!(cfg.general.drafts["start"], "unsent");
+        assert_eq!(cfg.current_computer, "mini");
+        assert_eq!(cfg.computers["mini"].token.as_deref(), Some("secret-tok"));
+        assert_eq!(
+            cfg.computers["mini"].theme_id.as_deref(),
+            Some("eclipse-archivist")
+        );
     }
 }

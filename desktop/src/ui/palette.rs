@@ -59,6 +59,8 @@ pub enum Act {
     Theme(String),
     ToggleScheme,
     Dictation,
+    OpenUserConfig,
+    ReloadUserConfig,
     /// A keymap command (`ui/keymap.rs`).
     Key(Action),
     /// Open a plugin in a specific surface (`Page`, `Tile`, `Drawer`).
@@ -114,6 +116,8 @@ impl Act {
             Self::Theme(id) => format!("theme:{id}"),
             Self::ToggleScheme => "scheme".into(),
             Self::Dictation => "dictation".into(),
+            Self::OpenUserConfig => "open_user_config".into(),
+            Self::ReloadUserConfig => "reload_user_config".into(),
             Self::Key(action) => format!("key:{action:?}"),
             Self::PluginSurface { plugin_id, surface } => {
                 format!("plugin-surface:{plugin_id}:{surface:?}")
@@ -362,6 +366,20 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         &act,
         Act::ToggleScheme,
     ));
+    out.push(Entry {
+        label: tr(language, "Open Config File"),
+        detail: s.user_config_path.display().to_string(),
+        hint: act.clone(),
+        act: Act::OpenUserConfig,
+        agent: None,
+    });
+    out.push(Entry {
+        label: tr(language, "Reload Config"),
+        detail: tr(language, "Re-read settings from config.json"),
+        hint: act.clone(),
+        act: Act::ReloadUserConfig,
+        agent: None,
+    });
     for theme in s.theme_library.iter() {
         out.push(Entry {
             label: tr(language, &format!("Theme: {}", theme.name)),
@@ -558,6 +576,8 @@ impl UiState {
                 Scheme::Dark
             }),
             Act::Dictation => self.toggle_voice(),
+            Act::OpenUserConfig => self.open_user_config(),
+            Act::ReloadUserConfig => self.reload_user_config(),
             Act::Key(action) => {
                 keymap::run(self, action, &rune::Key::Escape.into(), tx);
             }
@@ -793,6 +813,7 @@ fn glyph(s: &UiState, k: &Kit, act: &Act) -> El {
         | Act::Split
         | Act::Unsplit
         | Act::Key(Action::Settings) => &super::icons::SETTINGS,
+        Act::OpenUserConfig | Act::ReloadUserConfig => &super::icons::CONTROLS,
         Act::Theme(_) | Act::ToggleScheme => &rune_kit::glyphs::SPARKLE,
         Act::PluginSurface { .. } | Act::PluginCommand { .. } => &super::icons::GRID,
         _ => return super::art::directional_arrow(s, k, 16.0, 0.0, k.c.icon_muted),
@@ -838,5 +859,18 @@ mod tests {
         let middle = fuzzy("ns", "Insights").unwrap().0;
         assert!(starts > middle);
         assert_eq!(fuzzy("", "anything"), Some((0, Vec::new())));
+    }
+
+    #[test]
+    fn palette_lists_open_and_reload_config_commands() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let s = UiState::new(tx);
+        let all = entries(&s);
+        assert!(all
+            .iter()
+            .any(|e| e.act == Act::OpenUserConfig && e.label == "Open Config File"));
+        assert!(all
+            .iter()
+            .any(|e| e.act == Act::ReloadUserConfig && e.label == "Reload Config"));
     }
 }

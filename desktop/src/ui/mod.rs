@@ -399,11 +399,17 @@ impl Tile {
 pub const MAX_TILES: usize = 8;
 
 static INITIAL_CONFIG: OnceLock<DesktopConfig> = OnceLock::new();
+static INITIAL_CONFIG_META: OnceLock<(PathBuf, Option<String>)> = OnceLock::new();
 
 /// Hand the loaded config to the UI before the window opens.
 pub fn seed_config(config: DesktopConfig) {
     keymap::sync_active_keymap(&config.keymap);
     let _ = INITIAL_CONFIG.set(config);
+}
+
+/// Hand the user config path and any startup JSONC parse error to the UI.
+pub fn seed_config_status(path: PathBuf, broken: Option<String>) {
+    let _ = INITIAL_CONFIG_META.set((path, broken));
 }
 
 /// Cached per-computer workspace state so switching machines is instant.
@@ -451,6 +457,10 @@ pub struct UiState {
     /// A mirror of the owner's config: what the pages show, kept in step with
     /// every [`ConfigEdit`] sent to the core.
     pub cfg: DesktopConfig,
+    /// Path to `<config_dir>/config.json`.
+    pub user_config_path: PathBuf,
+    /// Syntax/read error when `<config_dir>/config.json` failed to parse.
+    pub user_config_broken: Option<String>,
     pub dark: bool,
     pub system_dark: std::cell::Cell<Option<bool>>,
     pub system_reduced_motion: std::cell::Cell<bool>,
@@ -751,6 +761,13 @@ pub struct UiState {
 impl UiState {
     pub fn new(commands: CommandSender) -> Self {
         let cfg = INITIAL_CONFIG.get().cloned().unwrap_or_default();
+        let (user_config_path, user_config_broken) =
+            INITIAL_CONFIG_META.get().cloned().unwrap_or_else(|| {
+                let default_path = crate::platform::directories()
+                    .map(|(dir, _)| dir.join(crate::config::CONFIG_FILE))
+                    .unwrap_or_else(|_| PathBuf::from(crate::config::CONFIG_FILE));
+                (default_path, None)
+            });
         let dark = !matches!(cfg.appearance.scheme, Scheme::Light);
         let mut draft = TextEdit::new("").rich();
         draft.focused = true;
@@ -984,9 +1001,15 @@ impl UiState {
             quick_notes: HashMap::new(),
             runtime_statuses: Vec::new(),
             runtime_installing: HashSet::new(),
+            user_config_path,
+            user_config_broken,
             cfg,
         };
         keymap::sync_active_keymap(&s.cfg.keymap);
+        if let Some(err) = s.user_config_broken.clone() {
+            let title = copy::tr(s.cfg.general.language, "Invalid config.json");
+            s.notify(ToastLevel::Error, title, Some(err));
+        }
         s.arm_splash(splash::SplashKind::Boot);
         s.check_voice_key();
         s
@@ -1095,6 +1118,111 @@ impl UiState {
         }
         keymap::sync_active_keymap(&self.cfg.keymap);
         self.send(Command::Edit(edit));
+    }
+
+    /// Open `<config_dir>/config.json` in the system editor/handler.
+    pub fn open_user_config(&mut self) {
+        self.send(Command::OpenUserConfig);
+    }
+
+    /// Manually reload `<config_dir>/config.json` from disk.
+    pub fn reload_user_config(&mut self) {
+        self.send(Command::ReloadUserConfig);
+    }
+
+    fn receive_user_config_reload(
+        &mut self,
+        user_cfg: Option<crate::config::UserConfigFile>,
+        broken: Option<String>,
+        recovered: bool,
+        toast_error: Option<String>,
+        manual: bool,
+    ) {
+        self.user_config_broken = broken;
+        if let Some(user_cfg) = user_cfg {
+            let old_theme = self.cfg.appearance.theme_id.clone();
+            let old_scheme = self.cfg.appearance.scheme;
+            let old_cwd = self.cfg.general.default_cwd.clone();
+            let old_editor = self.cfg.general.editor_command.clone();
+            let old_voice = self.cfg.voice.clone();
+            let old_disabled = self.cfg.plugins_disabled.clone();
+
+            self.cfg.apply_user_config(user_cfg);
+            if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
+                if let Some((_, scheme)) = crate::theme::apply::current_choice() {
+                    self.cfg.appearance.scheme = scheme;
+                }
+            }
+            self.dark = !matches!(self.cfg.appearance.scheme, Scheme::Light);
+            keymap::sync_active_keymap(&self.cfg.keymap);
+
+            if old_cwd != self.cfg.general.default_cwd && !self.cwd_input.focused {
+                self.cwd_input = TextEdit::new(
+                    self.cfg
+                        .general
+                        .default_cwd
+                        .as_ref()
+                        .map(|p| p.display().to_string())
+                        .unwrap_or_default(),
+                );
+            }
+            if old_editor != self.cfg.general.editor_command {
+                self.agent_inputs
+                    .retain(|key, ed| key != "editor" || ed.focused);
+            }
+            self.agent_inputs.retain(|_, ed| ed.focused);
+            self.agent_errors.clear();
+            if old_voice != self.cfg.voice {
+                let key_saved = self.voice_form.key_saved;
+                self.voice_form = voice::VoiceForm::new(&self.cfg.voice);
+                self.voice_form.key_saved = key_saved;
+            }
+            if old_disabled != self.cfg.plugins_disabled {
+                for plugin in self.plugins.all() {
+                    let id = plugin.id().to_owned();
+                    let was = crate::plugin::is_enabled(&id, &old_disabled);
+                    let now = crate::plugin::is_enabled(&id, &self.cfg.plugins_disabled);
+                    if was != now {
+                        plugin.enabled_changed(now);
+                        if !now {
+                            self.palette = None;
+                            self.menu = None;
+                            self.close_plugin_windows(&id);
+                        }
+                    }
+                }
+            }
+            if old_theme != self.cfg.appearance.theme_id || old_scheme != self.cfg.appearance.scheme
+            {
+                self.send(Command::ThemeApply(
+                    self.cfg.appearance.theme_id.clone(),
+                    self.cfg.appearance.scheme,
+                ));
+            }
+        }
+
+        let lang = self.cfg.general.language;
+        if let Some(err) = toast_error {
+            self.notify(
+                ToastLevel::Error,
+                copy::tr(lang, "Invalid config.json"),
+                Some(err),
+            );
+        } else if recovered {
+            self.notify(
+                ToastLevel::Success,
+                copy::tr(lang, "Configuration reloaded"),
+                Some(copy::tr(lang, "config.json syntax is valid again.")),
+            );
+        } else if manual {
+            self.notify(
+                ToastLevel::Success,
+                copy::tr(lang, "Configuration reloaded"),
+                None,
+            );
+        } else if self.user_config_broken.is_none() {
+            self.toast(copy::tr(lang, "Configuration reloaded"), None);
+        }
     }
 
     /// Whether the global Leader key (`Which-Key` mode) is currently armed.
@@ -4856,6 +4984,19 @@ impl UiState {
             UiAction::ViewerLoaded { path, loaded } => self.viewer_loaded(&path, *loaded),
             UiAction::FileSaved(result) => self.file_saved(result),
             UiAction::VoiceKey(store) => self.voice_form.key_saved = store,
+            UiAction::UserConfigReloaded {
+                config,
+                broken,
+                recovered,
+                toast_error,
+                manual,
+            } => self.receive_user_config_reload(
+                config.map(|c| *c),
+                broken,
+                recovered,
+                toast_error,
+                manual,
+            ),
             UiAction::SubmitComposer => composer::submit_session(self),
             UiAction::ComposerEdited
             | UiAction::ComposerKey { .. }
@@ -6088,5 +6229,63 @@ mod tests {
         s.error_at = Some(std::time::Instant::now() - std::time::Duration::from_millis(6100));
         assert!(s.expire_toasts());
         assert!(s.error.is_none());
+    }
+
+    #[test]
+    fn user_config_reload_updates_preferences_keymap_and_broken_warning() {
+        let (tx, mut rx) = tokio::sync::mpsc::unbounded_channel();
+        let mut s = UiState::new(tx);
+        while rx.try_recv().is_ok() {}
+        s.cfg.ui.sidebar_width = 333.0;
+        s.cfg
+            .general
+            .drafts
+            .insert("start".into(), "keep me".into());
+
+        // Broken syntax update surfaces error toast and sets user_config_broken.
+        s.on_action(UiAction::UserConfigReloaded {
+            config: None,
+            broken: Some("line 4, column 2: expected value".into()),
+            recovered: false,
+            toast_error: Some("line 4, column 2: expected value".into()),
+            manual: false,
+        });
+        assert_eq!(
+            s.user_config_broken.as_deref(),
+            Some("line 4, column 2: expected value")
+        );
+        assert!(s
+            .toasts
+            .iter()
+            .any(|t| t.level == ToastLevel::Error && t.title == "Invalid config.json"));
+
+        // Recovery updates user preferences, syncs keymap, triggers theme apply, and keeps UI state.
+        let mut reloaded = crate::config::UserConfigFile::default();
+        reloaded.general.language = crate::config::Language::Ja;
+        reloaded.appearance.scheme = Scheme::Dark;
+        reloaded.appearance.theme_id = "jade-tempest".into();
+        reloaded.keymap.leader = "ctrl+g".into();
+        s.on_action(UiAction::UserConfigReloaded {
+            config: Some(Box::new(reloaded)),
+            broken: None,
+            recovered: true,
+            toast_error: None,
+            manual: false,
+        });
+        assert!(s.user_config_broken.is_none());
+        assert_eq!(s.cfg.general.language, crate::config::Language::Ja);
+        assert_eq!(s.cfg.ui.sidebar_width, 333.0);
+        assert_eq!(s.cfg.general.drafts["start"], "keep me");
+        assert_eq!(keymap::active_keymap().leader, "ctrl+g");
+        assert!(matches!(
+            rx.try_recv(),
+            Ok(Command::ThemeApply(id, Scheme::Dark)) if id == "jade-tempest"
+        ));
+
+        // Open / Reload actions emit commands.
+        s.open_user_config();
+        assert!(matches!(rx.try_recv(), Ok(Command::OpenUserConfig)));
+        s.reload_user_config();
+        assert!(matches!(rx.try_recv(), Ok(Command::ReloadUserConfig)));
     }
 }

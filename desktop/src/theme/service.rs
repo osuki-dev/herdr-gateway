@@ -588,11 +588,14 @@ impl Service {
                 // The write blocks on the disk: keep it off the async threads.
                 let config = config.clone();
                 let saved = tokio::task::spawn_blocking(move || {
-                    config.change(|c| {
-                        c.appearance.theme_id = id;
-                        c.appearance.scheme = scheme;
-                    });
-                    config.flush();
+                    let current = config.get();
+                    if current.appearance.theme_id != id || current.appearance.scheme != scheme {
+                        config.change_targets(crate::config::SaveTargets::USER_CONFIG, |c| {
+                            c.appearance.theme_id = id;
+                            c.appearance.scheme = scheme;
+                        });
+                        config.flush();
+                    }
                 })
                 .await;
                 if let Err(err) = saved {

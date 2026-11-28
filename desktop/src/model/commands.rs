@@ -155,6 +155,10 @@ pub enum Command {
     /// The owner changed a setting or arranged the window. Applied at once
     /// in memory, written to disk after 500 ms without another edit.
     Edit(ConfigEdit),
+    /// Open `<config_dir>/config.json` in the system editor/handler.
+    OpenUserConfig,
+    /// Manually reload `<config_dir>/config.json` from disk.
+    ReloadUserConfig,
     /// The composer's work (`model/compose.rs`): files, catalogue, staging,
     /// delivery, the queue.
     Compose(super::compose::ComposeCommand),

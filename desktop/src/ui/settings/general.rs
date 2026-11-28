@@ -5,7 +5,7 @@ use std::path::PathBuf;
 use rune::{El, TextEdit, Tx};
 use rune_kit::{Kit, TextInput};
 
-use super::{edit_of, field, flag, group, row, select};
+use super::{button, edit_of, field, flag, group, label, row, row_with, select, status, Tone};
 use crate::config::{ConfigEdit, Language, TerminalOpenMode};
 use crate::platform::editors::Editor;
 use crate::ui::copy::tr_ref;
@@ -192,5 +192,99 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 ),
             ],
         ),
+        group(
+            k,
+            "general-config-file",
+            tr_ref(language, "Configuration File"),
+            vec![row_with(
+                k,
+                "config-file",
+                {
+                    let mut info = label(
+                        k,
+                        tr_ref(language, "User configuration (JSONC)"),
+                        &s.user_config_path.display().to_string(),
+                    );
+                    if let Some(err) = &s.user_config_broken {
+                        info = info.child(
+                            status(
+                                k,
+                                "user-config-broken",
+                                Tone::Bad,
+                                format!("{}: {err}", tr_ref(language, "Syntax error")),
+                            )
+                            .pt(4.0),
+                        );
+                    }
+                    info
+                },
+                rune::row()
+                    .key("config-file-actions")
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        button(tr_ref(language, "Open config.json"))
+                            .on_press(UiState::open_user_config)
+                            .build(k)
+                            .key("open-user-config"),
+                    )
+                    .child(
+                        button(tr_ref(language, "Reload Config"))
+                            .on_press(UiState::reload_user_config)
+                            .build(k)
+                            .key("reload-user-config"),
+                    ),
+            )],
+        ),
     ]
+}
+
+#[cfg(test)]
+mod tests {
+    use crate::model::commands::{self, Command};
+    use crate::ui::{settings::SettingsTab, Mode, UiState};
+    use rune::{Env, Runtime};
+
+    #[test]
+    fn general_page_shows_config_file_status_and_triggers_actions() {
+        let (tx, mut rx) = commands::channel();
+        let mut s = UiState::new(tx);
+        s.splash = None;
+        while rx.try_recv().is_ok() {}
+        s.mode = Mode::Settings;
+        s.settings_tab = SettingsTab::General;
+        s.user_config_path = std::path::PathBuf::from("/tmp/muqun-test/config.json");
+        s.user_config_broken = Some("line 2, column 4: expected value".into());
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1280.0, 1600.0), Env::new(true, 1.0));
+        rt.frame(0.0);
+
+        assert!(rt
+            .elements()
+            .iter()
+            .any(|e| e.key.as_deref() == Some("user-config-broken")));
+        let open_pos = rt
+            .find("open-user-config")
+            .expect("Open config.json button");
+        rt.pointer_down(open_pos.0, open_pos.1);
+        rt.pointer_up(open_pos.0, open_pos.1);
+        rt.frame(1.0 / 60.0);
+
+        let reload_pos = rt.find("reload-user-config").expect("Reload Config button");
+        rt.pointer_down(reload_pos.0, reload_pos.1);
+        rt.pointer_up(reload_pos.0, reload_pos.1);
+        rt.frame(1.0 / 60.0);
+
+        let mut saw_open = false;
+        let mut saw_reload = false;
+        while let Ok(cmd) = rx.try_recv() {
+            match cmd {
+                Command::OpenUserConfig => saw_open = true,
+                Command::ReloadUserConfig => saw_reload = true,
+                _ => {}
+            }
+        }
+        assert!(saw_open, "expected OpenUserConfig command");
+        assert!(saw_reload, "expected ReloadUserConfig command");
+    }
 }

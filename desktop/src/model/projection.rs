@@ -4,7 +4,7 @@
 //! Nothing here touches Blinc except through the inbox's wake-up.
 
 use std::collections::HashMap;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
@@ -15,9 +15,9 @@ use tokio::sync::{broadcast, watch};
 
 use super::commands::{Command, CommandReceiver};
 use super::compose::{self, ComposeCommand, ComposerUpdate, Deliver, Target};
-use super::inbox::{Inbox, SearchOutcome, UiError, Update};
+use super::inbox::{Inbox, SearchOutcome, UiAction, UiError, Update};
 use super::types::{DiffStat, SESSION_LIST_LIMIT};
-use crate::config::{ConfigEdit, DesktopConfig};
+use crate::config::{ConfigEdit, DesktopConfig, SaveTargets, SplitPaths};
 use crate::hub::{DynamicHub, HubError, SessionHub, TaskHubEvent, OPENCODE};
 
 /// How long the typed prefix must stand still before folders are listed.
@@ -45,46 +45,108 @@ const DISCOVERY_POLL: Duration = Duration::from_secs(5);
 /// How often the open session is marked read again while it stays open.
 const VIEW_HEARTBEAT: Duration = Duration::from_secs(30);
 
-/// The configuration file and its current contents, shared by the core side
-/// and, for reading and the last write at exit, the main thread.
+struct StoreState {
+    config: DesktopConfig,
+    dirty: SaveTargets,
+    user_config_broken: Option<String>,
+    user_config_digest: Option<[u8; 32]>,
+    last_reported_error: Option<String>,
+}
+
+/// The 3-file configuration store (`config.json`, `ui-state.json`,
+/// `computers.json`), shared by the core side, the live watcher, and the
+/// final flush at exit.
 pub struct ConfigStore {
-    path: PathBuf,
+    paths: SplitPaths,
     writes: Mutex<()>,
-    state: Mutex<(DesktopConfig, bool)>,
+    state: Mutex<StoreState>,
 }
 
 impl ConfigStore {
+    pub fn open(config_dir: &Path, state_dir: &Path) -> Arc<Self> {
+        let paths = SplitPaths::new(config_dir, state_dir);
+        let loaded = crate::config::open_split(config_dir, state_dir);
+        Arc::new(Self {
+            paths,
+            writes: Mutex::new(()),
+            state: Mutex::new(StoreState {
+                config: loaded.config,
+                dirty: SaveTargets::NONE,
+                last_reported_error: loaded.user_config_broken.clone(),
+                user_config_broken: loaded.user_config_broken,
+                user_config_digest: loaded.user_config_digest,
+            }),
+        })
+    }
+
+    #[cfg(test)]
     pub fn new(path: PathBuf, config: DesktopConfig) -> Arc<Self> {
         Arc::new(Self {
-            path,
+            paths: SplitPaths::from_single_path(path),
             writes: Mutex::new(()),
-            state: Mutex::new((config, false)),
+            state: Mutex::new(StoreState {
+                config,
+                dirty: SaveTargets::NONE,
+                user_config_broken: None,
+                user_config_digest: None,
+                last_reported_error: None,
+            }),
         })
     }
 
     #[allow(dead_code)]
-    pub fn path(&self) -> &std::path::Path {
-        &self.path
+    pub fn path(&self) -> &Path {
+        &self.paths.user_config
+    }
+
+    pub fn user_config_path(&self) -> &Path {
+        &self.paths.user_config
+    }
+
+    #[allow(dead_code)]
+    pub fn ui_state_path(&self) -> &Path {
+        &self.paths.ui_state
+    }
+
+    #[allow(dead_code)]
+    pub fn computers_path(&self) -> &Path {
+        &self.paths.computers
+    }
+
+    pub fn user_config_broken(&self) -> Option<String> {
+        self.state.lock().unwrap().user_config_broken.clone()
     }
 
     pub fn get(&self) -> DesktopConfig {
-        self.state.lock().unwrap().0.clone()
+        self.state.lock().unwrap().config.clone()
     }
 
     /// Background connection maintenance does not need to clone drafts or UI state.
     pub(super) fn computer_profiles(&self) -> HashMap<String, crate::config::ComputerProfile> {
-        self.state.lock().unwrap().0.computers.clone()
+        self.state.lock().unwrap().config.computers.clone()
     }
 
-    /// Change the configuration in memory and mark it unwritten.
+    /// Apply a [`ConfigEdit`] in memory and mark only its affected file(s) dirty.
+    pub fn apply_edit(&self, edit: ConfigEdit) {
+        let targets = edit.save_targets();
+        self.change_targets(targets, |config| config.apply(edit));
+    }
+
+    /// Change the configuration in memory and mark all files dirty.
+    #[allow(dead_code)]
     pub fn change(&self, change: impl FnOnce(&mut DesktopConfig)) {
-        let mut state = self.state.lock().unwrap();
-        change(&mut state.0);
-        state.1 = true;
+        self.change_targets(SaveTargets::ALL, change);
     }
 
-    /// Write the file if anything changed since the last write. Blocks on
-    /// the disk: call it off the async threads (or at exit).
+    /// Change the configuration in memory and mark only `targets` dirty.
+    pub fn change_targets(&self, targets: SaveTargets, change: impl FnOnce(&mut DesktopConfig)) {
+        let mut state = self.state.lock().unwrap();
+        change(&mut state.config);
+        state.dirty |= targets;
+    }
+
+    /// Write dirtied config file(s) to disk. Blocks on disk: call off async
+    /// threads (or at exit).
     pub fn flush(&self) {
         if let Err(err) = self.flush_checked() {
             tracing::warn!("{err:#}");
@@ -93,19 +155,181 @@ impl ConfigStore {
 
     fn flush_checked(&self) -> anyhow::Result<()> {
         let _write = self.writes.lock().unwrap();
-        let snapshot = {
+        let (dirty, broken, snapshot) = {
             let mut state = self.state.lock().unwrap();
-            if !std::mem::take(&mut state.1) {
+            let dirty = state.dirty;
+            if dirty.is_empty() {
                 return Ok(());
             }
-            state.0.clone()
+            state.dirty = SaveTargets::NONE;
+            (
+                dirty,
+                state.user_config_broken.is_some(),
+                state.config.clone(),
+            )
         };
-        if let Err(err) = snapshot.save(&self.path) {
-            // Keep it dirty so the next change or exit tries again.
-            self.state.lock().unwrap().1 = true;
-            return Err(err);
+        let (user_cfg, ui_state, creds) = snapshot.to_parts();
+        let mut failed = SaveTargets::NONE;
+        let mut first_err: Option<anyhow::Error> = None;
+
+        if dirty.contains(SaveTargets::USER_CONFIG) {
+            if broken {
+                tracing::debug!(
+                    path = %self.paths.user_config.display(),
+                    "skipping config.json write while user config has a syntax error"
+                );
+            } else {
+                match user_cfg.save(&self.paths.user_config) {
+                    Ok(bytes) => {
+                        self.state.lock().unwrap().user_config_digest =
+                            Some(crate::config::sha256_bytes(&bytes));
+                    }
+                    Err(err) => {
+                        failed |= SaveTargets::USER_CONFIG;
+                        first_err.get_or_insert(err);
+                    }
+                }
+            }
+        }
+
+        if dirty.contains(SaveTargets::UI_STATE) {
+            if let Err(err) = ui_state.save(&self.paths.ui_state) {
+                failed |= SaveTargets::UI_STATE;
+                first_err.get_or_insert(err);
+            }
+        }
+
+        if dirty.contains(SaveTargets::COMPUTERS) {
+            if let Err(err) = creds.save(&self.paths.computers) {
+                failed |= SaveTargets::COMPUTERS;
+                first_err.get_or_insert(err);
+            }
+        }
+
+        if !failed.is_empty() {
+            self.state.lock().unwrap().dirty |= failed;
+            if let Some(err) = first_err {
+                return Err(err);
+            }
         }
         Ok(())
+    }
+
+    /// Check `<config_dir>/config.json` for external edits; returns `Some` only
+    /// on a valid content change, recovery, or newly changed syntax error.
+    pub fn poll_user_config(&self) -> Option<UiAction> {
+        self.reload_user_config_inner(false)
+    }
+
+    /// Force-read and parse `<config_dir>/config.json` from disk.
+    pub fn reload_user_config(&self) -> Option<UiAction> {
+        self.reload_user_config_inner(true)
+    }
+
+    fn reload_user_config_inner(&self, force: bool) -> Option<UiAction> {
+        let _write = self.writes.lock().unwrap();
+        let read = crate::config::read_bounded_file(
+            &self.paths.user_config,
+            crate::config::MAX_USER_CONFIG_BYTES,
+        );
+        match read {
+            Ok(None) => {
+                if !force {
+                    return None;
+                }
+                let bytes = crate::config::DEFAULT_USER_CONFIG_TEMPLATE.as_bytes();
+                let _ = crate::platform::write_atomic(&self.paths.user_config, bytes);
+                let digest = crate::config::sha256_bytes(bytes);
+                let user_cfg = crate::config::parse_user_config_bytes(bytes).unwrap_or_default();
+                let mut state = self.state.lock().unwrap();
+                let recovered = state.user_config_broken.take().is_some();
+                state.last_reported_error = None;
+                state.user_config_digest = Some(digest);
+                state.dirty = state.dirty.without(SaveTargets::USER_CONFIG);
+                state.config.apply_user_config(user_cfg.clone());
+                Some(UiAction::UserConfigReloaded {
+                    config: Some(Box::new(user_cfg)),
+                    broken: None,
+                    recovered,
+                    toast_error: None,
+                    manual: true,
+                })
+            }
+            Ok(Some(bytes)) => {
+                let digest = crate::config::sha256_bytes(&bytes);
+                if !force && self.state.lock().unwrap().user_config_digest == Some(digest) {
+                    return None;
+                }
+                match crate::config::parse_user_config_bytes(&bytes) {
+                    Ok(user_cfg) => {
+                        let mut state = self.state.lock().unwrap();
+                        let recovered = state.user_config_broken.take().is_some();
+                        state.last_reported_error = None;
+                        state.user_config_digest = Some(digest);
+                        state.dirty = state.dirty.without(SaveTargets::USER_CONFIG);
+                        state.config.apply_user_config(user_cfg.clone());
+                        Some(UiAction::UserConfigReloaded {
+                            config: Some(Box::new(user_cfg)),
+                            broken: None,
+                            recovered,
+                            toast_error: None,
+                            manual: force,
+                        })
+                    }
+                    Err(err) => {
+                        let mut state = self.state.lock().unwrap();
+                        state.user_config_broken = Some(err.clone());
+                        state.user_config_digest = Some(digest);
+                        let changed = state.last_reported_error.as_deref() != Some(err.as_str());
+                        if changed || force {
+                            state.last_reported_error = Some(err.clone());
+                            Some(UiAction::UserConfigReloaded {
+                                config: None,
+                                broken: Some(err.clone()),
+                                recovered: false,
+                                toast_error: Some(err),
+                                manual: force,
+                            })
+                        } else {
+                            None
+                        }
+                    }
+                }
+            }
+            Err(err) => {
+                let mut state = self.state.lock().unwrap();
+                state.user_config_broken = Some(err.clone());
+                let changed = state.last_reported_error.as_deref() != Some(err.as_str());
+                if changed || force {
+                    state.last_reported_error = Some(err.clone());
+                    Some(UiAction::UserConfigReloaded {
+                        config: None,
+                        broken: Some(err.clone()),
+                        recovered: false,
+                        toast_error: Some(err),
+                        manual: force,
+                    })
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Poll `<config_dir>/config.json` every 1500 ms for external JSONC edits and
+/// push hot-reload updates to the UI inbox.
+pub fn watch_user_config(inbox: Arc<Inbox>, store: Arc<ConfigStore>) {
+    if let Err(err) = std::thread::Builder::new()
+        .name("muqun-config-watch".into())
+        .spawn(move || loop {
+            std::thread::sleep(Duration::from_millis(1500));
+            if let Some(action) = store.poll_user_config() {
+                inbox.push(Update::Ui(action));
+            }
+        })
+    {
+        tracing::warn!("could not start config.json watcher: {err}");
     }
 }
 
@@ -459,6 +683,8 @@ impl Core {
                     | Command::ProbeRuntimes
                     | Command::InstallManagedRuntime(_)
                     | Command::MaoPrepareReview { .. }
+                    | Command::OpenUserConfig
+                    | Command::ReloadUserConfig
             )
         {
             if let Command::OpenSession(asid) | Command::OpenTile(asid) = &command {
@@ -618,7 +844,7 @@ impl Core {
                     self.resolve_dirs(info.directory.iter().cloned().collect(), false);
                     self.inbox
                         .push(Update::SessionCreated(Box::new(info), None));
-                    self.config.change(|config| {
+                    self.config.change_targets(SaveTargets::UI_STATE, |config| {
                         config.general.last_agent = Some(agent.clone());
                         if crate::hub::connection_origin()
                             .is_none_or(|(computer, _)| computer == "local")
@@ -1710,6 +1936,43 @@ impl Core {
                     });
                 });
             }
+            Command::OpenUserConfig => {
+                let store = self.config.clone();
+                let path = store.user_config_path().to_path_buf();
+                let res = tokio::task::spawn_blocking(move || {
+                    if !path.exists() && store.user_config_broken().is_none() {
+                        let _ = crate::platform::write_atomic(
+                            &path,
+                            crate::config::DEFAULT_USER_CONFIG_TEMPLATE.as_bytes(),
+                        );
+                    }
+                    crate::platform::open_in_editor(&path)
+                })
+                .await;
+                match res {
+                    Ok(Ok(())) => {}
+                    Ok(Err(err)) => {
+                        self.inbox.push(Update::Ui(UiAction::Toast {
+                            title: "Could not open config.json".into(),
+                            detail: Some(err.to_string()),
+                        }));
+                    }
+                    Err(err) => {
+                        self.inbox.push(Update::Ui(UiAction::Toast {
+                            title: "Could not open config.json".into(),
+                            detail: Some(err.to_string()),
+                        }));
+                    }
+                }
+            }
+            Command::ReloadUserConfig => {
+                let store = self.config.clone();
+                if let Ok(Some(action)) =
+                    tokio::task::spawn_blocking(move || store.reload_user_config()).await
+                {
+                    self.inbox.push(Update::Ui(action));
+                }
+            }
             Command::CompleteDirectory { .. } | Command::Edit(_) => {
                 unreachable!("handled in the command loop")
             }
@@ -1855,7 +2118,7 @@ impl Core {
                         self.inbox
                             .push(Update::SessionCreated(Box::new(info), Some(token)));
                         // The UI opens the canonical session only if its pending pane is still visible.
-                        self.config.change(|config| {
+                        self.config.change_targets(SaveTargets::UI_STATE, |config| {
                             config.general.last_agent = Some(agent.clone());
                             if crate::hub::connection_origin()
                                 .is_none_or(|(computer, _)| computer == "local")
@@ -2902,7 +3165,7 @@ impl Core {
             }
             _ => None,
         };
-        self.config.change(|config| config.apply(edit));
+        self.config.apply_edit(edit);
         if let Some(computer) = changed_login {
             self.fleet.invalidate(&computer);
             if self.connection.lock().unwrap().computer == computer {
@@ -3215,5 +3478,145 @@ mod tests {
         assert!(wanted(&upsert("tile-a"), Some(&id("tile-b")), &tiles));
         assert!(wanted(&upsert("tile-b"), Some(&id("tile-b")), &tiles));
         assert!(!wanted(&upsert("tile-c"), Some(&id("tile-b")), &tiles));
+    }
+
+    #[test]
+    fn targeted_saves_do_not_touch_config_json_on_ui_or_computer_edits() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let state_dir = root.path().join("state");
+        let store = ConfigStore::open(&config_dir, &state_dir);
+
+        let custom_jsonc =
+            "{\n  // keep my comment\n  \"appearance\": {\n    \"scheme\": \"dark\",\n  },\n}\n";
+        std::fs::write(store.user_config_path(), custom_jsonc).unwrap();
+        // Reload once so store picks up digest and config.
+        let reloaded = store.reload_user_config().unwrap();
+        assert!(matches!(
+            reloaded,
+            UiAction::UserConfigReloaded {
+                broken: None,
+                config: Some(_),
+                ..
+            }
+        ));
+
+        // UI state and credential edits must NOT touch config.json.
+        store.apply_edit(ConfigEdit::SidebarWidth(315.0));
+        store.apply_edit(ConfigEdit::Draft {
+            key: "start".into(),
+            text: "draft text".into(),
+        });
+        store.apply_edit(ConfigEdit::ComputerToken {
+            computer: "mini".into(),
+            label: "Mini".into(),
+            url: "https://mini.example".into(),
+            token: "tok-secret".into(),
+            device_id: None,
+            transport_key: None,
+        });
+        store.flush_checked().unwrap();
+
+        assert_eq!(
+            std::fs::read_to_string(store.user_config_path()).unwrap(),
+            custom_jsonc,
+            "UI and computer edits must preserve user comments in config.json"
+        );
+        assert!(store.ui_state_path().is_file());
+        assert!(store.computers_path().is_file());
+        let ui_raw = std::fs::read_to_string(store.ui_state_path()).unwrap();
+        assert!(ui_raw.contains("draft text"));
+        let creds_raw = std::fs::read_to_string(store.computers_path()).unwrap();
+        assert!(creds_raw.contains("tok-secret"));
+    }
+
+    #[test]
+    fn self_write_digest_is_ignored_and_broken_config_never_overwritten() {
+        let root = tempfile::tempdir().unwrap();
+        let config_dir = root.path().join("config");
+        let state_dir = root.path().join("state");
+        let store = ConfigStore::open(&config_dir, &state_dir);
+
+        // Self-write via apply_edit + flush_checked must be ignored by poll_user_config.
+        store.apply_edit(ConfigEdit::Scheme(crate::config::Scheme::Dark));
+        store.flush_checked().unwrap();
+        assert!(
+            store.poll_user_config().is_none(),
+            "self-write digest must be ignored by watcher"
+        );
+
+        // External broken syntax edit surfaces error once without clobbering good settings.
+        let broken_text = "{\n  \"appearance\": {\n    \"scheme\": invalid_value\n  }\n}\n";
+        std::fs::write(store.user_config_path(), broken_text).unwrap();
+        let first = store
+            .poll_user_config()
+            .expect("first broken poll must notify");
+        match first {
+            UiAction::UserConfigReloaded {
+                config,
+                broken,
+                recovered,
+                toast_error,
+                ..
+            } => {
+                assert!(config.is_none());
+                assert!(!recovered);
+                let err = broken.expect("broken error present");
+                assert!(err.contains("line 3"), "got: {err}");
+                assert_eq!(toast_error.as_deref(), Some(err.as_str()));
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert_eq!(
+            store.get().appearance.scheme,
+            crate::config::Scheme::Dark,
+            "last valid in-memory config stays intact"
+        );
+
+        // Second poll of unchanged or identically-broken file must not spam toast.
+        assert!(store.poll_user_config().is_none());
+
+        // While broken, UI and UserConfig edits MUST NEVER overwrite broken config.json,
+        // while ui-state.json / computers.json still save cleanly.
+        store.apply_edit(ConfigEdit::Language(crate::config::Language::Fr));
+        store.apply_edit(ConfigEdit::SidebarWidth(330.0));
+        store.flush_checked().unwrap();
+        assert_eq!(
+            std::fs::read_to_string(store.user_config_path()).unwrap(),
+            broken_text,
+            "broken config.json must never be overwritten"
+        );
+        let ui_state = crate::config::UiStateFile::load(store.ui_state_path()).unwrap();
+        assert_eq!(ui_state.ui.sidebar_width, 330.0);
+
+        // Fixing config.json recovers cleanly and clears user_config_broken.
+        std::fs::write(
+            store.user_config_path(),
+            "{\n  // fixed\n  \"general\": { \"language\": \"ja\", },\n}\n",
+        )
+        .unwrap();
+        let recovered_action = store.poll_user_config().expect("recovery should notify");
+        match recovered_action {
+            UiAction::UserConfigReloaded {
+                config,
+                broken,
+                recovered,
+                toast_error,
+                ..
+            } => {
+                assert!(broken.is_none());
+                assert!(recovered);
+                assert!(toast_error.is_none());
+                assert_eq!(
+                    config.unwrap().general.language,
+                    crate::config::Language::Ja
+                );
+            }
+            other => panic!("unexpected action: {other:?}"),
+        }
+        assert!(store.user_config_broken().is_none());
+        assert_eq!(store.get().general.language, crate::config::Language::Ja);
+        // Preserves UI state across reload!
+        assert_eq!(store.get().ui.sidebar_width, 330.0);
     }
 }

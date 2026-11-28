@@ -48,7 +48,7 @@ pub fn clean_error_message(msg: &str) -> String {
 
 /// Work that originates on the UI thread but must run after the current
 /// input has been fully dispatched (see `ui/composer.rs`).
-#[derive(Debug, Clone, PartialEq, Eq)]
+#[derive(Debug, Clone)]
 #[allow(dead_code)] // Several arms wait on platform hooks not yet re-wired on Rune.
 pub enum UiAction {
     SubmitComposer,
@@ -122,6 +122,14 @@ pub enum UiAction {
     },
     LocalGatewayReady,
     LocalGatewayStatus(crate::platform::gateway_bootstrap::Status),
+    /// `<config_dir>/config.json` was reloaded from disk (live watch or manual reload).
+    UserConfigReloaded {
+        config: Option<Box<crate::config::UserConfigFile>>,
+        broken: Option<String>,
+        recovered: bool,
+        toast_error: Option<String>,
+        manual: bool,
+    },
 }
 
 /// What a content search came back with.

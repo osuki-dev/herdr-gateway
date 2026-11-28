@@ -5,6 +5,7 @@ mod branding;
 mod config;
 mod diagnostics;
 mod hub;
+mod jsonc;
 mod model;
 mod platform;
 pub mod plugin;
@@ -21,7 +22,7 @@ use muqun_gateway::agents::compose::{
 };
 use rune::{App, AppSpec};
 
-use crate::config::{DesktopConfig, CONFIG_FILE};
+use crate::config::DesktopConfig;
 use crate::model::commands::{self, Command, CommandReceiver, CommandSender};
 use crate::model::inbox::Inbox;
 use crate::model::projection::{self, ConfigStore};
@@ -109,9 +110,11 @@ fn main() -> anyhow::Result<()> {
         diagnostics::Attempt::new(diagnostics::EventKind::DesktopStart, "Desktop", None)
             .finish(diagnostics::Outcome::Completed);
     }
-    let config_path = config_dir.join(CONFIG_FILE);
-    let config = load_config(&config_path);
-    let store = ConfigStore::new(config_path, config.clone());
+    let store = ConfigStore::open(&config_dir, &state_dir);
+    let config = store.get();
+    if let Some(err) = store.user_config_broken() {
+        tracing::warn!("config.json syntax error ({err}); using defaults");
+    }
     let settings = runtime_settings(&config);
 
     let inbox = Arc::new(Inbox::new());
@@ -131,6 +134,7 @@ fn main() -> anyhow::Result<()> {
         });
     } else {
         theme::omarchy::watch(inbox.clone(), store.clone());
+        projection::watch_user_config(inbox.clone(), store.clone());
         if !tooling {
             platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
         }
@@ -154,6 +158,10 @@ fn main() -> anyhow::Result<()> {
             ui_config.appearance.scheme = scheme;
         }
     }
+    ui::seed_config_status(
+        store.user_config_path().to_path_buf(),
+        store.user_config_broken(),
+    );
     ui::seed_config(ui_config);
     let geometry = config.window.clamped();
 
@@ -299,16 +307,6 @@ fn init_tracing() {
         .with(tracing_subscriber::fmt::layer().with_target(false))
         .with(diagnostics::DesktopReports)
         .try_init();
-}
-
-fn load_config(path: &std::path::Path) -> DesktopConfig {
-    match DesktopConfig::load(path) {
-        Ok(config) => config,
-        Err(err) => {
-            tracing::warn!("config unreadable ({err:#}); using defaults");
-            DesktopConfig::default()
-        }
-    }
 }
 
 fn runtime_settings(config: &DesktopConfig) -> RuntimeSettings {

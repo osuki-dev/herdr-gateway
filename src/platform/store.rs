@@ -943,9 +943,93 @@ pub(crate) fn hostname_label() -> String {
     "Server".into()
 }
 
-/// Shared lock serializing all `config.json` read-modify-write operations
-/// (`edit_config` and `manage::set_config_keys`).
+/// Shared intra-process lock serializing `config.json` read-modify-write sequences.
 pub(crate) static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const CONFIG_LOCK_FILE: &str = ".config.lock";
+const CONFIG_LOCK_ATTEMPTS: u32 = 200;
+const CONFIG_LOCK_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Exclusive intra-process + cross-process (`flock` on Unix) guard protecting
+/// `config.json` read-modify-write sequences against concurrent edits across
+/// the running Gateway daemon, Desktop `gateway_control`, and CLI commands.
+pub(crate) struct ConfigWriteGuard {
+    _mutex: std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _flock: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    ensure_secret_dir(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+        .with_context(|| format!("failed to open config lock {}", lock_path.display()))?;
+    for attempt in 0..CONFIG_LOCK_ATTEMPTS {
+        // SAFETY: `file` owns the open descriptor; closing the descriptor on drop releases `flock`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Unsupported
+            || err.raw_os_error() == Some(libc::ENOTSUP)
+            || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+        {
+            tracing::warn!(
+                path = %lock_path.display(),
+                "filesystem does not support flock; falling back to intra-process config lock"
+            );
+            return Ok(None);
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err)
+                .with_context(|| format!("failed to acquire config lock {}", lock_path.display()));
+        }
+        if attempt + 1 < CONFIG_LOCK_ATTEMPTS {
+            std::thread::sleep(CONFIG_LOCK_DELAY);
+        }
+    }
+    anyhow::bail!(
+        "timed out waiting for config lock {}; another muqun process may be writing config.json",
+        lock_path.display()
+    )
+}
+
+/// Acquire both the process-local mutex and a cross-process sibling `.config.lock`
+/// around a `config.json` read-modify-write transaction.
+pub(crate) fn acquire_config_lock(
+    config_path: &std::path::Path,
+) -> anyhow::Result<ConfigWriteGuard> {
+    let mutex = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(unix)]
+    let flock = {
+        let dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        open_config_lock_file(&dir.join(CONFIG_LOCK_FILE))?
+    };
+    Ok(ConfigWriteGuard {
+        _mutex: mutex,
+        #[cfg(unix)]
+        _flock: flock,
+    })
+}
 
 /// Read the config file at `path`, change it, and write it back, one writer
 /// at a time: a running gateway changes its label (`PATCH /api/meta`), its
@@ -956,9 +1040,7 @@ pub(crate) fn edit_config(
     path: &std::path::Path,
     edit: impl FnOnce(&mut Config),
 ) -> anyhow::Result<()> {
-    let _writer = CONFIG_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writer = acquire_config_lock(path)?;
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read config {}", path.display()))?;
     let mut config: Config = serde_json::from_slice(&bytes)?;

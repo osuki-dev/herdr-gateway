@@ -1881,6 +1881,8 @@ pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
     let mut user_config_broken = None;
     let mut user_config_digest = None;
     let mut user_cfg = UserConfigFile::default();
+    let mut fallback_ui_state: Option<UiStateFile> = None;
+    let mut fallback_creds: Option<CredentialsFile> = None;
 
     match read_bounded_file(&paths.user_config, MAX_USER_CONFIG_BYTES) {
         Ok(None) => {
@@ -1951,6 +1953,9 @@ pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
                                         {
                                             user_config_digest = Some(sha256_bytes(&written));
                                         }
+                                    } else {
+                                        fallback_ui_state = Some(migrated_ui);
+                                        fallback_creds = Some(migrated_creds);
                                     }
                                     user_cfg = migrated_user;
                                 }
@@ -1977,14 +1982,14 @@ pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
         Ok(state) => state,
         Err(err) => {
             tracing::warn!("ui-state.json unreadable ({err:#}); using defaults");
-            UiStateFile::default()
+            fallback_ui_state.unwrap_or_default()
         }
     };
     let creds = match CredentialsFile::load(&paths.computers) {
         Ok(creds) => creds,
         Err(err) => {
             tracing::warn!("computers.json unreadable ({err:#}); using defaults");
-            CredentialsFile::default()
+            fallback_creds.unwrap_or_default()
         }
     };
 

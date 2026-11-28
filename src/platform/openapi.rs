@@ -1728,7 +1728,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                                 "active_pty_sessions": { "type": "integer" }
                             }
                         } } } },
-                        "400": { "description": "invalid_channel" },
+                        "400": json_error_response("invalid_channel", false),
                         "401": { "description": "Missing or invalid authorization" },
                         "403": { "description": "Invalid token or peer_forbidden" }
                     }
@@ -1768,10 +1768,10 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                                 "channel": { "type": "string", "enum": ["stable", "preview"] }
                             }
                         } } } },
-                        "400": { "description": "invalid_channel or invalid_request" },
+                        "400": json_error_response("invalid_channel or invalid_request", false),
                         "401": { "description": "Missing or invalid authorization" },
                         "403": { "description": "Invalid token or peer_forbidden" },
-                        "409": { "description": "preflight_failed or busy (can_confirm indicates whether confirm_busy retries)" }
+                        "409": json_error_response("preflight_failed, operation_in_progress, or busy (can_confirm indicates whether confirm_busy retries)", true)
                     }
                 }
             }),
@@ -1799,15 +1799,39 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                                 "status": { "type": "string", "const": "restarting" }
                             }
                         } } } },
-                        "400": { "description": "invalid_request" },
+                        "400": json_error_response("invalid_request", false),
                         "401": { "description": "Missing or invalid authorization" },
                         "403": { "description": "Invalid token or peer_forbidden" },
-                        "409": { "description": "preflight_failed or busy (can_confirm indicates whether confirm_busy retries)" }
+                        "409": json_error_response("preflight_failed, operation_in_progress, or busy (can_confirm indicates whether confirm_busy retries)", true)
                     }
                 }
             }),
         ),
     ]
+}
+
+fn json_error_response(description: &str, include_busy_counts: bool) -> Value {
+    let mut properties = json!({
+        "error": { "type": "string" },
+        "message": { "type": "string" },
+        "can_confirm": { "type": "boolean" }
+    });
+    if include_busy_counts {
+        properties["active_tasks"] = json!({ "type": "integer" });
+        properties["active_pty_sessions"] = json!({ "type": "integer" });
+    }
+    json!({
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["error", "message", "can_confirm"],
+                    "properties": properties
+                }
+            }
+        }
+    })
 }
 
 /// `responses` plus the named error statuses.

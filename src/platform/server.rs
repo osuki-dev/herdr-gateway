@@ -186,8 +186,11 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     peers.load_names().await;
     let history =
         terminal::history_sqlite::repository(&config, db.clone(), scrollback.clone()).await;
+    let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
     let state = AppState {
         config,
+        live_label,
+        system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),
         push_tokens: Arc::new(Mutex::new(load_push_tokens_for_service())),

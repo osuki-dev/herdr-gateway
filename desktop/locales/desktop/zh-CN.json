@@ -1472,5 +1472,8 @@
   "Update/restart blocked": "更新或重启受阻",
   "User configuration (JSONC)": "用户配置 (JSONC)",
   "Version & updates": "版本与更新",
-  "config.json syntax is valid again.": "config.json 语法已恢复有效。"
+  "config.json syntax is valid again.": "config.json 语法已恢复有效。",
+  "Share this code with another Gateway to link it.": "将此配对码分享给另一台 Gateway 以建立关联。",
+  "Expires in ~1 minute.": "约 1 分钟后过期。",
+  "Expires in ~{min} minutes.": "约 {min} 分钟后过期。"
 }

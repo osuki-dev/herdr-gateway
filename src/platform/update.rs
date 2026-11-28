@@ -384,8 +384,16 @@ fn check_local_update_eligibility() -> (bool, Result<PathBuf>) {
 pub(crate) async fn preflight_local_update(
     channel_override: Option<&str>,
 ) -> std::result::Result<UpdatePreflight, InvalidChannelError> {
-    let current_version = resolve_current_version().await;
-    let eligibility = check_local_update_eligibility();
+    let (current_version, eligibility) = tokio::join!(
+        resolve_current_version(),
+        tokio::task::spawn_blocking(check_local_update_eligibility),
+    );
+    let eligibility = eligibility.unwrap_or_else(|err| {
+        (
+            false,
+            Err(anyhow::anyhow!("self-update preflight task failed: {err}")),
+        )
+    });
     let client = metadata_client().map_err(|e| format!("{e:#}"));
     preflight_local_update_with(
         channel_override,

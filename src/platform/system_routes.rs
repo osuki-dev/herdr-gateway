@@ -5,6 +5,7 @@
 //! to flush, then spawns a detached CLI child (`update --channel <validated>` or
 //! `restart`) in its own session (`setsid`) with private `0600` log output.
 
+use std::sync::atomic::Ordering;
 use std::time::Duration;
 
 use anyhow::Context as _;
@@ -72,13 +73,15 @@ async fn run_update_preflight(
     preflight_local_update(channel_override).await
 }
 
-fn run_restart_preflight(state: &AppState) -> anyhow::Result<()> {
+async fn run_restart_preflight(state: &AppState) -> anyhow::Result<()> {
     #[cfg(test)]
     if let Some(ops) = &state.system_ops {
         return ops.preflight_restart();
     }
     let _ = state;
-    super::lifecycle::preflight_restart().map(|_| ())
+    tokio::task::spawn_blocking(|| super::lifecycle::preflight_restart().map(|_| ()))
+        .await
+        .map_err(|err| anyhow::anyhow!("restart preflight task failed: {err}"))?
 }
 
 async fn live_activity(state: &AppState) -> anyhow::Result<(usize, usize)> {
@@ -143,14 +146,41 @@ fn spawn_prepared_command(prepared: PreparedCommand) -> anyhow::Result<tokio::pr
         .with_context(|| format!("failed to spawn {}", prepared.exe.display()))
 }
 
-fn schedule_detached_command(state: &AppState, args: Vec<String>) -> anyhow::Result<()> {
+struct InFlightOpClaim {
+    flag: std::sync::Arc<std::sync::atomic::AtomicBool>,
+}
+
+impl InFlightOpClaim {
+    fn try_acquire(flag: &std::sync::Arc<std::sync::atomic::AtomicBool>) -> Option<Self> {
+        flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
+            .ok()
+            .map(|_| Self { flag: flag.clone() })
+    }
+}
+
+impl Drop for InFlightOpClaim {
+    fn drop(&mut self) {
+        self.flag.store(false, Ordering::Release);
+    }
+}
+
+async fn schedule_detached_command(
+    state: &AppState,
+    args: Vec<String>,
+    claim: InFlightOpClaim,
+) -> anyhow::Result<()> {
     #[cfg(test)]
     if let Some(ops) = &state.system_ops {
-        return ops.spawn_action(args);
+        let res = ops.spawn_action(args);
+        drop(claim);
+        return res;
     }
     let _ = state;
-    let prepared = prepare_detached_command(args)?;
+    let prepared = tokio::task::spawn_blocking(move || prepare_detached_command(args))
+        .await
+        .map_err(|err| anyhow::anyhow!("detached command setup failed: {err}"))??;
     tokio::spawn(async move {
+        let _claim = claim;
         tokio::time::sleep(DETACHED_SPAWN_DELAY).await;
         let args_desc = prepared.args.join(" ");
         match spawn_prepared_command(prepared) {
@@ -172,6 +202,18 @@ fn schedule_detached_command(state: &AppState, args: Vec<String>) -> anyhow::Res
         }
     });
     Ok(())
+}
+
+fn operation_in_progress_response() -> Response {
+    (
+        StatusCode::CONFLICT,
+        Json(json!({
+            "error": "operation_in_progress",
+            "message": "another system update or restart is already in progress",
+            "can_confirm": false,
+        })),
+    )
+        .into_response()
 }
 
 fn busy_response(active_tasks: usize, active_pty_sessions: usize) -> Response {
@@ -202,20 +244,16 @@ fn preflight_failed_response(message: &str) -> Response {
         .into_response()
 }
 
-fn invalid_channel_response(message: &str, include_can_confirm: bool) -> Response {
-    let body = if include_can_confirm {
-        json!({
+fn invalid_channel_response(message: &str) -> Response {
+    (
+        StatusCode::BAD_REQUEST,
+        Json(json!({
             "error": "invalid_channel",
             "message": message,
             "can_confirm": false,
-        })
-    } else {
-        json!({
-            "error": "invalid_channel",
-            "message": message,
-        })
-    };
-    (StatusCode::BAD_REQUEST, Json(body)).into_response()
+        })),
+    )
+        .into_response()
 }
 
 fn invalid_request_response() -> Response {
@@ -247,11 +285,11 @@ async fn get_update(
         return refusal.into_response();
     }
     let Ok(Query(query)) = query else {
-        return invalid_channel_response("invalid channel query parameter", false);
+        return invalid_channel_response("invalid channel query parameter");
     };
     let preflight = match run_update_preflight(&state, query.channel.as_deref()).await {
         Ok(preflight) => preflight,
-        Err(err) => return invalid_channel_response(&err.0, false),
+        Err(err) => return invalid_channel_response(&err.0),
     };
     let (active_tasks, active_pty_sessions) = live_activity_best_effort(&state).await;
     (
@@ -283,7 +321,7 @@ async fn post_update(State(state): State<AppState>, headers: HeaderMap, body: By
     };
     let preflight = match run_update_preflight(&state, body.channel.as_deref()).await {
         Ok(preflight) => preflight,
-        Err(err) => return invalid_channel_response(&err.0, true),
+        Err(err) => return invalid_channel_response(&err.0),
     };
     if !preflight.can_self_update {
         let message = preflight
@@ -323,12 +361,15 @@ async fn post_update(State(state): State<AppState>, headers: HeaderMap, body: By
     if (active_tasks > 0 || active_pty_sessions > 0) && !body.confirm_busy.unwrap_or(false) {
         return busy_response(active_tasks, active_pty_sessions);
     }
+    let Some(claim) = InFlightOpClaim::try_acquire(&state.system_op_in_flight) else {
+        return operation_in_progress_response();
+    };
     let args = vec![
         "update".to_owned(),
         "--channel".to_owned(),
         preflight.channel.name().to_owned(),
     ];
-    if let Err(error) = schedule_detached_command(&state, args) {
+    if let Err(error) = schedule_detached_command(&state, args, claim).await {
         return preflight_failed_response(&format!("{error:#}"));
     }
     (
@@ -352,7 +393,7 @@ async fn post_restart(State(state): State<AppState>, headers: HeaderMap, body: B
     let Some(body) = parse_optional_json::<RestartBody>(&body) else {
         return invalid_request_response();
     };
-    if let Err(error) = run_restart_preflight(&state) {
+    if let Err(error) = run_restart_preflight(&state).await {
         return preflight_failed_response(&format!("{error:#}"));
     }
     let (active_tasks, active_pty_sessions) = match live_activity(&state).await {
@@ -365,7 +406,10 @@ async fn post_restart(State(state): State<AppState>, headers: HeaderMap, body: B
     if (active_tasks > 0 || active_pty_sessions > 0) && !body.confirm_busy.unwrap_or(false) {
         return busy_response(active_tasks, active_pty_sessions);
     }
-    if let Err(error) = schedule_detached_command(&state, vec!["restart".to_owned()]) {
+    let Some(claim) = InFlightOpClaim::try_acquire(&state.system_op_in_flight) else {
+        return operation_in_progress_response();
+    };
+    if let Err(error) = schedule_detached_command(&state, vec!["restart".to_owned()], claim).await {
         return preflight_failed_response(&format!("{error:#}"));
     }
     (
@@ -1026,5 +1070,78 @@ mod tests {
         assert_ne!(child_sid, parent_sid, "child must leave parent session");
 
         std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[tokio::test]
+    async fn concurrent_system_operation_returns_409_operation_in_progress() {
+        let ops = MockOps::ready_update("9.9.9", Channel::Stable);
+        let mut state = test_state("admin", vec![test_device("app-1", "app-token")]);
+        state.system_ops = Some(Arc::new(ops));
+        state.system_op_in_flight.store(true, Ordering::Release);
+        let headers = bearer_headers("app-token");
+
+        let (upd_status, upd_body) = call(
+            &state,
+            "POST",
+            "/api/system/update",
+            Some(headers.clone()),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(upd_status, StatusCode::CONFLICT, "{upd_body}");
+        assert_eq!(upd_body["error"], "operation_in_progress");
+        assert_eq!(upd_body["can_confirm"], false);
+
+        let (rst_status, rst_body) = call(
+            &state,
+            "POST",
+            "/api/system/restart",
+            Some(headers),
+            Some(json!({})),
+        )
+        .await;
+        assert_eq!(rst_status, StatusCode::CONFLICT, "{rst_body}");
+        assert_eq!(rst_body["error"], "operation_in_progress");
+        assert_eq!(rst_body["can_confirm"], false);
+    }
+
+    #[tokio::test]
+    async fn patch_meta_updates_live_label_on_get_meta() {
+        let state = test_state("admin", vec![test_device("app-1", "app-token")]);
+        let cfg_path = super::super::store::config_dir()
+            .unwrap()
+            .join(crate::CONFIG_FILE);
+        {
+            let _lock = super::super::store::acquire_config_lock(&cfg_path).unwrap();
+            if !cfg_path.exists() {
+                super::super::store::write_config(&cfg_path, &state.config).unwrap();
+            }
+        }
+        let headers = bearer_headers("app-token");
+        let app = super::super::routes::mount(Router::new()).with_state(state.clone());
+
+        let rename_req = Request::builder()
+            .method("PATCH")
+            .uri("/api/meta")
+            .header("authorization", headers["authorization"].clone())
+            .header("content-type", "application/json")
+            .body(Body::from(r#"{"label":"Live Renamed Box"}"#))
+            .unwrap();
+        let rename_resp = app.clone().oneshot(rename_req).await.unwrap();
+        assert_eq!(rename_resp.status(), StatusCode::OK);
+
+        let meta_req = Request::builder()
+            .method("GET")
+            .uri("/api/meta")
+            .header("authorization", headers["authorization"].clone())
+            .body(Body::empty())
+            .unwrap();
+        let meta_resp = app.oneshot(meta_req).await.unwrap();
+        assert_eq!(meta_resp.status(), StatusCode::OK);
+        let meta_bytes = axum::body::to_bytes(meta_resp.into_body(), 1024 * 1024)
+            .await
+            .unwrap();
+        let meta_json: Value = serde_json::from_slice(&meta_bytes).unwrap();
+        assert_eq!(meta_json["label"], "Live Renamed Box");
     }
 }

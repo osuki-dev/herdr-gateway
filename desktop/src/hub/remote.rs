@@ -220,17 +220,24 @@ impl RemoteHub {
     /// event WebSocket (used for background admin operations against any
     /// configured computer).
     pub fn for_gateway(gateway: LocalGateway) -> anyhow::Result<Arc<Self>> {
-        Self::client(gateway, reqwest::redirect::Policy::default())
+        Self::client(gateway, reqwest::redirect::Policy::none())
     }
 
     fn client(
         gateway: LocalGateway,
         redirects: reqwest::redirect::Policy,
     ) -> anyhow::Result<Arc<Self>> {
-        let material = gateway
-            .transport_key
-            .as_deref()
-            .and_then(|k| muqun_gateway::connectivity::transport::decode_key(k).ok());
+        let material = if let Some(key) = gateway.transport_key.as_deref() {
+            anyhow::ensure!(
+                gateway.device_id.is_some(),
+                "Invalid saved pairing credentials"
+            );
+            let decoded = muqun_gateway::connectivity::transport::decode_key(key)?;
+            anyhow::ensure!(decoded.len() == 32, "Invalid saved pairing credentials");
+            Some(decoded)
+        } else {
+            None
+        };
         let base = reqwest::Url::parse(gateway.url.trim_end_matches('/'))?;
         let mut builder = reqwest::Client::builder()
             .redirect(redirects)
@@ -629,12 +636,19 @@ fn create_task_body(
     body
 }
 
-/// The gateway's `{"error": {"code", "message"}}` as the hub's own errors.
+/// The gateway's `{"error": {"code", "message"}}` (or flat `{"error", "message"}`)
+/// as the hub's own errors.
 fn map_error(status: u16, body: &Value, asid: &str, raw: &str) -> HubError {
-    let code = body.pointer("/error/code").and_then(Value::as_str);
+    let code = body
+        .pointer("/error/code")
+        .and_then(Value::as_str)
+        .or_else(|| body.get("error").and_then(Value::as_str));
     let message = body
         .pointer("/error/message")
         .and_then(Value::as_str)
+        .or_else(|| body.get("message").and_then(Value::as_str))
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
         .map(str::to_owned)
         .unwrap_or_else(|| {
             format!(
@@ -2497,6 +2511,12 @@ impl RemoteHub {
         force_check: bool,
     ) -> Result<super::RemoteComputerInspection, HubError> {
         let meta = self.call(Method::GET, &["api", "meta"], &[], None).await?;
+        let generation = meta
+            .get("generation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
         let gateway_version = extract_gateway_version(&meta);
         let label = meta
             .get("label")
@@ -2619,6 +2639,7 @@ impl RemoteHub {
             computer_id: computer_id.to_owned(),
             label,
             server_id,
+            generation,
             gateway_version,
             capabilities,
             supports_remote_update,
@@ -2630,6 +2651,19 @@ impl RemoteHub {
             paired_devices,
             paired_devices_error,
         })
+    }
+
+    /// Probe only the remote Gateway's current process generation id (`/api/meta`).
+    pub async fn probe_generation(&self) -> Option<String> {
+        let meta = self
+            .call(Method::GET, &["api", "meta"], &[], None)
+            .await
+            .ok()?;
+        meta.get("generation")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
     }
 
     /// Trigger self-update on a remote Gateway (`POST /api/system/update`).
@@ -4319,5 +4353,43 @@ mod tests {
         assert_eq!(minted.code, "ABCD-EFGH");
 
         server.abort();
+    }
+
+    #[test]
+    fn for_gateway_rejects_incomplete_or_invalid_e2ee_credentials() {
+        // Corrupted base64 transport_key must never silently downgrade to plaintext Bearer auth.
+        assert!(RemoteHub::for_gateway(LocalGateway {
+            url: "http://127.0.0.1:23847".into(),
+            token: "tok".into(),
+            device_id: Some("dev-1".into()),
+            transport_key: Some("not-valid-base64!!!".into()),
+        })
+        .is_err());
+
+        // Missing device_id when transport_key is set must fail closed too.
+        assert!(RemoteHub::for_gateway(LocalGateway {
+            url: "http://127.0.0.1:23847".into(),
+            token: "tok".into(),
+            device_id: None,
+            transport_key: Some(base64::Engine::encode(
+                &base64::engine::general_purpose::STANDARD,
+                [7u8; 32],
+            )),
+        })
+        .is_err());
+    }
+
+    #[test]
+    fn map_error_reads_flat_400_message_when_nested_error_missing() {
+        let err = map_error(
+            400,
+            &json!({ "error": "invalid_channel", "message": "unknown channel 'nightly'" }),
+            "",
+            r#"{"error":"invalid_channel","message":"unknown channel 'nightly'"}"#,
+        );
+        assert_eq!(
+            err.to_string(),
+            "Invalid request: unknown channel 'nightly'"
+        );
     }
 }

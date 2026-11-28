@@ -423,7 +423,7 @@ pub(crate) async fn gateway_metadata(
         ),
         "planes": planes,
         "serverId": state.config.server_id,
-        "label": state.config.label,
+        "label": state.current_label(),
         "transportSecurity": {
             "protection": transport_protection(&state.config),
             // Was hardcoded `false`, on a gateway whose default is

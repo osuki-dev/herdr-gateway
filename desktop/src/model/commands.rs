@@ -296,6 +296,7 @@ pub enum Command {
     /// Re-read the delegated task list (and the default folder).
     RefreshTasks,
     CheckDesktopUpdate,
+    CheckDesktopUpdateFresh,
     InstallDesktopUpdate(String),
     CheckGatewayUpdate,
     InstallGatewayUpdate {

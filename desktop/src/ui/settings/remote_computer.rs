@@ -45,6 +45,7 @@ pub(crate) struct RemoteComputerState {
     pub channel_override: Option<String>,
     pub action_busy: bool,
     pub lifecycle: RemoteLifecycleState,
+    pub pre_action_generation: Option<String>,
     pub busy_confirm: Option<RemoteBusyConfirm>,
     pub action_error: Option<String>,
     pub rename_input: TextEdit,
@@ -110,7 +111,7 @@ impl UiState {
 
     pub(crate) fn trigger_remote_update(&mut self, id: &str, confirm_busy: bool) {
         let Some((channel, valid)) = self.remote_computers.get_mut(id).map(|state| {
-            if state.action_busy {
+            if state.action_busy || state.lifecycle != RemoteLifecycleState::Idle {
                 return (None, false);
             }
             let channel = state.channel_override.clone().or_else(|| {
@@ -123,6 +124,8 @@ impl UiState {
             });
             state.action_busy = true;
             state.lifecycle = RemoteLifecycleState::Updating;
+            state.pre_action_generation =
+                state.inspection.as_ref().and_then(|i| i.generation.clone());
             state.action_error = None;
             if confirm_busy {
                 state.busy_confirm = None;
@@ -133,6 +136,7 @@ impl UiState {
             let state = self.remote_computers.entry(id.to_owned()).or_default();
             state.action_busy = true;
             state.lifecycle = RemoteLifecycleState::Updating;
+            state.pre_action_generation = None;
             state.action_error = None;
             self.send(Command::UpdateRemoteGateway {
                 computer_id: id.to_owned(),
@@ -153,11 +157,12 @@ impl UiState {
 
     pub(crate) fn trigger_remote_restart(&mut self, id: &str, confirm_busy: bool) {
         let state = self.remote_computers.entry(id.to_owned()).or_default();
-        if state.action_busy {
+        if state.action_busy || state.lifecycle != RemoteLifecycleState::Idle {
             return;
         }
         state.action_busy = true;
         state.lifecycle = RemoteLifecycleState::Restarting;
+        state.pre_action_generation = state.inspection.as_ref().and_then(|i| i.generation.clone());
         state.action_error = None;
         if confirm_busy {
             state.busy_confirm = None;
@@ -176,7 +181,7 @@ impl UiState {
 
     pub(crate) fn rename_remote_gateway(&mut self, id: &str) {
         let Some(name) = self.remote_computers.get_mut(id).and_then(|state| {
-            if state.action_busy {
+            if state.action_busy || state.lifecycle != RemoteLifecycleState::Idle {
                 return None;
             }
             let trimmed = state.rename_input.text.trim().to_owned();
@@ -197,7 +202,7 @@ impl UiState {
 
     pub(crate) fn toggle_remote_accept_delegations(&mut self, id: &str, accept: bool) {
         let state = self.remote_computers.entry(id.to_owned()).or_default();
-        if state.action_busy {
+        if state.action_busy || state.lifecycle != RemoteLifecycleState::Idle {
             return;
         }
         state.action_busy = true;
@@ -274,8 +279,9 @@ impl UiState {
             Ok(insp) => {
                 state.last_checked_at = Some(std::time::Instant::now());
                 state.inspect_error = None;
-                state.lifecycle = RemoteLifecycleState::Idle;
-                state.action_busy = false;
+                let still_pre_restart = prev_lifecycle != RemoteLifecycleState::Idle
+                    && insp.generation.is_some()
+                    && insp.generation == state.pre_action_generation;
                 let synced_label = insp.label.clone().unwrap_or(fallback_name);
                 let user_unedited = state.rename_input.text.trim() == state.rename_synced.trim()
                     || state.rename_input.text.trim().is_empty();
@@ -285,22 +291,29 @@ impl UiState {
                 }
                 let version_detail = insp.gateway_version.as_ref().map(|v| format!("v{v}"));
                 state.inspection = Some(insp);
-                match prev_lifecycle {
-                    RemoteLifecycleState::Updating => {
-                        self.notify(
-                            ToastLevel::Success,
-                            tr(lang, "Remote Gateway updated"),
-                            version_detail,
-                        );
+                if still_pre_restart {
+                    state.lifecycle = prev_lifecycle;
+                } else {
+                    state.lifecycle = RemoteLifecycleState::Idle;
+                    state.action_busy = false;
+                    state.pre_action_generation = None;
+                    match prev_lifecycle {
+                        RemoteLifecycleState::Updating => {
+                            self.notify(
+                                ToastLevel::Success,
+                                tr(lang, "Remote Gateway updated"),
+                                version_detail,
+                            );
+                        }
+                        RemoteLifecycleState::Restarting => {
+                            self.notify(
+                                ToastLevel::Success,
+                                tr(lang, "Remote Gateway restarted"),
+                                version_detail,
+                            );
+                        }
+                        RemoteLifecycleState::Idle => {}
                     }
-                    RemoteLifecycleState::Restarting => {
-                        self.notify(
-                            ToastLevel::Success,
-                            tr(lang, "Remote Gateway restarted"),
-                            version_detail,
-                        );
-                    }
-                    RemoteLifecycleState::Idle => {}
                 }
             }
             Err(err) => {
@@ -308,6 +321,7 @@ impl UiState {
                 if prev_lifecycle != RemoteLifecycleState::Idle {
                     state.lifecycle = RemoteLifecycleState::Idle;
                     state.action_busy = false;
+                    state.pre_action_generation = None;
                     self.toast_error(tr_ref(lang, "Remote Gateway action failed"), Some(err));
                 }
             }
@@ -363,6 +377,7 @@ impl UiState {
                             current_version, ..
                         } => {
                             state.lifecycle = RemoteLifecycleState::Idle;
+                            state.pre_action_generation = None;
                             state.busy_confirm = None;
                             state.action_error = None;
                             if let Some(insp) = &mut state.inspection {
@@ -378,6 +393,7 @@ impl UiState {
                         }
                         RemoteGatewayOpResult::Busy(conflict) => {
                             state.lifecycle = RemoteLifecycleState::Idle;
+                            state.pre_action_generation = None;
                             state.busy_confirm = Some(RemoteBusyConfirm {
                                 kind: if is_restart {
                                     RemoteBusyKind::Restart
@@ -389,6 +405,7 @@ impl UiState {
                         }
                         RemoteGatewayOpResult::Blocked { reason } => {
                             state.lifecycle = RemoteLifecycleState::Idle;
+                            state.pre_action_generation = None;
                             state.busy_confirm = None;
                             state.action_error = Some(reason.clone());
                             toast_msg = Some((
@@ -477,6 +494,7 @@ impl UiState {
                     Err(err),
                 ) => {
                     state.lifecycle = RemoteLifecycleState::Idle;
+                    state.pre_action_generation = None;
                     state.action_error = Some(err.clone());
                     toast_msg = Some((
                         ToastLevel::Error,
@@ -840,8 +858,9 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
         let id_upd = id.to_owned();
         let id_rst = id.to_owned();
         let mut lifecycle_btns = hrow().gap(8.0).center_y().flex_wrap();
+        let busy_self =
+            state.inspecting || state.action_busy || state.lifecycle != RemoteLifecycleState::Idle;
         if upd.update_available || state.lifecycle == RemoteLifecycleState::Updating {
-            let busy_self = state.action_busy || state.lifecycle != RemoteLifecycleState::Idle;
             lifecycle_btns = lifecycle_btns.child(
                 button(tr_s(if state.lifecycle == RemoteLifecycleState::Updating {
                     "Updating…"
@@ -855,7 +874,7 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
                 .key(format!("remote-update-btn-{id}")),
             );
         }
-        let busy_rst = state.action_busy || state.lifecycle != RemoteLifecycleState::Idle;
+        let busy_rst = busy_self;
         lifecycle_btns = lifecycle_btns.child(
             button(tr_s(
                 if state.lifecycle == RemoteLifecycleState::Restarting {
@@ -964,7 +983,11 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
                     } else {
                         ButtonVariant::Neutral
                     })
-                    .disabled(state.action_busy || !label_dirty)
+                    .disabled(
+                        state.action_busy
+                            || state.lifecycle != RemoteLifecycleState::Idle
+                            || !label_dirty,
+                    )
                     .on_press(move |s: &mut UiState| s.rename_remote_gateway(&id_save))
                     .build(k)
                     .key(format!("remote-rename-save-{id}")),
@@ -1035,17 +1058,19 @@ pub(super) fn groups(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
                     .key(format!("remote-copy-url-{id}")),
             );
         }
+        let expiry_note = if invite.expires_in_ms <= 90_000 {
+            tr(lang, "Expires in ~1 minute.")
+        } else {
+            let mins = ((invite.expires_in_ms / 1000) + 30) / 60;
+            tr_ref(lang, "Expires in ~{min} minutes.").replace("{min}", &mins.to_string())
+        };
+        let invite_summary = format!(
+            "{} {expiry_note}",
+            tr_ref(lang, "Share this code with another Gateway to link it.")
+        );
         let invite_detail = match peer_url {
-            Some(url) => format!(
-                "{}: {} · {}",
-                tr_s("Gateway address"),
-                url,
-                tr_s("Share this code with another Gateway to link it. Expires in ~5 minutes.")
-            ),
-            None => tr(
-                lang,
-                "Share this code with another Gateway to link it. Expires in ~5 minutes.",
-            ),
+            Some(url) => format!("{}: {} · {}", tr_s("Gateway address"), url, invite_summary),
+            None => invite_summary,
         };
         device_rows.push(row(
             k,
@@ -1198,6 +1223,7 @@ mod tests {
             computer_id: "mini".into(),
             label: Some("Mac mini".into()),
             server_id: Some("mini".into()),
+            generation: Some(format!("gen-{current_ver}")),
             gateway_version: Some(current_ver.into()),
             capabilities: vec![crate::hub::REMOTE_GATEWAY_UPDATE_CAPABILITY.into()],
             supports_remote_update: true,
@@ -1378,6 +1404,25 @@ mod tests {
             rt.state.remote_computers["mini"].lifecycle,
             RemoteLifecycleState::Updating
         );
+        // Overlapping inspect with the old process generation keeps Updating intact and blocks rename.
+        rt.update(|s, _| {
+            s.toasts.clear();
+            s.apply_updates(vec![Update::RemoteComputerInspected {
+                computer_id: "mini".into(),
+                result: Ok(modern_inspection(true, "0.14.2")),
+            }]);
+            s.remote_computers.get_mut("mini").unwrap().rename_input =
+                TextEdit::new("Should Not Send Mid-Update");
+            s.rename_remote_gateway("mini");
+        });
+        assert!(receiver.try_recv().is_err());
+        assert_eq!(
+            rt.state.remote_computers["mini"].lifecycle,
+            RemoteLifecycleState::Updating
+        );
+        assert!(rt.state.toasts.is_empty());
+
+        // Recovery inspect with a new generation returns Idle and emits success toast.
         rt.update(|s, _| {
             s.apply_updates(vec![Update::RemoteComputerInspected {
                 computer_id: "mini".into(),

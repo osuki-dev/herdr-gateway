@@ -237,6 +237,7 @@ fn apply_config_edit_at(
     action: &GatewayControlAction,
 ) -> anyhow::Result<(String, bool)> {
     let config_path = config_dir.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&config_path)?;
     let mut config = load_config_at(&config_path)?
         .ok_or_else(|| anyhow::anyhow!("Local Gateway is not configured yet"))?;
     let (message, restart_recommended) = match action {

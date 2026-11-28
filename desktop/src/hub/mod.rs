@@ -134,6 +134,7 @@ pub struct RemoteComputerInspection {
     pub computer_id: String,
     pub label: Option<String>,
     pub server_id: Option<String>,
+    pub generation: Option<String>,
     pub gateway_version: Option<String>,
     pub capabilities: Vec<String>,
     pub supports_remote_update: bool,

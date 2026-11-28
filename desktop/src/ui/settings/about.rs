@@ -15,12 +15,24 @@ use crate::ui::UiState;
 
 impl UiState {
     pub(in crate::ui) fn check_desktop_update(&mut self) {
+        self.start_desktop_update_check(false);
+    }
+
+    pub(in crate::ui) fn check_desktop_update_fresh(&mut self) {
+        self.start_desktop_update_check(true);
+    }
+
+    fn start_desktop_update_check(&mut self, force_refresh: bool) {
         if !matches!(
             self.desktop_update,
             Status::Checking | Status::Ready { .. } | Status::Installing { .. }
         ) {
             self.desktop_update = Status::Checking;
-            self.send(crate::model::commands::Command::CheckDesktopUpdate);
+            self.send(if force_refresh {
+                crate::model::commands::Command::CheckDesktopUpdateFresh
+            } else {
+                crate::model::commands::Command::CheckDesktopUpdate
+            });
         }
     }
 
@@ -253,7 +265,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         },
                     ))
                     .disabled(*other == Status::Checking)
-                    .on_press(UiState::check_desktop_update),
+                    .on_press(UiState::check_desktop_update_fresh),
                 }
                 .build(k)
                 .key("desktop-update-action"),
@@ -333,28 +345,28 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
             format!("{}: {err}", tr_ref(language, "Gateway update failed"))
         } else if let Some(insp) = &rs.inspection {
             if insp.upgrade_required {
-                let prefix = match &insp.fallback_release_status {
+                match &insp.fallback_release_status {
                     Some(GatewayStatus::Available {
                         installed, latest, ..
                     })
                     | Some(GatewayStatus::Manual {
                         installed, latest, ..
-                    }) => format!("v{installed} → {latest}"),
+                    }) => format!(
+                        "v{installed} → {latest} {} · {}",
+                        tr_ref(language, "available"),
+                        tr_ref(language, "Manual upgrade")
+                    ),
                     Some(GatewayStatus::Current { installed })
-                    | Some(GatewayStatus::NoRelease { installed }) => format!("v{installed}"),
-                    _ => insp
-                        .gateway_version
-                        .as_ref()
-                        .map(|v| format!("v{v}"))
-                        .unwrap_or_default(),
-                };
-                if prefix.is_empty() {
-                    tr(language, "Remote Gateway update is unavailable")
-                } else {
-                    format!(
-                        "{prefix} · {}",
-                        tr_ref(language, "Remote Gateway update is unavailable")
-                    )
+                    | Some(GatewayStatus::NoRelease { installed }) => {
+                        format!("v{installed} · {}", tr_ref(language, "Manual upgrade"))
+                    }
+                    _ => match insp.gateway_version.as_ref() {
+                        Some(v) => format!(
+                            "v{v} · {}",
+                            tr_ref(language, "Remote Gateway update is unavailable")
+                        ),
+                        None => tr(language, "Remote Gateway update is unavailable"),
+                    },
                 }
             } else if let Some(upd) = &insp.update {
                 if let Some(err) = &upd.check_error {

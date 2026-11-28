@@ -1144,7 +1144,8 @@ impl UiState {
     ) {
         self.user_config_broken = broken;
         if let Some(user_cfg) = user_cfg {
-            let old_theme = self.cfg.appearance.theme_id.clone();
+            let current_comp = self.current_computer().to_owned();
+            let old_theme = self.cfg.theme_for(&current_comp).to_owned();
             let old_scheme = self.cfg.appearance.scheme;
             let old_cwd = self.cfg.general.default_cwd.clone();
             let old_editor = self.cfg.general.editor_command.clone();
@@ -1196,12 +1197,9 @@ impl UiState {
                     }
                 }
             }
-            if old_theme != self.cfg.appearance.theme_id || old_scheme != self.cfg.appearance.scheme
-            {
-                self.send(Command::ThemeApply(
-                    self.cfg.appearance.theme_id.clone(),
-                    self.cfg.appearance.scheme,
-                ));
+            let new_theme = self.cfg.theme_for(&current_comp).to_owned();
+            if old_theme != new_theme || old_scheme != self.cfg.appearance.scheme {
+                self.send(Command::ThemeApply(new_theme, self.cfg.appearance.scheme));
             }
         }
 

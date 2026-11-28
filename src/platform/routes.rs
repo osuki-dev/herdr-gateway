@@ -176,6 +176,10 @@ pub async fn api_set_label(
     require_device(&state, &headers)?;
     let label = update_server_label(&body.label)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_label", &err.to_string()))?;
+    *state
+        .live_label
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = label.clone();
     Ok(Json(json!({ "label": label })))
 }
 

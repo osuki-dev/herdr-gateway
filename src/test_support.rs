@@ -133,6 +133,10 @@ pub(crate) fn test_peer_device(id: &str, token: &str) -> DeviceRecord {
 pub(crate) fn named(mut state: AppState, id: &str, label: &str) -> AppState {
     state.config.server_id = id.into();
     state.config.label = label.into();
+    *state
+        .live_label
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = label.into();
     state
 }
 
@@ -186,8 +190,11 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         None,
         presence,
     ));
+    let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
     AppState {
         config,
+        live_label,
+        system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),
         push_tokens: Arc::new(Mutex::new(Vec::new())),

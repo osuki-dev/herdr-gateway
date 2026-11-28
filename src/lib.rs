@@ -75,6 +75,10 @@ use backend::{
 #[derive(Clone)]
 pub(crate) struct AppState {
     pub(crate) config: Config,
+    /// Updated live when `PATCH /api/meta` renames this gateway before a restart.
+    pub(crate) live_label: Arc<std::sync::RwLock<String>>,
+    /// Guard preventing concurrent detached `POST /api/system/{update,restart}` spawns.
+    pub(crate) system_op_in_flight: Arc<std::sync::atomic::AtomicBool>,
     pub(crate) pending_pairing: Arc<Mutex<Option<PendingPairing>>>,
     pub(crate) pairing_requests: Arc<Mutex<VecDeque<u128>>>,
     pub(crate) push_tokens: Arc<Mutex<Vec<PushTokenRecord>>>,
@@ -138,6 +142,15 @@ pub(crate) struct AppState {
     pub(crate) search: Arc<search::SearchService>,
     #[cfg(test)]
     pub(crate) system_ops: Option<Arc<dyn platform::system_routes::SystemOps>>,
+}
+
+impl AppState {
+    pub(crate) fn current_label(&self) -> String {
+        self.live_label
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
 }
 
 /// A fresh instance generation. Opaque to clients: they compare it for

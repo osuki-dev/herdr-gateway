@@ -475,6 +475,7 @@ pub(crate) fn manage() -> anyhow::Result<()> {
 
 pub(crate) fn enable_managed_backend(backend: BackendKind) -> anyhow::Result<String> {
     let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     if let Some(session) = config
         .sessions
@@ -494,6 +495,7 @@ pub(crate) fn enable_managed_backend(backend: BackendKind) -> anyhow::Result<Str
 
 pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
     let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     config.transport_encryption = match config.transport_encryption {
         TransportEncryptionMode::Required => TransportEncryptionMode::Disabled,
@@ -515,6 +517,7 @@ pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
 pub(crate) fn remove_managed_backend(id: &str) -> anyhow::Result<String> {
     validate_session_id(id)?;
     let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     anyhow::ensure!(config.sessions.len() > 1, "cannot remove the only backend");
     let previous_len = config.sessions.len();
@@ -530,6 +533,7 @@ pub(crate) fn remove_managed_backend(id: &str) -> anyhow::Result<String> {
 
 pub(crate) fn set_managed_default_backend(id: &str) -> anyhow::Result<String> {
     let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     make_backend_default(&mut config, id)?;
     write_config(&path, &config)?;
@@ -1503,9 +1507,7 @@ fn set_config_keys(
     file: &std::path::Path,
     edits: &[(&[&str], Option<Value>)],
 ) -> anyhow::Result<crate::Config> {
-    let _writer = crate::platform::store::CONFIG_WRITE_LOCK
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writer = crate::platform::store::acquire_config_lock(file)?;
     let text = std::fs::read_to_string(file)?;
     // Read in written order at every depth (serde_json's own maps sort).
     let mut doc: Ordered = serde_json::from_str(&text)?;
@@ -2919,6 +2921,8 @@ fn write_viewport(lines: &[ScreenLine], width: u16, height: u16) -> anyhow::Resu
 }
 
 fn toggle_backend_autostart(id: &str) -> anyhow::Result<String> {
+    let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     let session = config
         .sessions
@@ -2931,7 +2935,7 @@ fn toggle_backend_autostart(id: &str) -> anyhow::Result<String> {
         crate::backend_startup::validate(session)?;
         config.autostart_backends.push(id.to_owned());
     }
-    write_config(&config_dir()?.join(CONFIG_FILE), &config)?;
+    write_config(&path, &config)?;
     Ok(format!(
         "backend {id} autostart {}; applies on next gateway start",
         if config.autostart_backends.iter().any(|item| item == id) {

@@ -468,6 +468,8 @@ struct Core {
     completions: watch::Sender<Option<(crate::hub::ConnectionContext, String)>>,
     /// Bumped on every edit; the saver waits for it to go quiet.
     edits: watch::Sender<u64>,
+    /// Monotonic epoch per computer so superseded restart/update pollers exit quietly.
+    remote_poll_epochs: Mutex<HashMap<String, u64>>,
 }
 
 /// Start the core side. Returns at once; the tasks live as long as the
@@ -526,6 +528,7 @@ pub fn spawn(
         state: Mutex::new((0, Arc::new(ConnectionState::default()))),
         completions,
         edits,
+        remote_poll_epochs: Mutex::new(HashMap::new()),
     });
     if initial_connected {
         core.start_subscriptions();
@@ -674,6 +677,7 @@ impl Core {
                     | Command::ReadLocalInvite(_)
                     | Command::InstallDesktopUpdate(_)
                     | Command::CheckDesktopUpdate
+                    | Command::CheckDesktopUpdateFresh
                     | Command::RefreshLocalPairings
                     | Command::RefreshLocalGatewayControl
                     | Command::RunLocalGatewayControl(_)
@@ -1411,6 +1415,13 @@ impl Core {
                         status,
                     )));
             }
+            Command::CheckDesktopUpdateFresh => {
+                let status = crate::platform::update::check_fresh().await;
+                self.inbox
+                    .push(Update::Ui(crate::model::inbox::UiAction::DesktopUpdate(
+                        status,
+                    )));
+            }
             Command::CheckGatewayUpdate => {
                 let is_local = crate::hub::is_local_connection();
                 let status = match self.hub.gateway_version().await {
@@ -1510,17 +1521,25 @@ impl Core {
                 channel,
                 confirm_busy,
             } => {
-                let result = match self.remote_gateway_for(&computer_id) {
-                    Ok(hub) => hub
-                        .update_remote_gateway(channel.as_deref(), confirm_busy)
-                        .await
-                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
-                    Err(err) => Err(err),
+                let (result, pre_generation) = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => {
+                        let pre_generation = hub.probe_generation().await;
+                        let res = hub
+                            .update_remote_gateway(channel.as_deref(), confirm_busy)
+                            .await
+                            .map_err(|err| {
+                                crate::model::inbox::clean_error_message(&err.to_string())
+                            });
+                        (res, pre_generation)
+                    }
+                    Err(err) => (Err(err), None),
                 };
-                let accepted = matches!(
-                    result,
-                    Ok(crate::hub::RemoteGatewayOpResult::Accepted { .. })
-                );
+                let accepted_target = match &result {
+                    Ok(crate::hub::RemoteGatewayOpResult::Accepted { target_version, .. }) => {
+                        Some(target_version.clone())
+                    }
+                    _ => None,
+                };
                 self.inbox.push(Update::RemoteComputerAction {
                     computer_id: computer_id.clone(),
                     action: crate::model::inbox::RemoteComputerActionKind::Update {
@@ -1528,20 +1547,33 @@ impl Core {
                     },
                     result: result.map(crate::model::inbox::RemoteActionOutcome::GatewayOp),
                 });
-                if accepted {
-                    tokio::spawn(self.clone().poll_remote_after_restart(computer_id, channel));
+                if let Some(expected_version) = accepted_target {
+                    let epoch = self.bump_remote_poll_epoch(&computer_id);
+                    tokio::spawn(self.clone().poll_remote_after_restart(
+                        computer_id,
+                        channel,
+                        pre_generation,
+                        expected_version,
+                        epoch,
+                    ));
                 }
             }
             Command::RestartRemoteGateway {
                 computer_id,
                 confirm_busy,
             } => {
-                let result = match self.remote_gateway_for(&computer_id) {
-                    Ok(hub) => hub
-                        .restart_remote_gateway(confirm_busy)
-                        .await
-                        .map_err(|err| crate::model::inbox::clean_error_message(&err.to_string())),
-                    Err(err) => Err(err),
+                let (result, pre_generation) = match self.remote_gateway_for(&computer_id) {
+                    Ok(hub) => {
+                        let pre_generation = hub.probe_generation().await;
+                        let res = hub
+                            .restart_remote_gateway(confirm_busy)
+                            .await
+                            .map_err(|err| {
+                                crate::model::inbox::clean_error_message(&err.to_string())
+                            });
+                        (res, pre_generation)
+                    }
+                    Err(err) => (Err(err), None),
                 };
                 let accepted = matches!(
                     result,
@@ -1553,7 +1585,14 @@ impl Core {
                     result: result.map(crate::model::inbox::RemoteActionOutcome::GatewayOp),
                 });
                 if accepted {
-                    tokio::spawn(self.clone().poll_remote_after_restart(computer_id, None));
+                    let epoch = self.bump_remote_poll_epoch(&computer_id);
+                    tokio::spawn(self.clone().poll_remote_after_restart(
+                        computer_id,
+                        None,
+                        pre_generation,
+                        None,
+                        epoch,
+                    ));
                 }
             }
             Command::RenameRemoteGateway { computer_id, name } => {
@@ -3316,6 +3355,7 @@ impl Core {
         };
         self.config.apply_edit(edit);
         if let Some(computer) = changed_login {
+            self.bump_remote_poll_epoch(&computer);
             self.fleet.invalidate(&computer);
             if self.connection.lock().unwrap().computer == computer {
                 self.connected.store(false, Ordering::Release);
@@ -3357,20 +3397,72 @@ impl Core {
         .map_err(|err| err.to_string())
     }
 
+    fn bump_remote_poll_epoch(&self, computer_id: &str) -> u64 {
+        let mut epochs = self.remote_poll_epochs.lock().unwrap();
+        let next = epochs.get(computer_id).copied().unwrap_or(0) + 1;
+        epochs.insert(computer_id.to_owned(), next);
+        next
+    }
+
+    fn current_remote_poll_epoch(&self, computer_id: &str) -> u64 {
+        self.remote_poll_epochs
+            .lock()
+            .unwrap()
+            .get(computer_id)
+            .copied()
+            .unwrap_or(0)
+    }
+
     async fn poll_remote_after_restart(
         self: Arc<Self>,
         computer_id: String,
         channel: Option<String>,
+        pre_generation: Option<String>,
+        expected_version: Option<String>,
+        epoch: u64,
     ) {
-        const REMOTE_RESTART_POLL_DELAYS: [Duration; 3] = [
+        const REMOTE_UPDATE_POLL_DELAYS: [Duration; 17] = [
             Duration::from_secs(2),
-            Duration::from_secs(4),
-            Duration::from_secs(8),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(3),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
         ];
+        const REMOTE_RESTART_POLL_DELAYS: [Duration; 9] = [
+            Duration::from_secs(1),
+            Duration::from_secs(2),
+            Duration::from_secs(2),
+            Duration::from_secs(3),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(4),
+            Duration::from_secs(5),
+            Duration::from_secs(5),
+        ];
+        let delays: &[Duration] = if expected_version.is_some() {
+            &REMOTE_UPDATE_POLL_DELAYS
+        } else {
+            &REMOTE_RESTART_POLL_DELAYS
+        };
         self.poll_remote_after_restart_with_delays(
             computer_id,
             channel,
-            &REMOTE_RESTART_POLL_DELAYS,
+            pre_generation,
+            expected_version,
+            epoch,
+            delays,
         )
         .await;
     }
@@ -3379,10 +3471,19 @@ impl Core {
         &self,
         computer_id: String,
         channel: Option<String>,
+        pre_generation: Option<String>,
+        expected_version: Option<String>,
+        epoch: u64,
         delays: &[Duration],
     ) {
+        let mut saw_disconnect = false;
         for (idx, delay) in delays.iter().enumerate() {
             tokio::time::sleep(*delay).await;
+            if self.current_remote_poll_epoch(&computer_id) != epoch
+                || !self.config.get().computers.contains_key(&computer_id)
+            {
+                return;
+            }
             let result = match self.remote_gateway_for(&computer_id) {
                 Ok(hub) => hub
                     .inspect_computer_admin(&computer_id, channel.as_deref(), true)
@@ -3391,12 +3492,46 @@ impl Core {
                 Err(err) => Err(err),
             };
             let last = idx + 1 >= delays.len();
-            if result.is_ok() || last {
-                self.inbox.push(Update::RemoteComputerInspected {
-                    computer_id,
-                    result,
-                });
-                return;
+            match result {
+                Ok(insp) => {
+                    let transitioned = match (&pre_generation, &insp.generation) {
+                        (Some(pre), Some(cur)) => cur != pre,
+                        _ => {
+                            if let Some(exp) = &expected_version {
+                                insp.gateway_version.as_deref() == Some(exp.as_str())
+                                    || saw_disconnect
+                            } else {
+                                saw_disconnect || pre_generation.is_none()
+                            }
+                        }
+                    };
+                    if transitioned {
+                        self.inbox.push(Update::RemoteComputerInspected {
+                            computer_id,
+                            result: Ok(insp),
+                        });
+                        return;
+                    }
+                    if last {
+                        self.inbox.push(Update::RemoteComputerInspected {
+                            computer_id,
+                            result: Err(
+                                "Timed out waiting for remote Gateway to restart.".to_owned()
+                            ),
+                        });
+                        return;
+                    }
+                }
+                Err(err) => {
+                    saw_disconnect = true;
+                    if last {
+                        self.inbox.push(Update::RemoteComputerInspected {
+                            computer_id,
+                            result: Err(err),
+                        });
+                        return;
+                    }
+                }
             }
         }
     }
@@ -3453,6 +3588,7 @@ mod tests {
             state: Mutex::new((0, Arc::new(ConnectionState::default()))),
             completions: watch::channel(None).0,
             edits: watch::channel(0).0,
+            remote_poll_epochs: Mutex::new(HashMap::new()),
         })
     }
 
@@ -3883,15 +4019,16 @@ mod tests {
                     let (status, json_body) = match (method.as_str(), path.as_str()) {
                         ("PATCH", "/api/meta") => (200, r#"{"label":"Renamed Box"}"#.to_owned()),
                         ("GET", "/api/meta") => {
-                            let ver = if version_flag.load(std::sync::atomic::Ordering::SeqCst) {
-                                "0.14.2"
+                            let (ver, gen) = if version_flag.load(std::sync::atomic::Ordering::SeqCst)
+                            {
+                                ("0.14.2", "gen-new")
                             } else {
-                                "0.14.1"
+                                ("0.14.1", "gen-old")
                             };
                             (
                                 200,
                                 format!(
-                                    r#"{{"gatewayVersion":"{ver}","label":"Renamed Box","capabilities":["remote_gateway_update_v1"]}}"#
+                                    r#"{{"gatewayVersion":"{ver}","generation":"{gen}","label":"Renamed Box","capabilities":["remote_gateway_update_v1"]}}"#
                                 ),
                             )
                         }
@@ -3948,12 +4085,20 @@ mod tests {
             } if computer_id == "mini" && name == "Renamed Box"
         )));
 
-        // Delayed re-inspect picks up bumped version and routes globally via Inbox.
-        version_after_restart.store(true, std::sync::atomic::Ordering::SeqCst);
+        // Delayed re-inspect skips unchanged pre-update generation on tick 1 and completes once generation bumps.
+        let epoch = core.bump_remote_poll_epoch("mini");
+        let flag_for_flip = version_after_restart.clone();
+        tokio::spawn(async move {
+            tokio::time::sleep(Duration::from_millis(25)).await;
+            flag_for_flip.store(true, std::sync::atomic::Ordering::SeqCst);
+        });
         core.poll_remote_after_restart_with_delays(
             "mini".into(),
             None,
-            &[Duration::from_millis(15)],
+            Some("gen-old".into()),
+            Some("0.14.2".into()),
+            epoch,
+            &[Duration::from_millis(10), Duration::from_millis(35)],
         )
         .await;
         let drained = core.inbox.take();
@@ -3962,7 +4107,9 @@ mod tests {
             Update::RemoteComputerInspected {
                 computer_id,
                 result: Ok(insp),
-            } if computer_id == "mini" && insp.gateway_version.as_deref() == Some("0.14.2")
+            } if computer_id == "mini"
+                && insp.gateway_version.as_deref() == Some("0.14.2")
+                && insp.generation.as_deref() == Some("gen-new")
         )));
         server.abort();
     }

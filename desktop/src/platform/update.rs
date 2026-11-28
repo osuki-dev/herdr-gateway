@@ -123,7 +123,15 @@ pub fn installed_package() -> bool {
 }
 
 pub async fn check() -> Status {
-    match check_endpoint(RELEASE_API, INSTALLED, false).await {
+    check_with_cache(false).await
+}
+
+pub async fn check_fresh() -> Status {
+    check_with_cache(true).await
+}
+
+async fn check_with_cache(force_refresh: bool) -> Status {
+    match check_endpoint(RELEASE_API, INSTALLED, force_refresh).await {
         Ok(Status::Available(version)) if Package::current().is_err() => Status::Manual(version),
         Ok(status) => status,
         Err(error) => {

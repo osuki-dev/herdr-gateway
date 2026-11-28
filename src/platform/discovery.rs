@@ -557,7 +557,7 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
         // random id that says nothing but "this is a different process".
         "generation": &*state.generation,
         "serverId": state.config.server_id,
-        "label": state.config.label,
+        "label": state.current_label(),
         // What `POST /api/uploads` takes, for the app to say on a 413. Two
         // numbers, the same for everyone.
         "uploads": {

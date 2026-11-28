@@ -1016,6 +1016,7 @@ pub(crate) fn apply_config_edit(
     path: &Path,
     edit: impl FnOnce(&mut Config),
 ) -> anyhow::Result<Config> {
+    let _writer = crate::platform::store::acquire_config_lock(path)?;
     let mut config = load_config(Some(path.to_string_lossy().into_owned()))?;
     let before = config.clone();
     edit(&mut config);

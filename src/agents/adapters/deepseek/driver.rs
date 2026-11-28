@@ -81,6 +81,8 @@ pub struct DeepseekDriver {
     cursors: std::sync::Mutex<HistoryCursors>,
     skills_available: AtomicBool,
     commands_available: AtomicBool,
+    #[cfg(test)]
+    balance_override: Option<(String, String)>,
 }
 
 impl DeepseekDriver {
@@ -91,6 +93,8 @@ impl DeepseekDriver {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            #[cfg(test)]
+            balance_override: None,
         }
     }
 
@@ -106,6 +110,7 @@ impl DeepseekDriver {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            balance_override: None,
         }
     }
 
@@ -325,6 +330,20 @@ impl AgentPort for DeepseekDriver {
 
     fn kind(&self) -> &'static str {
         "deepseek"
+    }
+
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        #[cfg(test)]
+        if let Some((ref url, ref key)) = self.balance_override {
+            let url = url.clone();
+            let key = key.clone();
+            return Box::pin(async move {
+                Ok(super::account_limits::read_account_limits(Some((&url, &key))).await)
+            });
+        }
+        Box::pin(async { Ok(super::account_limits::read_account_limits(None).await) })
     }
 
     fn probe(&self) -> AgentFuture<'_, bool> {
@@ -1401,6 +1420,7 @@ mod tests {
             cursors: std::sync::Mutex::new(HistoryCursors::default()),
             skills_available: AtomicBool::new(false),
             commands_available: AtomicBool::new(false),
+            balance_override: None,
         };
         let seq_of = |item: &TimelineItem| item.seq;
         // A limit the message count never reaches: the bytes end the walk.

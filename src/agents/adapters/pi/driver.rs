@@ -218,6 +218,10 @@ pub struct PiDriver {
     failed: std::sync::atomic::AtomicBool,
     history: Mutex<HashMap<String, HistoryCursor>>,
     indexed_files: super::history::Histories,
+    limits_cache: super::account_limits::LimitsCache,
+    limits_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
     stop: CancellationToken,
 }
 
@@ -270,7 +274,21 @@ impl PiDriver {
             failed: std::sync::atomic::AtomicBool::new(false),
             history: Mutex::new(HashMap::new()),
             indexed_files: Default::default(),
+            limits_cache: tokio::sync::Mutex::new(None),
+            limits_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            limits_test: Mutex::new(None),
             stop: CancellationToken::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits_test_overrides(
+        &self,
+        overrides: super::account_limits::TestOverrides,
+    ) {
+        if let Ok(mut guard) = self.limits_test.lock() {
+            *guard = Some(overrides);
         }
     }
 
@@ -1262,6 +1280,30 @@ impl AgentPort for PiDriver {
 
     fn supports_earlier_timeline(&self) -> bool {
         true
+    }
+
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        let epoch = self.limits_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            #[cfg(test)]
+            let overrides = self.limits_test.lock().ok().and_then(|g| g.clone());
+            Ok(super::account_limits::read_account_limits(
+                &self.env,
+                &self.limits_cache,
+                epoch,
+                &self.stop,
+                #[cfg(test)]
+                overrides.as_ref(),
+            )
+            .await)
+        })
+    }
+
+    fn invalidate_account_limits(&self) {
+        self.limits_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
     }
 
     fn skills_listed(&self) -> bool {

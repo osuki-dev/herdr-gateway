@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +157,13 @@ const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 /// One directory's catalog and when it was built.
 type CachedCatalog = (std::time::Instant, AgentCatalog);
 
+#[derive(Clone, Debug)]
+struct ObservedOpencodeRateLimit {
+    observed_at_ms: u64,
+    resets_at_ms: Option<u64>,
+    reason: String,
+}
+
 pub struct OpencodeDriver {
     client: Arc<OpencodeClient>,
     /// Sessions whose ruleset already carries the uploads allowance. The work
@@ -174,6 +182,8 @@ pub struct OpencodeDriver {
     /// Latest context usage observed from `get_timeline` messages so opening a
     /// session populates `info.context_usage` without an extra `/context` read.
     context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
+    rate_limit: Mutex<Option<ObservedOpencodeRateLimit>>,
+    limits_epoch: AtomicU64,
 }
 
 /// The newest messages of a session delivered so far. OpenCode's message
@@ -209,7 +219,111 @@ impl OpencodeDriver {
             earlier: Mutex::new(HashMap::new()),
             session_dirs: Mutex::new(HashMap::new()),
             context_usage: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(None),
+            limits_epoch: AtomicU64::new(0),
         }
+    }
+
+    pub(crate) fn note_error(&self, error: Option<&crate::agents::domain::AgentErrorInfo>) {
+        self.note_error_at(error, crate::tasks::domain::now_ms());
+    }
+
+    pub(crate) fn note_error_at(
+        &self,
+        error: Option<&crate::agents::domain::AgentErrorInfo>,
+        now_ms: u64,
+    ) {
+        let Some(err) = error else {
+            return;
+        };
+        let is_rate_limit = err.name == "provider.rate_limit"
+            || (err.retry_after_ms.is_some()
+                && crate::orchestration::is_quota_or_capacity_error(&err.message));
+        if !is_rate_limit {
+            return;
+        }
+        let reason = {
+            let trimmed = err.name.trim();
+            if trimmed.is_empty() {
+                "rate_limit".to_owned()
+            } else {
+                trimmed.chars().take(256).collect()
+            }
+        };
+        let resets_at_ms = err.retry_after_ms.and_then(|d| now_ms.checked_add(d));
+        *self.rate_limit.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(ObservedOpencodeRateLimit {
+                observed_at_ms: now_ms,
+                resets_at_ms,
+                reason,
+            });
+        self.limits_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn clear_rate_limit(&self) {
+        let mut guard = self.rate_limit.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.take().is_some() {
+            self.limits_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn has_active_rate_limit(&self) -> bool {
+        self.active_rate_limit_at(crate::tasks::domain::now_ms())
+            .is_some()
+    }
+
+    fn active_rate_limit_at(&self, now_ms: u64) -> Option<ObservedOpencodeRateLimit> {
+        let guard = self.rate_limit.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.as_ref()?;
+        let active = match entry.resets_at_ms {
+            Some(at) => at > now_ms,
+            None => now_ms.saturating_sub(entry.observed_at_ms) < 60_000,
+        };
+        active.then(|| entry.clone())
+    }
+
+    fn account_limits_at(
+        &self,
+        now_ms: u64,
+    ) -> Result<crate::agents::domain::account_limits::AccountLimits, AgentError> {
+        use crate::agents::domain::account_limits::{
+            AccountLimit, AccountLimitWindow, AccountLimits,
+        };
+        let Some(entry) = self.active_rate_limit_at(now_ms) else {
+            return Err(AgentError::Unsupported("OpenCode account limits".into()));
+        };
+        let windows = entry
+            .resets_at_ms
+            .into_iter()
+            .map(|at| AccountLimitWindow {
+                id: "cooldown".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(100.0),
+                limit: Some(100.0),
+                remaining: Some(0.0),
+                window_duration_minutes: None,
+                resets_at_ms: Some(at),
+            })
+            .collect();
+        Ok(AccountLimits {
+            status: "available",
+            reason: None,
+            observed_at_ms: entry.observed_at_ms,
+            ordinary_usage_allowed: Some(false),
+            reset_credits: None,
+            limits: vec![AccountLimit {
+                id: "opencode-rate-limit".into(),
+                name: None,
+                plan_type: None,
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some(entry.reason),
+                windows,
+            }],
+        })
     }
 
     fn remember_context_usage(
@@ -546,6 +660,21 @@ impl AgentPort for OpencodeDriver {
 
     fn kind(&self) -> &'static str {
         "opencode"
+    }
+
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        let result = self.account_limits_at(crate::tasks::domain::now_ms());
+        Box::pin(async move { result })
+    }
+
+    fn account_limits_cache_key(&self) -> Option<u64> {
+        Some(self.limits_epoch.load(Ordering::Acquire))
+    }
+
+    fn has_active_account_limits(&self) -> bool {
+        self.has_active_rate_limit()
     }
 
     fn probe(&self) -> AgentFuture<'_, bool> {
@@ -1958,5 +2087,66 @@ mod tests {
             "effect": "allow",
         })];
         assert!(merge_uploads_rule(&existing, UPLOADS).is_some());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_tracks_cooldown_expires_and_stays_unsupported_when_healthy() {
+        use crate::agents::domain::AgentErrorInfo;
+
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: "http://127.0.0.1:1".into(),
+            password: None,
+            version: Some("2.0.27".into()),
+            pid: None,
+        });
+        assert!(!driver.has_active_account_limits());
+        assert!(matches!(
+            driver.account_limits().await,
+            Err(AgentError::Unsupported(_))
+        ));
+
+        driver.note_error_at(
+            Some(&AgentErrorInfo {
+                name: "provider.rate_limit".into(),
+                message: "Slow down".into(),
+                status: Some(429),
+                retry_after_ms: Some(15_000),
+            }),
+            1_000_000,
+        );
+        assert_eq!(driver.account_limits_cache_key(), Some(1));
+        assert!(driver.active_rate_limit_at(1_005_000).is_some());
+
+        let active = driver.account_limits_at(1_005_000).unwrap();
+        assert_eq!(active.status, "available");
+        assert_eq!(active.ordinary_usage_allowed, Some(false));
+        assert_eq!(
+            active.limits[0].limit_reached_reason.as_deref(),
+            Some("provider.rate_limit")
+        );
+        assert_eq!(active.limits[0].windows[0].resets_at_ms, Some(1_015_000));
+        assert!(crate::orchestration::is_account_limits_exhausted(&active, None).is_some());
+
+        // Expiry clears active limits cleanly.
+        assert!(driver.active_rate_limit_at(1_015_000).is_none());
+        assert!(matches!(
+            driver.account_limits_at(1_015_000),
+            Err(AgentError::Unsupported(_))
+        ));
+
+        // Explicit recovery clears immediately even before cooldown deadline.
+        driver.note_error_at(
+            Some(&AgentErrorInfo {
+                name: "APIError".into(),
+                message: "HTTP 429 rate limit exceeded".into(),
+                status: Some(429),
+                retry_after_ms: Some(30_000),
+            }),
+            2_000_000,
+        );
+        assert!(driver.active_rate_limit_at(2_001_000).is_some());
+        driver.clear_rate_limit();
+        assert_eq!(driver.account_limits_cache_key(), Some(3));
+        assert!(!driver.has_active_account_limits());
     }
 }

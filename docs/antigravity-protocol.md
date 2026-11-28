@@ -165,8 +165,8 @@ cannot be seen.
 | File-change listing | No | Not supported |
 | Compaction | `/compact` slash command | Available as a slash command; no dedicated compaction control |
 | Slash commands | `available_commands_update` | Implemented |
-| Token usage | `usage` in the prompt answer | Implemented (per turn) |
+| Token usage | `usage` in the prompt answer + cumulative step counters in `brain/<id>/.system_generated/logs/transcript.jsonl` | Implemented (per turn and recovered across restarts) |
 | Session listing without a process | Native index | Implemented |
 | History | `session/load` replay | Implemented |
 | Idle retirement | Native conversation store | Implemented |
-| Account limits | Tier name only (`_meta`) | Not supported |
+| Account limits | Official `aicode.googleapis.com/v1alpha:fetchQuotaStatus` + `cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (`retrieveUserQuotaSummary` fallback), merged with live ACP `_meta.antigravity.tier` and quota-reset countdowns | Implemented (5h & weekly model-group quota windows, reset dates, plan tier, Google One AI credits, banked resets, and offline ACP fallback) |

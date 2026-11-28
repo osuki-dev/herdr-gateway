@@ -149,9 +149,11 @@ operation guards. Modes, skills, worktrees, revert, compaction, background shell
 and inbox editing remain disabled. Optional
 `sessionRename`, `sessionPagination` and `computerTools` are explicitly false.
 FX does not currently advertise native fork/delete, so those controls remain off. `timelineEarlier` reads the complete
-validated replay cache. `accountLimits` exposes the implemented read-only FX CLI
-usage inspection; unsupported providers return an unavailable result rather
-than fabricated quota values.
+validated replay cache. `accountLimits` exposes the implemented read-only FX CLI usage and credits
+inspection (`fx usage --json` for ChatGPT, Vercel AI Gateway budgets, and Grok
+allowances/credits, plus `fx credits --json` for AI Gateway balances);
+unauthenticated states report `not_authenticated` and period spend totals alone
+never fabricate quota values.
 A mode being mentioned by native ACP does not enable mode switching: FX's mode
 setter changes host configuration, so it is outside this session adapter.
 

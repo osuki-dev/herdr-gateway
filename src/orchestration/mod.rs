@@ -277,6 +277,102 @@ fn bare_model_name(model: &str) -> &str {
         .trim()
 }
 
+fn pi_bucket_provider(id: &str) -> Option<&'static str> {
+    if id == "pi-deepseek" || id.starts_with("pi-deepseek-") {
+        Some("deepseek")
+    } else if id == "pi-openrouter" {
+        Some("openrouter")
+    } else if id == "pi-github-copilot" {
+        Some("github-copilot")
+    } else if id == "pi-openai-codex" {
+        Some("openai-codex")
+    } else if id == "pi-openai-chatgpt" {
+        Some("openai-chatgpt")
+    } else {
+        None
+    }
+}
+
+fn antigravity_bucket_group(id: &str) -> Option<&'static str> {
+    if id == "antigravity-gemini" || id.starts_with("antigravity-gemini-") {
+        Some("gemini")
+    } else if id == "antigravity-3p"
+        || id.starts_with("antigravity-3p-")
+        || id.starts_with("antigravity-claude")
+    {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+fn antigravity_model_group(model: &str) -> Option<&'static str> {
+    let bare = bare_model_name(model).to_ascii_lowercase();
+    if bare.starts_with("gemini") || bare.starts_with("orchestrator") {
+        Some("gemini")
+    } else if bare.starts_with("claude") || bare.starts_with("gpt") {
+        Some("3p")
+    } else {
+        None
+    }
+}
+
+fn bucket_exhausted_reason(
+    limit: &crate::agents::domain::account_limits::AccountLimit,
+) -> Option<String> {
+    if limit.spend_control_reached == Some(true) {
+        return Some(
+            limit
+                .limit_reached_reason
+                .clone()
+                .unwrap_or_else(|| "spend control limit reached".into()),
+        );
+    }
+    if let Some(reason) = limit
+        .limit_reached_reason
+        .as_deref()
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return Some(reason.to_string());
+    }
+    if limit
+        .individual_limit
+        .as_ref()
+        .and_then(|il| il.remaining_percent)
+        .is_some_and(|pct| pct <= 0.5)
+    {
+        return Some("individual quota exhausted".into());
+    }
+    // Only treat missing extra credits as exhausted when the provider reports no
+    // included rate windows at all (subscription accounts routinely have
+    // `has_credits: false` for optional overage credits while included windows
+    // still have remaining capacity).
+    if limit.windows.is_empty()
+        && limit
+            .credits
+            .as_ref()
+            .is_some_and(|c| c.has_credits == Some(false) && c.unlimited != Some(true))
+    {
+        return Some("account credits exhausted".into());
+    }
+    for w in &limit.windows {
+        let label = w.label.as_deref().unwrap_or(&w.id);
+        if w.remaining.is_some_and(|r| r <= 0.0) {
+            return Some(format!("rate window `{label}` exhausted"));
+        }
+        if let (Some(used), Some(cap)) = (w.used, w.limit) {
+            if cap > 0.0 && used >= cap {
+                return Some(format!("rate window `{label}` reached 100%"));
+            }
+        }
+        if w.unit.eq_ignore_ascii_case("percent") && w.used.is_some_and(|u| u >= 99.5) {
+            return Some(format!("rate window `{label}` reached 100%"));
+        }
+    }
+    None
+}
+
 pub fn is_account_limits_exhausted(
     limits: &crate::agents::domain::account_limits::AccountLimits,
     target_model: Option<&str>,
@@ -284,8 +380,82 @@ pub fn is_account_limits_exhausted(
     if limits.status != "available" {
         return None;
     }
+    if !limits.limits.is_empty()
+        && limits
+            .limits
+            .iter()
+            .all(|l| pi_bucket_provider(&l.id).is_some())
+    {
+        let target_provider = target_model
+            .and_then(|m| m.split_once('/'))
+            .map(|(p, _)| p.trim())
+            .filter(|p| !p.is_empty());
+        if let Some(provider) = target_provider {
+            let matching: Vec<_> = limits
+                .limits
+                .iter()
+                .filter(|l| {
+                    pi_bucket_provider(&l.id).is_some_and(|p| p.eq_ignore_ascii_case(provider))
+                })
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            let reasons: Vec<_> = matching
+                .iter()
+                .filter_map(|b| bucket_exhausted_reason(b))
+                .collect();
+            return (reasons.len() == matching.len())
+                .then(|| reasons.into_iter().next())
+                .flatten()
+                .map(|first_reason| (first_reason, false));
+        }
+        let reasons: Vec<_> = limits
+            .limits
+            .iter()
+            .filter_map(bucket_exhausted_reason)
+            .collect();
+        return (reasons.len() == limits.limits.len())
+            .then(|| reasons.into_iter().next())
+            .flatten()
+            .map(|first_reason| (first_reason, true));
+    }
     if limits.ordinary_usage_allowed == Some(false) {
         return Some(("account usage limit reached".into(), true));
+    }
+    if !limits.limits.is_empty()
+        && limits
+            .limits
+            .iter()
+            .all(|l| antigravity_bucket_group(&l.id).is_some())
+    {
+        if let Some(group) = target_model.and_then(antigravity_model_group) {
+            let matching: Vec<_> = limits
+                .limits
+                .iter()
+                .filter(|l| antigravity_bucket_group(&l.id) == Some(group))
+                .collect();
+            if matching.is_empty() {
+                return None;
+            }
+            let reasons: Vec<_> = matching
+                .iter()
+                .filter_map(|b| bucket_exhausted_reason(b))
+                .collect();
+            return (reasons.len() == matching.len())
+                .then(|| reasons.into_iter().next())
+                .flatten()
+                .map(|first_reason| (first_reason, false));
+        }
+        let reasons: Vec<_> = limits
+            .limits
+            .iter()
+            .filter_map(bucket_exhausted_reason)
+            .collect();
+        return (reasons.len() == limits.limits.len())
+            .then(|| reasons.into_iter().next())
+            .flatten()
+            .map(|first_reason| (first_reason, true));
     }
     let target_bare = target_model
         .map(bare_model_name)
@@ -304,56 +474,8 @@ pub fn is_account_limits_exhausted(
             }
         }
         let agent_wide = model_scoped.is_none();
-        if limit.spend_control_reached == Some(true) {
-            return Some((
-                limit
-                    .limit_reached_reason
-                    .clone()
-                    .unwrap_or_else(|| "spend control limit reached".into()),
-                agent_wide,
-            ));
-        }
-        if let Some(reason) = limit
-            .limit_reached_reason
-            .as_deref()
-            .map(str::trim)
-            .filter(|r| !r.is_empty())
-        {
-            return Some((reason.to_string(), agent_wide));
-        }
-        if limit
-            .individual_limit
-            .as_ref()
-            .and_then(|il| il.remaining_percent)
-            .is_some_and(|pct| pct <= 0.5)
-        {
-            return Some(("individual quota exhausted".into(), agent_wide));
-        }
-        // Only treat missing extra credits as exhausted when the provider reports no
-        // included rate windows at all (subscription accounts routinely have
-        // `has_credits: false` for optional overage credits while included windows
-        // still have remaining capacity).
-        if limit.windows.is_empty()
-            && limit
-                .credits
-                .as_ref()
-                .is_some_and(|c| c.has_credits == Some(false) && c.unlimited != Some(true))
-        {
-            return Some(("account credits exhausted".into(), agent_wide));
-        }
-        for w in &limit.windows {
-            let label = w.label.as_deref().unwrap_or(&w.id);
-            if w.remaining.is_some_and(|r| r <= 0.0) {
-                return Some((format!("rate window `{label}` exhausted"), agent_wide));
-            }
-            if let (Some(used), Some(cap)) = (w.used, w.limit) {
-                if cap > 0.0 && used >= cap {
-                    return Some((format!("rate window `{label}` reached 100%"), agent_wide));
-                }
-            }
-            if w.unit.eq_ignore_ascii_case("percent") && w.used.is_some_and(|u| u >= 99.5) {
-                return Some((format!("rate window `{label}` reached 100%"), agent_wide));
-            }
+        if let Some(reason) = bucket_exhausted_reason(limit) {
+            return Some((reason, agent_wide));
         }
     }
     None

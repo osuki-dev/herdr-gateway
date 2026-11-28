@@ -1303,6 +1303,7 @@ impl AgentManager {
                 let Some(asid) = session_id.map(str::to_string).map(AgentSessionId) else {
                     return;
                 };
+                ctx.driver.clear_rate_limit();
                 ctx.set_status(&asid, AgentSessionStatus::Idle, None).await;
                 ctx.refetch_tail(&asid).await;
             }
@@ -1311,6 +1312,7 @@ impl AgentManager {
                     return;
                 };
                 let error = data.get("error").and_then(mapper::map_error);
+                ctx.driver.note_error(error.as_ref());
                 tracing::warn!(
                     asid = %asid.0,
                     error = error.as_ref().map(|e| e.message.as_str()).unwrap_or("unknown"),
@@ -1332,6 +1334,7 @@ impl AgentManager {
                 let Some(asid) = session_id.map(str::to_string).map(AgentSessionId) else {
                     return;
                 };
+                ctx.driver.clear_rate_limit();
                 ctx.set_status(&asid, AgentSessionStatus::Idle, None).await;
             }
             "session.retry.scheduled" => {
@@ -1339,6 +1342,7 @@ impl AgentManager {
                     return;
                 };
                 let error = data.get("error").and_then(mapper::map_error);
+                ctx.driver.note_error(error.as_ref());
                 ctx.set_status(&asid, AgentSessionStatus::Retry, error)
                     .await;
             }
@@ -1357,6 +1361,13 @@ impl AgentManager {
                     _ => AgentSessionStatus::Unknown,
                 };
                 let error = data.pointer("/status/error").and_then(mapper::map_error);
+                match status {
+                    AgentSessionStatus::Failed | AgentSessionStatus::Retry => {
+                        ctx.driver.note_error(error.as_ref());
+                    }
+                    AgentSessionStatus::Idle => ctx.driver.clear_rate_limit(),
+                    _ => {}
+                }
                 ctx.set_status(&asid, status, error).await;
             }
             // Step usage is per request, not cumulative. OpenCode publishes

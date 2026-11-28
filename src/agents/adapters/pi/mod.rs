@@ -22,6 +22,7 @@
 //! The runtime (`agents/runtime/pi.rs`) attaches it when `pi.enabled` (the
 //! default) and a `pi` binary is found.
 
+pub(crate) mod account_limits;
 pub mod driver;
 mod fork;
 mod history;

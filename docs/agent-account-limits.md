@@ -85,7 +85,7 @@ Clients render these common structures without checking the agent ID.
 | --- | --- |
 | `plan_type` | Nullable provider-reported plan identifier. It does not imply any fixed quota. |
 | `model_id` | Nullable ordinary model identifier associated with this quota bucket. |
-| `credits` | Null or `{has_credits: boolean|null, unlimited: boolean|null, balance: string|null}`. |
+| `credits` | Null or `{has_credits: boolean|null, unlimited: boolean|null, balance: string|null, currency?: string\|null}`. |
 | `individual_limit` | Null or `{used: string|null, limit: string|null, remaining_percent: number|null, resets_at_ms: number|null}`. An effective monthly credit limit for Codex. |
 | `spend_control_reached` | Nullable explicit provider-reported spend-control state. |
 | `limit_reached_reason` | Nullable provider reason identifier; unfamiliar future values stay strings. |
@@ -95,7 +95,9 @@ Clients render these common structures without checking the agent ID.
 undisclosed balance, not zero. False and null remain different states.
 Balance and individual used/limit amounts are bounded decimal strings preserved
 without floating-point conversion or rounding. Nondecimal values remain null.
-Their unit is credits; there is no USD/currency inference.
+Their unit is credits unless the provider explicitly supplies an ISO currency
+code in `credits.currency` (such as DeepSeek `CNY`/`USD`); there is no
+USD/currency inference.
 
 For Codex's `individual_limit`, show the official monthly-credit-limit meaning,
 the reported used/limit and remaining percentage, and its reset time. Do not
@@ -190,3 +192,44 @@ details, and 256 characters per text field or decimal amount are projected.
 Reset counts outside JavaScript's safe integer range remain unknown. New adapters implement the optional
 `AgentPort::account_limits` operation and advertise the same feature; the App
 can render their reported windows without provider-specific branches.
+
+## Supported providers
+
+- **Codex (`codex`)**: Reads `account/rateLimits/read` for multi-bucket 5h/weekly
+  windows, `resetsAt`, `credits`, `individualLimit`, and `reset_credits`.
+- **FX (`fx`)**: Reads `fx usage --json` (and `fx credits --json` for AI
+  Gateway) supporting ChatGPT, Vercel AI Gateway credits/monthly budget, and Grok
+  allowance/credits/on-demand limits.
+- **Claude Code (`claude`)**: Queries Anthropic's official
+  `GET https://api.anthropic.com/api/oauth/usage` endpoint read-only using
+  `$CLAUDE_CONFIG_DIR/.credentials.json` (`~/.claude/.credentials.json`, never
+  refreshing OAuth tokens or opening keychain prompts) for real-time refreshable
+  plan tier (`Max 20x` / `pro`), 5h/7d/Opus/Sonnet windows, `resets_at`
+  timestamps, and extra-usage spend/credits, falling back automatically to live
+  ACP `_meta._claude/rateLimit` and `data.rateLimit` (`SDKRateLimitInfo`) events.
+- **DeepSeek (`deepseek`)**: Queries DeepSeek's public `GET /user/balance` API
+  using the official host API key when pointed at `https://api.deepseek.com`,
+  projecting real prepaid/granted balances with explicit `currency`.
+- **Antigravity (`antigravity`)**: Reuses existing logged-in `agy` OAuth
+  credentials read-only (plaintext token files or Freedesktop SecretService on
+  Unix, never refreshing tokens or opening macOS Keychain prompts) to query
+  `GET https://aicode.googleapis.com/v1alpha:fetchQuotaStatus` and
+  `POST https://cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (with
+  `retrieveUserQuotaSummary` enterprise fallback) for Gemini and Claude/GPT
+  5-hour/weekly quota windows, reset timestamps, plan tier, Google One AI
+  credits, and banked resets, falling back offline to ACP `_meta.antigravity.tier`
+  and quota-reached reset countdowns.
+- **OpenCode (`opencode`)**: Projects transient `provider.rate_limit` cooldown
+  windows (`retryAfterMs`) while rate-limited and returns `feature_unsupported`
+  during normal operation.
+- **GitHub Copilot CLI (`copilot`)**: Reuses existing logged-in host
+  credentials read-only (`COPILOT_GITHUB_TOKEN`/`GH_TOKEN`/`GITHUB_TOKEN`,
+  plaintext CLI/IDE config fallbacks, or `gh auth token`, respecting
+  `COPILOT_OFFLINE`) to query `GET /copilot_internal/user` for plan tier,
+  premium/chat/completion quota windows, and `quota_reset_date` without opening
+  keychain prompts or rotating tokens.
+- **Pi (`pi`)**: Reads `<agent-dir>/auth.json` and explicit provider environment
+  variables read-only (never refreshing OAuth tokens and never executing
+  `!`-command entries) to project multi-provider buckets concurrently across
+  OpenAI Codex/ChatGPT (`wham/usage`), GitHub Copilot (`copilot_internal/user`),
+  DeepSeek (`/user/balance`), and OpenRouter (`/api/v1/key`).

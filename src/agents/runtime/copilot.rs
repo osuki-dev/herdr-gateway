@@ -216,6 +216,9 @@ pub(super) fn features() -> AgentFeatures {
         .extra
         .insert("modeSwitching".into(), serde_json::json!(true));
     features
+        .extra
+        .insert("accountLimits".into(), serde_json::json!(true));
+    features
 }
 
 async fn version(binary: &std::path::Path) -> Option<String> {

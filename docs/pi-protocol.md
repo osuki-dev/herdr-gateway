@@ -285,7 +285,11 @@ comes only from Pi's `contextUsage`; a post-compaction unknown stays unknown.
 
 Features: streaming, reasoning effort, model selection, compaction,
 native image and UTF-8 text uploads, session rename/delete/fork, slash commands and older
-timeline pages; tool approvals when `approvals` asks. No modes, separate
+timeline pages; tool approvals when `approvals` asks. Optional `accountLimits`
+reads `<agent-dir>/auth.json` and explicit provider environment variables read-only
+(skipping `!`-prefixed command secrets and never refreshing OAuth tokens) to
+report OpenAI Codex/ChatGPT, GitHub Copilot, DeepSeek, and OpenRouter quota
+windows, balances, and reset dates across per-provider buckets. No modes, separate
 skills catalog, revert, inbox, worktrees or session-list pagination. Native
 `fork(entryId)`, `get_tree` and arbitrary branch navigation exist in Pi but
 are not exposed by this adapter's current App contract.

@@ -310,6 +310,11 @@ pub trait AgentPort: Send + Sync {
         Some(0)
     }
 
+    /// Whether transient rate-limit cooldown state should advertise `accountLimits`.
+    fn has_active_account_limits(&self) -> bool {
+        false
+    }
+
     /// Latest context occupancy observed from an adapter's ordinary timeline
     /// reads without issuing an extra upstream roundtrip.
     fn observed_context_usage(

@@ -196,3 +196,13 @@ response, and displayed native context occupancy (22,347/128,000) with the
 independent auto-approve control off. Restarting only the isolated Gateway
 preserved the selected model in its native session catalog. Loaded-history
 session totals and cost remained unavailable rather than being inferred.
+
+### Optional account limits
+
+When `COPILOT_OFFLINE` is not enabled, `GET /api/agents/copilot/account-limits`
+reads existing host credentials read-only (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`,
+`GITHUB_TOKEN`, `$COPILOT_HOME/config.json`, legacy
+`github-copilot/{hosts,apps}.json`, or `gh auth token --hostname github.com`,
+without spawning Copilot ACP or triggering OS keychain prompts) and queries
+`https://api.<host>/copilot_internal/user` for `copilot_plan`,
+`quota_snapshots`, and `quota_reset_date` / `quota_reset_date_utc`.

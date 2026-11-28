@@ -1080,6 +1080,7 @@ fn account_limits_with_no_extra_credits_but_open_rate_window_is_not_exhausted() 
                 has_credits: Some(false),
                 unlimited: Some(false),
                 balance: Some("0".into()),
+                currency: None,
             }),
             individual_limit: None,
             spend_control_reached: Some(false),
@@ -1099,6 +1100,100 @@ fn account_limits_with_no_extra_credits_but_open_rate_window_is_not_exhausted() 
     assert!(
         super::is_account_limits_exhausted(&limits, None).is_none(),
         "has_credits=false must not mark an account with remaining rate windows as exhausted"
+    );
+}
+
+#[test]
+fn pi_multi_provider_exhaustion_scopes_per_target_provider_and_requires_all_when_unscoped() {
+    use crate::agents::domain::account_limits::{
+        AccountLimit, AccountLimitWindow, AccountLimits, Credits,
+    };
+
+    let mixed = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![
+            AccountLimit {
+                id: "pi-deepseek-cny".into(),
+                name: Some("DeepSeek (CNY)".into()),
+                plan_type: None,
+                model_id: None,
+                credits: Some(Credits {
+                    has_credits: Some(false),
+                    unlimited: Some(false),
+                    balance: Some("0.00".into()),
+                    currency: Some("CNY".into()),
+                }),
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some("insufficient_balance".into()),
+                windows: Vec::new(),
+            },
+            AccountLimit {
+                id: "pi-openai-codex".into(),
+                name: Some("OpenAI Codex".into()),
+                plan_type: Some("plus".into()),
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: None,
+                windows: vec![AccountLimitWindow {
+                    id: "primary".into(),
+                    label: None,
+                    unit: "percent".into(),
+                    used: Some(25.0),
+                    limit: Some(100.0),
+                    remaining: Some(75.0),
+                    window_duration_minutes: Some(300),
+                    resets_at_ms: None,
+                }],
+            },
+        ],
+    };
+
+    assert!(
+        super::is_account_limits_exhausted(&mixed, None).is_none(),
+        "one exhausted Pi provider alongside a healthy provider must not mark Pi exhausted"
+    );
+    assert_eq!(
+        super::is_account_limits_exhausted(&mixed, Some("deepseek/deepseek-chat")),
+        Some(("insufficient_balance".into(), false))
+    );
+    assert!(super::is_account_limits_exhausted(&mixed, Some("openai-codex/gpt-5.4")).is_none());
+    assert!(
+        super::is_account_limits_exhausted(&mixed, Some("anthropic/claude-sonnet-4")).is_none()
+    );
+
+    let all_exhausted = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(false),
+        reset_credits: None,
+        limits: vec![
+            mixed.limits[0].clone(),
+            AccountLimit {
+                windows: vec![AccountLimitWindow {
+                    id: "primary".into(),
+                    label: None,
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    limit: Some(100.0),
+                    remaining: Some(0.0),
+                    window_duration_minutes: Some(300),
+                    resets_at_ms: None,
+                }],
+                ..mixed.limits[1].clone()
+            },
+        ],
+    };
+    assert_eq!(
+        super::is_account_limits_exhausted(&all_exhausted, None),
+        Some(("insufficient_balance".into(), true))
     );
 }
 
@@ -1628,4 +1723,66 @@ async fn model_led_orchestration_completes_without_forcing_cold_reviewer() {
         codex_prompts.lock().unwrap().is_empty(),
         "Gateway must NOT spawn a cold Reviewer when auto_review is false"
     );
+}
+
+#[test]
+fn antigravity_model_group_buckets_scope_exhaustion_per_family() {
+    use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
+
+    let limits = AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![
+            AccountLimit {
+                id: "antigravity-gemini".into(),
+                name: Some("Gemini Models".into()),
+                plan_type: Some("Google AI Ultra".into()),
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: None,
+                windows: vec![AccountLimitWindow {
+                    id: "gemini-5h".into(),
+                    label: None,
+                    unit: "percent".into(),
+                    used: Some(20.0),
+                    limit: Some(100.0),
+                    remaining: Some(80.0),
+                    window_duration_minutes: Some(300),
+                    resets_at_ms: None,
+                }],
+            },
+            AccountLimit {
+                id: "antigravity-3p".into(),
+                name: Some("Claude and GPT models".into()),
+                plan_type: None,
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some("quota_exhausted".into()),
+                windows: vec![AccountLimitWindow {
+                    id: "3p-5h".into(),
+                    label: None,
+                    unit: "percent".into(),
+                    used: Some(100.0),
+                    limit: Some(100.0),
+                    remaining: Some(0.0),
+                    window_duration_minutes: Some(300),
+                    resets_at_ms: None,
+                }],
+            },
+        ],
+    };
+
+    // Exhausted 3P (Claude/GPT) group must not block Gemini models or whole-agent selection.
+    assert!(super::is_account_limits_exhausted(&limits, None).is_none());
+    assert!(super::is_account_limits_exhausted(&limits, Some("gemini-4-hydrogen")).is_none());
+    let claude_hit = super::is_account_limits_exhausted(&limits, Some("claude-sonnet-5-5"))
+        .expect("exhausted 3p group should report model-scoped exhaustion");
+    assert!(!claude_hit.1, "single-group hit must not be agent-wide");
 }

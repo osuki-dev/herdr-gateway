@@ -245,7 +245,11 @@ fn features_for_models(models: &[crate::discovery::AgentModelInfo]) -> AgentFeat
 }
 
 pub(super) fn features() -> AgentFeatures {
-    super::acp_features()
+    let mut found = super::acp_features();
+    found
+        .extra
+        .insert("accountLimits".into(), serde_json::json!(true));
+    found
 }
 
 #[cfg(test)]

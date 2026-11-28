@@ -4,11 +4,29 @@
 //! and [`AcpDriver::set_mcp_servers`].
 use serde_json::Value;
 
-use crate::agents::adapters::acp::session::{AcpDriver, AcpProvider};
+use crate::agents::adapters::acp::session::{AcpDriver, AcpProvider, ObservedLimitsStore};
 use crate::agents::ports::agent::AgentFuture;
 
 pub struct ClaudeProvider;
 impl AcpProvider for ClaudeProvider {
+    const USES_LIVE_LIMITS_EPOCH: bool = true;
+    fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) {
+        super::account_limits::observe_usage_update(store, update);
+    }
+    fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
+        super::account_limits::observe_rpc_error(store, error);
+    }
+    fn account_limits_with_state<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        store: &'a ObservedLimitsStore,
+        signin_failure: Option<u64>,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Box::pin(async move {
+            Ok(super::account_limits::read_account_limits(store, signin_failure, stop, None).await)
+        })
+    }
     const TRANSCRIPT_USAGE: bool = true;
     const KIND: &'static str = "claude";
     const LABEL: &'static str = "Claude Code";

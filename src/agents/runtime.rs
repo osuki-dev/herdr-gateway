@@ -1337,7 +1337,7 @@ impl AgentRuntime {
                     "opencode" => (
                         self.config.enabled,
                         "OpenCode",
-                        opencode_features(false, false),
+                        opencode_features(false, false, false),
                     ),
                     "t3" => (self.t3.wanted(), "T3 Code", self.t3.features()),
                     "pi" => (self.pi.enabled(), "Pi", self.pi.features()),
@@ -1381,6 +1381,13 @@ impl AgentRuntime {
                         manager.is_some_and(|manager| manager.agent().skills_listed());
                     features.slash_commands =
                         manager.is_some_and(|manager| manager.agent().slash_commands_listed());
+                }
+                if *id == "opencode"
+                    && manager.is_some_and(|manager| manager.agent().has_active_account_limits())
+                {
+                    features
+                        .extra
+                        .insert("accountLimits".into(), serde_json::json!(true));
                 }
                 AgentDiscoveryInfo {
                     id: id.to_string(),
@@ -1582,7 +1589,7 @@ impl AgentRuntime {
                 reason: None,
                 models: Vec::new(),
                 modes: Vec::new(),
-                features: opencode_features(false, false),
+                features: opencode_features(false, false, false),
             }
         } else if let Some(m) = self.manager_for_agent("opencode").await {
             let (models, modes) = catalog_entry(m.agent().as_ref()).await;
@@ -1605,7 +1612,11 @@ impl AgentRuntime {
                     .await
                     .as_deref()
                     .map(tools_unavailable),
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(
+                    supports_reasoning,
+                    has_models,
+                    m.agent().has_active_account_limits(),
+                ),
                 models,
                 modes,
             }
@@ -1687,7 +1698,7 @@ impl AgentRuntime {
                 endpoint: endpoint_url,
                 version,
                 reason,
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(supports_reasoning, has_models, false),
                 models,
                 modes,
             }
@@ -2841,6 +2852,7 @@ fn deepseek_features(
             ("sessionFork".into(), serde_json::json!(true)),
             ("sessionPagination".into(), serde_json::Value::Bool(false)),
             ("timelineEarlier".into(), serde_json::json!(true)),
+            ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
         ]),
     }
@@ -2849,7 +2861,20 @@ fn deepseek_features(
 fn opencode_features(
     supports_reasoning: bool,
     has_models: bool,
+    has_active_rate_limit: bool,
 ) -> crate::discovery::AgentFeatures {
+    let mut extra = std::collections::BTreeMap::from([
+        ("sessionPagination".into(), serde_json::json!(true)),
+        ("timelineEarlier".into(), serde_json::json!(true)),
+        ("sessionRename".into(), serde_json::json!(true)),
+        ("sessionDelete".into(), serde_json::json!(true)),
+        ("sessionFork".into(), serde_json::json!(false)),
+        // `GET …/permissions/saved` lists what "always" agreed to.
+        ("savedPermissions".into(), serde_json::json!(true)),
+    ]);
+    if has_active_rate_limit {
+        extra.insert("accountLimits".into(), serde_json::json!(true));
+    }
     crate::discovery::AgentFeatures {
         streaming: true,
         reasoning_effort: supports_reasoning,
@@ -2866,15 +2891,7 @@ fn opencode_features(
         background_shells: true,
         attachments: true,
         attachments_by_path: false,
-        extra: std::collections::BTreeMap::from([
-            ("sessionPagination".into(), serde_json::json!(true)),
-            ("timelineEarlier".into(), serde_json::json!(true)),
-            ("sessionRename".into(), serde_json::json!(true)),
-            ("sessionDelete".into(), serde_json::json!(true)),
-            ("sessionFork".into(), serde_json::json!(false)),
-            // `GET …/permissions/saved` lists what "always" agreed to.
-            ("savedPermissions".into(), serde_json::json!(true)),
-        ]),
+        extra,
     }
 }
 
@@ -3486,7 +3503,7 @@ mod tests {
             keys.map(|k| v[k].as_bool().unwrap_or_else(|| panic!("{k} missing")))
         };
         assert_eq!(
-            flags(opencode_features(true, true)),
+            flags(opencode_features(true, true, false)),
             [true, true, true, true, true, true, true, false]
         );
         assert_eq!(
@@ -3494,7 +3511,7 @@ mod tests {
             [true, false, false, false, false, true, false, true]
         );
         for (features, expected) in [
-            (opencode_features(false, false), [true, true, false]),
+            (opencode_features(false, false, false), [true, true, false]),
             (deepseek_features(false, false), [true, false, true]),
             (t3::t3_features(), [true, true, false]),
             (codex::features(), [true, true, true]),
@@ -3506,7 +3523,7 @@ mod tests {
             );
         }
         for (features, pagination) in [
-            (opencode_features(false, false), true),
+            (opencode_features(false, false, false), true),
             (deepseek_features(false, false), false),
         ] {
             let wire = serde_json::to_value(features).unwrap();

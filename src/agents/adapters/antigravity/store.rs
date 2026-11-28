@@ -273,6 +273,177 @@ pub(super) fn store_modified(id: &str) -> Option<std::time::SystemTime> {
     crate::agents::adapters::acp::idle::sqlite_modified(&path)
 }
 
+const MAX_TRANSCRIPT_BYTES: u64 = 128 * 1024 * 1024;
+const MAX_TRANSCRIPT_LINE_BYTES: usize = 2 * 1024 * 1024;
+
+/// Recover cumulative session token counts (`input_tokens`, `output_tokens`,
+/// `cache_read_tokens`, and optional cache-write / thought counters) from
+/// `~/.gemini/antigravity-cli/brain/<id>/.system_generated/logs/transcript.jsonl`
+/// so reopened Antigravity sessions retain full session token statistics across
+/// Gateway restarts.
+pub(super) async fn transcript_usage(
+    id: &str,
+) -> Result<Option<crate::agents::domain::TokensUsage>, AgentError> {
+    if !valid_id(id) {
+        return Ok(None);
+    }
+    let Some(root) = root() else {
+        return Ok(None);
+    };
+    let id = id.to_owned();
+    Ok(
+        tokio::task::spawn_blocking(move || transcript_usage_at(&root, &id))
+            .await
+            .ok()
+            .flatten(),
+    )
+}
+
+pub(super) fn transcript_usage_at(
+    root: &Path,
+    id: &str,
+) -> Option<crate::agents::domain::TokensUsage> {
+    use std::collections::BTreeMap;
+    use std::io::{BufRead as _, Read as _};
+
+    if !valid_id(id) {
+        return None;
+    }
+    let path = root
+        .join("brain")
+        .join(id)
+        .join(".system_generated")
+        .join("logs")
+        .join("transcript.jsonl");
+
+    let mut options = std::fs::OpenOptions::new();
+    options.read(true);
+    #[cfg(unix)]
+    {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        options.custom_flags(libc::O_NOFOLLOW | libc::O_NONBLOCK);
+    }
+    let file = options.open(&path).ok()?;
+    let meta = file.metadata().ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_TRANSCRIPT_BYTES {
+        return None;
+    }
+
+    #[derive(Default)]
+    struct StepTokens {
+        input: u64,
+        output: u64,
+        reasoning: Option<u64>,
+        cache_read: Option<u64>,
+        cache_write: Option<u64>,
+    }
+
+    let mut by_step: BTreeMap<u64, StepTokens> = BTreeMap::new();
+    let mut unindexed_seq: u64 = u64::MAX / 2;
+    let mut reader = std::io::BufReader::new(file);
+    let mut buf = Vec::new();
+    let mut line_count = 0usize;
+
+    while line_count < MAX_STEPS {
+        buf.clear();
+        let n = std::io::Read::by_ref(&mut reader)
+            .take(MAX_TRANSCRIPT_LINE_BYTES as u64 + 1)
+            .read_until(b'\n', &mut buf)
+            .ok()?;
+        if n == 0 {
+            break;
+        }
+        line_count += 1;
+        if buf.len() > MAX_TRANSCRIPT_LINE_BYTES {
+            // Drain remainder of oversized line without allocating unboundedly.
+            let mut sink = [0u8; 4096];
+            while !buf.ends_with(b"\n") {
+                let r = std::io::Read::read(&mut reader, &mut sink).ok()?;
+                if r == 0 {
+                    break;
+                }
+                if let Some(pos) = sink[..r].iter().position(|&b| b == b'\n') {
+                    let _ = pos;
+                    break;
+                }
+            }
+            continue;
+        }
+        let Ok(line) = std::str::from_utf8(&buf) else {
+            continue;
+        };
+        if !line.contains("input_tokens") && !line.contains("output_tokens") {
+            continue;
+        }
+        let Ok(val) = serde_json::from_str::<Value>(line) else {
+            continue;
+        };
+        if val.get("type").and_then(Value::as_str) != Some("PLANNER_RESPONSE") {
+            continue;
+        }
+        let input = val.get("input_tokens").and_then(Value::as_u64).unwrap_or(0);
+        let output = val
+            .get("output_tokens")
+            .and_then(Value::as_u64)
+            .unwrap_or(0);
+        let reasoning = val
+            .get("thought_tokens")
+            .or_else(|| val.get("thinking_tokens"))
+            .or_else(|| val.get("reasoning_tokens"))
+            .and_then(Value::as_u64);
+        let cache_read = val.get("cache_read_tokens").and_then(Value::as_u64);
+        let cache_write = val
+            .get("cache_write_tokens")
+            .or_else(|| val.get("cache_creation_tokens"))
+            .and_then(Value::as_u64);
+
+        if input == 0
+            && output == 0
+            && reasoning.is_none()
+            && cache_read.is_none()
+            && cache_write.is_none()
+        {
+            continue;
+        }
+        let key = val
+            .get("step_index")
+            .and_then(Value::as_u64)
+            .unwrap_or_else(|| {
+                unindexed_seq += 1;
+                unindexed_seq
+            });
+        by_step.insert(
+            key,
+            StepTokens {
+                input,
+                output,
+                reasoning,
+                cache_read,
+                cache_write,
+            },
+        );
+    }
+
+    if by_step.is_empty() {
+        return None;
+    }
+
+    let mut total = crate::agents::domain::TokensUsage::default();
+    let add_opt = |slot: &mut Option<u64>, val: Option<u64>| {
+        if let Some(v) = val {
+            *slot = Some(slot.unwrap_or(0).saturating_add(v));
+        }
+    };
+    for step in by_step.values() {
+        total.input = total.input.saturating_add(step.input);
+        total.output = total.output.saturating_add(step.output);
+        add_opt(&mut total.reasoning, step.reasoning);
+        add_opt(&mut total.cache_read, step.cache_read);
+        add_opt(&mut total.cache_write, step.cache_write);
+    }
+    Some(total)
+}
+
 pub(super) fn snapshot_at(
     root: &Path,
     id: &str,

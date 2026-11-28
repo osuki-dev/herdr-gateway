@@ -1,6 +1,7 @@
 //! GitHub Copilot CLI's official ACP entry point; no cloud pull-request wrapper.
 use crate::agents::adapters::acp::session::{AcpDriver, AcpProvider, ConfigBypass};
 
+pub(crate) mod account_limits;
 mod store;
 
 pub struct CopilotProvider;
@@ -25,6 +26,16 @@ impl AcpProvider for CopilotProvider {
     // No login/authenticate request or blanket permission flag is sent.
     const TASK_SENTENCE_IN_PROMPT: bool = true;
     const PREVIEW_TIMELINE: bool = true;
+    fn account_limits<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> crate::agents::ports::agent::AgentFuture<
+        'a,
+        crate::agents::domain::account_limits::AccountLimits,
+    > {
+        Box::pin(async move { Ok(account_limits::read_account_limits(stop).await) })
+    }
     fn preview_timeline<'a>(
         _directory: &'a str,
         id: &'a str,

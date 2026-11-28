@@ -175,12 +175,29 @@ pub trait AcpProvider: Send + Sync + 'static {
     fn session_store_fingerprint() -> Option<u64> {
         None
     }
+    /// Tracked via live ACP notifications (`observe_*`) and RPC errors so
+    /// `AgentSessionManager`'s 30s `AccountLimitsCache` invalidates immediately.
+    const USES_LIVE_LIMITS_EPOCH: bool = false;
+    fn observe_authenticate(_store: &ObservedLimitsStore, _result: &Value) {}
+    fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
+    fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
+    fn observe_turn_end(_store: &ObservedLimitsStore) {}
+    fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,
         _stop: &'a CancellationToken,
     ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
         unsupported("ACP account limits")
+    }
+    fn account_limits_with_state<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        _store: &'a ObservedLimitsStore,
+        _signin_failure: Option<u64>,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Self::account_limits(binary, directory, stop)
     }
     fn safe_error_message(_: &Value) -> Option<&'static str> {
         None
@@ -569,6 +586,32 @@ impl DormantSession {
     }
 }
 
+/// Shared per-driver store for account rate-limit & tier facts observed on
+/// live ACP traffic (`authenticate`, `usage_update`, `notice`, RPC errors).
+#[derive(Default)]
+pub struct ObservedLimitsStore {
+    inner: StdMutex<Value>,
+    epoch: AtomicU64,
+}
+
+impl ObservedLimitsStore {
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut Value) -> bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if f(&mut guard) {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        f(&guard)
+    }
+}
+
 struct Session {
     client: Arc<AcpClient>,
     state: Mutex<SessionState>,
@@ -577,6 +620,7 @@ struct Session {
     completions: mpsc::UnboundedSender<Result<Value, String>>,
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
+    limits_store: Arc<ObservedLimitsStore>,
     prompt_capabilities: PromptCapabilities,
     finished: CancellationToken,
     retirement: Mutex<()>,
@@ -773,6 +817,7 @@ pub struct AcpDriver<P: AcpProvider> {
     /// When `session/new` or `session/load` last answered ACP's
     /// `auth_required`; cleared by the next one that succeeds.
     signin_failure: StdMutex<Option<u64>>,
+    limits_store: Arc<ObservedLimitsStore>,
     warm_standby: StdMutex<Option<WarmStandby>>,
     warming: Mutex<()>,
     stop: CancellationToken,
@@ -925,6 +970,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             owned: StdMutex::new(OwnedSessions::default()),
             instructions: StdMutex::new(HashMap::new()),
             signin_failure: StdMutex::new(None),
+            limits_store: Arc::new(ObservedLimitsStore::default()),
             warm_standby: StdMutex::new(None),
             warming: Mutex::new(()),
             stop: CancellationToken::new(),
@@ -2104,13 +2150,18 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
             );
         }
-        let client = AcpClient::spawn_with_env(
+        let limits_store = self.limits_store.clone();
+        let rpc_error_hook: super::client::RpcErrorHook = Arc::new(move |error| {
+            P::observe_rpc_error(&limits_store, error);
+        });
+        let client = AcpClient::spawn_with_env_and_error_hook(
             &self.binary,
             &args,
             &launch.env,
             directory,
             P::LABEL,
             P::safe_error_message,
+            Some(rpc_error_hook),
         )
         .await
         .map_err(AgentError::NotAvailable)?;
@@ -2154,16 +2205,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                             .iter()
                             .any(|method| method["id"].as_str() == Some(auth.method))
                     });
-                    let authenticated = offered
-                        && client
+                    let auth_result = if offered {
+                        client
                             .request_with_timeout(
                                 "authenticate",
                                 json!({ "methodId": auth.method }),
                                 auth.timeout,
                             )
                             .await
-                            .is_ok();
-                    if !authenticated {
+                    } else {
+                        Err("auth method not offered".into())
+                    };
+                    if let Ok(ref auth_value) = auth_result {
+                        P::observe_authenticate(&self.limits_store, auth_value);
+                    }
+                    if auth_result.is_err() {
                         client.shutdown().await;
                         return Err(AgentError::NotAvailable(auth.refusal.into()));
                     }
@@ -3166,6 +3222,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             },
             native_capabilities: capabilities,
             commands_observed: self.commands_observed.clone(),
+            limits_store: self.limits_store.clone(),
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
             usage_read: Mutex::new(()),
@@ -3435,6 +3492,13 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         if P::starts_background_work(&params["update"]) {
             state.background_work = true;
+        }
+        match params["update"]["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                P::observe_usage_update(&session.limits_store, &params["update"])
+            }
+            Some("notice") => P::observe_notice(&session.limits_store, &params["update"]),
+            _ => {}
         }
         if session.busy.load(Ordering::Acquire)
             && params["update"]["sessionUpdate"].as_str() == Some("agent_message_chunk")
@@ -4683,6 +4747,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                         if !session.connected.load(Ordering::Acquire) { break; }
                         Self::finish_usage(&session, &mirror, &tx, result.as_ref().ok()).await;
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
+                        if normal_end {
+                            P::observe_turn_end(&session.limits_store);
+                        }
                         let refused_permission = session.state.lock().await.refused_permission.take();
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
@@ -4848,7 +4915,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn account_limits(
         &self,
     ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
-        P::account_limits(&self.binary, &self.default_directory, &self.stop)
+        let limits_store = self.limits_store.clone();
+        let signin_failure = self.signin_failure();
+        Box::pin(async move {
+            P::account_limits_with_state(
+                &self.binary,
+                &self.default_directory,
+                &limits_store,
+                signin_failure,
+                &self.stop,
+            )
+            .await
+        })
+    }
+    fn account_limits_cache_key(&self) -> Option<u64> {
+        if P::USES_LIVE_LIMITS_EPOCH {
+            Some((self.limits_store.epoch() << 1) ^ u64::from(self.signin_failure().is_some()))
+        } else {
+            Some(0)
+        }
     }
     fn attachment_mode(&self) -> AttachmentMode {
         AttachmentMode::NativeUploads

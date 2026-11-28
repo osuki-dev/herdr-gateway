@@ -680,6 +680,7 @@ pub(super) fn features() -> AgentFeatures {
         "sessionDelete",
         "sessionFork",
         "promptSteering",
+        "accountLimits",
     ] {
         found.extra.insert(key.into(), serde_json::json!(true));
     }

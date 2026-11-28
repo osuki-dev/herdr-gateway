@@ -340,7 +340,7 @@ does not lock it.
 | Changes panel (`agent_vcs_files`) | tool calls carry inputs; no VCS listing method | not implemented for any ACP agent (`get_vcs_diff` unsupported) |
 | Compaction | `/compact` slash command | available as a slash command (`available_commands_update`) |
 | Token usage / context pill | `usage_update {used, size, cost}`, prompt `usage` | implemented (shared reducer) |
-| Account limits | no ACP method | not supported |
+| Account limits | Read-only `GET https://api.anthropic.com/api/oauth/usage` via `$CLAUDE_CONFIG_DIR/.credentials.json`, plus live `_meta["_claude/rateLimit"]` on `usage_update` and `data.rateLimit` on `rate_limit` errors | implemented (real-time refreshable 5h/7d/Opus/Sonnet windows, plan badge, resets, extra-usage spend/credits, and live ACP fallback) |
 | Idle retirement | transcript evidence | implemented |
 | Terminal-held sessions | Claude Code session registry | implemented (above) |
 

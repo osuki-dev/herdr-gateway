@@ -146,6 +146,7 @@ fn project(value: &Value) -> AccountLimits {
                 has_credits: bucket["credits"]["hasCredits"].as_bool(),
                 unlimited: bucket["credits"]["unlimited"].as_bool(),
                 balance: decimal(&bucket["credits"]["balance"]),
+                currency: None,
             });
             let individual_limit = bucket["individualLimit"]
                 .as_object()

@@ -24,7 +24,51 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let tray = s.cfg.general.close_to_tray;
     let notify_title = tr_ref(language, "System notifications");
     let tray_title = tr_ref(language, "Keep running in the tray");
-    vec![
+    let config_group = group(
+        k,
+        "general-config-file",
+        tr_ref(language, "Configuration File"),
+        vec![row_with(
+            k,
+            "config-file",
+            {
+                let mut info = label(
+                    k,
+                    tr_ref(language, "User configuration (JSONC)"),
+                    &s.user_config_path.display().to_string(),
+                );
+                if let Some(err) = &s.user_config_broken {
+                    info = info.child(
+                        status(
+                            k,
+                            "user-config-broken",
+                            Tone::Bad,
+                            format!("{}: {err}", tr_ref(language, "Syntax error")),
+                        )
+                        .pt(4.0),
+                    );
+                }
+                info
+            },
+            rune::row()
+                .key("config-file-actions")
+                .gap(8.0)
+                .center_y()
+                .child(
+                    button(tr_ref(language, "Open config.json"))
+                        .on_press(UiState::open_user_config)
+                        .build(k)
+                        .key("open-user-config"),
+                )
+                .child(
+                    button(tr_ref(language, "Reload Config"))
+                        .on_press(UiState::reload_user_config)
+                        .build(k)
+                        .key("reload-user-config"),
+                ),
+        )],
+    );
+    let mut groups = vec![
         group(k, "file-opening", tr_ref(language, "Files"), vec![row(k, "files-in-editor",
             tr_ref(language, "Open files directly in editor"),
             tr_ref(language, "Text and code use the editor below; images keep the built-in preview."),
@@ -192,51 +236,13 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 ),
             ],
         ),
-        group(
-            k,
-            "general-config-file",
-            tr_ref(language, "Configuration File"),
-            vec![row_with(
-                k,
-                "config-file",
-                {
-                    let mut info = label(
-                        k,
-                        tr_ref(language, "User configuration (JSONC)"),
-                        &s.user_config_path.display().to_string(),
-                    );
-                    if let Some(err) = &s.user_config_broken {
-                        info = info.child(
-                            status(
-                                k,
-                                "user-config-broken",
-                                Tone::Bad,
-                                format!("{}: {err}", tr_ref(language, "Syntax error")),
-                            )
-                            .pt(4.0),
-                        );
-                    }
-                    info
-                },
-                rune::row()
-                    .key("config-file-actions")
-                    .gap(8.0)
-                    .center_y()
-                    .child(
-                        button(tr_ref(language, "Open config.json"))
-                            .on_press(UiState::open_user_config)
-                            .build(k)
-                            .key("open-user-config"),
-                    )
-                    .child(
-                        button(tr_ref(language, "Reload Config"))
-                            .on_press(UiState::reload_user_config)
-                            .build(k)
-                            .key("reload-user-config"),
-                    ),
-            )],
-        ),
-    ]
+    ];
+    if s.user_config_broken.is_some() {
+        groups.insert(0, config_group);
+    } else {
+        groups.push(config_group);
+    }
+    groups
 }
 
 #[cfg(test)]

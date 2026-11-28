@@ -156,6 +156,114 @@ fn splash_scene(s: &mut UiState) {
     s.demo = true;
 }
 
+fn populate_remote_computer_scene(s: &mut UiState) {
+    use super::settings::remote_computer::{
+        RemoteBusyConfirm, RemoteBusyKind, RemoteComputerState, RemoteLifecycleState,
+    };
+    use crate::hub::{
+        RemoteBusyConflict, RemoteComputerInspection, RemotePairedDevice, RemotePairingInvite,
+        RemoteUpdateStatus, REMOTE_GATEWAY_UPDATE_CAPABILITY,
+    };
+
+    base(s);
+    s.mode = Mode::Settings;
+    s.settings_tab = SettingsTab::Computers;
+    s.cfg.computers.insert(
+        "mini".into(),
+        crate::config::ComputerProfile {
+            name: "Mac mini".into(),
+            url: Some("https://mini.tailnet.ts.net:23847".into()),
+            token: Some("demo-token".into()),
+            device_id: Some("dev-self".into()),
+            ..Default::default()
+        },
+    );
+    s.managed_remote_computer = Some("mini".into());
+    s.remote_computers.insert(
+        "mini".into(),
+        RemoteComputerState {
+            inspecting: false,
+            last_checked_at: Some(std::time::Instant::now()),
+            inspection: Some(RemoteComputerInspection {
+                computer_id: "mini".into(),
+                label: Some("Mac mini".into()),
+                server_id: Some("srv-mini".into()),
+                generation: Some("gen-demo-1".into()),
+                gateway_version: Some("0.14.1".into()),
+                capabilities: vec![REMOTE_GATEWAY_UPDATE_CAPABILITY.into()],
+                supports_remote_update: true,
+                upgrade_required: false,
+                update: Some(RemoteUpdateStatus {
+                    current_version: "0.14.1".into(),
+                    latest_version: Some("0.14.2".into()),
+                    update_available: true,
+                    channel: "preview".into(),
+                    can_self_update: true,
+                    can_restart: true,
+                    blocker_reason: None,
+                    release_url: None,
+                    check_error: None,
+                    active_tasks: 2,
+                    active_pty_sessions: 1,
+                }),
+                fallback_release_status: None,
+                accept_delegations: Some(true),
+                fleet_settings_error: None,
+                paired_devices: vec![
+                    RemotePairedDevice {
+                        id: "dev-self".into(),
+                        name: "This Workstation".into(),
+                        paired_unix_ms: super::now_ms().saturating_sub(86_400_000),
+                        last_seen_unix_ms: Some(super::now_ms().saturating_sub(15_000)),
+                        kind: Some("app".into()),
+                        server_id: None,
+                        current: true,
+                    },
+                    RemotePairedDevice {
+                        id: "dev-iphone".into(),
+                        name: "iPhone 16 Pro".into(),
+                        paired_unix_ms: super::now_ms().saturating_sub(172_800_000),
+                        last_seen_unix_ms: Some(super::now_ms().saturating_sub(180_000)),
+                        kind: Some("app".into()),
+                        server_id: None,
+                        current: false,
+                    },
+                ],
+                paired_devices_error: None,
+            }),
+            inspect_error: None,
+            channel_override: Some("preview".into()),
+            action_busy: false,
+            lifecycle: RemoteLifecycleState::Idle,
+            pre_action_generation: None,
+            busy_confirm: Some(RemoteBusyConfirm {
+                kind: RemoteBusyKind::Update {
+                    channel: Some("preview".into()),
+                },
+                conflict: RemoteBusyConflict {
+                    message: "2 active tasks and 1 open terminal session".into(),
+                    active_tasks: 2,
+                    active_pty_sessions: 1,
+                },
+            }),
+            action_error: None,
+            rename_input: TextEdit::new("Mac mini"),
+            rename_synced: "Mac mini".into(),
+            revoke_confirm: None,
+            revoking_device: None,
+            minting_code: false,
+            invite: Some(RemotePairingInvite {
+                request_id: "mint-demo".into(),
+                code: "KX7M-9P2Q".into(),
+                expires_in_ms: 60_000,
+                pairing_key: None,
+                invite_url: None,
+            }),
+        },
+    );
+    s.demo = true;
+}
+
 fn base(s: &mut UiState) {
     scene_pack(s);
     s.hub_label = "standalone".into();
@@ -975,6 +1083,13 @@ fn base_scenes() -> &'static [Scene] {
             ));
             s.demo = true;
         }),
+        ("settings-computers-remote", |s| {
+            populate_remote_computer_scene(s);
+        }),
+        ("settings-computers-remote-zh", |s| {
+            populate_remote_computer_scene(s);
+            s.cfg.general.language = crate::config::Language::ZhCn;
+        }),
         ("split-pick", |s| {
             session_scene(s);
             s.right_open = false;
@@ -1392,6 +1507,13 @@ fn base_scenes() -> &'static [Scene] {
         ("settings-general", |s| {
             settings(s);
             s.settings_tab = SettingsTab::General;
+            s.user_config_path = std::path::PathBuf::from("~/.config/muqun-desktop/config.json");
+        }),
+        ("settings-general-broken-config", |s| {
+            settings(s);
+            s.settings_tab = SettingsTab::General;
+            s.user_config_path = std::path::PathBuf::from("~/.config/muqun-desktop/config.json");
+            s.user_config_broken = Some("line 14, column 9: expected `:`".into());
         }),
         ("settings-shortcuts", |s| {
             settings(s);

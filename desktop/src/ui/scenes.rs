@@ -40,9 +40,25 @@ fn session(
     serde_json::from_value(json!({
         "asid": asid, "agent_id": agent, "title": title, "status": status,
         "directory": std::env::var("MUQUN_SCENE_WORKSPACE").unwrap_or_else(|_| dir.to_string()), "updated_ms": 1_800_000_000_000u64 - age,
-        "model": { "provider_id": "anthropic", "model_id": "sonnet" },
+        "model": scene_model(agent),
     }))
     .expect("demo session")
+}
+
+/// A model the agent really offers, so a scene never pairs Codex with a
+/// Claude model: Codex and OpenCode on OpenAI models the Desktop names
+/// itself, Claude Code on a Claude model named by the scene's catalog.
+fn scene_model(agent: &str) -> serde_json::Value {
+    match agent {
+        "codex" => json!({ "provider_id": "openai", "model_id": "gpt-6-astra" }),
+        "opencode" => json!({ "provider_id": "openai", "model_id": "gpt-5.6-sol" }),
+        "claude" => {
+            json!({ "provider_id": "anthropic", "model_id": "opus", "variant": "medium" })
+        }
+        "deepseek" => json!({ "provider_id": "deepseek", "model_id": "deepseek-v4.1-flash" }),
+        "antigravity" => json!({ "provider_id": "google", "model_id": "gemini-3.8-flash" }),
+        _ => serde_json::Value::Null,
+    }
 }
 
 fn agent(id: &str, name: &str, enabled: bool) -> AgentDiscoveryInfo {
@@ -763,6 +779,7 @@ include!("scenes_composer.rs");
 include!("scenes_lists.rs");
 include!("scenes_tool_groups.rs");
 include!("scenes_remote_files.rs");
+include!("scenes_website.rs");
 const VIEWER_CODE: &str = r#"//! Retry a flaky request with capped exponential backoff.
 
 use std::time::Duration;
@@ -1034,6 +1051,7 @@ pub fn scenes() -> &'static [Scene] {
         all.extend(list_scenes());
         all.extend(tool_group_scenes());
         all.extend(remote_file_scenes());
+        all.extend(website_scenes());
         all
     })
 }
@@ -1311,7 +1329,7 @@ fn base_scenes() -> &'static [Scene] {
                         name: "edit_file".into(),
                         title: Some("File src/agents/message_images/tool_media.rs".into()),
                         input: serde_json::json!({
-                            "Path": "/home/ryu/Work/muqun/gateway-desktop/src/agents/message_images/tool_media.rs",
+                            "Path": "/home/demo/shop/src/agents/message_images/tool_media.rs",
                             "Target": "    let (inner, wrapped) = if outer_type == \"content\" {\n        match obj.get(\"content\").filter(|v| v.is_object()) {\n            Some(inner) => (inner, true),\n            None => return None,\n        }\n    } else {",
                             "Replacement": "    let (inner, wrapped) = if outer_type == \"content\" {\n        (obj.get(\"content\").filter(|v| v.is_object())?, true)\n    } else {"
                         }),
@@ -1337,7 +1355,7 @@ fn base_scenes() -> &'static [Scene] {
                         title: None,
                         input: serde_json::json!({
                             "CommandLine": "cargo test --workspace --locked",
-                            "Cwd": "/home/ryu/Work/muqun/gateway-desktop"
+                            "Cwd": "/home/demo/shop"
                         }),
                         output: Some(serde_json::json!({ "exit_code": 0, "output": "test result: ok. 2366 passed; 0 failed" })),
                         content: None,
@@ -1942,15 +1960,15 @@ fn base_scenes() -> &'static [Scene] {
                     id: 1,
                     session: None,
                     frame: None,
-                    cwd: std::path::PathBuf::from("/home/ryu/Work/muqun/gateway-desktop"),
-                    title: Some("muqun/gateway-desktop".into()),
+                    cwd: std::path::PathBuf::from("/home/demo/shop"),
+                    title: Some("demo/shop".into()),
                     pending_command: None,
                 },
                 super::terminal_panel::TermTab {
                     id: 2,
                     session: None,
                     frame: None,
-                    cwd: std::path::PathBuf::from("/home/ryu/Work/muqun/server"),
+                    cwd: std::path::PathBuf::from("/home/demo/api"),
                     title: Some("nvim src/main.rs".into()),
                     pending_command: None,
                 },
@@ -2383,7 +2401,7 @@ fn mao_page_zh_scene(s: &mut UiState) {
         id: "o_dev_zh".into(),
         computer: "local".into(),
         goal: "不应该让我手动指定架构或前后端，应该由编排器根据任务自动从我配置的 Agent 池里分配模型，额度用完自动切换备用 Agent。".into(),
-        cwd: "/home/ryu/Work/muqun/gateway-desktop".into(),
+        cwd: "/home/demo/shop".into(),
         coder: MaoRole {
             agent: "antigravity".into(),
             model: Some(ModelRef {
@@ -2464,7 +2482,7 @@ fn mao_page_zh_scene(s: &mut UiState) {
         id: "o_general_zh".into(),
         computer: "local".into(),
         goal: "帮我起草一份 Q3 产品发布与订阅定价方案，包含面向个人用户和团队版的权益对比、上线节奏与风险清单。".into(),
-        cwd: "/home/ryu/Documents".into(),
+        cwd: "/home/demo/Documents".into(),
         coder: MaoRole {
             agent: "claude".into(),
             model: None,

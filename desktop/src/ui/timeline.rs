@@ -440,6 +440,25 @@ impl SessionTimeline {
     }
 }
 
+/// A linked path without a trailing position: `:line`, `:line:column` or
+/// `#L…`. A path that has none is returned unchanged.
+fn without_position(path: &str) -> &str {
+    if let Some((file, anchor)) = path.rsplit_once('#') {
+        if anchor.starts_with('L') && !file.is_empty() {
+            return file;
+        }
+    }
+    let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
+    let mut rest = path;
+    for _ in 0..2 {
+        match rest.rsplit_once(':') {
+            Some((file, part)) if digits(part) && !file.is_empty() => rest = file,
+            _ => break,
+        }
+    }
+    rest
+}
+
 /// A folded group's key, from the item that names it.
 fn group_key(first: &TimelineItem) -> String {
     format!("grp-{}", first.id)
@@ -481,6 +500,18 @@ impl UiState {
                 .and_then(|i| i.directory.as_deref())
                 .map(|d| std::path::Path::new(d).join(path))
         };
+        // A link may carry a position (`notes.md:64`, `lib.rs:12:5`, `a.rs#L20`);
+        // the file is the path without it.
+        let resolved = resolved.map(|p| {
+            if p.exists() {
+                p
+            } else {
+                p.to_str()
+                    .map(without_position)
+                    .map(std::path::PathBuf::from)
+                    .unwrap_or(p)
+            }
+        });
         match resolved.filter(|p| p.exists()) {
             Some(p) => self.open_file(p),
             None => {
@@ -1580,6 +1611,21 @@ pub fn changes(s: &UiState, k: &Kit) -> El {
 
 #[cfg(test)]
 mod tests {
+    /// A real bug: a link written as `…/sandbox.md:64` answered "File not
+    /// found" because the position was taken as part of the file name.
+    #[test]
+    fn a_linked_path_opens_without_its_line_position() {
+        use super::without_position;
+        assert_eq!(
+            without_position("/w/log/sandbox.md:64"),
+            "/w/log/sandbox.md"
+        );
+        assert_eq!(without_position("/w/src/lib.rs:12:5"), "/w/src/lib.rs");
+        assert_eq!(without_position("/w/src/lib.rs#L20-L24"), "/w/src/lib.rs");
+        assert_eq!(without_position("/w/notes.md"), "/w/notes.md");
+        assert_eq!(without_position("/w/a:b/notes.md"), "/w/a:b/notes.md");
+    }
+
     use super::*;
     use muqun_gateway::agents::TimelineRole;
 

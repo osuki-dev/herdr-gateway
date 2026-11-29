@@ -245,7 +245,15 @@ mod real_core {
             for socket in [&self.legacy, &self.default] {
                 let _ = server::stop_own_server(socket);
             }
-            let _ = std::fs::remove_dir_all(&self.dir);
+            // A shell's login hooks can still write into the scratch state
+            // just after the server stops; remove until it stays gone.
+            for _ in 0..10 {
+                let _ = std::fs::remove_dir_all(&self.dir);
+                std::thread::sleep(Duration::from_millis(300));
+                if !self.dir.exists() {
+                    break;
+                }
+            }
         }
     }
 

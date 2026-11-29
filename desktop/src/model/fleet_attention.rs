@@ -238,7 +238,7 @@ impl Fleet {
             tick.tick().await;
             if self.hub("local").is_none() {
                 if let Some(gateway) = crate::hub::discover_local_gateway().await {
-                    if let Ok(hub) = RemoteHub::start(gateway) {
+                    if let Ok(hub) = RemoteHub::start_local(gateway) {
                         self.insert("local".into(), hub, inbox.clone(), &config);
                     }
                 }

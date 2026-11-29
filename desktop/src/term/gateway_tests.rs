@@ -497,3 +497,25 @@ fn a_launch_restores_only_saved_terminals_the_gateway_lists_as_the_desktops() {
     // No answer is not an empty answer: nothing is forgotten.
     assert!(block_on(restorable(&gateway_pty::nowhere(), saved)).is_err());
 }
+
+#[test]
+fn the_local_hub_signs_in_again_after_a_gateway_restart() {
+    use crate::hub::SessionHub as _;
+    let mut gateway = TestGateway::start();
+    let rt = tokio::runtime::Builder::new_multi_thread()
+        .worker_threads(2)
+        .enable_all()
+        .build()
+        .unwrap();
+    let hub = rt.block_on(async {
+        crate::hub::RemoteHub::start_following(gateway.credential().unwrap(), gateway.credentials())
+            .unwrap()
+    });
+    assert!(rt.block_on(hub.gateway_version()).unwrap().is_some());
+
+    gateway.restart();
+    assert!(
+        rt.block_on(hub.gateway_version()).unwrap().is_some(),
+        "the new process's token is read and used"
+    );
+}

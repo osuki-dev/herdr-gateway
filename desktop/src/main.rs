@@ -335,7 +335,7 @@ async fn select_hub(config: &DesktopConfig, inbox: &Inbox) -> (Arc<dyn hub::Sess
     let mut waiting = false;
     loop {
         if let Some(gateway) = hub::discover_local_gateway().await {
-            match hub::RemoteHub::start(gateway.clone()) {
+            match hub::RemoteHub::start_local(gateway.clone()) {
                 Ok(remote) => {
                     tracing::info!("hub: local gateway at {}", gateway.url);
                     if waiting {

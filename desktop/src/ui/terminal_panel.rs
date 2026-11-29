@@ -1702,24 +1702,22 @@ impl UiState {
         let answer = slot.clone();
         std::thread::spawn(move || {
             let mut restored = Restored::default();
-            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+            let rt = tokio::runtime::Builder::new_current_thread()
                 .enable_all()
-                .build()
-            {
-                for (computer, credentials, tabs) in groups {
-                    let Some(credentials) = credentials else {
-                        tracing::info!(
-                            ?computer,
-                            "dropping saved terminals of an unpaired computer"
-                        );
-                        continue;
-                    };
-                    match rt.block_on(kept_tabs::restorable(&credentials, tabs.clone())) {
-                        Ok(found) => restored.reattach.extend(found),
-                        Err(err) => {
-                            tracing::warn!(?computer, "saved terminals not restored now: {err}");
-                            restored.keep.extend(tabs);
-                        }
+                .build();
+            for (computer, credentials, tabs) in groups {
+                let answer = match (&rt, credentials) {
+                    (Ok(rt), Some(credentials)) => {
+                        rt.block_on(kept_tabs::restorable(&credentials, tabs.clone()))
+                    }
+                    (Err(err), _) => Err(format!("restore runtime: {err}")),
+                    (_, None) => Err("the computer is not paired now".into()),
+                };
+                match answer {
+                    Ok(found) => restored.reattach.extend(found),
+                    Err(err) => {
+                        tracing::warn!(?computer, "saved terminals not restored now: {err}");
+                        restored.keep.extend(tabs);
                     }
                 }
             }
@@ -1730,10 +1728,13 @@ impl UiState {
         true
     }
 
-    /// Reattach what the restore found, or start a fresh shell.
+    /// Reattach what the restore found (beside any tab opened meanwhile),
+    /// or start a fresh shell. A saved tab that cannot be reattached now is
+    /// kept for later, never dropped.
     fn finish_restore(&mut self, restored: Restored) {
         self.term.unrestored = restored.keep;
-        let (Some(waker), true) = (self.term.waker.clone(), self.term.tabs.is_empty()) else {
+        let Some(waker) = self.term.waker.clone() else {
+            self.term.unrestored.extend(restored.reattach);
             return;
         };
         let size = self.term.size.unwrap_or(Size {
@@ -1752,6 +1753,7 @@ impl UiState {
                 },
             )
         });
+        let had_tabs = !self.term.tabs.is_empty();
         for tab in restored.reattach {
             let started = self
                 .gateway_spec(
@@ -1779,8 +1781,14 @@ impl UiState {
                         pending_command: None,
                     });
                 }
-                Err(err) => tracing::warn!(terminal = tab.terminal_id, "not reattached: {err}"),
+                Err(err) => {
+                    tracing::warn!(terminal = tab.terminal_id, "not reattached now: {err}");
+                    self.term.unrestored.push(tab);
+                }
             }
+        }
+        if had_tabs {
+            return;
         }
         if self.term.tabs.is_empty() {
             let cwd = self.terminal_cwd();

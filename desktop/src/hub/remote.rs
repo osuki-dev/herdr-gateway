@@ -214,7 +214,10 @@ async fn probe(gateway: &LocalGateway) -> Result<(), String> {
 pub struct RemoteHub {
     http: reqwest::Client,
     base: reqwest::Url,
-    token: String,
+    token: std::sync::RwLock<String>,
+    /// This computer's gateway, signed in with `local-client.json`: its token
+    /// changes with every gateway process, so a refusal reads it again.
+    follows: Option<crate::term::gateway_pty::Credentials>,
     device_id: Option<String>,
     material: Option<Vec<u8>>,
     transport_version: u8,
@@ -242,6 +245,51 @@ impl RemoteHub {
         let hub = Self::client(gateway, reqwest::redirect::Policy::default())?;
         tokio::spawn(event_socket(Arc::downgrade(&hub), hub.shutdown.subscribe()));
         Ok(hub)
+    }
+
+    /// [`start`](Self::start) for this computer's gateway, whose token is
+    /// read again from `local-client.json` when the gateway restarts.
+    pub fn start_local(gateway: LocalGateway) -> anyhow::Result<Arc<Self>> {
+        Self::start_following(gateway, crate::term::gateway_pty::this_computer())
+    }
+
+    /// [`start`](Self::start), taking a newer token from `credentials`.
+    pub(crate) fn start_following(
+        gateway: LocalGateway,
+        credentials: crate::term::gateway_pty::Credentials,
+    ) -> anyhow::Result<Arc<Self>> {
+        let mut hub = Self::client(gateway, reqwest::redirect::Policy::default())?;
+        if let Some(hub) = Arc::get_mut(&mut hub) {
+            hub.follows = Some(credentials);
+        }
+        tokio::spawn(event_socket(Arc::downgrade(&hub), hub.shutdown.subscribe()));
+        Ok(hub)
+    }
+
+    fn token(&self) -> String {
+        self.token
+            .read()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .clone()
+    }
+
+    /// Take a newer local token, when this hub follows `local-client.json`
+    /// and the file names this gateway with another token.
+    fn refresh_local_token(&self) -> bool {
+        let Some(fresh) = self.follows.as_ref().and_then(|credentials| credentials()) else {
+            return false;
+        };
+        let same_gateway =
+            reqwest::Url::parse(fresh.url.trim_end_matches('/')).is_ok_and(|url| url == self.base);
+        let mut token = self
+            .token
+            .write()
+            .unwrap_or_else(std::sync::PoisonError::into_inner);
+        if !same_gateway || *token == fresh.token {
+            return false;
+        }
+        *token = fresh.token;
+        true
     }
 
     /// Build a one-shot HTTP client for `gateway` without opening a streaming
@@ -282,7 +330,8 @@ impl RemoteHub {
         let hub = Arc::new(Self {
             http,
             base,
-            token: gateway.token,
+            token: std::sync::RwLock::new(gateway.token),
+            follows: None,
             device_id: gateway.device_id,
             material,
             transport_version: muqun_gateway::connectivity::transport::VERSION_V2,
@@ -369,7 +418,7 @@ impl RemoteHub {
             };
             let aad = format!("{method} {path_and_query}");
             let payload = EncryptedRequestPayload {
-                token: self.token.clone(),
+                token: self.token(),
                 content_type: content_type.map(str::to_owned),
                 body: body
                     .as_deref()
@@ -453,21 +502,32 @@ impl RemoteHub {
                 Ok((outer_status, outer_bytes))
             }
         } else {
-            let mut request = self.http.request(method, url).bearer_auth(&self.token);
-            if let Some(ct) = content_type {
-                request = request.header("content-type", ct);
+            let mut refreshed = false;
+            loop {
+                let mut request = self
+                    .http
+                    .request(method.clone(), url.clone())
+                    .bearer_auth(self.token());
+                if let Some(ct) = content_type {
+                    request = request.header("content-type", ct);
+                }
+                if let Some(body) = body.clone() {
+                    request = request.body(body);
+                }
+                let answer = request.send().await.map_err(|err| {
+                    HubError::Agent(AgentError::Network(format!(
+                        "the local gateway did not answer: {err}"
+                    )))
+                })?;
+                let status = answer.status().as_u16();
+                // A restarted gateway minted a new local token: once, again.
+                if matches!(status, 401 | 403) && !refreshed && self.refresh_local_token() {
+                    refreshed = true;
+                    continue;
+                }
+                let bytes = answer.bytes().await.unwrap_or_default().to_vec();
+                return Ok((status, bytes));
             }
-            if let Some(body) = body {
-                request = request.body(body);
-            }
-            let answer = request.send().await.map_err(|err| {
-                HubError::Agent(AgentError::Network(format!(
-                    "the local gateway did not answer: {err}"
-                )))
-            })?;
-            let status = answer.status().as_u16();
-            let bytes = answer.bytes().await.unwrap_or_default().to_vec();
-            Ok((status, bytes))
         }
     }
 
@@ -3259,6 +3319,8 @@ async fn event_socket_with_timings(
         }
         if let Some(hub) = weak.upgrade() {
             hub.link.send_replace(Some(why));
+            // A restarted local gateway answers to a new token.
+            hub.refresh_local_token();
         } else {
             return;
         }
@@ -3298,7 +3360,7 @@ async fn run_socket(
     let mut nonce = None;
     if let (Some(material), Some(device_id)) = (&hub.material, &hub.device_id) {
         let payload = EncryptedRequestPayload {
-            token: hub.token.clone(),
+            token: hub.token(),
             content_type: None,
             body: String::new(),
         };
@@ -3336,7 +3398,7 @@ async fn run_socket(
     } else {
         request.headers_mut().insert(
             "authorization",
-            format!("Bearer {}", hub.token)
+            format!("Bearer {}", hub.token())
                 .parse()
                 .map_err(|_| "bad token".to_string())?,
         );

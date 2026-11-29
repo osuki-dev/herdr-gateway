@@ -2393,7 +2393,7 @@ impl Core {
             Some(hub)
         } else if target == "local" || target == "self" {
             if let Some(gw) = crate::hub::discover_local_gateway().await {
-                crate::hub::RemoteHub::start(gw)
+                crate::hub::RemoteHub::start_local(gw)
                     .ok()
                     .map(|h| h as Arc<dyn SessionHub>)
             } else {
@@ -2438,6 +2438,22 @@ impl Core {
             // The barrier covers swapping the backend and subscriptions. Listing
             // agents must not hold queued session opens behind a slow computer.
             tokio::spawn(context.scope(self.refresh()));
+        } else if target == "local" {
+            // Desktop runs nothing itself: this computer needs its Gateway.
+            let context = self.connection.lock().unwrap().clone();
+            context
+                .scope(async {
+                    self.inbox.push(Update::Error(UiError {
+                        message: "Muqun Gateway is not running on this computer".into(),
+                        detail: Some(
+                            crate::platform::gateway_bootstrap::Status::Missing
+                                .message()
+                                .into(),
+                        ),
+                        unreachable: true,
+                    }));
+                })
+                .await;
         } else if target != "all" {
             let context = self.connection.lock().unwrap().clone();
             context

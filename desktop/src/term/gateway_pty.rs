@@ -264,6 +264,8 @@ struct Driver<'a> {
     /// terminal from the capabilities.
     kept: Option<bool>,
     opened: bool,
+    /// The last connection reached `opened`.
+    reached: bool,
 }
 
 impl<'a> Driver<'a> {
@@ -278,6 +280,7 @@ impl<'a> Driver<'a> {
             to,
             shared,
             opened: false,
+            reached: false,
         }
     }
 
@@ -285,6 +288,7 @@ impl<'a> Driver<'a> {
         let mut backoff = BACKOFF_START;
         let mut tries = 0;
         loop {
+            self.reached = false;
             let attempt = self.connect(&mut out).await;
             match attempt {
                 Attempt::Closed => return None,
@@ -305,10 +309,12 @@ impl<'a> Driver<'a> {
                             "{why}. This terminal was not kept by Gateway, so its shell has ended."
                         )));
                     }
-                    if self.opened {
+                    // Told once per working connection that went, then
+                    // retried quietly, slower each time.
+                    if self.reached {
                         backoff = BACKOFF_START;
+                        self.to.notice(&format!("{why}; reconnecting to Gateway"));
                     }
-                    self.to.notice(&format!("{why}; reconnecting to Gateway"));
                 }
                 Attempt::Unreachable(why) => {
                     if self.id.is_none() {
@@ -452,6 +458,7 @@ impl<'a> Driver<'a> {
             Err(attempt) => return attempt,
         }
         self.opened = true;
+        self.reached = true;
         self.pump(&mut link, out).await
     }
 

@@ -110,6 +110,34 @@ pub(crate) fn is_task_session(task: &Task) -> bool {
     !codex_pane_authority(task)
 }
 
+/// The label of the runtime credentials Codex's header helper obtains.
+const CODEX_RUNTIME_LABEL: &str = "codex (runtime)";
+/// How many of them stay live. Codex runs the helper for every connection
+/// (each thread, each reload, each 401) and keeps no handle to revoke the
+/// last one, so without a bound they pile up for their seven days. A
+/// connection whose token was retired gets 403, runs the helper again and
+/// retries (Codex's documented 401/403 refresh).
+const MAX_CODEX_RUNTIME_TOKENS: usize = 32;
+
+/// Revoke all but the newest [`MAX_CODEX_RUNTIME_TOKENS`] Codex helper
+/// credentials (never `keep`, the one just issued).
+async fn retire_surplus_codex_tokens(state: &AppState, keep: &str) {
+    let Ok(rows) = state.mcp_tokens.list().await else {
+        return;
+    };
+    let mut live: Vec<_> = rows
+        .into_iter()
+        .filter(|row| {
+            row.label == CODEX_RUNTIME_LABEL
+                && matches!(&row.binding, TokenBinding::Runtime { agent_id } if agent_id == "codex")
+        })
+        .collect();
+    live.sort_by_key(|row| (row.id != keep, std::cmp::Reverse(row.issued_ms)));
+    for row in live.into_iter().skip(MAX_CODEX_RUNTIME_TOKENS) {
+        let _ = state.mcp_tokens.revoke(&row.id).await;
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) struct PaneMatch {
     pub session_id: String,
@@ -177,11 +205,11 @@ pub(crate) async fn issue_for_caller(
                 "Agent tools are unavailable",
             ));
         }
-        return state
+        let issued = state
             .mcp_tokens
             .issue(
                 TokenBinding::Runtime { agent_id },
-                "codex (runtime)".into(),
+                CODEX_RUNTIME_LABEL.into(),
                 PANE_TOKEN_TTL_MS,
             )
             .await
@@ -191,7 +219,9 @@ pub(crate) async fn issue_for_caller(
                     "token_store_unavailable",
                     "the assistant token store is unavailable",
                 )
-            });
+            })?;
+        retire_surplus_codex_tokens(state, &issued.session.token_id).await;
+        return Ok(issued);
     }
     if let Some(task_id) = request.task_id {
         if !matches!(codex_task_authority(state, &task_id).await, Ok(Some(_))) {
@@ -372,6 +402,22 @@ mod tests {
                 )),
             ))
             .await;
+        // Every helper run mints one; only the newest stay live.
+        let mut minted = Vec::new();
+        for _ in 0..MAX_CODEX_RUNTIME_TOKENS + 8 {
+            minted.push(issue_for_caller(&state, request()).await.unwrap());
+            tokio::time::sleep(std::time::Duration::from_millis(2)).await;
+        }
+        let live = state.mcp_tokens.list().await.unwrap();
+        assert_eq!(live.len(), MAX_CODEX_RUNTIME_TOKENS);
+        for (n, token) in minted.iter().enumerate() {
+            let resolved = state.mcp_tokens.resolve(&token.token).await.unwrap();
+            assert_eq!(
+                matches!(resolved, super::super::tokens::Resolved::Live(_)),
+                n >= 8,
+                "token {n}"
+            );
+        }
         let issued = issue_for_caller(&state, request()).await.unwrap();
         assert_eq!(
             issued.session.binding,

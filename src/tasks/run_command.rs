@@ -48,6 +48,12 @@ pub(crate) struct RunRequest {
     /// The requester's reference for it (another computer's create): how a
     /// create that got no answer finds its task.
     pub client_ref: Option<String>,
+    /// What the caller calls it (`exec.run` `name`): its task's `label`, the
+    /// tab's name, and how `tasks.wait`/`tasks.cancel`/`tasks.read` find it.
+    pub name: Option<String>,
+    /// Text whose appearance in the output ends the wait while the command
+    /// keeps running (`exec.run` `ready`): a server that is up.
+    pub ready: Option<String>,
 }
 
 pub(crate) struct RunHandle {
@@ -57,6 +63,8 @@ pub(crate) struct RunHandle {
     /// What the command printed so far, the last [`TAIL_BYTES`].
     pub stdout_tail: String,
     pub duration_ms: u64,
+    /// The request's `ready` text was seen in the output.
+    pub ready: bool,
 }
 
 /// Open a tab in `request.cwd` on the first reachable session, type the
@@ -81,7 +89,10 @@ async fn launch(
     let (session, backend) = reachable_session(state)
         .await
         .ok_or_else(|| anyhow!(NO_TERMINAL))?;
-    let label: String = request.command.chars().take(LABEL_CHARS).collect();
+    let label: String = match &request.name {
+        Some(name) => name.clone(),
+        None => request.command.chars().take(LABEL_CHARS).collect(),
+    };
     let tab = backend
         .create_tab(&CreateTab {
             workspace_id: None,
@@ -154,7 +165,7 @@ async fn launch(
                 seq: 0,
                 parent: by.parent,
                 origin: by.origin,
-                label: None,
+                label: request.name.clone(),
                 requester_name: by.name,
                 session_title: None,
                 mentions: Vec::new(),
@@ -195,7 +206,7 @@ async fn launch(
     let task = store
         .transition(&task.id, change(TaskState::Working))
         .await?;
-    match poll(state, store, &task, deadline).await {
+    match poll_until(state, store, &task, deadline, request.ready.as_deref()).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             // Dispatch already happened. Losing observation must not lose the
@@ -206,6 +217,7 @@ async fn launch(
                 task,
                 exit_code: None,
                 stdout_tail: String::new(),
+                ready: false,
             })
         }
     }
@@ -324,11 +336,22 @@ pub(crate) async fn poll(
     task: &Task,
     deadline: Instant,
 ) -> anyhow::Result<RunHandle> {
+    poll_until(state, store, task, deadline, None).await
+}
+
+/// [`poll`], returning early once `ready` shows in the output.
+async fn poll_until(
+    state: &AppState,
+    store: &dyn TaskStore,
+    task: &Task,
+    deadline: Instant,
+    ready: Option<&str>,
+) -> anyhow::Result<RunHandle> {
     let current = store
         .get(&task.id)
         .await?
         .ok_or_else(|| anyhow!("task not found"))?;
-    match observe(state, store, &current, deadline).await {
+    match observe(state, store, &current, deadline, ready).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             // Another observer may have persisted the result and closed the
@@ -357,6 +380,7 @@ fn recorded_result(task: Task) -> RunHandle {
         stdout_tail,
         duration_ms: task.updated_ms.saturating_sub(task.created_ms),
         task,
+        ready: false,
     }
 }
 
@@ -365,6 +389,7 @@ async fn observe(
     store: &dyn TaskStore,
     task: &Task,
     deadline: Instant,
+    ready: Option<&str>,
 ) -> anyhow::Result<RunHandle> {
     let duration_ms = || now_ms().saturating_sub(task.created_ms);
     if task.state.is_terminal() {
@@ -410,19 +435,23 @@ async fn observe(
                     }
                 }
             }
+            let ready = ready.is_some_and(|ready| stdout_tail.contains(ready));
             return Ok(RunHandle {
                 task,
                 exit_code: Some(code),
                 stdout_tail,
                 duration_ms: duration_ms(),
+                ready,
             });
         }
-        if Instant::now() + POLL_INTERVAL > deadline {
+        let up = ready.is_some_and(|ready| stdout_tail.contains(ready));
+        if up || Instant::now() + POLL_INTERVAL > deadline {
             return Ok(RunHandle {
                 task: task.clone(),
                 exit_code: None,
                 stdout_tail,
                 duration_ms: duration_ms(),
+                ready: up,
             });
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -528,6 +557,8 @@ mod tests {
             command: command.into(),
             timeout,
             client_ref: None,
+            name: None,
+            ready: None,
         }
     }
 

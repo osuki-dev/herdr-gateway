@@ -540,6 +540,8 @@ async fn create_command(
         command,
         timeout: crate::mcp::tools::wait_slice(body.timeout_s),
         client_ref: body.client_ref,
+        name: None,
+        ready: None,
     };
     let by = Requested {
         forwarding: crate::tasks::domain::ForwardingContext::Unknown,

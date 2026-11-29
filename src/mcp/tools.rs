@@ -337,6 +337,10 @@ fn command_result(handle: RunHandle) -> Value {
         "duration_ms": handle.duration_ms,
         "pane": pane,
     });
+    if let Some(name) = &handle.task.label {
+        out["name"] = json!(name);
+        out["ready"] = json!(handle.ready);
+    }
     if !reduced.key_errors.is_empty() {
         out["key_errors"] = json!(reduced.key_errors);
     }
@@ -397,12 +401,29 @@ pub(crate) struct ExecRunArgs {
     pub cwd: String,
     /// Shell command, run as `sh -c <command>`.
     pub command: String,
-    /// Seconds to wait before returning a task handle (1..=45, default 30).
+    /// Seconds to wait before returning a task handle (1..=45, default 30). The command keeps running after that.
     #[serde(default)]
     pub timeout_s: Option<u64>,
-    /// The computer to run on: "self" (default), or the name of a linked computer from fleet.describe (e.g. "mini"). The command runs in a visible pane there; no agent is started.
+    /// The computer to run on: "self" (default), or the name of a linked computer from fleet.describe (e.g. "mini"). The command runs in a Terminal there; no agent is started.
     #[serde(default)]
     pub machine: Option<String>,
+    /// This computer only. A name for a long-running command (a dev server, a watcher): 1-64 of letters, digits, "." "_" "-". tasks.wait, tasks.cancel and tasks.read(what: "commands") find it by this name, in this or a later session. A second exec.run with a name that is still running is refused (name_in_use) with its task_id.
+    #[serde(default)]
+    pub name: Option<String>,
+    /// This computer only. Return as soon as the output contains this text (e.g. "Listening on", "ready in"); the command keeps running. The answer says ready: true, or false if timeout_s passed first.
+    #[serde(default)]
+    pub ready: Option<String>,
+}
+
+/// The longest `ready` text.
+const MAX_READY_BYTES: usize = 256;
+
+/// Whether `name` is a command name `exec.run` takes.
+fn valid_command_name(name: &str) -> bool {
+    (1..=64).contains(&name.len())
+        && name
+            .bytes()
+            .all(|c| c.is_ascii_alphanumeric() || matches!(c, b'.' | b'_' | b'-'))
 }
 
 impl ExecRunArgs {
@@ -410,11 +431,29 @@ impl ExecRunArgs {
         if self.command.trim().is_empty() || self.command.len() > MAX_COMMAND_BYTES {
             return Err(invalid("command must be non-empty and at most 16 KiB"));
         }
+        if self
+            .name
+            .as_deref()
+            .is_some_and(|name| !valid_command_name(name))
+        {
+            return Err(invalid(
+                "name must be 1-64 letters, digits, '.', '_' or '-'",
+            ));
+        }
+        if self
+            .ready
+            .as_deref()
+            .is_some_and(|ready| ready.is_empty() || ready.len() > MAX_READY_BYTES)
+        {
+            return Err(invalid("ready must be non-empty text of at most 256 bytes"));
+        }
         Ok(RunRequest {
             cwd: directory(&self.cwd)?,
             command: self.command,
             timeout: wait_slice(self.timeout_s),
             client_ref: None,
+            name: self.name,
+            ready: self.ready,
         })
     }
 }
@@ -522,6 +561,9 @@ pub(crate) struct WaitArgs {
     /// A single task_id from tasks.delegate or exec.run.
     #[serde(default)]
     pub task_id: Option<String>,
+    /// Instead of task_id: the name an exec.run command was started with (the running one, else the newest). Use timeout_s 1 to read a server's latest output without waiting.
+    #[serde(default)]
+    pub name: Option<String>,
     /// Batch parallel wait: up to 16 task_ids to wait on concurrently in one call (avoids multi-turn polling loops).
     #[serde(default)]
     pub task_ids: Option<Vec<String>>,
@@ -538,6 +580,8 @@ pub(crate) struct WaitArgs {
 pub(crate) enum What {
     Summary,
     Timeline,
+    /// The named commands this caller started with exec.run.
+    Commands,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -547,7 +591,7 @@ pub(crate) struct ReadArgs {
     /// the user named, `mentions`).
     #[serde(default)]
     pub task_id: Option<String>,
-    /// "summary": the task as it stands. "timeline": its recent agent items.
+    /// "summary": the task as it stands. "timeline": its recent agent items. "commands" (no task_id): the named long-running commands you started with exec.run, running ones first.
     #[serde(default = "summary")]
     pub what: What,
     /// Timeline only: items after this cursor (from a previous read).
@@ -562,7 +606,7 @@ fn summary() -> What {
 impl ReadArgs {
     fn what(&self) -> ReadWhat {
         match self.what {
-            What::Summary => ReadWhat::Summary,
+            What::Summary | What::Commands => ReadWhat::Summary,
             What::Timeline => ReadWhat::Timeline,
         }
     }
@@ -571,7 +615,11 @@ impl ReadArgs {
 #[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct CancelArgs {
     /// A task_id you created.
+    #[serde(default)]
     pub task_id: String,
+    /// Instead of task_id: the name of a running exec.run command you started. Cancelling sends it Ctrl-C.
+    #[serde(default)]
+    pub name: Option<String>,
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
@@ -805,6 +853,23 @@ impl MuqunMcp {
         self.session.principal()
     }
 
+    /// The task id of the command this caller started as `name`: the one
+    /// still running, else the newest; or the tool error to answer.
+    async fn named(&self, name: &str) -> Result<String, CallToolResult> {
+        match self.state.tasks.named_commands(&self.by(), Some(name)).await {
+            Ok(found) => found
+                .first()
+                .map(|task| task.id.0.clone())
+                .ok_or_else(|| {
+                    fail(
+                        "task_not_found",
+                        &format!("You started no command named {name}; tasks.read(what: \"commands\") lists yours."),
+                    )
+                }),
+            Err(error) => Err(task_error(TaskError::from(error))),
+        }
+    }
+
     #[tool(
         name = "fleet.list",
         description = "List this computer and linked computers with OS, reachability, and load."
@@ -918,12 +983,41 @@ impl MuqunMcp {
             &config.label,
             &peers,
         ) {
+            if args.name.is_some() || args.ready.is_some() {
+                return Ok(invalid(
+                    "name and ready apply to commands on this computer only",
+                ));
+            }
             return self.exec_run_on(args).await;
         }
         let request = match args.request() {
             Ok(request) => request,
             Err(refused) => return Ok(refused),
         };
+        if let Some(name) = request.name.as_deref() {
+            match self
+                .state
+                .tasks
+                .named_commands(&self.by(), Some(name))
+                .await
+            {
+                Ok(found) => {
+                    if let Some(running) = found.first().filter(|task| !task.state.is_terminal()) {
+                        return Ok(CallToolResult::error(vec![ContentBlock::text(
+                            json!({
+                                "error": "name_in_use",
+                                "message": format!(
+                                    "A command named {name} is still running. Read its output with tasks.wait(name), or stop it with tasks.cancel(name) before starting it again."
+                                ),
+                                "task_id": running.id.0,
+                            })
+                            .to_string(),
+                        )]));
+                    }
+                }
+                Err(error) => return Ok(task_error(TaskError::from(error))),
+            }
+        }
         let call = lineage::Call {
             tool: "exec.run",
             args: vec![("command", &command), ("cwd", &cwd)],
@@ -1272,15 +1366,23 @@ impl MuqunMcp {
             })));
         }
 
-        let Some(raw_id) = args
-            .task_id
-            .as_deref()
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-        else {
-            return Ok(invalid("either task_id or task_ids must be provided"));
+        let named = match args.name.as_deref() {
+            Some(name) => match self.named(name).await {
+                Ok(id) => Some(id),
+                Err(refused) => return Ok(refused),
+            },
+            None => None,
         };
-        let id = TaskId(raw_id.to_owned());
+        let Some(raw_id) = named.or_else(|| {
+            args.task_id
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned)
+        }) else {
+            return Ok(invalid("either task_id, task_ids or name must be provided"));
+        };
+        let id = TaskId(raw_id);
         let tasks = &self.state.tasks;
         let waited = tasks.wait(&self.state, &self.by(), &id, slice).await;
         // What a wait answers is not told again into the caller's session.
@@ -1309,6 +1411,28 @@ impl MuqunMcp {
         Parameters(args): Parameters<ReadArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let (state, what) = (&self.state, args.what());
+        if matches!(args.what, What::Commands) {
+            return Ok(match state.tasks.named_commands(&self.by(), None).await {
+                Ok(found) => {
+                    let commands: Vec<Value> = found
+                        .iter()
+                        .map(|task| {
+                            json!({
+                                "name": task.label,
+                                "task_id": task.id.0,
+                                "state": task.state,
+                                "command": task.goal,
+                                "cwd": task.cwd,
+                                "exit_code": task.exit_code,
+                                "started_ms": task.created_ms,
+                            })
+                        })
+                        .collect();
+                    ok(json!({ "commands": commands }))
+                }
+                Err(error) => task_error(TaskError::from(error)),
+            });
+        }
         let Some(task_id) = args.task_id.clone() else {
             let call = lineage::Call {
                 tool: "tasks.read",
@@ -1342,7 +1466,7 @@ impl MuqunMcp {
         }
         // Not one it created: the task this session works on, if it is that.
         let what_text = match args.what {
-            What::Summary => "summary",
+            What::Summary | What::Commands => "summary",
             What::Timeline => "timeline",
         };
         let call = lineage::Call {
@@ -1401,8 +1525,17 @@ impl MuqunMcp {
         &self,
         Parameters(args): Parameters<CancelArgs>,
     ) -> Result<CallToolResult, ErrorData> {
-        let task_id = args.task_id.clone();
-        let id = TaskId(args.task_id);
+        let task_id = match args.name.as_deref() {
+            Some(name) => match self.named(name).await {
+                Ok(id) => id,
+                Err(refused) => return Ok(refused),
+            },
+            None if args.task_id.trim().is_empty() => {
+                return Ok(invalid("either task_id or name must be provided"))
+            }
+            None => args.task_id.clone(),
+        };
+        let id = TaskId(task_id.clone());
         let call = lineage::Call {
             tool: "tasks.cancel",
             args: vec![("task_id", &task_id)],
@@ -1983,6 +2116,8 @@ pub(crate) mod tests_support {
             command: command.into(),
             timeout_s: Some(timeout_s),
             machine: Some(machine.into()),
+            name: None,
+            ready: None,
         };
         let result = MuqunMcp::new(state.clone(), session)
             .exec_run(Parameters(args))
@@ -2118,6 +2253,8 @@ mod tests {
             command: "sleep 60".into(),
             timeout_s: Some(1),
             machine: None,
+            name: None,
+            ready: None,
         };
         let (error, _, body) = answer(mcp.exec_run(Parameters(args)).await);
         assert!(!error, "{body}");
@@ -2139,6 +2276,8 @@ mod tests {
             command: "sleep 60".into(),
             timeout_s: Some(1),
             machine: None,
+            name: None,
+            ready: None,
         };
         let (_, _, run) = answer(mcp.exec_run(Parameters(args)).await);
         let args = ReadArgs {
@@ -2769,6 +2908,7 @@ mod tests {
         let (error, _, cancelled) = answer(
             mcp.tasks_cancel(Parameters(CancelArgs {
                 task_id: id.0.clone(),
+                name: None,
             }))
             .await,
         );
@@ -2921,6 +3061,133 @@ for line in sys.stdin:
         }
     }
 
+    /// A long-running command (a server) through exec.run on a real
+    /// terminal: the start returns once it says it is up, with a handle; a
+    /// later session of the same agent finds it by name, reads its newer
+    /// output and stops it; a second start under a running name is refused.
+    #[cfg(herdr_core_embedded)]
+    #[tokio::test]
+    async fn a_named_server_is_started_found_again_read_and_stopped() {
+        use crate::terminal::backend::herdr_core::test_core::TestCore;
+        let core = TestCore::start();
+        let mut state = test_state("admin", Vec::new());
+        state.config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        let token = |id: &str| AssistantSession {
+            token_id: id.into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "claude".into(),
+            },
+            label: "claude (native sessions)".into(),
+            expires_ms: None,
+        };
+        let cwd = std::env::temp_dir().to_string_lossy().into_owned();
+        let start = |mcp: MuqunMcp, command: &'static str| {
+            let cwd = cwd.clone();
+            async move {
+                answer(
+                    mcp.exec_run(Parameters(ExecRunArgs {
+                        cwd,
+                        command: command.into(),
+                        timeout_s: Some(30),
+                        machine: None,
+                        name: Some("web".into()),
+                        ready: Some("LISTENING-ON-4242".into()),
+                    }))
+                    .await,
+                )
+            }
+        };
+        let server = "echo booting; sleep 1; echo LISTENING-ON-4242; \
+                      while true; do sleep 1; echo tick-$(date +%s); done";
+        let began = std::time::Instant::now();
+        let (error, _, started) = start(MuqunMcp::new(state.clone(), token("first")), server).await;
+        assert!(!error, "{started}");
+        assert!(
+            began.elapsed() < std::time::Duration::from_secs(20),
+            "returned once up"
+        );
+        assert_eq!(started["ready"], true, "{started}");
+        assert_eq!(started["state"], "working", "{started}");
+        assert_eq!(started["name"], "web");
+        let task_id = started["task_id"].as_str().unwrap().to_owned();
+
+        // A later session of the same agent: the same name is refused...
+        let later = MuqunMcp::new(state.clone(), token("second"));
+        let (error, _, again) = start(later.clone(), "echo second").await;
+        assert!(error, "{again}");
+        assert_eq!(again["error"], "name_in_use");
+        assert_eq!(again["task_id"], task_id);
+        // ...and found by name, its newer output readable.
+        let (_, _, listed) = answer(
+            later
+                .tasks_read(Parameters(ReadArgs {
+                    task_id: None,
+                    what: What::Commands,
+                    cursor: None,
+                }))
+                .await,
+        );
+        assert_eq!(listed["commands"][0]["task_id"], task_id, "{listed}");
+        assert_eq!(listed["commands"][0]["state"], "working", "{listed}");
+        tokio::time::sleep(std::time::Duration::from_secs(2)).await;
+        let (error, _, peek) = answer(
+            later
+                .tasks_wait(Parameters(WaitArgs {
+                    name: Some("web".into()),
+                    task_id: None,
+                    task_ids: None,
+                    wait_for: None,
+                    timeout_s: Some(1),
+                }))
+                .await,
+        );
+        assert!(!error, "{peek}");
+        assert_eq!(peek["state"], "working", "{peek}");
+        assert!(
+            peek["stdout_tail"].as_str().unwrap().contains("tick-"),
+            "{peek}"
+        );
+
+        // Stopped by name: the task is cancelled and the loop no longer runs.
+        let (error, _, cancelled) = answer(
+            later
+                .tasks_cancel(Parameters(CancelArgs {
+                    task_id: String::new(),
+                    name: Some("web".into()),
+                }))
+                .await,
+        );
+        assert!(!error, "{cancelled}");
+        assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+        let task = state.tasks.task(&TaskId(task_id)).await.unwrap().unwrap();
+        let TaskBinding::Pane { pane_id, .. } = &task.binding else {
+            panic!("{:?}", task.binding)
+        };
+        let backend = crate::terminal_backend(&state.config.sessions[0]);
+        let read = || async {
+            backend
+                .read_pane(&crate::backend::ReadPane {
+                    pane_id: crate::backend::PaneId::new(pane_id.as_str()),
+                    source: crate::backend::OutputSource::RecentUnwrapped,
+                    format: crate::backend::OutputFormat::Text,
+                    lines: 50,
+                    start: None,
+                    end: None,
+                })
+                .await
+                .unwrap()
+                .text
+        };
+        tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+        let after = read().await;
+        tokio::time::sleep(std::time::Duration::from_millis(2500)).await;
+        assert_eq!(read().await, after, "no more ticks after the cancel");
+        // The name is free again.
+        let (error, _, restarted) = start(later, "echo LISTENING-ON-4242; sleep 30").await;
+        assert!(!error, "{restarted}");
+        assert_eq!(restarted["ready"], true);
+    }
+
     #[tokio::test]
     async fn tasks_wait_batch_all_and_any_returns_compact_redacted_summary() {
         use crate::tasks::domain::{
@@ -2975,6 +3242,7 @@ for line in sys.stdin:
         // wait_for = "any" returns immediately as soon as the done task settles.
         let (error, _, body) = answer(
             mcp.tasks_wait(Parameters(WaitArgs {
+                name: None,
                 task_id: None,
                 task_ids: Some(vec![working_id.0.clone(), done_id.0.clone()]),
                 wait_for: Some(WaitFor::Any),
@@ -3000,6 +3268,7 @@ for line in sys.stdin:
         // wait_for = "all" with two already-settled tasks returns all_settled = true.
         let (error, _, body_all) = answer(
             mcp.tasks_wait(Parameters(WaitArgs {
+                name: None,
                 task_id: None,
                 task_ids: Some(vec![done_id.0.clone(), done_id.0.clone()]),
                 wait_for: Some(WaitFor::All),

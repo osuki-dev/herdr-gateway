@@ -2230,6 +2230,32 @@ impl TaskService {
         Ok(handle)
     }
 
+    /// The commands `by` started with `exec.run` `name`, still running
+    /// first, then newest first; with `name`, only that name's.
+    pub(crate) async fn named_commands(
+        &self,
+        by: &TaskPrincipal,
+        name: Option<&str>,
+    ) -> anyhow::Result<Vec<Task>> {
+        let mut found: Vec<Task> = self
+            .store
+            .list(TaskFilter {
+                created_by: Some(by.clone()),
+                limit: 200,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|task| {
+                task.kind == TaskKind::Command
+                    && task.label.is_some()
+                    && name.is_none_or(|name| task.label.as_deref() == Some(name))
+            })
+            .collect();
+        found.sort_by_key(|task| (task.state.is_terminal(), std::cmp::Reverse(task.created_ms)));
+        Ok(found)
+    }
+
     /// Run `command` on the linked computer `machine` (`exec.run` with
     /// `machine`): a command task in that computer's ledger, mirrored here
     /// under the caller's task, waited for up to `timeout` in all. One hop

@@ -569,6 +569,17 @@ Capabilities, advertised only while kept terminals work (the build carries
 herdr-core, a herdr-core session is configured, and its server is up):
 `herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` (list and
 create) and `pty_terminals_v2` (`origin`, per-terminal kill/input/output).
+`GET /api/meta` also carries `kept_terminals`, present on every gateway
+that has it (its absence means a gateway too old to say):
+`{"supported": bool, "available": bool, "reason": null|"not_configured"|"server_down"|"server_foreign"}`.
+`supported`: this build carries herdr-core. `available`: the capabilities
+above hold. `reason` when not available: `not_configured` (no herdr-core in
+this build, or no herdr-core session), `server_foreign` (the socket answers
+a herdr-core not running from the gateway's own copy, left running, see
+"herdr-core processes and cgroups"), `server_down` (anything else: not
+started or not yet checked, failed to start, failed upgrade, another
+protocol generation, a socket directory that is not private).
+
 Every route takes a paired device's credentials; a local desktop presents the
 `local-client.json` token on loopback and acts as device `local-desktop`.
 A device sees, reattaches, kills, types into, reads and counts only its own

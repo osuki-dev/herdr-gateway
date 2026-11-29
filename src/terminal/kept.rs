@@ -174,6 +174,30 @@ pub(crate) fn ready(config: &Config) -> bool {
         )
 }
 
+/// `/api/meta`'s `kept_terminals`: whether this build carries herdr-core,
+/// whether kept terminals work right now, and if not, why.
+pub(crate) fn status(config: &Config) -> serde_json::Value {
+    let health = HEALTH.lock().unwrap_or_else(|e| e.into_inner()).clone();
+    let reason = if !server::EMBEDDED || session(config).is_none() {
+        Some("not_configured")
+    } else {
+        match &health {
+            Some(Ok(_)) => None,
+            Some(Err(message)) if message.contains(server::FOREIGN_SERVER) => {
+                Some("server_foreign")
+            }
+            // Down, failing to start or upgrade, of another protocol
+            // generation, or not checked yet.
+            _ => Some("server_down"),
+        }
+    };
+    serde_json::json!({
+        "supported": server::EMBEDDED,
+        "available": reason.is_none(),
+        "reason": reason,
+    })
+}
+
 /// The herdr-core backend for the configured session, its server started (or
 /// upgraded) first if it has to be.
 pub(crate) async fn backend(config: &Config) -> Result<(HerdrCoreBackend, String), KeptError> {

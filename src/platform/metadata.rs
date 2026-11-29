@@ -242,6 +242,19 @@ pub(crate) const HERDR_CORE_CAPABILITIES: [&str; 4] = [
     "pty_terminals_v2",
 ];
 
+/// `kept_terminals` in `/api/meta` (CONTEXT.md, "Kept terminals").
+fn kept_terminals(config: &crate::Config) -> Value {
+    #[cfg(unix)]
+    {
+        crate::terminal::kept::status(config)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        json!({"supported": false, "available": false, "reason": "not_configured"})
+    }
+}
+
 /// Whether [`HERDR_CORE_CAPABILITIES`] hold right now.
 pub(crate) fn herdr_core_ready(config: &crate::Config) -> bool {
     #[cfg(unix)]
@@ -357,6 +370,7 @@ pub(crate) async fn gateway_metadata(
             herdr_core_ready(&state.config),
         ),
         "planes": planes,
+        "kept_terminals": kept_terminals(&state.config),
         "serverId": state.config.server_id,
         "label": state.current_label(),
         "transportSecurity": {

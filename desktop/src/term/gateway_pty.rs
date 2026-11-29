@@ -129,9 +129,9 @@ fn error_code(body: &Value) -> String {
         .to_owned()
 }
 
-/// The gateway's `capabilities` (`GET /api/meta`), read now: they change
-/// while herdr-core comes and goes, so no cached answer is used.
-pub async fn capabilities(gateway: &LocalGateway) -> Result<Vec<String>, String> {
+/// `GET /api/meta`, read now: its capabilities change while herdr-core comes
+/// and goes, so no cached answer is used.
+async fn meta(gateway: &LocalGateway) -> Result<Value, String> {
     let (status, body) = http(gateway)?
         .status_json(Method::GET, &["api", "meta"], &[], None)
         .await
@@ -139,13 +139,52 @@ pub async fn capabilities(gateway: &LocalGateway) -> Result<Vec<String>, String>
     if status != 200 {
         return Err(format!("GET /api/meta answered {status}"));
     }
-    Ok(body["capabilities"]
+    Ok(body)
+}
+
+/// The gateway's `capabilities` (`GET /api/meta`).
+pub async fn capabilities(gateway: &LocalGateway) -> Result<Vec<String>, String> {
+    Ok(capability_list(&meta(gateway).await?))
+}
+
+fn capability_list(body: &Value) -> Vec<String> {
+    body["capabilities"]
         .as_array()
         .into_iter()
         .flatten()
         .filter_map(Value::as_str)
         .map(str::to_owned)
-        .collect())
+        .collect()
+}
+
+/// Why a gateway's `/api/meta` offers no kept terminals, in words: a gateway
+/// without `kept_terminals` predates it and needs updating; a newer one says
+/// whether its terminal server is down, not set up, or another program.
+pub fn unkept_notice(meta: &Value) -> &'static str {
+    let kept = &meta["kept_terminals"];
+    if !kept.is_object() {
+        return "This Gateway is too old for kept terminals: update Muqun Gateway. This shell \
+                ends when its tab closes or the connection drops";
+    }
+    if kept["supported"] == false {
+        return "This build of Muqun Gateway has no terminal server, so terminals are not kept. \
+                This shell ends when its tab closes or the connection drops";
+    }
+    match kept["reason"].as_str() {
+        Some("server_foreign") => {
+            "Gateway's terminal server socket is held by another herdr-core, so terminals are \
+             not kept until it is stopped (see Gateway's log). This shell ends when its tab \
+             closes or the connection drops"
+        }
+        Some("not_configured") => {
+            "Gateway has no terminal server configured, so terminals are not kept. This shell \
+             ends when its tab closes or the connection drops"
+        }
+        _ => {
+            "Gateway's terminal server is not running right now (Gateway restarts it), so this \
+             shell is not kept: it ends when its tab closes or the connection drops"
+        }
+    }
 }
 
 pub fn offers_kept(capabilities: &[String]) -> bool {
@@ -380,15 +419,11 @@ impl<'a> Driver<'a> {
             };
         };
         if self.kept.is_none() {
-            match capabilities(&gateway).await {
-                Ok(caps) => {
-                    let kept = offers_kept(&caps);
+            match meta(&gateway).await {
+                Ok(body) => {
+                    let kept = offers_kept(&capability_list(&body));
                     if !kept {
-                        self.to.notice(
-                            "This Gateway does not offer kept terminals: it needs updating \
-                             (or its terminal server is not running). This shell ends when its \
-                             tab closes or the connection drops",
-                        );
+                        self.to.notice(unkept_notice(&body));
                     }
                     self.kept = Some(kept);
                 }

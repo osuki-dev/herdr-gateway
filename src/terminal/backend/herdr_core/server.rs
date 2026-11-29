@@ -394,6 +394,10 @@ fn wait_ready(socket: &Path) -> anyhow::Result<Running> {
     }
 }
 
+/// The words that mark [`ensure_own`]'s refusal, so a status can tell it
+/// from an outage.
+pub(crate) const FOREIGN_SERVER: &str = "not this gateway's own copy";
+
 /// Refuse a server that does not run from this gateway's own copy (any version
 /// under `root`): one started from another `herdr-core` keeps that launcher's
 /// environment and state location across every restart and upgrade, so the
@@ -419,13 +423,14 @@ fn ensure_own(socket: &Path, root: &Path) -> anyhow::Result<()> {
     let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
     anyhow::ensure!(
         exe.starts_with(&root),
-        "the herdr-core server on {socket} runs {exe}, not this gateway's own copy under {root}; \
+        "the herdr-core server on {socket} runs {exe}, {FOREIGN} under {root}; \
          it and its terminals are left running. Stop it once the way it was started (same \
          HC_SESSION, HC_SOCKET={socket} and XDG_STATE_HOME: `herdr-core server stop`, which ends \
          the programs in its terminals) and the gateway starts its own",
         socket = socket.display(),
         exe = exe.display(),
         root = root.display(),
+        FOREIGN = FOREIGN_SERVER,
     );
     Ok(())
 }

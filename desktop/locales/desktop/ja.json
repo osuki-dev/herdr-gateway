@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "{computers} から読み込み中…",
   "Too large to show here": "大きすぎてここに表示できません",
   "Open in viewer": "ビューアで開く",
-  "Load picture": "画像を読み込む"
+  "Load picture": "画像を読み込む",
+  "Terminal access to your folders": "フォルダへのターミナルのアクセス",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "あなたやエージェントが Muqun のターミナルで実行するコマンドは、許可するまで「書類」「デスクトップ」「ダウンロード」フォルダや外部ディスクを開けません。macOS は場所ごとに一度だけ確認します。",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "macOS は確認画面と設定でこのターミナルを「Muqun Terminal」と表示します。",
+  "Allow now…": "今すぐ許可…",
+  "Open Privacy & Security": "「プライバシーとセキュリティ」を開く",
+  "Answer the macOS prompts that appear now.": "表示される macOS の確認に答えてください。",
+  "Allowed": "許可済み",
+  "Not allowed": "許可されていません",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "システム設定 → プライバシーとセキュリティ → ファイルとフォルダ でオンにしてください。",
+  "Not found": "見つかりません",
+  "Not checked yet": "未確認",
+  "No answer yet": "まだ回答がありません",
+  "Documents": "書類",
+  "Downloads": "ダウンロード",
+  "External disk": "外部ディスク",
+  "Desktop folder": "デスクトップ"
 }

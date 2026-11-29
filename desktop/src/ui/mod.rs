@@ -668,6 +668,7 @@ pub struct UiState {
     pub local_revoke: settings::revoke_device::State,
     pub(crate) local_invite: Option<settings::local_devices::InvitePanel>,
     pub(crate) local_gateway: settings::local_gateway::LocalGatewayPanel,
+    pub(crate) terminal_access: settings::terminal_access::TerminalAccessPanel,
     pub gateway_setup: Option<crate::platform::gateway_bootstrap::Status>,
     desktop_update_panel: bool,
     restart_checkpoint_pending: bool,
@@ -966,6 +967,7 @@ impl UiState {
             diagnostic_filter: Default::default(),
             local_invite: None,
             local_gateway: Default::default(),
+            terminal_access: Default::default(),
             gateway_setup: gateway_setup::required(crate::platform::gateway_bootstrap::status()),
             desktop_update_panel: false,
             restart_checkpoint_pending: false,
@@ -4356,6 +4358,7 @@ impl UiState {
                     self.agent_settings.apply_written(kind, result)
                 }
                 Update::AgentConfigLoaded(result) => self.agent_config.apply_loaded(result),
+                Update::TerminalAccessLoaded(result) => self.terminal_access.apply(result),
                 Update::AgentConfigWritten { kind, result } => {
                     self.agent_config_written(kind, result)
                 }

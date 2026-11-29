@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "กำลังโหลดจาก {computers}…",
   "Too large to show here": "ใหญ่เกินกว่าจะแสดงที่นี่",
   "Open in viewer": "เปิดในตัวดู",
-  "Load picture": "โหลดรูปภาพ"
+  "Load picture": "โหลดรูปภาพ",
+  "Terminal access to your folders": "สิทธิ์เข้าถึงโฟลเดอร์ของเทอร์มินัล",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "คำสั่งที่คุณหรือเอเจนต์รันในเทอร์มินัลของ Muqun จะเปิดโฟลเดอร์เอกสาร เดสก์ท็อป และดาวน์โหลด รวมถึงดิสก์ภายนอกได้ก็ต่อเมื่อคุณอนุญาตแล้ว macOS จะถามหนึ่งครั้งต่อแต่ละที่",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "ในหน้าต่างขออนุญาตและการตั้งค่า macOS จะเรียกเทอร์มินัลนี้ว่า “Muqun Terminal”",
+  "Allow now…": "อนุญาตเลย…",
+  "Open Privacy & Security": "เปิดความเป็นส่วนตัวและความปลอดภัย",
+  "Answer the macOS prompts that appear now.": "ตอบหน้าต่างขออนุญาตของ macOS ที่ปรากฏขึ้นตอนนี้",
+  "Allowed": "อนุญาตแล้ว",
+  "Not allowed": "ไม่ได้รับอนุญาต",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "เปิดได้ที่ การตั้งค่าระบบ → ความเป็นส่วนตัวและความปลอดภัย → ไฟล์และโฟลเดอร์",
+  "Not found": "ไม่พบ",
+  "Not checked yet": "ยังไม่ได้ตรวจสอบ",
+  "No answer yet": "ยังไม่มีคำตอบ",
+  "Documents": "เอกสาร",
+  "Downloads": "ดาวน์โหลด",
+  "External disk": "ดิสก์ภายนอก",
+  "Desktop folder": "เดสก์ท็อป"
 }

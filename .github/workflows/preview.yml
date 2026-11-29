@@ -90,6 +90,44 @@ jobs:
       # and verified on the host: the cross container needs no network.
       - name: Fetch herdr-core
         run: scripts/fetch-herdr-core.sh ${{ matrix.target }}
+      # macOS: embed the terminal service signed as "Muqun Terminal" with
+      # Muqun's Developer ID (scripts/macos-terminal-identity.py), so macOS
+      # privacy prompts name Muqun and a user's grant outlives updates. Opt-in
+      # with the repository variable SIGN_MACOS_TERMINAL=true: the first build
+      # that has it makes users grant folder access once more (the signing
+      # identity changes from upstream's). Without it, or without the signing
+      # secrets, the build embeds upstream's signed bytes unchanged.
+      - name: Sign the terminal service (macOS)
+        if: runner.os == 'macOS' && vars.SIGN_MACOS_TERMINAL == 'true'
+        env:
+          CERT: ${{ secrets.DESKTOP_MACOS_CERTIFICATE_P12 }}
+          CERT_PASSWORD: ${{ secrets.DESKTOP_MACOS_CERTIFICATE_PASSWORD }}
+        shell: bash
+        run: |
+          set -euo pipefail
+          if [ -z "$CERT" ]; then
+            echo "::warning::no macOS signing certificate; embedding upstream's herdr-core"
+            exit 0
+          fi
+          umask 077
+          keychain="$RUNNER_TEMP/terminal-signing.keychain-db"
+          password="$(openssl rand -hex 32)"
+          echo "::add-mask::$password"
+          printf '%s' "$CERT" | base64 --decode > "$RUNNER_TEMP/terminal-cert.p12"
+          security create-keychain -p "$password" "$keychain"
+          security set-keychain-settings -lut 21600 "$keychain"
+          security unlock-keychain -p "$password" "$keychain"
+          security list-keychains -d user -s "$keychain" $(security list-keychains -d user | tr -d '"')
+          security import "$RUNNER_TEMP/terminal-cert.p12" -k "$keychain" -P "$CERT_PASSWORD" -T /usr/bin/codesign
+          security set-key-partition-list -S apple-tool:,apple:,codesign: -s -k "$password" "$keychain" >/dev/null
+          rm -f "$RUNNER_TEMP/terminal-cert.p12"
+          identity="$(security find-identity -v -p codesigning "$keychain" | sed -nE 's/.* ([0-9A-F]{40}) "Developer ID Application: .*/\1/p' | head -1)"
+          test -n "$identity" || { echo "no Developer ID Application identity in the certificate" >&2; exit 1; }
+          echo "::add-mask::$identity"
+          out="$RUNNER_TEMP/muqun-terminal/Muqun Terminal"
+          mkdir -p "$(dirname "$out")"
+          python3 scripts/macos-terminal-identity.py ${{ matrix.target }} "$out" "$identity" "$keychain"
+          echo "MUQUN_HERDR_CORE_BINARY=$out" >> "$GITHUB_ENV"
       - name: Build
         run: ${{ matrix.builder }} build --release --locked --target ${{ matrix.target }}
       - name: Stage artifacts

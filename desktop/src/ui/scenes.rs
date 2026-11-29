@@ -923,6 +923,30 @@ fn voice_settings_scene(s: &mut UiState) {
     s.voice_form.key_saved = Some(crate::platform::secrets::Store::Keyring);
 }
 
+/// Settings → Computers on a Mac whose terminal was checked: two places
+/// allowed, one refused, an external disk not answered.
+fn terminal_access_scene(s: &mut UiState) {
+    base(s);
+    s.mode = Mode::Settings;
+    s.settings_tab = SettingsTab::Computers;
+    let place = |id: &str, path: &str, state: &str| crate::hub::TerminalAccessLocation {
+        id: id.into(),
+        path: path.into(),
+        state: state.into(),
+    };
+    s.terminal_access.data = Some(crate::hub::TerminalAccess {
+        supported: true,
+        name: "Muqun Terminal".into(),
+        checked_ms: Some(super::now_ms()),
+        locations: vec![
+            place("documents", "/Users/demo/Documents", "allowed"),
+            place("desktop", "/Users/demo/Desktop", "allowed"),
+            place("downloads", "/Users/demo/Downloads", "denied"),
+            place("volume", "/Volumes/T7", "unknown"),
+        ],
+    });
+}
+
 fn palette_scene(s: &mut UiState) {
     session_scene(s);
     s.cfg.ui.recent_commands = vec!["go:Tasks".into(), "session:s2".into()];
@@ -2042,6 +2066,11 @@ fn base_scenes() -> &'static [Scene] {
         ("viewer-tw", |s| {
             viewer_code(s);
             s.cfg.general.language = crate::config::Language::ZhTw;
+        }),
+        ("settings-terminal-access", terminal_access_scene),
+        ("settings-terminal-access-zh", |s| {
+            terminal_access_scene(s);
+            s.cfg.general.language = crate::config::Language::ZhCn;
         }),
         ("viewer-video-tw", |s| {
             viewer_video(s);

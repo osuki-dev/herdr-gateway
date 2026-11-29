@@ -1480,6 +1480,14 @@ impl Core {
                 let settings = self.hub.agent_settings().await.map_err(|e| e.to_string());
                 self.inbox.push(Update::AgentSettingsLoaded(settings));
             }
+            Command::LoadTerminalAccess { check } => {
+                let result = self
+                    .hub
+                    .terminal_access(check)
+                    .await
+                    .map_err(|e| e.to_string());
+                self.inbox.push(Update::TerminalAccessLoaded(result));
+            }
             Command::LoadAgentConfig => {
                 let result = self.hub.agent_config().await.map_err(|e| e.to_string());
                 self.inbox.push(Update::AgentConfigLoaded(result));

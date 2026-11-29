@@ -312,6 +312,11 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.agent_config().await })
     }
 
+    fn terminal_access(&self, check: bool) -> HubFuture<'_, super::TerminalAccess> {
+        let active = self.active();
+        Box::pin(async move { active.terminal_access(check).await })
+    }
+
     fn set_agent_config<'a>(
         &'a self,
         kind: &'a str,

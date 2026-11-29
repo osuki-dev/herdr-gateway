@@ -446,6 +446,11 @@ pub enum Command {
     },
     /// Read every agent's configuration from the connected gateway.
     LoadAgentConfig,
+    /// Read the connected gateway's terminal folder access; with `check`,
+    /// check it now (raises the macOS prompts for unanswered places).
+    LoadTerminalAccess {
+        check: bool,
+    },
     /// Change some of one agent's configuration fields on the gateway.
     SetAgentConfig {
         kind: String,

@@ -62,6 +62,15 @@ fn shop_fixture(_cols: u16, _rows: u16) -> Vec<u8> {
     o.into_bytes()
 }
 
+/// The same shell after the Gateway restarted: its scrollback is intact and
+/// its history shows it is the same shell, not a new one.
+fn shop_fixture_after(cols: u16, rows: u16) -> Vec<u8> {
+    let mut o = shop_fixture(cols, rows);
+    o.extend_from_slice(b"history 3\r\n   41  bun test checkout\r\n   42  git log --oneline -3\r\n   43  history 3\r\n");
+    o.extend_from_slice("\x1b[1;32mdemo\x1b[0m \x1b[1;34m~/shop\x1b[0m \x1b[35mmain\x1b[0m \x1b[1m$\x1b[0m".as_bytes());
+    o
+}
+
 fn website_terminals(s: &mut UiState) {
     groups_state(s, GroupsPhase::Sealed);
     website_sidebar(s);
@@ -187,6 +196,28 @@ fn website_scenes() -> Vec<Scene> {
             website_sidebar(s);
         }),
         ("web-terminals", website_terminals),
+        // The film's terminal beat: the Gateway goes away, then the same
+        // terminal is back with its scrollback.
+        ("film-terminals-down", |s| {
+            website_terminals(s);
+            s.hub_down = Some("Connection refused (os error 111)".into());
+        }),
+        ("film-terminals-back", |s| {
+            website_terminals(s);
+            s.term.fixture = Some(shop_fixture_after);
+        }),
+        ("film-gateway-installing", |s| {
+            home_first(s);
+            s.show_gateway_setup(crate::platform::gateway_bootstrap::Status::Downloading {
+                received: 21_400_000,
+                total: 32_000_000,
+            });
+        }),
+        ("film-gateway-ready", |s| {
+            home_first(s);
+            s.show_gateway_setup(crate::platform::gateway_bootstrap::Status::Verifying);
+            s.show_gateway_setup(crate::platform::gateway_bootstrap::Status::Ready);
+        }),
         ("web-remote", website_remote_pictures),
         ("web-gateway-required", |s| {
             home_first(s);

@@ -264,6 +264,56 @@ pub fn tool_image_refs(call: &ToolCall) -> Vec<String> {
     refs
 }
 
+/// The most a picture from another computer may weigh to be drawn inline:
+/// what its gateway hands over at all (`files.present`, 25 MiB).
+pub const COMPUTER_PICTURE_MAX: u64 = 25 * 1024 * 1024;
+
+/// A picture a timeline row names by path that is not on this computer:
+/// the path, and the computers to ask for it, in order (one when the
+/// reference names its computer).
+#[derive(Debug, Clone, PartialEq, Eq, Hash)]
+pub struct PictureKey {
+    pub path: String,
+    pub computers: Vec<String>,
+}
+
+/// Where such a picture stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Picture {
+    Loading,
+    /// Fetched from `computer` into the media cache.
+    Ready {
+        computer: String,
+        file: PathBuf,
+    },
+    /// `computer` has it, over [`COMPUTER_PICTURE_MAX`].
+    TooLarge {
+        computer: String,
+    },
+    /// None of the computers has it.
+    Missing,
+    /// A computer that might have it could not be reached (nor did another
+    /// have it).
+    Unreachable,
+    /// A computer refused, or cannot hand files over (the reason).
+    Unavailable(crate::hub::FileProbe),
+}
+
+/// Where a picture from `computer` goes in the media cache: one file per
+/// (computer, path, size), so a changed file is fetched again and an
+/// unchanged one never is.
+pub(crate) fn computer_picture_target(computer: &str, path: &str, size: u64) -> Option<PathBuf> {
+    let ext = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
+        .map(str::to_ascii_lowercase)
+        .unwrap_or_else(|| "img".into());
+    let mut hash = std::collections::hash_map::DefaultHasher::new();
+    (computer, path, size).hash(&mut hash);
+    Some(dir()?.join(format!("computer-{:016x}.{ext}", hash.finish())))
+}
+
 /// Keep a tool's inline base64 picture as a file; its path, for the row to
 /// carry instead of the bytes. Blocking (decodes and writes once per picture).
 pub fn store_inline(data: &str, mime: &str) -> Option<PathBuf> {

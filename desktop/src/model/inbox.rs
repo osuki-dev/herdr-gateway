@@ -207,6 +207,11 @@ pub enum Update {
         computer: String,
         probe: crate::hub::FileProbe,
     },
+    /// Where a `Command::LoadComputerPicture` ended.
+    ComputerPicture {
+        key: crate::model::media::PictureKey,
+        picture: crate::model::media::Picture,
+    },
     /// A file read from a named linked computer (`Command::ReadComputerFile`).
     ComputerFileLoaded {
         computer: String,
@@ -492,6 +497,7 @@ impl Inbox {
                 | Update::RemoteComputerInspected { .. }
                 | Update::RemoteComputerAction { .. }
                 | Update::FileProbed { .. }
+                | Update::ComputerPicture { .. }
                 | Update::ComputerFileLoaded { .. }
         ) {
             if let Some(origin) = crate::hub::connection_origin() {

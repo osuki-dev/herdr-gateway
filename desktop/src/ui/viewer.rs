@@ -43,6 +43,8 @@ pub struct Viewer {
     pub(super) image_pan_start: Option<[f32; 2]>,
     /// Markdown: show the source instead of the rendering.
     pub source: bool,
+    /// The request that reads a remote file, to send again after a failure.
+    pub read: Option<crate::model::commands::Command>,
 }
 
 #[derive(Debug, Clone)]
@@ -139,6 +141,7 @@ impl UiState {
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
+            read: None,
         });
         self.show_file_window();
     }
@@ -179,6 +182,7 @@ impl UiState {
                 image_viewport: [0.0; 2],
                 image_pan_start: None,
                 source: false,
+                read: None,
             });
             self.show_file_window();
             return;
@@ -202,9 +206,9 @@ impl UiState {
         if let FileRef::Asset { asset, .. } = target {
             meta.size = asset.size;
         }
-        let body = match read {
+        let body = match &read {
             Some(read) => {
-                self.send(read);
+                self.send(read.clone());
                 Body::Loading
             }
             None => Body::Missing,
@@ -221,6 +225,7 @@ impl UiState {
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
+            read,
         });
         self.show_file_window();
     }
@@ -268,6 +273,7 @@ impl UiState {
             image_viewport: [0.0; 2],
             image_pan_start: None,
             source: false,
+            read: None,
         }));
     }
 
@@ -991,11 +997,24 @@ fn body(v: &Viewer, k: &Kit, language: Language, image_view: impl FnOnce() -> El
                 "The file is on another computer or no longer exists. Open it from the App paired with that computer."
             ),
         )),
-        Body::Failed(err) => frame.center().child(notice(
-            k,
-            tr(language, "Could not read the file"),
-            err.clone(),
-        )),
+        Body::Failed(err) => {
+            let mut why = notice(k, tr(language, "Could not read the file"), err.clone());
+            if let Some(read) = v.read.clone() {
+                why = why.child(
+                    Button::new(tr_ref(language, "Retry"))
+                        .variant(ButtonVariant::Outline)
+                        .on_press(move |s: &mut UiState| {
+                            if let Some(v) = s.viewer.as_mut() {
+                                v.body = Body::Loading;
+                            }
+                            s.send(read.clone());
+                        })
+                        .build(k)
+                        .key("viewer-retry"),
+                );
+            }
+            frame.center().child(why)
+        }
     }
 }
 

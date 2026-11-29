@@ -1482,5 +1482,8 @@
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} chưa thể mở tệp cho máy tính khác. Hãy cập nhật Muqun Gateway của máy đó.",
   "{computers} refused this desktop. Pair it again.": "{computers} đã từ chối máy này. Hãy ghép nối lại.",
   "{computers} is not paired with this desktop.": "{computers} chưa được ghép nối với máy này.",
-  "Look on other computers": "Tìm trên máy tính khác"
+  "Look on other computers": "Tìm trên máy tính khác",
+  "Loading from {computers}…": "Đang tải từ {computers}…",
+  "Too large to show here": "Quá lớn để hiển thị ở đây",
+  "Open in viewer": "Mở trong trình xem"
 }

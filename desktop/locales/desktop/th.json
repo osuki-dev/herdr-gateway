@@ -1482,5 +1482,8 @@
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} ยังเปิดไฟล์ให้คอมพิวเตอร์เครื่องอื่นไม่ได้ อัปเดต Muqun Gateway ของเครื่องนั้น",
   "{computers} refused this desktop. Pair it again.": "{computers} ปฏิเสธเดสก์ท็อปนี้ จับคู่ใหม่อีกครั้ง",
   "{computers} is not paired with this desktop.": "{computers} ยังไม่ได้จับคู่กับเดสก์ท็อปนี้",
-  "Look on other computers": "ค้นหาบนคอมพิวเตอร์เครื่องอื่น"
+  "Look on other computers": "ค้นหาบนคอมพิวเตอร์เครื่องอื่น",
+  "Loading from {computers}…": "กำลังโหลดจาก {computers}…",
+  "Too large to show here": "ใหญ่เกินกว่าจะแสดงที่นี่",
+  "Open in viewer": "เปิดในตัวดู"
 }

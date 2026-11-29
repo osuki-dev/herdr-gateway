@@ -209,6 +209,21 @@ pub(crate) fn picture_file(images: &rune::ImageCache, path: &Path) -> rune::Imag
 /// One picture at `height`, as wide as its shape asks (within reason): a
 /// button that opens it full size.
 fn thumbnail(k: &Kit, s: &UiState, path: &Path, key: String, height: f32) -> El {
+    let open = path.to_path_buf();
+    thumbnail_with(k, s, path, key, height, move |s: &mut UiState| {
+        s.open_attachment_image(&open)
+    })
+}
+
+/// [`thumbnail`] that does `open` when pressed.
+fn thumbnail_with(
+    k: &Kit,
+    s: &UiState,
+    path: &Path,
+    key: String,
+    height: f32,
+    open: impl Fn(&mut UiState) + 'static,
+) -> El {
     let Some(images) = s.images.as_ref().filter(|_| path.is_file()) else {
         return placeholder(k, key, height);
     };
@@ -223,7 +238,6 @@ fn thumbnail(k: &Kit, s: &UiState, path: &Path, key: String, height: f32) -> El 
         }
         _ => (height * 4.0 / 3.0, height),
     };
-    let open = path.to_path_buf();
     let label = path
         .file_name()
         .map(|n| n.to_string_lossy().into_owned())
@@ -239,7 +253,7 @@ fn thumbnail(k: &Kit, s: &UiState, path: &Path, key: String, height: f32) -> El 
     )
     .cursor(Cursor::Pointer)
     .label(label)
-    .on_press(move |s: &mut UiState| s.open_attachment_image(&open))
+    .on_press(open)
 }
 
 /// Where a picture on its way will be.
@@ -260,10 +274,6 @@ fn placeholder(k: &Kit, key: String, height: f32) -> El {
 
 /// A row of pictures (wrapping), each opening full size, then `pending`
 /// placeholders for those still on their way.
-pub fn gallery(cx: &Tcx, id: &str, paths: &[PathBuf]) -> Option<El> {
-    gallery_sized(cx, id, paths, 0, THUMB_H)
-}
-
 pub fn gallery_sized(
     cx: &Tcx,
     id: &str,
@@ -271,8 +281,20 @@ pub fn gallery_sized(
     pending: usize,
     height: f32,
 ) -> Option<El> {
+    gallery_with(cx, id, paths, pending, &[], height)
+}
+
+/// [`gallery_sized`], then the pictures that are on another computer.
+pub fn gallery_with(
+    cx: &Tcx,
+    id: &str,
+    paths: &[PathBuf],
+    pending: usize,
+    elsewhere: &[Elsewhere],
+    height: f32,
+) -> Option<El> {
     cx.s.images.as_ref()?;
-    if paths.is_empty() && pending == 0 {
+    if paths.is_empty() && pending == 0 && elsewhere.is_empty() {
         return None;
     }
     let mut gallery = row()
@@ -286,7 +308,313 @@ pub fn gallery_sized(
     for i in 0..pending {
         gallery = gallery.child(placeholder(cx.k, format!("img-{id}-p{i}"), height));
     }
+    for (i, picture) in elsewhere.iter().enumerate() {
+        if let Some(tile) = elsewhere_tile(cx, picture, format!("img-{id}-x{i}"), height) {
+            gallery = gallery.child(tile);
+        }
+    }
     Some(gallery)
+}
+
+/// A picture a row names by a path that is not on this computer, and the
+/// computer the reference itself names, if any.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Elsewhere {
+    pub path: String,
+    pub origin: Option<String>,
+}
+
+/// `src` as a picture path that is not here.
+fn elsewhere_path(src: &str) -> Option<String> {
+    let raw = src.trim();
+    let raw = raw.strip_prefix("file://").unwrap_or(raw);
+    let raw = raw.strip_prefix("localhost").unwrap_or(raw);
+    let raw = crate::ui::timeline::without_position(raw);
+    if !crate::ui::file_lookup::is_rooted(raw)
+        || raw.starts_with("/api/")
+        || !image_ext(Path::new(raw))
+    {
+        return None;
+    }
+    let here = match raw.strip_prefix("~/") {
+        Some(rest) => dirs::home_dir().map(|h| h.join(rest)),
+        None => Some(PathBuf::from(raw)),
+    };
+    if here.is_some_and(|p| p.exists()) {
+        return None;
+    }
+    Some(raw.to_string())
+}
+
+/// `![alt](src)` targets in `text`.
+fn markdown_images(text: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut rest = text;
+    while let Some(at) = rest.find("![") {
+        rest = &rest[at + 2..];
+        let Some(close) = rest.find("](") else { break };
+        let after = &rest[close + 2..];
+        let Some(end) = after.find(')') else { break };
+        out.push(after[..end].trim().trim_matches(['<', '>']));
+        rest = &after[end..];
+    }
+    out
+}
+
+/// The pictures a row of a session on this computer names that are on
+/// another computer: its images, attachments, markdown pictures, a tool's
+/// pictures and the pictures a Muqun call presented. A remote session's
+/// pictures come as the gateway's media instead.
+pub fn elsewhere(
+    s: &UiState,
+    asid: &str,
+    item: &TimelineItem,
+    call: Option<&ToolCall>,
+) -> Vec<Elsewhere> {
+    let computer = s
+        .computer_of_session(asid)
+        .unwrap_or_else(|| s.current_computer().to_string());
+    if UiState::is_remote_computer_id(&computer) {
+        return Vec::new();
+    }
+    let mut refs: Vec<(String, Option<String>)> = Vec::new();
+    for asset in item.image_assets.iter().flatten() {
+        refs.push((asset.src.clone(), None));
+    }
+    for src in item.attachments.iter().flatten() {
+        refs.push((src.clone(), None));
+    }
+    if let muqun_gateway::agents::AgentPart::Text { text } = &item.part {
+        refs.extend(
+            markdown_images(text)
+                .into_iter()
+                .map(|t| (t.to_string(), None)),
+        );
+    }
+    if let Some(call) = call {
+        refs.extend(
+            crate::model::media::tool_image_refs(call)
+                .into_iter()
+                .map(|r| (r, None)),
+        );
+        if let Some(m) = crate::model::tool_view::muqun(call) {
+            refs.extend(m.files.into_iter().map(|f| (f.path, Some(f.server_id))));
+        }
+    }
+    let mut out: Vec<Elsewhere> = Vec::new();
+    for (src, origin) in refs {
+        let Some(path) = elsewhere_path(&src) else {
+            continue;
+        };
+        if let Some(seen) = out.iter_mut().find(|e| e.path == path) {
+            seen.origin = seen.origin.take().or(origin);
+        } else if out.len() < MAX_IMAGES {
+            out.push(Elsewhere { path, origin });
+        }
+    }
+    out
+}
+
+/// One picture from another computer, in whatever state it is: always the
+/// same size, so a row does not jump when it arrives.
+fn elsewhere_tile(cx: &Tcx, picture: &Elsewhere, key: String, height: f32) -> Option<El> {
+    use crate::model::media::{Picture, PictureKey};
+    let (s, k) = (cx.s, cx.k);
+    let names = |ids: &[String]| {
+        ids.iter()
+            .map(|c| s.computer_name(c))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let path = picture.path.clone();
+    let file_name = Path::new(&path)
+        .file_name()
+        .map(|n| n.to_string_lossy().into_owned())
+        .unwrap_or_else(|| path.clone());
+    let computers = match s.picture_sources(cx.asid, &path, picture.origin.as_deref()) {
+        Ok(computers) => computers,
+        Err(false) => return None,
+        Err(true) => {
+            let open = path.clone();
+            return Some(notice_tile(
+                cx,
+                key,
+                height,
+                cx.t("Not on this computer"),
+                file_name,
+                cx.t("This computer").to_string(),
+                Some((
+                    cx.t("Look on other computers"),
+                    Box::new(move |s: &mut UiState| {
+                        s.open_timeline_file(&open);
+                        s.widen_lookup();
+                    }),
+                )),
+            ));
+        }
+    };
+    let picture_key = PictureKey {
+        path: path.clone(),
+        computers: computers.clone(),
+    };
+    let lang = cx.lang;
+    Some(match s.picture(&picture_key) {
+        Picture::Ready { computer, file } => {
+            let name = s.computer_name(&computer);
+            let open = path.clone();
+            col()
+                .key(key.clone())
+                .gap(4.0)
+                .child(thumbnail_with(
+                    k,
+                    s,
+                    &file,
+                    format!("{key}-img"),
+                    height,
+                    move |s: &mut UiState| s.open_computer_file(&computer, &open),
+                ))
+                .child(source_caption(k, name))
+        }
+        Picture::Loading => col()
+            .key(key.clone())
+            .gap(4.0)
+            .child(placeholder(k, format!("{key}-wait"), height))
+            .child(source_caption(
+                k,
+                crate::ui::copy::tr_ref(lang, "Loading from {computers}…")
+                    .replace("{computers}", &names(&computers)),
+            )),
+        Picture::TooLarge { computer } => {
+            let name = s.computer_name(&computer);
+            let line =
+                crate::ui::file_lookup::probe_line(lang, &name, &crate::hub::FileProbe::TooLarge);
+            notice_tile(
+                cx,
+                key,
+                height,
+                cx.t("Too large to show here"),
+                line,
+                name,
+                Some((
+                    cx.t("Open in viewer"),
+                    Box::new(move |s: &mut UiState| s.open_computer_file(&computer, &path)),
+                )),
+            )
+        }
+        Picture::Missing => notice_tile(
+            cx,
+            key,
+            height,
+            cx.t("File not found"),
+            crate::ui::file_lookup::probe_line(
+                lang,
+                &names(&computers),
+                &crate::hub::FileProbe::Missing,
+            ),
+            names(&computers),
+            None,
+        ),
+        Picture::Unreachable => notice_tile(
+            cx,
+            key,
+            height,
+            cx.t("Could not open this file"),
+            crate::ui::file_lookup::probe_line(
+                lang,
+                &names(&computers),
+                &crate::hub::FileProbe::Unreachable,
+            ),
+            names(&computers),
+            Some((
+                cx.t("Retry"),
+                Box::new(move |s: &mut UiState| s.retry_picture(&picture_key)),
+            )),
+        ),
+        Picture::Unavailable(probe) => notice_tile(
+            cx,
+            key,
+            height,
+            cx.t("Could not open this file"),
+            crate::ui::file_lookup::probe_line(lang, &names(&computers), &probe),
+            names(&computers),
+            None,
+        ),
+    })
+}
+
+/// The computer a picture is from, under it.
+fn source_caption(k: &Kit, words: String) -> El {
+    row()
+        .key("source")
+        .gap(5.0)
+        .center_y()
+        .child(
+            icon(&glyphs::COMPUTER, 11.0)
+                .color(k.c.icon_faint)
+                .a11y_hidden(),
+        )
+        .child(
+            text(words)
+                .font(k.ty.small)
+                .color(k.c.text_faint)
+                .single_line()
+                .truncate(),
+        )
+}
+
+type TileAction = (&'static str, Box<dyn Fn(&mut UiState)>);
+
+/// A picture's place when there is no picture to draw: why, and what to do.
+fn notice_tile(
+    cx: &Tcx,
+    key: String,
+    height: f32,
+    title: &str,
+    detail: String,
+    source: String,
+    action: Option<TileAction>,
+) -> El {
+    let k = cx.k;
+    let mut card = col()
+        .key("why")
+        .w(height * 4.0 / 3.0)
+        .h(height)
+        .center()
+        .gap(6.0)
+        .padding(12.0)
+        .radius(k.radius.md)
+        .fill(k.c.layer_02)
+        .child(
+            icon(&rune_kit::glyphs::FILE_IMAGE, 18.0)
+                .color(k.c.icon_faint)
+                .a11y_hidden(),
+        )
+        .child(
+            text(title)
+                .font(k.ty.small_medium)
+                .color(k.c.text_base)
+                .wrap_anywhere(),
+        )
+        .child(
+            text(detail)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap_anywhere(),
+        );
+    if let Some((label, act)) = action {
+        card = card.child(
+            rune_kit::Button::new(label)
+                .variant(rune_kit::ButtonVariant::Outline)
+                .control_size(rune_kit::ControlSize::Small)
+                .on_press(move |s: &mut UiState| act(s))
+                .build(k),
+        );
+    }
+    col()
+        .key(key)
+        .gap(4.0)
+        .child(card)
+        .child(source_caption(k, source))
 }
 
 /// Non-image workspace files resolved by Gateway into `image_assets` (matching
@@ -400,9 +728,15 @@ pub fn tool_media_preview(
         .gap(6.0);
     let mut any = false;
 
-    if let Some(gallery) =
-        gallery_sized(cx, &format!("tool-{}", item.id), &pictures, pending, 210.0)
-    {
+    let away = elsewhere(cx.s, cx.asid, item, Some(call));
+    if let Some(gallery) = gallery_with(
+        cx,
+        &format!("tool-{}", item.id),
+        &pictures,
+        pending,
+        &away,
+        210.0,
+    ) {
         let first_asset = item
             .image_assets
             .iter()

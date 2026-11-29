@@ -480,7 +480,8 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
         return (String::new(), None);
     };
     let user = item.role == muqun_gateway::agents::TimelineRole::User;
-    if !images::carries_images(item) {
+    let elsewhere = images::elsewhere(cx.s, cx.asid, item, None);
+    if !images::carries_images(item) && elsewhere.is_empty() {
         return (body.clone(), None);
     }
     let paths = images::item_image_paths(cx.s, cx.asid, item);
@@ -489,7 +490,7 @@ pub fn text_parts(cx: &Tcx, item: &TimelineItem) -> (String, Option<El>) {
     let height = if user { 150.0 } else { 240.0 };
     (
         body,
-        images::gallery_sized(cx, &item.id, &paths, pending, height),
+        images::gallery_with(cx, &item.id, &paths, pending, &elsewhere, height),
     )
 }
 

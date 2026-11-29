@@ -1,4 +1,3 @@
-use std::collections::BTreeMap;
 use std::fmt;
 use std::future::Future;
 use std::path::PathBuf;
@@ -37,47 +36,21 @@ opaque_id!(WorkspaceId);
 opaque_id!(TabId);
 opaque_id!(PaneId);
 
+/// The terminal backend a session runs on. One kind is left, the built-in
+/// herdr-core; the type stays because it is what metadata, discovery and the
+/// config file name (`"backend": "herdr-core"`). Configs naming the removed
+/// `tmux`/`herdr` backends are mapped on load (`platform::config`).
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
     #[default]
-    Herdr,
     HerdrCore,
-    Tmux,
-}
-
-/// Whether a backend's self-reported version is at least `minimum`.
-///
-/// Deliberately strict, because the answer gates a feature rather than merely
-/// labelling one: `v` and `+build` are cosmetic and are stripped, but a
-/// pre-release (`0.9.0-rc.1`), a two-part version (`0.9`), a missing version
-/// and anything unparseable all answer `false`. A build that is not yet the
-/// release is not the release, and a version nobody can read is not evidence
-/// of anything.
-pub fn version_at_least(version: Option<&str>, minimum: (u64, u64, u64)) -> bool {
-    let Some(version) = version else { return false };
-    let core = version
-        .trim_start_matches('v')
-        .split('+')
-        .next()
-        .unwrap_or("");
-    if core.contains('-') {
-        return false;
-    }
-    let numbers: Option<Vec<u64>> = core.split('.').map(|part| part.parse().ok()).collect();
-    numbers.is_some_and(|parts| parts.len() == 3 && (parts[0], parts[1], parts[2]) >= minimum)
 }
 
 impl BackendKind {
-    pub fn is_herdr(&self) -> bool {
-        *self == Self::Herdr
-    }
-
     pub fn as_str(self) -> &'static str {
         match self {
-            Self::Herdr => "herdr",
             Self::HerdrCore => "herdr-core",
-            Self::Tmux => "tmux",
         }
     }
 }
@@ -126,23 +99,21 @@ pub struct Tab {
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 pub enum AgentStatus {
-    Starting,
     Working,
     Idle,
     Blocked,
-    Completed,
     #[default]
     Unknown,
 }
 
 impl AgentStatus {
+    /// The status a test fixture names.
+    #[cfg(test)]
     pub fn parse(value: Option<&str>) -> Self {
         match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("starting") => Self::Starting,
             Some("working") => Self::Working,
             Some("idle") => Self::Idle,
             Some("blocked") => Self::Blocked,
-            Some("done" | "completed") => Self::Completed,
             _ => Self::Unknown,
         }
     }
@@ -233,52 +204,6 @@ pub struct Agent {
     pub pending_user_input: Option<bool>,
 }
 
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartAgent {
-    pub pane_id: PaneId,
-    pub kind: String,
-    pub command: String,
-    pub executable: Option<PathBuf>,
-    pub args: Vec<String>,
-    pub timeout_ms: u64,
-    /// Variables the agent must start with, for a pane that was not created
-    /// with them. A backend that types the launch line prefixes it with
-    /// `env`; one that cannot refuses nothing and reports it in `env_applied`.
-    pub env: BTreeMap<String, String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct StartedAgent {
-    /// A launch-scoped target when the backend can provide one.
-    pub target: Option<String>,
-    pub instance_id: Option<String>,
-    pub argv: Option<Vec<String>>,
-    /// False when `StartAgent::env` was non-empty and this backend could not
-    /// hand it to the agent.
-    pub env_applied: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Worktree {
-    pub path: PathBuf,
-    pub branch: Option<String>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreeRequest {
-    pub cwd: PathBuf,
-    pub branch: String,
-    pub label: Option<String>,
-    pub focus: bool,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct WorktreePlacement {
-    pub workspace_id: WorkspaceId,
-    pub pane_id: PaneId,
-    pub path: Option<PathBuf>,
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum OutputSource {
     Visible,
@@ -352,15 +277,6 @@ pub struct CreateTab {
     pub focus: bool,
     /// Environment for the tab's first pane, as on [`SplitPane::env`].
     pub env: Option<serde_json::Map<String, serde_json::Value>>,
-}
-
-/// The pane-creating call an `env` would ride on, for
-/// [`TerminalBackend::applies_pane_env`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub enum PaneEnvVia {
-    Workspace,
-    Tab,
-    Split,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -465,7 +381,6 @@ pub trait TerminalBackend: Send + Sync {
     }
     fn list_agents(&self) -> BackendFuture<'_, Vec<Agent>>;
     fn get_pane<'a>(&'a self, id: &'a PaneId) -> BackendFuture<'a, Pane>;
-    fn get_agent<'a>(&'a self, target: &'a str) -> BackendFuture<'a, Agent>;
     fn read_pane<'a>(&'a self, request: &'a ReadPane) -> BackendFuture<'a, PaneOutput>;
     fn create_workspace<'a>(&'a self, request: &'a CreateWorkspace)
         -> BackendFuture<'a, Workspace>;
@@ -510,72 +425,6 @@ pub trait TerminalBackend: Send + Sync {
     fn pane_extended_keys<'a>(&'a self, _id: &'a PaneId) -> BackendFuture<'a, Option<bool>> {
         Box::pin(async { Ok(None) })
     }
-    fn focus_agent<'a>(&'a self, target: &'a str) -> BackendFuture<'a, ()>;
-    fn prompt_agent<'a>(&'a self, target: &'a str, text: &'a str) -> BackendFuture<'a, ()>;
-    /// A backend decides whether its prompt operation needs the legacy Enter
-    /// workaround. On errors callers must not send blind follow-up keys.
-    fn needs_submit_keypress(&self) -> BackendFuture<'_, bool> {
-        Box::pin(async { Ok(true) })
-    }
-    fn start_agent<'a>(&'a self, request: &'a StartAgent) -> BackendFuture<'a, StartedAgent>;
-    /// Whether agents can be started in this backend's panes at all. A backend
-    /// that answers false refuses `start_agent`/`prompt_agent` with
-    /// [`BackendError::Unsupported`]; asking first lets a caller refuse before
-    /// it makes a pane the agent would never run in.
-    fn runs_agents(&self) -> bool {
-        true
-    }
-    /// Whether `start_agent` may be handed the agent's first prompt among
-    /// its arguments. False -- the default -- for a backend whose start waits
-    /// for the agent to sit idle at its input (Herdr's readiness wait), which
-    /// an agent already working on a prompt would not do; it gets the prompt
-    /// typed once it is up.
-    fn takes_launch_prompt(&self) -> bool {
-        false
-    }
-    /// Whether `env` on this kind of creation reaches the new pane. False --
-    /// the default, and the answer of a backend too old for it -- means the
-    /// backend leaves `env` out and the caller has to deliver the variables
-    /// some other way (`StartAgent::env`).
-    fn applies_pane_env(&self, _via: PaneEnvVia) -> BackendFuture<'_, bool> {
-        Box::pin(async { Ok(false) })
-    }
-    fn list_worktrees<'a>(&'a self, _cwd: &'a PathBuf) -> BackendFuture<'a, Vec<Worktree>> {
-        Box::pin(async { Err(BackendError::Unsupported("worktrees")) })
-    }
-    fn open_worktree<'a>(
-        &'a self,
-        _request: &'a WorktreeRequest,
-    ) -> BackendFuture<'a, WorktreePlacement> {
-        Box::pin(async { Err(BackendError::Unsupported("worktrees")) })
-    }
-    fn create_worktree<'a>(
-        &'a self,
-        _request: &'a WorktreeRequest,
-    ) -> BackendFuture<'a, WorktreePlacement> {
-        Box::pin(async { Err(BackendError::Unsupported("worktrees")) })
-    }
-
-    /// Whether the backend's own server is there at all, apart from whether
-    /// it currently holds anything.
-    ///
-    /// For most backends `list_panes`'s own success/failure already answers
-    /// this on its own -- a connection that cannot be made surfaces as an
-    /// error, full stop. This exists only because tmux's `list_output`
-    /// deliberately folds "no server running" into an *empty* topology for
-    /// every other caller (closing the last workspace must not start looking
-    /// like an error), which would otherwise make a dead tmux server
-    /// indistinguishable from a live one that happens to hold nothing. A
-    /// caller that needs to tell those two apart -- `GET /api/sessions`'s
-    /// liveness probe -- asks here first.
-    ///
-    /// Defaults to "reachable", so a backend that never overrides this keeps
-    /// relying purely on `list_panes`'s own error path, exactly as before
-    /// this method existed.
-    fn probe_reachable(&self) -> BackendFuture<'_, bool> {
-        Box::pin(async { Ok(true) })
-    }
-
     /// The visible text of several panes at once.
     ///
     /// One caller needs this and it is a hot one: the approvals watcher reads
@@ -610,30 +459,5 @@ pub trait TerminalBackend: Send + Sync {
             }
             Ok(read)
         })
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn backend_kind_defaults_to_herdr_for_old_configs() {
-        assert_eq!(BackendKind::default(), BackendKind::Herdr);
-        assert_eq!(
-            serde_json::from_str::<BackendKind>(r#""tmux""#).unwrap(),
-            BackendKind::Tmux
-        );
-    }
-
-    #[test]
-    fn agent_status_accepts_the_existing_backend_vocabulary() {
-        assert_eq!(AgentStatus::parse(Some("WORKING")), AgentStatus::Working);
-        assert_eq!(AgentStatus::parse(Some("done")), AgentStatus::Completed);
-        assert_eq!(
-            AgentStatus::parse(Some("something-new")),
-            AgentStatus::Unknown
-        );
-        assert_eq!(AgentStatus::parse(None), AgentStatus::Unknown);
     }
 }

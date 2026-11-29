@@ -161,42 +161,23 @@ pub(crate) struct AssetEntry {
     pub(crate) pane_id: Option<String>,
 }
 
-/// Which unit an assets request is scoped to.
-///
-/// tmux's tab is the tmux window, and is the granularity this exists to scope
-/// to: a tmux *session* -- what this gateway calls a workspace -- spans every
-/// project the developer happens to have a window open on, so scoping by
-/// workspace narrows nothing on a machine with one tmux session (see
-/// `tmux.rs:840-841`: `fields[0]` / the session is the workspace, `fields[1]`
-/// / the window is the tab).
-///
-/// Herdr's tabs sit *inside* one of its own workspaces -- a herdr workspace's
-/// `tab_count` need not be one -- and herdr's own workspace is already the
-/// granularity card #802 scoped to. Narrowing a herdr session down to one tab
-/// could hide a sibling tab's files that belong to the very same piece of
-/// work, which would be a behavior change on a path herdr already had right
-/// ("herdr must not change"). So a herdr session's tab id is resolved to the
-/// workspace that owns it (`resolve_asset_scope`), and everything downstream
-/// -- roots, the index, the cache -- scopes on that workspace instead of the
-/// tab.
+/// Which unit an assets request is scoped to: the tab, so one project's
+/// files never show in another's.
 #[derive(Debug, Clone, PartialEq, Eq, Hash)]
 pub(crate) enum AssetScope {
     Tab(String),
-    Workspace(String),
 }
 
 impl AssetScope {
     pub(crate) fn matches_root(&self, root: &AssetRoot) -> bool {
         match self {
             AssetScope::Tab(id) => root.tab_id.as_deref() == Some(id.as_str()),
-            AssetScope::Workspace(id) => root.workspace_id.as_deref() == Some(id.as_str()),
         }
     }
 
     pub(crate) fn matches_entry(&self, entry: &AssetEntry) -> bool {
         match self {
             AssetScope::Tab(id) => entry.tab_id.as_deref() == Some(id.as_str()),
-            AssetScope::Workspace(id) => entry.workspace_id.as_deref() == Some(id.as_str()),
         }
     }
 }
@@ -810,22 +791,10 @@ pub(crate) async fn session_asset_roots(
 /// fallback: this keeps the answer scoped (and therefore empty rather than
 /// silently widened back to every workspace) even when the live lookup can't
 /// resolve it.
-pub(crate) async fn resolve_asset_scope(session: &SessionConfig, tab_id: &str) -> AssetScope {
-    if !session.backend.is_herdr() {
-        return AssetScope::Tab(tab_id.to_owned());
-    }
-    let workspace_id = terminal_backend(session)
-        .list_panes()
-        .await
-        .ok()
-        .and_then(|panes| {
-            panes
-                .into_iter()
-                .find(|pane| pane.tab_id.as_str() == tab_id)
-        })
-        .map(|pane| pane.workspace_id.as_str().to_owned())
-        .unwrap_or_else(|| tab_id.to_owned());
-    AssetScope::Workspace(workspace_id)
+pub(crate) async fn resolve_asset_scope(_session: &SessionConfig, tab_id: &str) -> AssetScope {
+    // herdr-core tabs are their own scope: it reports no workspace that a
+    // tab's panes could widen to.
+    AssetScope::Tab(tab_id.to_owned())
 }
 
 pub(crate) fn canonical_roots(roots: &[AssetRoot]) -> Vec<PathBuf> {
@@ -1976,7 +1945,7 @@ mod tests {
                 .set_len(size)
                 .unwrap();
             let entry = test_asset_entry(&path, &root, 1_000);
-            let state = asset_listing_state(&root, vec![entry.clone()]);
+            let state = asset_listing_state(vec![entry.clone()]);
             let response =
                 asset_content(State(state), Path(entry.id), bearer_headers("token")).await;
             if accepted {
@@ -2003,7 +1972,7 @@ mod tests {
         let bytes = b"RIFF\x24\x00\x00\x00WAVEfmt ";
         std::fs::write(&path, bytes).unwrap();
         let entry = test_asset_entry(&path, &root, 1_000);
-        let state = asset_listing_state(&root, vec![entry.clone()]);
+        let state = asset_listing_state(vec![entry.clone()]);
         let denied = asset_content(
             State(state.clone()),
             Path(entry.id.clone()),
@@ -2214,9 +2183,9 @@ mod tests {
         assert!(!index.upsert(rescanned));
         assert_eq!(index.entries.len(), 2);
 
-        // `test_asset_entry` puts everything in workspace "wA".
-        let scope_a = AssetScope::Workspace("wA".into());
-        let scope_b = AssetScope::Workspace("wB".into());
+        // `test_asset_entry` puts everything in tab "wA:t1".
+        let scope_a = AssetScope::Tab("wA:t1".into());
+        let scope_b = AssetScope::Tab("wB:t1".into());
         let listed = index.session_assets("default", &scope_a, None, 10);
         assert_eq!(
             listed
@@ -2243,10 +2212,7 @@ mod tests {
         );
         assert_eq!(index.session_assets("default", &scope_a, None, 1).len(), 1);
         assert_eq!(index.session_assets("other", &scope_a, None, 10).len(), 0);
-        // Same session, a different workspace: none of "wA"'s files leak into
-        // it. This is the defect the workspace scope closes -- everything
-        // above proves the index still works exactly as it did, this proves
-        // it no longer answers wider than the workspace asked for.
+        // Same session, a different tab: none of "wA:t1"'s files leak into it.
         assert_eq!(index.session_assets("default", &scope_b, None, 10).len(), 0);
 
         // Nested roots see the same file; the deeper one owns it.
@@ -2306,17 +2272,14 @@ mod tests {
         for index in 0..3 {
             std::fs::write(root.join(format!("mod{index}.rs")), b"fn main() {}\n").unwrap();
         }
-        let state = asset_listing_state(
-            &root,
-            vec![
-                test_asset_entry(&root.join("chart.png"), &root, 1_000),
-                test_asset_entry(&root.join("notes.md"), &root, 2_000),
-                test_asset_entry(&root.join("report.pdf"), &root, 3_000),
-                test_asset_entry(&root.join("mod0.rs"), &root, 4_000),
-                test_asset_entry(&root.join("mod1.rs"), &root, 5_000),
-                test_asset_entry(&root.join("mod2.rs"), &root, 6_000),
-            ],
-        );
+        let state = asset_listing_state(vec![
+            test_asset_entry(&root.join("chart.png"), &root, 1_000),
+            test_asset_entry(&root.join("notes.md"), &root, 2_000),
+            test_asset_entry(&root.join("report.pdf"), &root, 3_000),
+            test_asset_entry(&root.join("mod0.rs"), &root, 4_000),
+            test_asset_entry(&root.join("mod1.rs"), &root, 5_000),
+            test_asset_entry(&root.join("mod2.rs"), &root, 6_000),
+        ]);
 
         // No kind is the old answer exactly: the newest files, whatever they are.
         assert_eq!(
@@ -2356,7 +2319,7 @@ mod tests {
         // from one old enough to have ignored the parameter.
         let response = session_assets(
             State(state.clone()),
-            Path(("default".into(), "wA".into())),
+            Path(("default".into(), "wA:t1".into())),
             Query(asset_listing_query(Some("Image"), 3)),
             bearer_headers("token"),
         )
@@ -2366,7 +2329,7 @@ mod tests {
         assert_eq!(response.0["data"]["assets"][0]["kind"], "image");
         let unfiltered = session_assets(
             State(state.clone()),
-            Path(("default".into(), "wA".into())),
+            Path(("default".into(), "wA:t1".into())),
             Query(asset_listing_query(None, 3)),
             bearer_headers("token"),
         )
@@ -2621,76 +2584,6 @@ mod tests {
         assert_eq!(roots[1].workspace_id.as_deref(), Some("wB"));
         assert_eq!(roots[1].tab_id.as_deref(), Some("wB:t1"));
         assert!(pane_list_roots("default", &json!({ "result": {} })).is_empty());
-    }
-
-    #[test]
-    fn asset_scope_narrows_to_a_tab_or_to_a_workspace_and_never_to_the_other() {
-        // The invariant card #802's tab-scoping stands on: a `Tab` scope only
-        // ever matches its own tmux window, and a `Workspace` scope (what a
-        // herdr session resolves its tab to) matches every tab inside that
-        // workspace -- so a herdr workspace with more than one tab keeps
-        // seeing all of them, exactly as it did before tabs existed here.
-        let root_in_tab_a = AssetRoot {
-            path: PathBuf::from("/work/a"),
-            session_id: "default".into(),
-            workspace_id: Some("wM".into()),
-            tab_id: Some("wM:t1".into()),
-            pane_id: Some("wM:t1:p1".into()),
-        };
-        let root_in_tab_b = AssetRoot {
-            path: PathBuf::from("/work/b"),
-            session_id: "default".into(),
-            workspace_id: Some("wM".into()),
-            tab_id: Some("wM:t2".into()),
-            pane_id: Some("wM:t2:p1".into()),
-        };
-        let root_elsewhere = AssetRoot {
-            path: PathBuf::from("/work/c"),
-            session_id: "default".into(),
-            workspace_id: Some("wN".into()),
-            tab_id: Some("wN:t1".into()),
-            pane_id: Some("wN:t1:p1".into()),
-        };
-
-        let tab_scope = AssetScope::Tab("wM:t1".into());
-        assert!(tab_scope.matches_root(&root_in_tab_a));
-        assert!(!tab_scope.matches_root(&root_in_tab_b));
-        assert!(!tab_scope.matches_root(&root_elsewhere));
-
-        // A herdr session's tab id resolves to its workspace before scoping,
-        // so both of that workspace's tabs match -- this is the "herdr must
-        // not narrow" guarantee, proven at the layer that actually filters.
-        let workspace_scope = AssetScope::Workspace("wM".into());
-        assert!(workspace_scope.matches_root(&root_in_tab_a));
-        assert!(workspace_scope.matches_root(&root_in_tab_b));
-        assert!(!workspace_scope.matches_root(&root_elsewhere));
-    }
-
-    #[tokio::test]
-    async fn a_tmux_session_scopes_by_tab_directly_and_a_herdr_session_resolves_it_to_a_workspace()
-    {
-        // tmux: the tab id is used verbatim, no lookup involved.
-        let mut session = test_config("token").sessions[0].clone();
-        session.backend = BackendKind::Tmux;
-        assert_eq!(
-            resolve_asset_scope(&session, "@3").await,
-            AssetScope::Tab("@3".into())
-        );
-
-        // herdr: with no live socket to ask (as in every other test in this
-        // file), the tab id can't be translated to its owning workspace, so
-        // it is kept as-is rather than silently widened to "no scope at all".
-        // This is also exactly what makes every pre-existing
-        // `session_assets(Path(("default", "wA")))` test call in this file
-        // keep behaving as a workspace-scoped call after this change: they
-        // never had a live socket either.
-        let mut herdr_session = test_config("token").sessions[0].clone();
-        herdr_session.backend = BackendKind::Herdr;
-        herdr_session.socket_path = "/tmp/herdr-does-not-exist.sock".into();
-        assert_eq!(
-            resolve_asset_scope(&herdr_session, "wA").await,
-            AssetScope::Workspace("wA".into())
-        );
     }
 
     #[test]

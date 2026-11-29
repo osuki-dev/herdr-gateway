@@ -33,12 +33,48 @@ use crate::terminal::routes::{
     spawn_agent_notification_watchers, spawn_agent_permission_watchers, spawn_approval_watchers,
 };
 use crate::{
-    agent_events, agents, api_error, backend_startup, clock_skew, connectivity,
-    device_repair_required, gateway_listener, hash_token, i18n, load_config, lock_devices,
-    now_unix_ms, require_device_or_peer, scrollback, state_dir, state_lock, transport,
-    unreachable_listen_warning, warn_about_missing_backend_programs, ApiResult, AppState, Config,
-    APPROVAL_EVENT_CAPACITY, MAX_REQUEST_BODY_BYTES,
+    agent_events, agents, api_error, clock_skew, connectivity, device_repair_required,
+    gateway_listener, hash_token, i18n, load_config, lock_devices, now_unix_ms,
+    require_device_or_peer, scrollback, state_dir, state_lock, transport,
+    unreachable_listen_warning, ApiResult, AppState, Config, APPROVAL_EVENT_CAPACITY,
+    MAX_REQUEST_BODY_BYTES,
 };
+
+/// Say once that the sessions of the removed tmux, Herdr and Desktop-terminal
+/// backends a config still named are no longer managed, and write the config
+/// back without them (and without the settings that applied only to them), so
+/// the next start and every single-key writer see the clean file. The file as
+/// it was is kept beside it (`config.json.before-herdr-core`) for a rollback.
+/// Their servers and terminals are left running; nothing is killed or
+/// migrated.
+fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
+    let retired = crate::platform::config::retired_sessions();
+    if retired.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "terminal sessions of removed backends are no longer managed: {}. A tmux or Herdr \
+         session still running keeps running outside the gateway; terminals now use the \
+         built-in herdr-core.",
+        retired.join(", ")
+    );
+    let backup = config_file.with_file_name(format!(
+        "{}.before-herdr-core",
+        config_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json")
+    ));
+    let written = crate::platform::store::acquire_config_lock(config_file).and_then(|_lock| {
+        if !backup.exists() {
+            crate::write_secret_file(&backup, &std::fs::read(config_file)?)?;
+        }
+        crate::write_config(config_file, config)
+    });
+    if let Err(error) = written {
+        tracing::warn!("could not rewrite {}: {error:#}", config_file.display());
+    }
+}
 
 pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // Register before any owned child can start. File guards below are kept
@@ -58,7 +94,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;
     let config = load_config(config_path)?;
-    warn_about_missing_backend_programs(&config);
     let addr: SocketAddr = config
         .listen
         .parse()
@@ -71,6 +106,9 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
 
     // Bind successfully before starting anything on the user's behalf.
     let listener = gateway_listener::bind(addr).await?;
+    // Only a gateway that holds its state and its port rewrites the config:
+    // a start that fails leaves the file as it found it.
+    retire_legacy_sessions(&config_file, &config);
     // Per process: minted now, removed when the gateway stops.
     let _identity = if config.mcp.enabled {
         Some(crate::mcp::mint_identity()?)
@@ -136,9 +174,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             .ok(),
         None => None,
     };
-    // One background attempt per opted-in backend; no restart/logging loop.
-    backend_startup::spawn(&config);
-
     let state_directory = state_dir()?;
     let agent_runtime = agents::compose::build_runtime(
         agents::compose::RuntimeSettings::from_config(&config),
@@ -146,7 +181,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         Some(state_directory.clone()),
     );
 
-    agent_runtime.observe_terminal_sessions(&config.sessions);
+    agent_runtime.observe_sessions();
 
     let scrollback = Arc::new(Mutex::new(scrollback::ScrollbackStore::new(
         config.history.capture,
@@ -236,14 +271,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             crate::mcp::local_url(&state.config.listen),
         );
     }
-    tracing::info!(
-        "agents started from a phone or an MCP caller launch with: {}",
-        crate::agents::tasks::launch_defaults(
-            &state.config.agent_launch_args,
-            state.config.agent_trust_folders
-        )
-        .join(" | ")
-    );
     spawn_agent_notification_watchers(state.clone());
     spawn_agent_permission_watchers(state.clone());
     spawn_approval_watchers(state.clone());
@@ -258,7 +285,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     crate::tasks::driver::spawn_instruction_cleanup(state.clone());
     crate::tasks::notices::spawn(state.clone());
     crate::search::indexer::spawn(state.clone());
-    crate::tasks::pane_agent::warm_claude_probe(&state);
 
     let app = Router::new();
     let app = platform::routes::mount(app);

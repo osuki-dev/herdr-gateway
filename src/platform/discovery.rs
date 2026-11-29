@@ -10,7 +10,7 @@ use serde::{Deserialize, Serialize};
 use serde_json::{json, Value};
 
 use crate::backend::BackendKind;
-use crate::{ordered_sessions, session_capabilities, session_metadata, AppState};
+use crate::{ordered_sessions, session_metadata, AppState};
 
 /// Whether one agent can be used right now
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
@@ -190,27 +190,25 @@ pub struct TerminalBackendFeatures {
     /// (`lines=N`). The app hides pull-to-load-more when this is `false`.
     pub paged_history: bool,
     /// Ranged `recent-unwrapped` reads (`start`/`end` on the pane output
-    /// route) are served. false on herdr, which pages by a longer tail.
+    /// route) are served. false on herdr-core, which pages by a longer tail.
     pub range_reads: bool,
     /// Terminals only: no terminal agents (spawn, task delegation to a pane
-    /// agent, agent prompts) on this backend -- herdr-core. Absent (false) from
-    /// older gateways, whose every backend runs them.
+    /// agent, agent prompts). Always true now; absent (false) from older
+    /// gateways, whose tmux and Herdr backends ran them.
     #[serde(default)]
     pub terminals_only: bool,
 }
 
 impl TerminalBackendFeatures {
-    /// tmux serves a range on every version the gateway supports -- the
-    /// wrap snap that needs tmux 3.7 is best-effort and never fails the read.
-    /// herdr's `pane.read` takes no range (see `herdr_pane_output`) but its
-    /// history still pages by re-reading a longer tail, so it gets
-    /// `paged_history` without `range_reads`. A backend that is not connected
-    /// serves nothing.
+    /// herdr-core's read takes no range, but its history still pages by
+    /// re-reading a longer tail, so it gets `paged_history` without
+    /// `range_reads`. A backend that is not connected serves nothing.
     pub(crate) fn for_backend(kind: BackendKind, connected: bool) -> Self {
+        let BackendKind::HerdrCore = kind;
         Self {
             paged_history: connected,
-            range_reads: connected && kind == BackendKind::Tmux,
-            terminals_only: kind == BackendKind::HerdrCore,
+            range_reads: false,
+            terminals_only: true,
         }
     }
 }
@@ -292,11 +290,9 @@ pub(crate) async fn build_terminal_plane_discovery(state: &AppState) -> Terminal
             .unwrap_or(false);
         any_connected |= is_connected;
 
-        let capabilities = session_capabilities(
-            session.backend,
-            is_connected,
-            metadata.get("version").and_then(Value::as_str),
-        );
+        // No session offers more than the build (Herdr collaboration was
+        // the one capability that was per session).
+        let capabilities: Vec<String> = Vec::new();
 
         backends.push(TerminalBackendDiscoveryInfo {
             session_id: session.id.clone(),
@@ -311,7 +307,7 @@ pub(crate) async fn build_terminal_plane_discovery(state: &AppState) -> Terminal
                 .get("protocol")
                 .and_then(Value::as_str)
                 .map(String::from),
-            capabilities: capabilities.into_iter().map(String::from).collect(),
+            capabilities,
             keyboard: metadata
                 .get("keyboard")
                 .cloned()
@@ -329,9 +325,7 @@ pub(crate) async fn build_terminal_plane_discovery(state: &AppState) -> Terminal
         None
     };
 
-    let has_pty = backends
-        .iter()
-        .any(|b| matches!(b.kind.as_str(), "tmux" | "pty" | "herdr" | "herdr-core"));
+    let has_pty = !backends.is_empty();
 
     TerminalPlaneDiscovery {
         supported,
@@ -506,13 +500,7 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
     if !authenticated {
         planes.agents.redact_endpoints();
     }
-    let collaboration_somewhere = planes.terminal.backends.iter().any(|b| {
-        b.capabilities
-            .iter()
-            .any(|c| c == crate::AGENT_COLLABORATION_CAPABILITY)
-    });
     let legacy_capabilities: Vec<String> = crate::gateway_capabilities(
-        collaboration_somewhere,
         state.config.mcp.enabled && crate::mcp::serves_agents(&state.config.listen),
         state.config.history.checkpoints(),
         crate::platform::metadata::herdr_core_ready(&state.config),
@@ -926,8 +914,8 @@ mod tests {
     #[test]
     fn mcp_server_capability_follows_the_config() {
         assert!(!crate::API_CAPABILITIES.contains(&"mcp_server"));
-        assert!(crate::gateway_capabilities(false, true, false, false).contains(&"mcp_server"));
-        assert!(!crate::gateway_capabilities(false, false, false, false).contains(&"mcp_server"));
+        assert!(crate::gateway_capabilities(true, false, false).contains(&"mcp_server"));
+        assert!(!crate::gateway_capabilities(false, false, false).contains(&"mcp_server"));
     }
 
     #[test]
@@ -1002,29 +990,6 @@ mod tests {
     }
 
     #[test]
-    fn paged_history_and_range_reads_follow_the_backend() {
-        let f = |kind, connected| {
-            let f = TerminalBackendFeatures::for_backend(kind, connected);
-            (f.paged_history, f.range_reads)
-        };
-        assert_eq!(f(BackendKind::Tmux, true), (true, true));
-        // herdr pages by a longer tail; its `pane.read` has no range.
-        assert_eq!(f(BackendKind::Herdr, true), (true, false));
-        assert_eq!(f(BackendKind::Tmux, false), (false, false));
-        assert_eq!(f(BackendKind::Herdr, false), (false, false));
-
-        // An older gateway's backend entry, without the field, reads as
-        // "cannot page" rather than failing to parse.
-        let legacy: TerminalBackendDiscoveryInfo = serde_json::from_value(json!({
-            "sessionId": "s1", "label": "t", "kind": "tmux", "connected": true,
-            "capabilities": []
-        }))
-        .unwrap();
-        assert!(!legacy.features.paged_history);
-        assert!(!legacy.features.range_reads);
-    }
-
-    #[test]
     fn terminal_plane_discovery_serializes_with_camel_case() {
         let info = TerminalPlaneDiscovery {
             supported: true,
@@ -1042,7 +1007,7 @@ mod tests {
                     &crate::backend::NamedKey::ALL,
                     true,
                 )),
-                features: TerminalBackendFeatures::for_backend(BackendKind::Tmux, true),
+                features: TerminalBackendFeatures::for_backend(BackendKind::HerdrCore, true),
             }],
             features: TerminalFeatures {
                 captured_history: true,
@@ -1064,7 +1029,7 @@ mod tests {
         assert_eq!(val["backends"][0]["keyboard"]["version"], 1);
         assert_eq!(val["backends"][0]["keyboard"]["extended"], true);
         assert_eq!(val["backends"][0]["features"]["pagedHistory"], true);
-        assert_eq!(val["backends"][0]["features"]["rangeReads"], true);
+        assert_eq!(val["backends"][0]["features"]["rangeReads"], false);
         assert_eq!(
             val["backends"][0]["keyboard"]["modifiers"],
             json!(["ctrl", "alt", "shift"])

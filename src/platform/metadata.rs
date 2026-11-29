@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use serde_json::{json, Value};
 
 use super::discovery;
-use crate::backend::{self, BackendError, BackendFuture, BackendKind, Pane, TerminalBackend};
+use crate::backend::{BackendFuture, Pane, TerminalBackend};
 use crate::{
     backend_endpoint, terminal_backend, ApiResult, AppState, Config, SessionConfig,
     HERDR_PROTOCOL_MIN,
@@ -36,7 +36,7 @@ pub(crate) const GATEWAY_API_MAJOR: u64 = 1;
 /// exists, the code path is compiled in, and no backend can take it away.
 ///
 /// A feature whose availability depends on the terminal on the other side does
-/// not belong in this list -- see [`AGENT_COLLABORATION_CAPABILITY`].
+/// not belong in this list -- see [`HERDR_CORE_CAPABILITIES`].
 pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::orchestration::CAPABILITY,
     crate::orchestration::POOL_CAPABILITY,
@@ -63,8 +63,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Pushes about a native agent session carry `asid` and `agent_id` (never
     // the asid in `session_id`): `agent.completed` when its turn ends (after
     // 30 s of idle, at most one per 2 min per session; not for a child session
-    // or a sub-task), plus `approval` and `question`. A pane that mirrors a
-    // session pushes nothing of its own.
+    // or a sub-task), plus `approval` and `question`.
     "native_agent_push",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
@@ -79,7 +78,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_message_generation_v1",
     "agent_session_runtime_v1",
     "codex_shared_daemon_v1",
-    "codex_shared_task_start_v1",
     "agent_session_refresh_v1",
     "agent_session_resume_v1",
     "agent_session_delete_scoped",
@@ -96,7 +94,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_history_window_options_v1",
     "agent_computer_context_v1",
     "agent_discovery",
-    "agent_spawn",
     "agent_timeline",
     // Older timeline pages; adapter support is separately declared per agent.
     "agent_timeline_earlier_v1",
@@ -128,8 +125,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "one_time_pairing_codes",
     "pane_context",
     "pane_approvals",
-    // Optional native ordinary-question attention; never inferred from status or text here.
-    "terminal_pending_user_input",
     "pane_composer",
     "pane_file_search",
     "pane_interrupt",
@@ -138,13 +133,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Segment-aware captured pagination in both memory and SQLite storage modes.
     "pane_captured_history_segments_v1",
     "pane_parts",
-    "codex_transcript_images_v1",
     "pane_parts_native",
     "pane_shortcuts",
-    // `skills` and `file_mentions` on the shortcuts answer, and
-    // `POST /api/sessions/{id}/agents/{target}/skill`: the skills the pane's
-    // agent runs, named by the client and typed by the gateway.
-    "pane_skills",
     // The same three Changes routes on a terminal pane, in its cwd.
     "pane_vcs_files",
     "configurable_agent_profiles",
@@ -159,9 +149,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // so a client can prewarm a whole session in one call. Announced so the
     // app can ask rather than probe for a 404 and guess at the shape.
     "session_snapshot",
-    "tasks",
     "terminal_backends",
-    "multiple_terminal_backends",
     "terminal_session_liveness",
     "terminal_input",
     // `planes.terminal.backends[].keyboard` in `/api/discovery`: the key
@@ -183,24 +171,17 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // the task tree: `parent_task_id`, `origin`, `label`, `requested_by` and
     // `children` on every task view and `GET /api/tasks?root=<id>`.
     "task_ledger_create",
-    // `POST /api/tasks` and `tasks.delegate` take a terminal agent kind
-    // (`codex`, `claude`, ...) as `agent_id`: the task is bound to the pane
-    // the agent was started in (`binding.kind == "pane"` with `agent_id`)
-    // and the create answer (state `dispatching`) carries `pane_id` instead
-    // of `asid`. Such a
-    // task is `done` only on its MUQUN_TASK_DONE marker; an idle agent is
-    // `idle_unconfirmed`.
-    "task_ledger_pane",
-    // `POST /api/tasks` takes `delivery: "session" | "pane"`, routed as said
-    // or `400 invalid_request` when that agent cannot do it; each discovery
-    // entry says what it can as `ledgerDelivery`, each terminal catalog entry
-    // as `ledger_delivery`. Absent, the agent kind decides as before.
+    // `POST /api/tasks` takes `delivery: "session"`, refused with `400
+    // invalid_request` when that agent has no session adapter attached
+    // (`"pane"` is `501 feature_unsupported`: agents are no longer started in
+    // terminal panes); each discovery entry says what it can as
+    // `ledgerDelivery`.
     "task_ledger_delivery",
-    // A delegation (session or terminal agent) is `done` only on an explicit
+    // A delegation is `done` only on an explicit
     // signal: the agent's `tasks.complete` MCP call, its MUQUN_TASK_DONE
     // marker line, or the device's `POST /api/tasks/{id}/complete` (for an
     // `idle_unconfirmed` or `waiting` task it opened). A session agent whose
-    // turn ends without one is `idle_unconfirmed`, as a terminal agent is.
+    // turn ends without one is `idle_unconfirmed`.
     "task_ledger_complete",
     // `DELETE /api/tasks/{id}` (an app device): an ended task -- done,
     // failed, cancelled or idle_unconfirmed -- goes with its history, and
@@ -236,36 +217,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // settings readback.
     "remote_gateway_update_v1",
 ];
-
-/// Handing a task to an agent the app did not start, and following it home.
-///
-/// Not in [`API_CAPABILITIES`], because this gateway build implementing the
-/// endpoints is not what decides whether the feature works. Two things the
-/// gateway does not control decide it:
-///
-///  1. **The backend must be Herdr.** An assignment is bound to an agent
-///     *instance* -- the identity of a process and its conversation -- and only
-///     the Herdr adapter has one to bind to. `TmuxBackend::start_agent` returns
-///     `instance_id: None`, and a pane id is not a substitute: panes are reused
-///     and renumbered, so a task bound to one can be delivered to whoever took
-///     the pane over. tmux sessions keep every ordinary terminal capability;
-///     they simply never see this one.
-///  2. **That Herdr must be 0.9.0 or newer.** Below it there is no instance
-///     identity on the wire at all.
-///
-/// Announcing it anyway -- which is what the static list did -- told a phone
-/// attached to a tmux session that collaboration was available, and left the
-/// only honest refusal to happen after the reader had written the task.
-///
-/// It is answered in two places, and they mean different things:
-///
-///  * `backends[].capabilities` in `/health` is the precise answer, per
-///    session. A client that has chosen a session should read that one.
-///  * the gateway-wide `capabilities` array carries it when *any* configured
-///    session qualifies. That is what an app too old to read the per-session
-///    list sees, and it is the weaker claim on purpose: "somewhere on this
-///    machine", not "on the session you are looking at".
-pub(crate) const AGENT_COLLABORATION_CAPABILITY: &str = "agent_collaboration";
 
 /// `/mcp` on this listener: the gateway as an MCP server for agents on this
 /// machine (loopback, assistant token). Also `transports.mcp` in discovery.
@@ -306,37 +257,10 @@ pub(crate) fn herdr_core_ready(config: &crate::Config) -> bool {
     }
 }
 
-/// The first Herdr that puts an opaque agent instance id on the wire.
-///
-/// The same floor `herdr_owns_prompt_submission` uses, and not a coincidence:
-/// 0.9.0 is the release that made an agent addressable as something other than
-/// the pane it happens to occupy.
-pub(crate) const HERDR_COLLABORATION_MIN: (u64, u64, u64) = (0, 9, 0);
-
-/// What one session offers beyond what the build offers, from the three facts
-/// `/health` already has about it.
-///
-/// Pure, so every combination -- including the ones that need a real Herdr or a
-/// real tmux server to reach -- is a unit test rather than a manual check.
-pub(crate) fn session_capabilities(
-    kind: BackendKind,
-    connected: bool,
-    version: Option<&str>,
-) -> Vec<&'static str> {
-    if connected
-        && kind == BackendKind::Herdr
-        && backend::version_at_least(version, HERDR_COLLABORATION_MIN)
-    {
-        vec![AGENT_COLLABORATION_CAPABILITY]
-    } else {
-        Vec::new()
-    }
-}
-
 /// The gateway-wide list: the build's own capabilities, plus `mcp_server`
 /// while `mcp.enabled` is true, plus the history checkpoint capability while
-/// `history.storage` is `sqlite`, plus collaboration if at least one
-/// configured session can actually deliver it.
+/// `history.storage` is `sqlite`, plus the herdr-core capabilities while kept
+/// terminals work.
 ///
 /// Nothing else in the list is conditional, and nothing else should become
 /// conditional without the same justification (both config-gated entries have
@@ -344,7 +268,6 @@ pub(crate) fn session_capabilities(
 /// with a socket is a capability a client has to re-check, and every entry in
 /// [`API_CAPABILITIES`] is true for as long as this binary is running.
 pub(crate) fn gateway_capabilities(
-    collaboration_somewhere: bool,
     mcp_enabled: bool,
     history_checkpoints: bool,
     herdr_core_ready: bool,
@@ -358,9 +281,6 @@ pub(crate) fn gateway_capabilities(
     }
     if history_checkpoints && crate::terminal::backend::PROCESS_IDENTITY_SUPPORTED {
         capabilities.push(HISTORY_CHECKPOINT_CAPABILITY);
-    }
-    if collaboration_somewhere {
-        capabilities.push(AGENT_COLLABORATION_CAPABILITY);
     }
     capabilities
 }
@@ -399,21 +319,8 @@ pub(crate) async fn gateway_metadata(
     let mut backends = Vec::with_capacity(state.config.sessions.len());
     let mut primary_metadata = None;
     let mut legacy_herdr = None;
-    // Set by any session that can deliver a collaboration task, which is what
-    // the gateway-wide list gets to claim. See `AGENT_COLLABORATION_CAPABILITY`
-    // for why that claim is weaker than the per-session one beside it.
-    let mut collaboration_somewhere = false;
     for session in &state.config.sessions {
         let (metadata, compatibility) = session_metadata(session).await;
-        let capabilities = session_capabilities(
-            session.backend,
-            metadata
-                .get("connected")
-                .and_then(Value::as_bool)
-                .unwrap_or(false),
-            metadata.get("version").and_then(Value::as_str),
-        );
-        collaboration_somewhere |= !capabilities.is_empty();
         let metadata = json!({
             "sessionId": session.id,
             "label": session.label,
@@ -421,12 +328,10 @@ pub(crate) async fn gateway_metadata(
             "connected": metadata.get("connected").cloned().unwrap_or(json!(false)),
             "version": metadata.get("version").cloned().unwrap_or(Value::Null),
             "protocol": metadata.get("protocol").cloned().unwrap_or(Value::Null),
-            // Always present, empty included: an app that finds the key knows
-            // this gateway answers per session, and can stop guessing at the
-            // backend's version itself. An app that does not find it is talking
-            // to a gateway that predates the field and falls back to the
-            // gateway-wide list.
-            "capabilities": capabilities,
+            // Always present and empty: no session offers more than the
+            // build (Herdr collaboration was the one thing that did). An app
+            // that finds the key stops guessing from the backend's version.
+            "capabilities": [],
         });
         if let Some(primary_session) = primary {
             if session.id == primary_session.id {
@@ -447,7 +352,6 @@ pub(crate) async fn gateway_metadata(
         "minimumCompatibleApiVersion": "1.0.0",
         "legacyUnversionedApi": true,
         "capabilities": gateway_capabilities(
-            collaboration_somewhere,
             // Not when this gateway's agents cannot reach /mcp (its loopback
             // listener could not be bound).
             state.config.mcp.enabled && crate::mcp::serves_agents(&state.config.listen),
@@ -494,13 +398,6 @@ pub(crate) fn is_tailscale_ipv4(ip: std::net::Ipv4Addr) -> bool {
     octets[0] == 100 && (64..=127).contains(&octets[1])
 }
 
-/// Whether a Herdr socket protocol is one this gateway will serve.
-///
-/// Open-ended above [`HERDR_PROTOCOL_MIN`]; see that constant for why.
-pub(crate) fn herdr_protocol_supported(protocol: u64) -> bool {
-    protocol >= HERDR_PROTOCOL_MIN
-}
-
 pub(crate) static SESSION_METADATA_CACHE: std::sync::OnceLock<
     Mutex<HashMap<String, CachedMetadata>>,
 > = std::sync::OnceLock::new();
@@ -536,14 +433,7 @@ pub(crate) async fn session_metadata_uncached(session: &SessionConfig) -> (Value
     backend_metadata(session, backend.as_ref()).await
 }
 
-/// `connected` is the live answer: the backend's server is up and answers.
-///
-/// `metadata()` alone is not that on tmux -- it is `tmux -V`, which only says
-/// the binary is installed, so a Mac with no tmux server running reported
-/// `connected: true` and the app sat on a loader instead of showing that the
-/// terminal is unavailable. `probe_reachable` asks the server itself
-/// (`list-sessions`, which never starts one) and is what decides. Herdr's
-/// `metadata()` is already a socket `ping`, and its probe is the trait default.
+/// `connected` is the live answer: herdr-core's `metadata()` is its `hello`.
 /// The answer rides `session_metadata`'s one-second cache, so a server started
 /// later reads as connected on the next poll, with no gateway restart.
 pub(crate) async fn backend_metadata(
@@ -551,22 +441,6 @@ pub(crate) async fn backend_metadata(
     backend: &dyn TerminalBackend,
 ) -> (Value, Value) {
     match backend.metadata().await {
-        Ok(metadata)
-            if !tokio::time::timeout(SESSION_PROBE_TIMEOUT, backend.probe_reachable())
-                .await
-                .is_ok_and(|reachable| reachable.unwrap_or(true)) =>
-        {
-            // An ordinary state, not a failure worth a warning on every poll:
-            // nobody has started a server yet.
-            tracing::debug!(
-                "terminal backend for session {} has no running server",
-                session.id
-            );
-            (
-                json!({ "kind": metadata.kind, "connected": false, "version": metadata.version }),
-                json!({ "connected": false, "error": "Terminal backend is unavailable" }),
-            )
-        }
         Ok(metadata) => {
             if backend_came_back(&session.id) {
                 tracing::info!("terminal backend for session {} answers again", session.id);
@@ -574,16 +448,15 @@ pub(crate) async fn backend_metadata(
             // Asked here so it rides the same short-lived cache as the
             // version: discovery is polled, and on tmux this is a process.
             let keyboard = backend.keyboard(&metadata).await.ok().flatten();
-            // A backend that does not report a protocol at all is taken at the
-            // floor rather than refused: absent is not the same as too old.
+            // The legacy `herdr` compatibility envelope older Apps read
+            // (`connected` must be true and `compatible` not false); its
+            // protocol fields describe no Herdr any more.
             let compatibility_protocol = metadata.protocol.unwrap_or(HERDR_PROTOCOL_MIN);
-            let compatible = matches!(metadata.kind, BackendKind::Tmux | BackendKind::HerdrCore)
-                || herdr_protocol_supported(compatibility_protocol);
             let mut compatibility = json!({
                 "connected": true,
                 "version": metadata.version,
                 "protocol": compatibility_protocol,
-                "compatible": compatible,
+                "compatible": true,
                 "supportedProtocolMin": HERDR_PROTOCOL_MIN,
                 // `null` is the ceiling: explicitly open-ended, which a client
                 // can tell apart from a gateway too old to send the field.
@@ -768,19 +641,7 @@ pub(crate) async fn ordered_sessions(state: &AppState) -> Vec<&SessionConfig> {
     let liveness =
         futures::future::join_all(state.config.sessions.iter().map(|session| async move {
             let backend = terminal_backend(session);
-            // `probe_reachable` catches the one case `list_panes` cannot tell
-            // apart on its own: tmux's `list_output` deliberately maps "no
-            // server running" onto an empty pane list for every other
-            // caller, which would otherwise make a dead tmux backend
-            // indistinguishable from a live one that holds nothing. Both
-            // calls run inside the one probe `session_liveness` bounds, so a
-            // dead backend is still discovered by a single timeout, not two.
-            let probe = async {
-                match backend.probe_reachable().await {
-                    Ok(false) => Err(BackendError::Unavailable),
-                    _ => backend.list_panes_for_liveness().await,
-                }
-            };
+            let probe = async move { backend.list_panes_for_liveness().await };
             session_liveness(Box::pin(probe), SESSION_PROBE_TIMEOUT).await
         }))
         .await;
@@ -825,6 +686,7 @@ impl SessionLivenessCache {
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::{BackendError, Pane};
     use crate::*;
 
     #[test]
@@ -884,10 +746,10 @@ mod tests {
     #[test]
     fn sorting_by_the_key_orders_without_dropping_anyone() {
         let sessions = [
-            liveness_session("herdr-empty", BackendKind::Herdr),
-            liveness_session("tmux-dead", BackendKind::Tmux),
-            liveness_session("herdr-live", BackendKind::Herdr),
-            liveness_session("tmux-empty", BackendKind::Tmux),
+            liveness_session("herdr-empty", BackendKind::HerdrCore),
+            liveness_session("tmux-dead", BackendKind::HerdrCore),
+            liveness_session("herdr-live", BackendKind::HerdrCore),
+            liveness_session("tmux-empty", BackendKind::HerdrCore),
         ];
         let liveness = [
             SessionLiveness::Empty,
@@ -920,9 +782,9 @@ mod tests {
     #[test]
     fn every_session_survives_when_all_are_unreachable() {
         let sessions = [
-            liveness_session("a", BackendKind::Herdr),
-            liveness_session("b", BackendKind::Tmux),
-            liveness_session("c", BackendKind::Herdr),
+            liveness_session("a", BackendKind::HerdrCore),
+            liveness_session("b", BackendKind::HerdrCore),
+            liveness_session("c", BackendKind::HerdrCore),
         ];
         let mut order: Vec<usize> = (0..sessions.len()).collect();
         order.sort_by_key(|&index| session_order_key(index, SessionLiveness::Unreachable));
@@ -1024,7 +886,7 @@ mod tests {
                     .join(format!("tmux-absent-{}.sock", uuid::Uuid::new_v4()))
                     .to_string_lossy()
                     .into_owned(),
-                backend: BackendKind::Tmux,
+                backend: BackendKind::HerdrCore,
             },
             herdr.session("herdr-live"),
         ];
@@ -1063,14 +925,14 @@ mod tests {
                     .join(format!("tmux-absent-{}.sock", uuid::Uuid::new_v4()))
                     .to_string_lossy()
                     .into_owned(),
-                backend: BackendKind::Tmux,
+                backend: BackendKind::HerdrCore,
             },
             herdr.session("herdr-live"),
         ];
 
         let metadata = gateway_metadata(&state, false).await.unwrap();
         assert_eq!(metadata["backend"]["sessionId"], "herdr-live");
-        assert_eq!(metadata["backend"]["kind"], json!(BackendKind::Herdr));
+        assert_eq!(metadata["backend"]["kind"], json!(BackendKind::HerdrCore));
     }
 
     /// Ordering must never turn into filtering: every configured session is
@@ -1086,7 +948,7 @@ mod tests {
                 .join(format!("tmux-absent-{}.sock", uuid::Uuid::new_v4()))
                 .to_string_lossy()
                 .into_owned(),
-            backend: BackendKind::Tmux,
+            backend: BackendKind::HerdrCore,
         });
         let configured = state.config.sessions.len();
         let preferred = state.config.sessions[0].id.clone();
@@ -1132,7 +994,7 @@ mod tests {
                     .join(format!("tmux-absent-{}.sock", uuid::Uuid::new_v4()))
                     .to_string_lossy()
                     .into_owned(),
-                backend: BackendKind::Tmux,
+                backend: BackendKind::HerdrCore,
             },
             empty_herdr.session("herdr-empty"),
         ];
@@ -1161,7 +1023,7 @@ mod tests {
                     .join(format!("herdr-absent-{}.sock", uuid::Uuid::new_v4()))
                     .to_string_lossy()
                     .into_owned(),
-                backend: BackendKind::Herdr,
+                backend: BackendKind::HerdrCore,
             },
             busy_herdr.session("busy"),
         ];
@@ -1170,63 +1032,6 @@ mod tests {
             .await
             .unwrap();
         assert_eq!(session_ids(&response.0), vec!["busy", "empty", "dead"]);
-    }
-
-    /// Same regression as `sessions_endpoint_puts_a_live_backend_ahead_of_a_configured_but_dead_one`,
-    /// but against a genuinely live tmux server instead of a fake -- on a
-    /// private socket this test creates and owns, never the developer's
-    /// default tmux server. Requires `tmux` on `PATH` and permission to
-    /// create a Unix socket, so it is `--ignored` like the other isolated
-    /// tmux contract tests.
-    #[tokio::test]
-    #[ignore = "requires permission to create a local tmux Unix socket"]
-    async fn sessions_endpoint_puts_a_live_isolated_tmux_session_ahead_of_a_dead_herdr_one() {
-        if tokio::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .await
-            .is_err()
-        {
-            eprintln!("skipping: no tmux on PATH");
-            return;
-        }
-        let socket_path = short_test_socket("gw-live");
-        let tmux = backend::TmuxBackend::new(Some(socket_path.clone()));
-        let workspace = tmux
-            .create_workspace(&BackendCreateWorkspace {
-                cwd: Some(std::env::temp_dir()),
-                label: Some("gateway-sessions-live".into()),
-                focus: true,
-                env: None,
-            })
-            .await
-            .unwrap();
-
-        let mut state = test_state("admin", vec![test_device("d1", "token")]);
-        state.config.sessions = vec![
-            SessionConfig {
-                id: "herdr-dead".into(),
-                label: "herdr".into(),
-                socket_path: std::env::temp_dir()
-                    .join(format!("herdr-absent-{}.sock", uuid::Uuid::new_v4()))
-                    .to_string_lossy()
-                    .into_owned(),
-                backend: BackendKind::Herdr,
-            },
-            SessionConfig {
-                id: "tmux-live".into(),
-                label: "tmux".into(),
-                socket_path: socket_path.to_string_lossy().into_owned(),
-                backend: BackendKind::Tmux,
-            },
-        ];
-
-        let response = sessions(State(state), bearer_headers("token"))
-            .await
-            .unwrap();
-        assert_eq!(session_ids(&response.0), vec!["tmux-live", "herdr-dead"]);
-
-        tmux.close_workspace(&workspace.id).await.unwrap();
     }
 
     /// `transportSecurity.applicationLayerEncryption` was hardcoded `false`,
@@ -1275,51 +1080,6 @@ mod tests {
         assert_eq!(transport_protection(&config), "unencrypted-http");
     }
 
-    /// Collaboration is the one capability that is not a property of this
-    /// build, so it is the one capability that has to be earned per session.
-    #[test]
-    fn collaboration_is_announced_only_for_a_connected_modern_herdr() {
-        assert_eq!(
-            session_capabilities(BackendKind::Herdr, true, Some("0.9.0")),
-            vec![AGENT_COLLABORATION_CAPABILITY]
-        );
-        for version in ["v0.9.1", "0.10.0", "1.0.0", "0.9.0+build"] {
-            assert_eq!(
-                session_capabilities(BackendKind::Herdr, true, Some(version)),
-                vec![AGENT_COLLABORATION_CAPABILITY],
-                "{version} should carry collaboration"
-            );
-        }
-
-        // A Herdr too old to put an instance id on the wire, and a version
-        // string nobody can read, are both refused rather than guessed at.
-        for version in [
-            Some("0.8.9"),
-            Some("0.9.0-rc.1"),
-            Some("0.9"),
-            Some("x"),
-            None,
-        ] {
-            assert!(
-                session_capabilities(BackendKind::Herdr, true, version).is_empty(),
-                "{version:?} should not carry collaboration"
-            );
-        }
-
-        // tmux keeps every other capability and never gains this one: it has no
-        // agent instance identity to bind an assignment to.
-        for version in [Some("3.6"), Some("99.0.0"), None] {
-            assert!(
-                session_capabilities(BackendKind::Tmux, true, version).is_empty(),
-                "tmux {version:?} should not carry collaboration"
-            );
-        }
-
-        // A backend that is not answering cannot deliver anything, whatever
-        // version it reported the last time it did.
-        assert!(session_capabilities(BackendKind::Herdr, false, Some("0.9.0")).is_empty());
-    }
-
     /// The checkpoint capability means "enabled": an App offers restart-surviving
     /// history only on a gateway whose storage is `sqlite`.
     #[tokio::test]
@@ -1331,13 +1091,11 @@ mod tests {
             cfg!(any(target_os = "linux", target_os = "macos"))
         );
         assert_eq!(
-            gateway_capabilities(false, false, true, false)
-                .contains(&HISTORY_CHECKPOINT_CAPABILITY),
+            gateway_capabilities(false, true, false).contains(&HISTORY_CHECKPOINT_CAPABILITY),
             supported,
             "sqlite storage announces checkpoints only where identity is verifiable"
         );
-        assert!(!gateway_capabilities(false, false, false, false)
-            .contains(&HISTORY_CHECKPOINT_CAPABILITY));
+        assert!(!gateway_capabilities(false, false, false).contains(&HISTORY_CHECKPOINT_CAPABILITY));
         for (storage, capture, announced) in [
             (crate::platform::config::HistoryStorage::Memory, true, false),
             (
@@ -1369,198 +1127,6 @@ mod tests {
                 .any(|c| c == HISTORY_CHECKPOINT_CAPABILITY);
             assert_eq!(listed, announced && supported, "{storage:?} {capture}");
         }
-    }
-
-    /// The gateway-wide list is the weaker, older-app-facing claim: it says
-    /// "somewhere on this machine", and it must not disturb anything else.
-    #[test]
-    fn the_gateway_wide_list_adds_collaboration_and_changes_nothing_else() {
-        let without = gateway_capabilities(false, false, false, false);
-        let with = gateway_capabilities(true, false, false, false);
-
-        assert!(!without.contains(&AGENT_COLLABORATION_CAPABILITY));
-        assert!(with.contains(&AGENT_COLLABORATION_CAPABILITY));
-        assert!(
-            !API_CAPABILITIES.contains(&AGENT_COLLABORATION_CAPABILITY),
-            "collaboration must not be static: a tmux-only gateway would announce it"
-        );
-
-        // Every other capability is unconditional, and a tmux-only machine must
-        // lose exactly one thing by being tmux-only.
-        for capability in API_CAPABILITIES {
-            assert!(without.contains(capability), "{capability} went missing");
-            assert!(with.contains(capability), "{capability} went missing");
-        }
-        assert_eq!(without.len(), API_CAPABILITIES.len());
-        assert_eq!(with.len(), API_CAPABILITIES.len() + 1);
-
-        // Spawning is not collaboration. It runs on tmux -- `start_agent` there
-        // types the command and waits for the pane to show the agent -- so it
-        // stays in the static list and a tmux-only gateway still offers it.
-        assert!(without.contains(&"agent_spawn"));
-    }
-
-    #[test]
-    fn herdr_compatibility_has_a_floor_and_no_ceiling() {
-        // The floor is the actual contract: below it the JSON API is a
-        // different shape, so it stays frozen here on purpose.
-        assert_eq!(HERDR_PROTOCOL_MIN, 17);
-        assert!(!herdr_protocol_supported(1));
-        assert!(!herdr_protocol_supported(16));
-
-        // Both Herdr releases in play today.
-        assert!(herdr_protocol_supported(17)); // 0.7.5
-        assert!(herdr_protocol_supported(19)); // 0.8.0
-
-        // And everything above them. A Herdr newer than this build has ever
-        // seen is still served -- the protocol number tracks TUI wire changes
-        // the gateway never speaks, so a bump is not evidence of a break.
-        assert!(herdr_protocol_supported(20));
-        assert!(herdr_protocol_supported(99));
-        assert!(herdr_protocol_supported(u64::MAX));
-    }
-
-    /// A stand-in tmux whose "server" is a marker file: `list-sessions` and
-    /// `show-options` fail with tmux's own no-server message until something
-    /// creates it, and only `new-session`/`start-server` would. Every call is
-    /// logged so a test can tell exactly what the gateway ran.
-    struct FakeTmux {
-        dir: std::path::PathBuf,
-    }
-
-    impl FakeTmux {
-        fn new() -> Self {
-            use std::os::unix::fs::PermissionsExt;
-            let dir = std::env::temp_dir().join(format!("fake-tmux-{}", uuid::Uuid::new_v4()));
-            std::fs::create_dir_all(&dir).unwrap();
-            let script = format!(
-                "#!/bin/sh\ndir='{}'\necho \"$*\" >> \"$dir/log\"\n\
-                 case \"$1\" in\n  -V) echo 'tmux 3.5a'; exit 0;;\n  \
-                 new-session|start-server) : >> \"$dir/server\"; exit 0;;\nesac\n\
-                 if [ ! -f \"$dir/server\" ]; then\n  \
-                 echo 'no server running on /tmp/tmux-501/default' >&2; exit 1\nfi\n\
-                 case \"$1\" in\n  list-sessions) cat \"$dir/sessions\" 2>/dev/null; exit 0;;\n  \
-                 show-options) echo 'extended-keys on'; exit 0;;\nesac\nexit 1\n",
-                dir.display()
-            );
-            let binary = dir.join("tmux");
-            std::fs::write(&binary, script).unwrap();
-            std::fs::set_permissions(&binary, std::fs::Permissions::from_mode(0o700)).unwrap();
-            // Another test thread forking while the script was open for writing
-            // holds that descriptor until its exec; running the script meanwhile
-            // fails with ETXTBSY, which the backend reads as "tmux is absent".
-            // Wait that out here, then drop the probe's own log line.
-            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
-            while std::process::Command::new(&binary)
-                .arg("-V")
-                .output()
-                .is_err()
-            {
-                assert!(
-                    std::time::Instant::now() < deadline,
-                    "fake tmux never became executable"
-                );
-                std::thread::sleep(std::time::Duration::from_millis(10));
-            }
-            let _ = std::fs::remove_file(dir.join("log"));
-            Self { dir }
-        }
-
-        fn start_server(&self, sessions: &str) {
-            std::fs::write(self.dir.join("server"), "").unwrap();
-            std::fs::write(self.dir.join("sessions"), sessions).unwrap();
-        }
-
-        fn server_running(&self) -> bool {
-            self.dir.join("server").exists()
-        }
-
-        fn log(&self) -> String {
-            std::fs::read_to_string(self.dir.join("log")).unwrap_or_default()
-        }
-
-        async fn connected(&self) -> bool {
-            let backend = crate::backend::TmuxBackend::with_binary(self.dir.join("tmux"), None);
-            let session = SessionConfig {
-                id: "tmux".into(),
-                label: "tmux".into(),
-                socket_path: String::new(),
-                backend: BackendKind::Tmux,
-            };
-            let (metadata, compatibility) = backend_metadata(&session, &backend).await;
-            assert_eq!(metadata["connected"], compatibility["connected"]);
-            metadata["connected"].as_bool().unwrap()
-        }
-    }
-
-    impl Drop for FakeTmux {
-        fn drop(&mut self) {
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[tokio::test]
-    async fn tmux_without_a_server_is_not_connected_even_though_the_binary_answers() {
-        let tmux = FakeTmux::new();
-        assert!(!tmux.connected().await);
-    }
-
-    #[tokio::test]
-    async fn tmux_with_a_server_and_no_sessions_is_connected() {
-        let tmux = FakeTmux::new();
-        tmux.start_server("");
-        assert!(tmux.connected().await);
-    }
-
-    #[tokio::test]
-    async fn tmux_with_a_server_and_sessions_is_connected() {
-        let tmux = FakeTmux::new();
-        tmux.start_server("main\nwork\n");
-        assert!(tmux.connected().await);
-    }
-
-    #[tokio::test]
-    async fn asking_whether_tmux_is_connected_never_starts_a_server() {
-        let tmux = FakeTmux::new();
-        assert!(!tmux.connected().await);
-        assert!(!tmux.server_running(), "the probe started a server");
-        let log = tmux.log();
-        assert!(log.contains("list-sessions"), "{log}");
-        for starts in ["new-session", "start-server", "new "] {
-            assert!(!log.contains(starts), "ran {starts:?}: {log}");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_tmux_server_started_later_reads_as_connected_without_a_restart() {
-        let tmux = FakeTmux::new();
-        assert!(!tmux.connected().await);
-        tmux.start_server("main\n");
-        assert!(tmux.connected().await);
-    }
-
-    /// The same against a real tmux on a private socket: not connected, and
-    /// asking left no socket behind, so no server was started.
-    #[tokio::test]
-    async fn a_real_tmux_with_no_server_is_not_connected_and_stays_serverless() {
-        if tokio::process::Command::new("tmux")
-            .arg("-V")
-            .output()
-            .await
-            .is_err()
-        {
-            return;
-        }
-        let socket = crate::short_test_socket("gw-conn");
-        let session = SessionConfig {
-            id: "tmux".into(),
-            label: "tmux".into(),
-            socket_path: socket.to_string_lossy().into_owned(),
-            backend: BackendKind::Tmux,
-        };
-        let (metadata, _) = session_metadata_uncached(&session).await;
-        assert_eq!(metadata["connected"], false);
-        assert!(!socket.exists(), "discovery started a tmux server");
     }
 
     #[test]

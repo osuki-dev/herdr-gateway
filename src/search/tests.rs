@@ -132,10 +132,7 @@ fn a_task_session_is_indexed_without_its_plumbing() {
             "a",
             TimelineRole::Assistant,
             AgentPart::Text {
-                text: format!(
-                    "Renamed it.\n{} renamed",
-                    crate::tasks::pane_agent::DONE_MARKER
-                ),
+                text: format!("Renamed it.\n{} renamed", crate::tasks::marker::DONE_MARKER),
             },
         ),
     ];

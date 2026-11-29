@@ -76,9 +76,11 @@ impl OrderError {
 }
 
 pub struct CodexDriver {
+    /// Whether session runtimes are reported at all (`observe_runtime`):
+    /// the observed managers do; a bare driver answers none.
+    observes_runtime: bool,
     client: Arc<CodexClient>,
     account_limits: super::account_limits::Cache,
-    terminal_runtime: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
     native_sessions: Option<Arc<super::native_sessions::NativeSessions>>,
     presentations: std::sync::Mutex<super::presentation::Cache>,
     /// Isolated optional reads never consume the foreground history slot. No
@@ -321,8 +323,8 @@ impl CodexDriver {
         Self {
             client,
             account_limits: Default::default(),
-            terminal_runtime: None,
             native_sessions: None,
+            observes_runtime: false,
             presentations: std::sync::Mutex::new(super::presentation::Cache::default()),
             title_reader: Mutex::new(None),
             loaded: Arc::new(Mutex::new(HashSet::new())),
@@ -530,13 +532,6 @@ impl CodexDriver {
             .map_err(SendFailure::after_write)
     }
 
-    pub(crate) fn observe_terminals(
-        &mut self,
-        observer: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
-    ) {
-        self.terminal_runtime = observer;
-    }
-
     pub(crate) fn restore_native_sessions(
         &mut self,
         sessions: Option<Arc<super::native_sessions::NativeSessions>>,
@@ -571,36 +566,25 @@ impl CodexDriver {
     }
 
     /// A thread this Gateway has joined on the shared daemon is driven
-    /// natively. A pane whose Codex reports the same thread is still linked, so
-    /// clients can open it and the pane's own push is known to be covered.
-    fn subscribed_runtime(&self, terminal: Option<RuntimeTerminal>) -> SessionRuntime {
+    /// natively.
+    fn subscribed_runtime(&self) -> SessionRuntime {
         SessionRuntime {
             transcript: Some(TranscriptSource::Live),
             source: RuntimeSource::Native,
             interaction: RuntimeInteraction::Native,
             status: None,
-            terminal,
+            terminal: None,
             reason: None,
         }
     }
 
-    pub(crate) async fn runtime(&self, id: &str, fresh: bool) -> Option<SessionRuntime> {
-        // Same-server accepted rejoin is stronger than a terminal observation:
-        // both clients control this one runtime. Private writers keep the old
-        // conservative terminal precedence.
-        if self.client.is_shared() && self.client.is_subscribed(id) {
-            let terminal = match &self.terminal_runtime {
-                Some(observer) => observer.observe(id, false, fresh).await.terminal,
-                None => None,
-            };
-            return Some(self.subscribed_runtime(terminal));
-        }
-        let observer = self.terminal_runtime.as_ref()?;
-        let native = self.loaded.lock().await.contains(id) && !self.client.is_shared();
-        Some(
-            self.rollouts
-                .decorate(id, observer.observe(id, native, fresh).await),
-        )
+    /// Report each session's runtime from now on (see `cached_runtime`).
+    pub(crate) fn observe_runtime(&mut self) {
+        self.observes_runtime = true;
+    }
+
+    pub(crate) async fn runtime(&self, id: &str, _fresh: bool) -> Option<SessionRuntime> {
+        self.cached_runtime(id).await
     }
 
     async fn prepare_shared_interaction(&self, id: &str) -> Result<(), AgentError> {
@@ -611,18 +595,16 @@ impl CodexDriver {
         Ok(())
     }
 
-    /// Local metadata only. Native event processing must not await Herdr I/O.
+    /// Local metadata only: native event processing never awaits other I/O.
     pub(crate) async fn cached_runtime(&self, id: &str) -> Option<SessionRuntime> {
         if self.client.is_shared() && self.client.is_subscribed(id) {
-            let terminal = self
-                .terminal_runtime
-                .as_ref()
-                .and_then(|observer| observer.cached(id, false).terminal);
-            return Some(self.subscribed_runtime(terminal));
+            return Some(self.subscribed_runtime());
         }
-        let observer = self.terminal_runtime.as_ref()?;
+        if !self.observes_runtime {
+            return None;
+        }
         let native = self.loaded.lock().await.contains(id) && !self.client.is_shared();
-        Some(self.rollouts.decorate(id, observer.cached(id, native)))
+        Some(self.rollouts.decorate(id, local_runtime(native)))
     }
 
     async fn require_native_interaction(&self, id: &str) -> Result<(), AgentError> {
@@ -4303,9 +4285,7 @@ mod history_tests {
         .await;
         fixture.ready().await;
         let mut driver = CodexDriver::new(fixture.client.clone());
-        driver.observe_terminals(Some(crate::agents::terminal_runtime::TerminalRuntime::new(
-            &[],
-        )));
+        driver.observe_runtime();
         assert!(
             super::super::rollout::Rollouts::prepare(&driver, &thread)
                 .await
@@ -5690,5 +5670,29 @@ pub(crate) mod presentation_tests {
             ),
             wire
         );
+    }
+}
+
+/// The runtime of a session this driver did not join on a shared daemon:
+/// driven here when loaded by this private writer, otherwise not loaded.
+pub(crate) fn local_runtime(native: bool) -> SessionRuntime {
+    if native {
+        SessionRuntime {
+            transcript: None,
+            source: RuntimeSource::Native,
+            interaction: RuntimeInteraction::Native,
+            status: None,
+            terminal: None,
+            reason: None,
+        }
+    } else {
+        SessionRuntime {
+            transcript: None,
+            source: RuntimeSource::Unobserved,
+            interaction: RuntimeInteraction::Native,
+            status: None,
+            terminal: None,
+            reason: Some(RuntimeReason::NotLoaded),
+        }
     }
 }

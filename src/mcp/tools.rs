@@ -193,7 +193,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         ),
         TaskError::DelegationScopeUnsupported => fail(
             "delegation_scope_unsupported",
-            "This delivery cannot isolate computer credentials. Nothing was started. Use a supported task-bound terminal delivery.",
+            "This agent cannot isolate computer credentials for delegated work. Nothing was started.",
         ),
         TaskError::LineageUnresolved => fail(
             "lineage_unresolved",
@@ -221,6 +221,13 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::AgentUnavailable(_) => fail(
             "agent_unavailable",
             "That agent is not available on this computer.",
+        ),
+        TaskError::PaneAgentsUnsupported(agent) => fail(
+            "feature_unsupported",
+            &format!(
+                "'{agent}' cannot take tasks here: agents are no longer started in terminal \
+                 panes, and no agent session adapter serves it. Delegate to a session agent."
+            ),
         ),
         TaskError::UnknownModel(_) => invalid(
             "Unknown model for that agent. Use a model id from its catalog, or <provider_id>/<model_id>.",
@@ -398,10 +405,10 @@ impl ExecRunArgs {
 pub(crate) struct DelegateArgs {
     /// What the agent should do, in plain language.
     pub goal: String,
-    /// Absolute project directory on this computer (any existing one; for a terminal agent, where its pane opens).
+    /// Absolute project directory on this computer (any existing one).
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Agent to use: a structured agent, e.g. "opencode", or any of the ten native agents (e.g. "claude", "codex", "cursor") runs as a native session; an agent this computer has no adapter for, from the agent catalog, starts in a new terminal pane (model and variant are passed to its launch, mode does not apply). Default: the primary agent.
+    /// Agent to use: a structured agent, e.g. "opencode", or any of the native agents (e.g. "claude", "codex", "cursor"), run as an agent session. An agent with no session adapter on this computer is refused (feature_unsupported): agents are no longer started in terminal panes. Default: the primary agent.
     #[serde(default)]
     pub agent_id: Option<String>,
     /// Agent mode, e.g. "build" or "plan".
@@ -416,7 +423,7 @@ pub(crate) struct DelegateArgs {
     /// The computer to run on: "self" (default), or the name of a linked computer from fleet.describe (e.g. "mini"); cwd is then a directory on that computer.
     #[serde(default)]
     pub machine: Option<String>,
-    /// For a terminal agent: the terminal session to start it in, by its id on that computer (e.g. "default" for tmux, or a Herdr session's id). Default: the first that answers.
+    /// Not used to place an agent (agents no longer run in terminal panes); a terminal session id this computer does not have is still refused.
     #[serde(default)]
     pub terminal: Option<String>,
     /// Optional task_id of a previous completed/idle sub-task you created: sends this goal as a follow-up in that same warm agent session instead of cold-starting a new session.
@@ -2049,81 +2056,6 @@ mod tests {
             body["pane"],
             json!({ "session_id": "default", "pane_id": "w1:p9" })
         );
-    }
-
-    #[tokio::test]
-    async fn an_agent_delegates_to_a_terminal_agent_and_cancels_it() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
-        herdr.set_panes(json!([
-            { "pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t9" }
-        ]));
-        let mut state = output_state(&herdr);
-        state
-            .config
-            .agent_commands
-            .insert("claude".into(), "sh".into());
-        let mcp = MuqunMcp::new(state, session("%1"));
-        let args = DelegateArgs {
-            goal: "review the diff".into(),
-            cwd: None,
-            agent_id: Some("claude".into()),
-            mode: None,
-            model: None,
-            variant: None,
-            machine: None,
-            terminal: None,
-            reuse_task_id: None,
-            barrier_group: None,
-        };
-        let (error, _, task) = answer(mcp.tasks_delegate(Parameters(args)).await);
-        assert!(!error, "{task}");
-        assert_eq!(task["state"], "dispatching", "{task}");
-        assert_eq!(task["binding"]["kind"], "pane");
-        assert_eq!(task["binding"]["pane_id"], "w1:p9");
-        assert_eq!(task["binding"]["agent_id"], "claude");
-
-        let args = CancelArgs {
-            task_id: task["task_id"].as_str().unwrap().into(),
-        };
-        let (error, _, cancelled) = answer(mcp.tasks_cancel(Parameters(args)).await);
-        assert!(!error, "{cancelled}");
-        assert_eq!(cancelled["state"], "cancelled");
-        assert!(
-            mcp.state
-                .tasks
-                .pending_notices(0, 10)
-                .await
-                .unwrap()
-                .is_empty(),
-            "the caller's own cancel is not told back to it"
-        );
-        let key = crate::terminal::shortcuts::interrupt_key(Some("claude"), None);
-        assert!(
-            herdr.calls.lock().unwrap().iter().any(|call| {
-                call["method"] == "pane.send_keys"
-                    && call["params"]["pane_id"] == "w1:p9"
-                    && call["params"]["keys"][0] == key.as_str()
-            }),
-            "the pane agent was interrupted with {key}"
-        );
-
-        // A terminal session this computer does not have: refused, as an
-        // argument error, and nothing is made.
-        let args = DelegateArgs {
-            goal: "review the diff".into(),
-            cwd: None,
-            agent_id: Some("claude".into()),
-            mode: None,
-            model: None,
-            variant: None,
-            machine: None,
-            terminal: Some("nope".into()),
-            reuse_task_id: None,
-            barrier_group: None,
-        };
-        let (error, text, _) = answer(mcp.tasks_delegate(Parameters(args)).await);
-        assert!(error, "{text}");
-        assert!(text.contains("No terminal session 'nope'"), "{text}");
     }
 
     #[tokio::test]

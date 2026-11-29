@@ -1752,9 +1752,8 @@ pub(crate) fn observe_agent_notification(
 
 /// Send a push a terminal pane raised, unless something else already says it.
 ///
-/// A delegated task's native session ([`crate::tasks::TaskService::pane_mirror`])
-/// asks its approvals, questions and turn ends itself, and so does the
-/// approval watcher for a pane showing a permission menu: one event, one push.
+/// The approval watcher for a pane showing a permission menu asks for it
+/// itself: one event, one push.
 ///
 /// A pane whose agent is a conversation the gateway holds (the runtime's
 /// terminal link) is the conversation, not "a terminal": a session driven
@@ -1797,10 +1796,6 @@ async fn pane_push_route(
     let Some(pane_id) = notice.data.get("pane_id").and_then(Value::as_str) else {
         return PanePushRoute::Terminal;
     };
-    if let Some(asid) = state.tasks.pane_mirror(&session.id, pane_id).await {
-        tracing::debug!(pane = pane_id, asid, "pane push left to its agent session");
-        return PanePushRoute::Covered;
-    }
     // Saying the agent wants something, without saying it is a menu, is what
     // the menu's `approval.pending` already said.
     if matches!(
@@ -2862,17 +2857,6 @@ pub(crate) async fn pane_parts(
     // own working directory is the fence every workspace read is under.
     let (agent, root) = pane_agent_and_root(&session, &pane_id).await;
 
-    // Bind images before sampling terminal text, so a reused pane cannot mix
-    // the old screen with a newly reported producer conversation.
-    let codex_binding = if agent
-        .as_deref()
-        .is_some_and(|name| name.to_ascii_lowercase().contains("codex"))
-    {
-        crate::terminal::codex_images::snapshot_binding(&session, &pane_id).await
-    } else {
-        None
-    };
-
     // `recent_unwrapped` is the only source worth normalizing: the dictionaries
     // key off line starts, and it is the one source where a long line is one
     // line rather than however many the pane happens to be wide.
@@ -2925,7 +2909,7 @@ pub(crate) async fn pane_parts(
         }
         None => None,
     };
-    let mut normalized = match &native {
+    let normalized = match &native {
         Some(read) => read.parts.clone(),
         // The chat view hides the frozen bottom areas a Claude pane leaves in
         // its real history; the raw output routes still serve them. See
@@ -2935,11 +2919,6 @@ pub(crate) async fn pane_parts(
             dictionary,
         ),
     };
-
-    if native.is_none() && codex_binding.is_some() {
-        crate::terminal::codex_images::attach(&session, &pane_id, codex_binding, &mut normalized)
-            .await;
-    }
 
     // Reading a workspace's own skills and commands is blocking filesystem
     // work, so it runs off the async runtime like every other scan here.
@@ -3932,74 +3911,7 @@ mod tests {
         assert!(gate.pending.is_empty());
     }
     use crate::agents::session_routes::native_approval_data;
-    use crate::connectivity::routes::revoke_paired_device;
     use crate::*;
-
-    struct HeldHistoryRead {
-        socket: PathBuf,
-        started: tokio::sync::oneshot::Receiver<()>,
-        release: Option<tokio::sync::oneshot::Sender<()>>,
-        server: tokio::task::JoinHandle<()>,
-    }
-
-    impl HeldHistoryRead {
-        fn start() -> Self {
-            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-            let socket = short_test_socket("hist-fence");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let (started_tx, started) = tokio::sync::oneshot::channel();
-            let (release, release_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let mut started_tx = Some(started_tx);
-                let mut release_rx = Some(release_rx);
-                let mut reads = 0;
-                while let Ok((stream, _)) = listener.accept().await {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or_default() == 0 {
-                        continue;
-                    }
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let result = match request["method"].as_str().unwrap_or_default() {
-                        "pane.read" => {
-                            let text = match reads {
-                                0 => {
-                                    started_tx.take().unwrap().send(()).unwrap();
-                                    release_rx.take().unwrap().await.unwrap();
-                                    "A late 0\nA late 1\nA late 2\nA late 3"
-                                }
-                                1 => "B row 0\nB row 1\nB row 2\nB row 3",
-                                _ => "B row 1\nB row 2\nB row 3\nB row 4",
-                            };
-                            reads += 1;
-                            json!({ "read": { "text": text, "revision": reads } })
-                        }
-                        "pane.get" => {
-                            json!({ "pane": { "pane_id": "p", "workspace_id": "w", "tab_id": "t" } })
-                        }
-                        _ => json!({ "ok": true }),
-                    };
-                    let response = json!({ "id": request["id"], "result": result }).to_string();
-                    let mut stream = reader.into_inner();
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                    stream.write_all(b"\n").await.unwrap();
-                }
-            });
-            Self {
-                socket,
-                started,
-                release: Some(release),
-                server,
-            }
-        }
-    }
-
-    impl Drop for HeldHistoryRead {
-        fn drop(&mut self) {
-            self.server.abort();
-            let _ = std::fs::remove_file(&self.socket);
-        }
-    }
 
     fn fenced_history_pane(terminal: &str) -> Value {
         json!({ "pane_id": "p", "terminal_id": terminal, "workspace_id": "w", "tab_id": "t", "width": 80, "height": 4, "scroll": { "max_offset_from_bottom": 0, "viewport_rows": 4 } })
@@ -4083,9 +3995,19 @@ mod tests {
     async fn captured_history_fences_inflight_output_parts_poll_and_enriched_reads() {
         use crate::terminal::history::{read_page, HistoryError, HistoryScope};
         for kind in ["output", "parts", "poll", "enriched"] {
-            let mut held = HeldHistoryRead::start();
+            // The first read is A's, held in flight; B's frames follow.
+            let fake = FakeHerdr::start(
+                vec![
+                    "A late 0\nA late 1\nA late 2\nA late 3",
+                    "B row 0\nB row 1\nB row 2\nB row 3",
+                    "B row 1\nB row 2\nB row 3\nB row 4",
+                ],
+                None,
+            );
+            let (mut started, release) = fake.hold_next_read();
+            let mut release = Some(release);
             let mut state = test_state("admin", vec![test_device("d", "token")]);
-            state.config.sessions[0].socket_path = held.socket.to_string_lossy().into_owned();
+            state.config.sessions[0].socket_path = fake.socket_path.to_string_lossy().into_owned();
             {
                 let mut store = state.scrollback.lock().unwrap();
                 store.observe("default", &fenced_history_pane("A"));
@@ -4112,7 +4034,7 @@ mod tests {
             let read_state = state.clone();
             let pending =
                 tokio::spawn(async move { read_history_test_ingestor(read_state, kind).await });
-            tokio::time::timeout(Duration::from_secs(5), &mut held.started)
+            tokio::time::timeout(Duration::from_secs(5), &mut started)
                 .await
                 .unwrap()
                 .unwrap();
@@ -4127,7 +4049,7 @@ mod tests {
                 read_page(state.history.as_ref(), scope.clone(), Some(cursor)).await,
                 Err(HistoryError::Gone)
             );
-            held.release.take().unwrap().send(()).unwrap();
+            release.take().unwrap().send(()).unwrap();
             assert_eq!(
                 pending.await.unwrap(),
                 "A late 0\nA late 1\nA late 2\nA late 3",
@@ -4543,85 +4465,6 @@ mod tests {
         );
     }
 
-    /// End to end: a real event stream, over a live tmux so the stream has a
-    /// working backend and cannot end for any other reason, closed by the
-    /// revoke route itself.
-    ///
-    /// `to_bytes` finishes exactly when the body ends, so it is the assertion:
-    /// before this change it ran until the timeout, because nothing in the
-    /// stream ever asked again whether the device was still allowed to hold
-    /// it.
-    #[tokio::test]
-    #[ignore = "requires a tmux server"]
-    async fn revoking_a_device_closes_the_event_stream_it_already_had() {
-        use tower::ServiceExt as _;
-
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/gw-revoke-{}.sock",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        let tmux = backend::TmuxBackend::new(Some(socket.clone()));
-        let workspace = tmux
-            .create_workspace(&BackendCreateWorkspace {
-                cwd: Some(std::env::temp_dir()),
-                label: Some("gateway-revoke".into()),
-                focus: true,
-                env: None,
-            })
-            .await
-            .unwrap();
-
-        let token = "device-token";
-        let mut state = test_state("admin", vec![test_device("phone-1", token)]);
-        state.config.sessions = vec![SessionConfig {
-            id: "default".into(),
-            label: "Default".into(),
-            socket_path: socket.to_string_lossy().into_owned(),
-            backend: BackendKind::Tmux,
-        }];
-
-        let app = Router::new()
-            .route("/api/sessions/{session_id}/events", get(events))
-            .with_state(state.clone());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/default/events")
-                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let revoking = tokio::spawn({
-            let state = state.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                revoke_paired_device(
-                    State(state),
-                    Path("phone-1".to_owned()),
-                    bearer_headers(token),
-                )
-                .await
-                .expect("the revoke route should accept a paired device")
-            }
-        });
-
-        let ended = tokio::time::timeout(
-            STREAM_DEVICE_RECHECK_INTERVAL * 3,
-            axum::body::to_bytes(response.into_body(), 1 << 20),
-        )
-        .await;
-        drop(revoking.await.unwrap());
-        tmux.close_workspace(&workspace.id).await.ok();
-        assert!(
-            ended.is_ok(),
-            "the stream outlived the revocation of the device holding it"
-        );
-    }
-
     /// A backend that is down for good rebuilds every `ACTIVITY_REBUILD_DELAY`
     /// forever. Logging each attempt is about thirty-four thousand identical
     /// lines a day, which buries every line that matters.
@@ -4722,8 +4565,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_mount_zoom_is_side_effect_free_for_both_backends() {
-        for backend in [BackendKind::Herdr, BackendKind::Tmux] {
+    async fn app_mount_zoom_is_side_effect_free() {
+        for backend in [BackendKind::HerdrCore] {
             let mut state = test_state("secret", vec![test_device("device-1", "device-token")]);
             state.config.sessions[0].backend = backend;
             state.config.sessions[0].socket_path = String::from("/definitely/not/a/socket");
@@ -5285,193 +5128,5 @@ mod tests {
         let served = read_output(&state, 240).await;
 
         assert_eq!(served, screens.last().unwrap().as_str());
-    }
-
-    /// A key the backend cannot deliver is the caller's mistake, said plainly:
-    /// a 400 naming the key, never the 502 that reads as a broken backend, and
-    /// nothing reaches the pane.
-    #[tokio::test]
-    async fn a_key_the_backend_cannot_send_is_a_clean_400() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let session = herdr.session();
-        for keys in [vec!["hyper+x"], vec!["enter", "home", "hyper+x"]] {
-            let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
-            let (status, Json(body)) = send_pane_keys(&session, "w1:p1", &keys)
-                .await
-                .expect_err("refused");
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body["error"]["code"], "key_unsupported");
-        }
-        assert!(herdr.enters().is_empty(), "nothing may be typed");
-
-        // The vocabulary itself goes through, in herdr's spelling.
-        let keys: Vec<String> = ["ctrl+enter", "Shift+Enter", "escape", " "]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        send_pane_keys(&session, "w1:p1", &keys).await.unwrap();
-        assert_eq!(
-            herdr.enters()[0]["params"]["keys"],
-            json!(["ctrl+enter", "shift+enter", "esc", "space"])
-        );
-    }
-
-    /// herdr has no names for the editing block, so those keys are typed as
-    /// the bytes a keyboard sends -- and a request that mixes them with named
-    /// keys still reaches the pane in the order it was written.
-    #[tokio::test]
-    async fn herdr_types_the_editing_block_in_order_with_named_keys() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let session = herdr.session();
-        let keys: Vec<String> = ["esc", "home", "ctrl+home", "x", "pagedown", "enter"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        send_pane_keys(&session, "w1:p1", &keys).await.unwrap();
-        let calls: Vec<Value> = herdr
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|call| json!([call["method"], call["params"]]))
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["esc"] }]),
-                json!(["pane.send_text", { "pane_id": "w1:p1", "text": "\x1b[1~\x1b[1;5H" }]),
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["x"] }]),
-                json!(["pane.send_text", { "pane_id": "w1:p1", "text": "\x1b[6~" }]),
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["enter"] }]),
-            ]
-        );
-    }
-
-    /// The shortcuts response says whether chords reach this pane, and the
-    /// ETag follows it. On herdr the answer is always yes.
-    #[tokio::test]
-    async fn herdr_pane_shortcuts_report_extended_keys() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let mut state = test_state("admin", vec![test_device("phone-1", "device-token")]);
-        state.config.sessions = vec![herdr.session()];
-        let response = pane_shortcuts(
-            State(state),
-            Path(("default".to_owned(), "w1:p1".to_owned())),
-            bearer_headers("device-token"),
-        )
-        .await
-        .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["keyboard"], json!({ "extended": true }));
-        assert_eq!(body["version"], shortcuts::KEYMAP_VERSION);
-        // A pane with no agent always carries the list, empty, offers no file
-        // mentions, and never says how a skill is typed.
-        assert_eq!(body["skills"], json!([]));
-        assert_eq!(body["file_mentions"], json!(false));
-        assert!(body.get("skill_prefix").is_none());
-    }
-
-    /// On tmux the answer is live pane state: off until the program in the
-    /// pane asks for extended keys (or the server is set to `always`), and the
-    /// ETag changes with it so a client's conditional re-read sees the flip.
-    #[tokio::test]
-    #[ignore = "requires a tmux server"]
-    async fn tmux_pane_shortcuts_report_whether_chords_reach_the_pane() {
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/gw-keys-{}.sock",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        let tmux = backend::TmuxBackend::new(Some(socket.clone()));
-        let workspace = tmux
-            .create_workspace(&BackendCreateWorkspace {
-                cwd: Some(std::env::temp_dir()),
-                label: Some("gateway-keys".into()),
-                focus: true,
-                env: None,
-            })
-            .await
-            .unwrap();
-        let set_option = |value: &str| {
-            let status = std::process::Command::new("tmux")
-                .arg("-S")
-                .arg(&socket)
-                .args(["set-option", "-s", "extended-keys", value])
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        let mut state = test_state("admin", vec![test_device("phone-1", "device-token")]);
-        state.config.sessions = vec![SessionConfig {
-            id: "default".into(),
-            label: "Default".into(),
-            socket_path: socket.to_string_lossy().into_owned(),
-            backend: BackendKind::Tmux,
-        }];
-        let session = state.config.sessions[0].clone();
-        let pane = terminal_backend(&session)
-            .list_panes()
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .id;
-        let read = || {
-            let state = state.clone();
-            let pane = pane.as_str().to_owned();
-            async move {
-                let response = pane_shortcuts(
-                    State(state),
-                    Path(("default".to_owned(), pane)),
-                    bearer_headers("device-token"),
-                )
-                .await
-                .unwrap();
-                let etag = response.headers()[axum::http::header::ETAG].clone();
-                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                (body["keyboard"]["extended"].clone(), etag)
-            }
-        };
-
-        set_option("off");
-        let (extended, off_etag) = read().await;
-        assert_eq!(extended, json!(false), "server without extended keys");
-
-        set_option("on");
-        let (extended, _) = read().await;
-        assert_eq!(extended, json!(false), "a shell that never asked");
-
-        set_option("always");
-        let (extended, always_etag) = read().await;
-        assert_eq!(extended, json!(true), "server set to always");
-        assert_ne!(off_etag, always_etag);
-
-        set_option("on");
-        terminal_backend(&session)
-            .send_text(&pane, "printf '\\033[>4;2m'", BackendSendTextMode::Keys)
-            .await
-            .unwrap();
-        terminal_backend(&session)
-            .send_keys(&pane, &["enter".to_owned()])
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if read().await.0 == json!(true) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the pane never reported extended keys after asking"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tmux.close_workspace(&workspace.id).await.ok();
     }
 }

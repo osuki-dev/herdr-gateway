@@ -1757,11 +1757,14 @@ mod tests {
             .local_addr()
             .unwrap();
         let token = "isolated-update-admin";
+        // A socket under a plain file: the gateway's herdr-core supervisor
+        // refuses it (fails closed) and never starts a server for the fixture.
+        fs::write(fixture.0.join("not-a-directory"), b"").unwrap();
         fs::write(config.join("config.json"), serde_json::to_vec(&json!({
             "server_id": "isolated-update", "label": "update fixture", "listen": address.to_string(),
             "public_url": format!("http://{address}"), "token_hash": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(token)),
-            "sessions": [{"id": "qa", "label": "isolated", "backend": "tmux", "socket_path": fixture.0.join("absent.sock")}],
-            "autostart_backends": [], "opencode": {"enabled": false, "autostart": false}, "deepseek": {"enabled": false}, "t3": {"enabled": false}
+            "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core", "socket_path": fixture.0.join("not-a-directory/hc.sock")}],
+            "opencode": {"enabled": false, "autostart": false}, "deepseek": {"enabled": false}, "t3": {"enabled": false}
         })).unwrap()).unwrap();
         fs::write(config.join("pairing.json"), serde_json::to_vec(&json!({"payload": {
             "kind": "muqun-gateway", "server_id": "isolated-update", "label": "test", "url": format!("http://{address}"), "token": token,

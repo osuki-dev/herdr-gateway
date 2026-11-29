@@ -48,9 +48,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 use super::keys::{unknown_key, KeyBase, KeyChord, KeyboardVocabulary, NamedKey};
 use super::{
     Agent, AgentStatus, BackendActivity, BackendActivityStream, BackendError, BackendFuture,
-    BackendKind, BackendMetadata, CreateTab, CreateWorkspace, OutputSource, Pane, PaneEnvVia,
-    PaneId, PaneOutput, ReadPane, SendTextMode, SplitPane, StartAgent, StartedAgent, Tab, TabId,
-    TerminalBackend, Workspace, WorkspaceId,
+    BackendKind, BackendMetadata, CreateTab, CreateWorkspace, OutputSource, Pane, PaneId,
+    PaneOutput, ReadPane, SendTextMode, SplitPane, Tab, TabId, TerminalBackend, Workspace,
+    WorkspaceId,
 };
 
 /// The protocol generation this client speaks. A server reporting another is
@@ -615,8 +615,6 @@ fn translate_event_to_activity(event_val: &Value) -> Option<BackendActivity> {
     })
 }
 
-const NO_AGENTS: &str = "terminal agents (herdr-core runs terminals only)";
-
 impl TerminalBackend for HerdrCoreBackend {
     fn metadata(&self) -> BackendFuture<'_, BackendMetadata> {
         Box::pin(async move {
@@ -810,20 +808,12 @@ impl TerminalBackend for HerdrCoreBackend {
         Box::pin(async { Ok(Vec::new()) })
     }
 
-    fn runs_agents(&self) -> bool {
-        false
-    }
-
     fn get_pane<'a>(&'a self, id: &'a PaneId) -> BackendFuture<'a, Pane> {
         Box::pin(async move {
             let term = self.live_terminal(id.as_str()).await?;
             let history_identity = self.core_history_identity().await;
             Ok(self.terminal_to_pane(&term, history_identity, true))
         })
-    }
-
-    fn get_agent<'a>(&'a self, _target: &'a str) -> BackendFuture<'a, Agent> {
-        Box::pin(async { Err(BackendError::InvalidTarget("agent")) })
     }
 
     fn read_pane<'a>(&'a self, request: &'a ReadPane) -> BackendFuture<'a, PaneOutput> {
@@ -1160,27 +1150,6 @@ impl TerminalBackend for HerdrCoreBackend {
     ) -> BackendFuture<'a, Option<KeyboardVocabulary>> {
         // herdr-core refuses chords such as ctrl+shift+a: not extended.
         Box::pin(async move { Ok(Some(KeyboardVocabulary::new(&NamedKey::ALL, false))) })
-    }
-
-    fn focus_agent<'a>(&'a self, _target: &'a str) -> BackendFuture<'a, ()> {
-        Box::pin(async { Err(BackendError::Unsupported(NO_AGENTS)) })
-    }
-
-    fn prompt_agent<'a>(&'a self, _target: &'a str, _text: &'a str) -> BackendFuture<'a, ()> {
-        Box::pin(async { Err(BackendError::Unsupported(NO_AGENTS)) })
-    }
-
-    fn start_agent<'a>(&'a self, _request: &'a StartAgent) -> BackendFuture<'a, StartedAgent> {
-        Box::pin(async { Err(BackendError::Unsupported(NO_AGENTS)) })
-    }
-
-    fn applies_pane_env(&self, _via: PaneEnvVia) -> BackendFuture<'_, bool> {
-        // `terminal.run` takes an `env` map.
-        Box::pin(async { Ok(true) })
-    }
-
-    fn probe_reachable(&self) -> BackendFuture<'_, bool> {
-        Box::pin(async move { Ok(self.hello().await.is_ok()) })
     }
 }
 

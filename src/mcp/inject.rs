@@ -1,30 +1,22 @@
-//! The muqun server handed to the agents the gateway starts, at launch:
-//! the same entry `muqun-gateway mcp enable <host>` would write, given to
-//! the process (or, for OpenCode, to the running service) instead of to
-//! the user's configuration. Nothing here writes a user file.
+//! The muqun server handed to the session agents the gateway drives: the
+//! same entry `muqun-gateway mcp enable <host>` would write, given to the
+//! agent (or, for OpenCode, to the running service) instead of to the
+//! user's configuration. Nothing here writes a user file.
 //!
-//! - Claude Code: `--mcp-config <state dir>/mcp-claude.json` (it adds to the
-//!   user's servers; `--strict-mcp-config` is never passed). The file holds
-//!   the server's URL and the token helper command, no token, and is the
-//!   same for every launch.
-//! - Codex: `-c mcp_servers.muqun.url=…` and
-//!   `-c mcp_servers.muqun.http_headers_helper=…`, which override those two
-//!   keys for this run and leave the user's other servers as they are.
 //! - OpenCode: the service's runtime API (`PUT /api/experimental/mcp/muqun`
 //!   for the task's directory) with an agent-bound token, until the service
 //!   restarts; the gateway registers it again before a delegation when it
 //!   is not connected. Code Mode is off for it, so `tasks.complete` is a
 //!   tool the model sees, not a catalog entry.
 //!
-//! Terminal agents authenticate through the helper's pane-bound token, as
-//! with `mcp enable`. Off with `mcp.inject_into_agents: false`, or with
+//! Off with `mcp.inject_into_agents: false`, or with
 //! `mcp.enabled: false`.
 
 use std::path::Path;
 
-use serde_json::{json, Value};
+use serde_json::json;
 
-use super::hosts::{self, Host, SERVER_NAME};
+use super::hosts::{self, SERVER_NAME};
 use crate::agents::ports::agent::AgentPort;
 use crate::mcp::tokens::{AssistantTokenStore, TokenBinding};
 
@@ -70,255 +62,6 @@ pub(crate) fn enabled(config: &crate::Config) -> bool {
         && config.mcp.inject_into_agents
         && (super::loopback_warning(&config.listen).is_none()
             || super::local_url(&config.listen).starts_with("http://127.0.0.1:"))
-}
-
-/// The launch arguments that give the `kind` agent the server at `url`,
-/// authenticating with `helper`; Claude Code reads its entry from
-/// `claude_file` when there is one, else from the argument itself.
-pub(crate) fn launch_args(
-    kind: &str,
-    url: &str,
-    helper: &str,
-    claude_file: Option<&Path>,
-) -> Vec<String> {
-    match kind {
-        "claude" => vec![
-            "--mcp-config".to_owned(),
-            match claude_file {
-                Some(file) => file.to_string_lossy().into_owned(),
-                None => claude_config(url, helper).to_string(),
-            },
-        ],
-        "codex" => vec![
-            "-c".to_owned(),
-            format!("mcp_servers.{SERVER_NAME}.url={}", Value::from(url)),
-            "-c".to_owned(),
-            format!(
-                "mcp_servers.{SERVER_NAME}.http_headers_helper={}",
-                Value::from(helper)
-            ),
-        ],
-        _ => Vec::new(),
-    }
-}
-
-fn claude_config(url: &str, helper: &str) -> Value {
-    json!({ "mcpServers": { SERVER_NAME: Host::Claude.entry(url, helper) } })
-}
-
-/// [`launch_args`] for an agent the gateway is about to start in a pane,
-/// writing Claude Code's file into the gateway's state directory first.
-pub(crate) async fn terminal_args(config: &crate::Config, kind: &str) -> Vec<String> {
-    if !enabled(config) || !matches!(kind, "claude" | "codex") {
-        return Vec::new();
-    }
-    let url = super::local_url(&config.listen);
-    let helper = hosts::helper_for_url(&url);
-    let file = if kind == "claude" {
-        claude_file(&url, &helper).await
-    } else {
-        None
-    };
-    launch_args(kind, &url, &helper, file.as_deref())
-}
-
-/// Per-thread shared Codex configuration, sent over its authenticated local
-/// API. The helper obtains authority for this task without daemon ancestry;
-/// neither these overrides nor terminal argv contain a bearer credential.
-pub(crate) fn terminal_task_shared_args(config: &crate::Config, task_id: &str) -> Vec<String> {
-    if !enabled(config) || !super::issue::valid_task_id(task_id) {
-        return Vec::new();
-    }
-    let url = super::local_url(&config.listen);
-    let helper = format!(
-        "{} --task-id {}",
-        hosts::helper_for_url(&url),
-        crate::terminal::shell_word::shell_word(task_id)
-    );
-    launch_args("codex", &url, &helper, None)
-}
-
-/// The launch arguments that give a `kind` agent started for a task
-/// [`TASK_SENTENCE`] out of band: Claude Code reads it from `file` (else
-/// from the argument) unless its configured launch arguments (`configured`)
-/// already append a system prompt; Codex gets it after the user's own
-/// `developer_instructions` (`own`, read from their config, never written)
-/// for this run only. Nothing for any other agent.
-pub(crate) fn task_args(
-    kind: &str,
-    configured: &[String],
-    file: Option<&Path>,
-    own: Option<&str>,
-    sentence: &str,
-) -> Vec<String> {
-    match kind {
-        "claude" => {
-            let appends = configured.iter().any(|arg| {
-                let flag = arg.split('=').next().unwrap_or(arg);
-                flag == "--append-system-prompt" || flag == "--append-system-prompt-file"
-            });
-            match (appends, file) {
-                (true, _) => Vec::new(),
-                (false, Some(file)) => vec![
-                    "--append-system-prompt-file".to_owned(),
-                    file.to_string_lossy().into_owned(),
-                ],
-                (false, None) => vec!["--append-system-prompt".to_owned(), sentence.to_owned()],
-            }
-        }
-        "codex" => {
-            // A multi-line value of the user's stays multi-line: the backends
-            // carry it as one argument (goals already are).
-            let text = match own.map(str::trim).filter(|own| !own.is_empty()) {
-                Some(own) => format!("{own} {sentence}"),
-                None => sentence.to_owned(),
-            };
-            vec![
-                "-c".to_owned(),
-                format!("developer_instructions={}", toml::Value::String(text)),
-            ]
-        }
-        _ => Vec::new(),
-    }
-}
-
-/// [`task_args`] for a task's agent about to start: Claude Code's file
-/// written into the gateway's state directory, Codex's own
-/// `developer_instructions` read (read-only) from `$CODEX_HOME/config.toml`.
-pub(crate) async fn terminal_task_args(
-    config: &crate::Config,
-    kind: &str,
-    fleet: Option<&str>,
-) -> Vec<String> {
-    if !enabled(config) || !matches!(kind, "claude" | "codex") {
-        return Vec::new();
-    }
-    let configured = crate::agents::tasks::agent_launch_args(kind, &[], &config.agent_launch_args);
-    let sentence = task_sentence(fleet);
-    let file = if kind == "claude" {
-        private_file("task-instruction.md", sentence.as_bytes()).await
-    } else {
-        None
-    };
-    // The value Codex would otherwise run with: one the launch arguments
-    // set (ours comes after and would replace it), else the user's config.
-    let own = match kind {
-        "codex" => match configured_developer_instructions(&configured) {
-            Some(own) => Some(own),
-            None => codex_developer_instructions(config).await,
-        },
-        _ => None,
-    };
-    task_args(
-        kind,
-        &configured,
-        file.as_deref(),
-        own.as_deref(),
-        &sentence,
-    )
-}
-
-/// The `developer_instructions` a `-c`/`--config` in `configured` sets, as
-/// Codex reads it: a TOML string, or the raw text when it is not TOML.
-fn configured_developer_instructions(configured: &[String]) -> Option<String> {
-    let mut found = None;
-    let mut args = configured.iter();
-    while let Some(arg) = args.next() {
-        let value = match arg.as_str() {
-            "-c" | "--config" => args.next().map(String::as_str),
-            other => other.strip_prefix("--config="),
-        };
-        if let Some(raw) = value.and_then(|value| value.strip_prefix("developer_instructions=")) {
-            let parsed = toml::from_str::<toml::Table>(&format!("v = {raw}"))
-                .ok()
-                .and_then(|table| {
-                    table
-                        .get("v")
-                        .and_then(toml::Value::as_str)
-                        .map(str::to_owned)
-                });
-            found = Some(parsed.unwrap_or_else(|| raw.to_owned()));
-        }
-    }
-    found
-}
-
-/// The user's own Codex `developer_instructions`, if their config sets one.
-/// A config that cannot be read gives nothing, and the launch carries the
-/// sentence alone.
-async fn codex_developer_instructions(config: &crate::Config) -> Option<String> {
-    codex_config(config)
-        .await?
-        .get("developer_instructions")
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned)
-}
-
-/// The model and reasoning effort the user's Codex config runs with, when
-/// it names a model: what a pane delegation that names none will run.
-pub(crate) async fn codex_default_model(
-    config: &crate::Config,
-) -> Option<(String, Option<String>)> {
-    let table = codex_config(config).await?;
-    let model = table.get("model")?.as_str()?.to_owned();
-    let effort = table
-        .get("model_reasoning_effort")
-        .and_then(toml::Value::as_str)
-        .map(str::to_owned);
-    Some((model, effort))
-}
-
-/// The user's Codex config, from `CODEX_HOME` as the agent will see it
-/// (`agent_env` first). Read only; a file that cannot be read or parsed
-/// gives nothing, logged.
-async fn codex_config(config: &crate::Config) -> Option<toml::Table> {
-    let home = config
-        .agent_env
-        .usable()
-        .get("CODEX_HOME")
-        .map(std::path::PathBuf::from)
-        .or_else(|| std::env::var_os("CODEX_HOME").map(std::path::PathBuf::from))
-        .or_else(|| dirs::home_dir().map(|home| home.join(".codex")))?;
-    let text = match tokio::fs::read_to_string(home.join("config.toml")).await {
-        Ok(text) => text,
-        Err(error) if error.kind() == std::io::ErrorKind::NotFound => return None,
-        Err(error) => {
-            tracing::warn!(%error, "Codex's config was not read");
-            return None;
-        }
-    };
-    match toml::from_str::<toml::Table>(&text) {
-        Ok(table) => Some(table),
-        // The parse error quotes the file; only the fact is logged.
-        Err(_) => {
-            tracing::warn!("Codex's config did not parse");
-            None
-        }
-    }
-}
-
-/// `<state dir>/<name>` holding `content`, written (0600) when it differs.
-async fn private_file(name: &str, content: &[u8]) -> Option<std::path::PathBuf> {
-    let path = crate::state_dir().ok()?.join(name);
-    if tokio::fs::read(&path).await.ok().as_deref() != Some(content) {
-        let (write, content) = (path.clone(), content.to_vec());
-        let written =
-            tokio::task::spawn_blocking(move || crate::write_secret_file(&write, &content)).await;
-        if !matches!(written, Ok(Ok(()))) {
-            tracing::debug!(
-                name,
-                "private launch file not written; its text goes inline"
-            );
-            return None;
-        }
-    }
-    Some(path)
-}
-
-/// `<state dir>/mcp-claude.json`, written (0600) when its content differs.
-async fn claude_file(url: &str, helper: &str) -> Option<std::path::PathBuf> {
-    let text = serde_json::to_vec_pretty(&claude_config(url, helper)).ok()?;
-    private_file("mcp-claude.json", &text).await
 }
 
 /// Registration is serialized across new tasks and existing-session replies.
@@ -480,12 +223,11 @@ pub(crate) async fn startup_cleanup(config: &crate::Config, tokens: &dyn Assista
             let _ = tokens.revoke(&row.id).await;
         }
     }
-    // Off, the launch files go too; on, they are rewritten when used.
-    if !on {
-        if let Ok(state) = crate::state_dir() {
-            for name in ["mcp-claude.json", "task-instruction.md"] {
-                let _ = remove_if_there(&state.join(name)).await;
-            }
+    // The launch files older gateways wrote for agents they started in
+    // terminal panes; nothing reads them now.
+    if let Ok(state) = crate::state_dir() {
+        for name in ["mcp-claude.json", "task-instruction.md"] {
+            let _ = remove_if_there(&state.join(name)).await;
         }
     }
 }
@@ -501,33 +243,6 @@ async fn remove_if_there(path: &Path) -> std::io::Result<()> {
 mod tests {
     use super::*;
 
-    #[test]
-    fn shared_thread_config_names_only_its_task_and_the_verified_helper() {
-        let state = crate::test_support::test_state("synthetic-admin", Vec::new());
-        let id = crate::tasks::domain::TaskId::new().0;
-        let args = terminal_task_shared_args(&state.config, &id);
-        assert_eq!(args.len(), 4);
-        let config: Vec<_> = args
-            .as_chunks::<2>()
-            .0
-            .iter()
-            .map(|pair| {
-                assert_eq!(pair[0], "-c");
-                pair[1].as_str()
-            })
-            .collect();
-        assert!(config[0].starts_with("mcp_servers.muqun.url="));
-        assert!(config[1].contains("mcp token-helper"));
-        assert!(config[1].contains("--url"));
-        assert!(config[1].contains(&format!("--task-id '{id}'")));
-        assert!(!config
-            .iter()
-            .any(|value| value.contains("synthetic-admin") || value.contains("Bearer")));
-        assert!(terminal_task_shared_args(&state.config, "task; executable").is_empty());
-        let mut config = state.config.clone();
-        config.mcp.inject_into_agents = false;
-        assert!(terminal_task_shared_args(&config, &id).is_empty());
-    }
     use crate::test_support::{test_state, FakeAgent, FakeMcp};
 
     #[tokio::test]
@@ -605,113 +320,5 @@ mod tests {
         mcp.lock().unwrap().refuse = false;
         let _ = prepare_session_agent(&off, tokens, &agent, Some("/d")).await;
         assert_eq!(live(runtime_label(Some("/d"))).await, 0);
-    }
-
-    #[test]
-    fn started_agents_get_the_server_on_their_launch_line_only() {
-        let url = "http://127.0.0.1:23847/mcp";
-        let helper = "muqun-gateway mcp token-helper";
-        let file = Path::new("/state/mcp-claude.json");
-        for (kind, file, args) in [
-            (
-                "claude",
-                Some(file),
-                vec!["--mcp-config", "/state/mcp-claude.json"],
-            ),
-            (
-                "codex",
-                None,
-                vec![
-                    "-c",
-                    "mcp_servers.muqun.url=\"http://127.0.0.1:23847/mcp\"",
-                    "-c",
-                    "mcp_servers.muqun.http_headers_helper=\"muqun-gateway mcp token-helper\"",
-                ],
-            ),
-            ("gemini", None, vec![]),
-        ] {
-            assert_eq!(launch_args(kind, url, helper, file), args, "{kind}");
-        }
-        // Inline, Claude Code's entry is what `mcp enable claude` writes.
-        let inline = launch_args("claude", url, helper, None);
-        let entry: Value = serde_json::from_str(&inline[1]).unwrap();
-        assert_eq!(entry["mcpServers"]["muqun"]["headersHelper"], helper);
-        assert!(!inline.iter().any(|arg| arg.contains("strict")));
-
-        // A task's agent gets the one sentence out of band; the user's own
-        // system prompt and developer instructions win or stay.
-        let sentence = TASK_SENTENCE;
-        let own_prompt = ["--append-system-prompt-file".to_owned(), "/mine".to_owned()];
-        let file = Path::new("/state/task-instruction.md");
-        for (kind, configured, own, args) in [
-            (
-                "claude",
-                &[][..],
-                None,
-                vec![
-                    "--append-system-prompt-file".to_owned(),
-                    "/state/task-instruction.md".to_owned(),
-                ],
-            ),
-            ("claude", &own_prompt[..], None, vec![]),
-            (
-                "codex",
-                &[][..],
-                None,
-                vec![
-                    "-c".to_owned(),
-                    format!("developer_instructions=\"{sentence}\""),
-                ],
-            ),
-            (
-                "codex",
-                &[][..],
-                Some("Answer in French."),
-                vec![
-                    "-c".to_owned(),
-                    format!("developer_instructions=\"Answer in French. {sentence}\""),
-                ],
-            ),
-            ("gemini", &[][..], None, vec![]),
-        ] {
-            assert_eq!(
-                task_args(kind, configured, Some(file), own, TASK_SENTENCE),
-                args,
-                "{kind} {own:?}"
-            );
-        }
-        // A two-line value of the user's goes through as valid TOML holding
-        // both lines and the sentence.
-        let args = task_args(
-            "codex",
-            &[],
-            None,
-            Some("Line one.\nLine two."),
-            TASK_SENTENCE,
-        );
-        let table: toml::Table = toml::from_str(&args[1]).unwrap();
-        assert_eq!(
-            table["developer_instructions"].as_str().unwrap(),
-            format!("Line one.\nLine two. {sentence}")
-        );
-        // A value the launch arguments set is the one extended.
-        let set = |args: &[&str]| args.iter().map(|arg| (*arg).to_owned()).collect::<Vec<_>>();
-        for (configured, own) in [
-            (
-                set(&["-c", "developer_instructions=\"Be terse.\""]),
-                Some("Be terse."),
-            ),
-            (
-                set(&["--config=developer_instructions=Plain words"]),
-                Some("Plain words"),
-            ),
-            (set(&["-c", "model=\"x\""]), None),
-        ] {
-            assert_eq!(
-                configured_developer_instructions(&configured).as_deref(),
-                own,
-                "{configured:?}"
-            );
-        }
     }
 }

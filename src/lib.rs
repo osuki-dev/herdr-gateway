@@ -54,22 +54,19 @@ pub(crate) use platform::store::*;
 pub(crate) use platform::uploads::*;
 pub(crate) use platform::{discovery, git, i18n, parts, state_lock};
 pub use tasks::service::{home_relative, untitled_placeholder};
-pub use terminal::backend::muqun_term::default_socket_path as desktop_terminal_socket;
 pub(crate) use terminal::factory::*;
 pub(crate) use terminal::routes::*;
 pub(crate) use terminal::{
-    backend, backend_startup, command_catalog, composer, login_env, native, scrollback, shortcuts,
-    supervision,
+    backend, command_catalog, composer, login_env, native, scrollback, shortcuts, supervision,
 };
 
 use authority::{hash_token, identify_device, DeviceKind, DeviceRecord, PendingPairing};
 use backend::{
-    BackendError, CreateTab as BackendCreateTab, CreateWorkspace as BackendCreateWorkspace,
-    OutputFormat as BackendOutputFormat, OutputSource as BackendOutputSource, Pane, PaneEnvVia,
+    CreateTab as BackendCreateTab, CreateWorkspace as BackendCreateWorkspace,
+    OutputFormat as BackendOutputFormat, OutputSource as BackendOutputSource,
     PaneId as BackendPaneId, ReadPane as BackendReadPane, SendTextMode as BackendSendTextMode,
-    SplitDirection as BackendSplitDirection, SplitPane as BackendSplitPane,
-    StartAgent as BackendStartAgent, TabId as BackendTabId, WorkspaceId as BackendWorkspaceId,
-    WorktreeRequest as BackendWorktreeRequest,
+    SplitDirection as BackendSplitDirection, SplitPane as BackendSplitPane, TabId as BackendTabId,
+    WorkspaceId as BackendWorkspaceId,
 };
 
 #[derive(Clone)]

@@ -2106,6 +2106,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
                     target: Target::Session(AgentSessionId(coder_asid.clone())),
                     deliver: Deliver::Prompt(prompt),
                     attachments: Vec::new(),
+                    computer_ids: Vec::new(),
                     delivery: None,
                     auto_approve: true,
                 }));
@@ -2380,6 +2381,7 @@ pub fn on_review_ready(
             target: Target::Session(AgentSessionId(rev_asid.clone())),
             deliver: Deliver::Prompt(prompt),
             attachments: Vec::new(),
+            computer_ids: Vec::new(),
             delivery: None,
             auto_approve: true,
         }));
@@ -2398,6 +2400,7 @@ pub fn on_review_ready(
             },
             deliver: Deliver::Prompt(prompt),
             attachments: Vec::new(),
+            computer_ids: Vec::new(),
             delivery: None,
             auto_approve: true,
         }));
@@ -2638,6 +2641,7 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
         target: Target::Session(AgentSessionId(coder_asid)),
         deliver: Deliver::Prompt(prompt),
         attachments: Vec::new(),
+        computer_ids: Vec::new(),
         delivery: None,
         auto_approve: true,
     }));

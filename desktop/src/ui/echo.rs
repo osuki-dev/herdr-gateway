@@ -377,6 +377,7 @@ impl UiState {
             target: Target::Session(AgentSessionId(asid.to_string())),
             deliver: Deliver::Prompt(text),
             attachments: files,
+            computer_ids: Vec::new(),
             delivery,
             auto_approve: false,
         }));

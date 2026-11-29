@@ -1529,8 +1529,10 @@ impl SessionHub for LocalHub {
                 server_id: "self".into(),
                 name: computer_name(),
                 reachable: true,
+                revoked: false,
                 current: true,
                 url: None,
+                machine_id: None,
             }])
         })
     }

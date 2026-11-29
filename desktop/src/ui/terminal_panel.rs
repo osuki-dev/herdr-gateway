@@ -2470,26 +2470,20 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
         let remote =
             tab_remote_computer(s, i).map(|comp| (s.computer_name(comp), s.computer_color(comp)));
 
-        let close_tab = if tab_count > 1 {
-            Some(
-                IconButton::new(k.glyph.close)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(tr_ref(language, "Close tab"))
-                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
-                        s.term_close_tab(i);
-                        if s.term.open || s.has_terminal_tile() {
-                            s.focus_terminal_tx(tx);
-                        }
-                    })
-                    .build(k)
-                    .key(format!("terminal-tab-close-{i}")),
-            )
-        } else {
-            None
-        };
+        let close_tab = IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(tr_ref(language, "Close tab"))
+            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                s.term_close_tab(i);
+                if s.term.open || s.has_terminal_tile() {
+                    s.focus_terminal_tx(tx);
+                }
+            })
+            .build(k)
+            .key(format!("terminal-tab-close-{i}"));
 
-        let mut tab_pill = shell_tab(
+        let tab_pill = shell_tab(
             k,
             format!("terminal-tab-{i}"),
             tab_title,
@@ -2503,11 +2497,8 @@ pub(crate) fn shell_tabs(s: &UiState, k: &Kit, in_dock: bool) -> El {
             }
             s.term_switch_tab(i);
             s.focus_terminal_tx(tx);
-        });
-
-        if let Some(btn) = close_tab {
-            tab_pill = tab_pill.child(btn);
-        }
+        })
+        .child(close_tab);
 
         tabs_strip = tabs_strip.child(tab_pill);
     }
@@ -2746,27 +2737,21 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
         let remote =
             tab_remote_computer(s, i).map(|comp| (s.computer_name(comp), s.computer_color(comp)));
 
-        let close_tab = if tab_count > 1 {
-            Some(
-                IconButton::new(k.glyph.close)
-                    .variant(IconButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .label(tr_ref(language, "Close tab"))
-                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
-                        s.focus_terminal_tile_tx(tile_idx, tx);
-                        s.term_close_tab(i);
-                        if s.term.open || s.has_terminal_tile() {
-                            s.focus_terminal_tx(tx);
-                        }
-                    })
-                    .build(k)
-                    .key(format!("tile-terminal-tab-close{sfx}-{i}")),
-            )
-        } else {
-            None
-        };
+        let close_tab = IconButton::new(k.glyph.close)
+            .variant(IconButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .label(tr_ref(language, "Close tab"))
+            .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                s.focus_terminal_tile_tx(tile_idx, tx);
+                s.term_close_tab(i);
+                if s.term.open || s.has_terminal_tile() {
+                    s.focus_terminal_tx(tx);
+                }
+            })
+            .build(k)
+            .key(format!("tile-terminal-tab-close{sfx}-{i}"));
 
-        let mut tab_pill = shell_tab(
+        let tab_pill = shell_tab(
             k,
             format!("tile-terminal-tab{sfx}-{i}"),
             tab_title,
@@ -2777,11 +2762,8 @@ pub fn tile_header_tabs(s: &UiState, k: &Kit, tile_idx: Option<usize>) -> El {
         .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
             s.term_switch_tab_for_tile(tile_idx, i);
             s.focus_terminal_tile_tx(tile_idx, tx);
-        });
-
-        if let Some(btn) = close_tab {
-            tab_pill = tab_pill.child(btn);
-        }
+        })
+        .child(close_tab);
 
         tabs_strip = tabs_strip.child(tab_pill);
     }
@@ -5178,5 +5160,49 @@ mod tests {
         assert!(state.term.tabs[1].cwd.is_dir());
         assert_eq!(tab_remote_computer(&state, 0), Some("mini"));
         assert_eq!(tab_remote_computer(&state, 1), None);
+    }
+
+    #[test]
+    fn single_remaining_terminal_tab_exposes_close_button_and_closes_surface() {
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.term.open = true;
+        s.term.tabs.push(TermTab {
+            id: 1,
+            session: None,
+            frame: None,
+            cwd: PathBuf::from("/tmp"),
+            title: Some("shell".into()),
+            pending_command: None,
+        });
+        s.term.active_tab = 0;
+
+        let mut rt = Runtime::new(
+            s,
+            |state: &UiState, _: &mut rune::Cx<UiState>| {
+                let k = Kit::neutral(false);
+                shell_tabs(state, &k, true)
+            },
+            (720.0, 120.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let close = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("terminal-tab-close-0"))
+            .expect("single remaining tab must still show a close button");
+        let (cx, cy) = (
+            close.rect[0] + close.rect[2] * 0.5,
+            close.rect[1] + close.rect[3] * 0.5,
+        );
+        rt.pointer_down(cx, cy);
+        rt.pointer_up(cx, cy);
+        rt.frame(1.0 / 60.0);
+
+        assert!(rt.state.term.tabs.is_empty());
+        assert!(!rt.state.term.open);
     }
 }

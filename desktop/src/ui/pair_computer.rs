@@ -1121,8 +1121,10 @@ mod tests {
             server_id: "srv-remote".into(),
             name: "Studio Mac".into(),
             reachable: true,
+            revoked: false,
             current: false,
             url: Some("https://studio.local:23847".into()),
+            machine_id: Some("srv-remote".into()),
         });
         state.open_pairing("srv-remote".into());
         state.pairing_url_input = TextEdit::new("https://studio.local:23847");

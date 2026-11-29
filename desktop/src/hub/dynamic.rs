@@ -357,6 +357,22 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.send(asid, text, attachments, delivery).await })
     }
 
+    fn send_with_computers<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+        computer_ids: &'a [String],
+    ) -> HubFuture<'a, ()> {
+        let active = self.active();
+        Box::pin(async move {
+            active
+                .send_with_computers(asid, text, attachments, delivery, computer_ids)
+                .await
+        })
+    }
+
     fn find_files<'a>(
         &'a self,
         agent: &'a str,

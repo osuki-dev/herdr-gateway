@@ -68,10 +68,32 @@ pub fn submit_start(s: &mut UiState) {
         });
     }
     let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
-    let deliver =
-        composer::deliver_of(s.start_catalog.as_deref(), &prompt, !attachments.is_empty());
-    composer::note_skill_args(s, &deliver);
+    let deliver = composer::deliver_of(s, Slot::Start, &prompt, !attachments.is_empty());
+    let computer_ids = if matches!(&deliver, crate::model::compose::Deliver::Prompt(_)) {
+        match composer::resolve_prompt_computers(s, Slot::Start, &prompt) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                s.toast_error(
+                    tr_ref(s.cfg.general.language, "Computer unavailable"),
+                    Some(reason),
+                );
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
+    let skill_args = match &deliver {
+        crate::model::compose::Deliver::Skill { args, .. } if !args.is_empty() => {
+            Some(args.clone())
+        }
+        _ => None,
+    };
     let token = s.token(Slot::Start);
+    if !is_prompt {
+        s.pending_submit_detail = Some((token, prompt.clone(), skill_args));
+    }
     s.status = "Starting…".into();
 
     let pending_asid = format!("new-{token}");
@@ -96,12 +118,12 @@ pub fn submit_start(s: &mut UiState) {
     }
 
     let staged_files = s.staged.clone();
-    if !prompt.trim().is_empty() || !staged_files.is_empty() {
+    if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
     let gateway_mao = s.cfg.ui.mao.enabled
         && !worktree
-        && matches!(&deliver, crate::model::compose::Deliver::Prompt(_))
+        && is_prompt
         && super::orchestration::dispatch_gateway_start(
             s,
             &pending_asid,
@@ -114,7 +136,7 @@ pub fn submit_start(s: &mut UiState) {
             None,
             &attachments,
         );
-    if !gateway_mao {
+    if !gateway_mao && is_prompt {
         super::orchestration::on_start_submitted(
             s,
             &pending_asid,
@@ -141,10 +163,12 @@ pub fn submit_start(s: &mut UiState) {
         .or_default()
         .earlier_exhausted = true;
 
-    s.start_draft.text.clear();
-    s.start_draft.anchor = 0;
-    s.start_draft.focus = 0;
-    s.staged.clear();
+    if is_prompt {
+        s.start_draft = composer::fresh("");
+        s.mention_file_tokens.clear();
+        s.persist_draft(Slot::Start);
+        s.staged.clear();
+    }
 
     if !gateway_mao {
         s.send(Command::Compose(ComposeCommand::Submit {
@@ -158,6 +182,7 @@ pub fn submit_start(s: &mut UiState) {
             },
             deliver,
             attachments,
+            computer_ids,
             delivery: None,
             auto_approve: s.cfg.ui.mao.enabled,
         }));

@@ -19,6 +19,8 @@ pub enum TriggerAnchor {
 pub struct PopupRow {
     pub id: String,
     pub label: String,
+    /// Optional argument hint shown beside the label (never inserted, never searched).
+    pub hint: String,
     pub description: String,
     pub insert: String,
     /// Unreachable computers stay listed but cannot be picked (App parity).
@@ -296,6 +298,52 @@ pub fn scan_query(
     })
 }
 
+/// Maximum characters in an `@` mention query before treating it as ordinary text
+/// (App `MAX_MENTION_QUERY_LENGTH`).
+pub const MAX_MENTION_QUERY_CHARS: usize = 96;
+
+/// Locate an active `@` mention query ending at `caret` (App `findFileMentionTrigger`).
+///
+/// Unlike [`scan_query`] (used for `/` and `$`), `@` stops at `caret` rather than
+/// scanning forward to the next whitespace, so inserting `@` in front of an
+/// existing word does not swallow that word into the query.
+pub fn find_file_mention_trigger(draft: &str, caret: usize) -> Option<PopupQuery> {
+    let caret = clamp_caret(Some(caret), draft.len());
+    if !draft.is_char_boundary(caret) {
+        return None;
+    }
+    let mut start = caret;
+    while start > 0 {
+        let prev = draft[..start].chars().next_back()?;
+        if is_boundary(Some(prev)) {
+            break;
+        }
+        start -= prev.len_utf8();
+    }
+    let ch = draft[start..].chars().next()?;
+    if ch != '@' {
+        return None;
+    }
+    if start > 0 {
+        let before = draft[..start].chars().next_back();
+        if !is_boundary(before) {
+            return None;
+        }
+    }
+    let term_slice = &draft[start + ch.len_utf8()..caret];
+    if term_slice.chars().count() > MAX_MENTION_QUERY_CHARS
+        || term_slice.chars().any(char::is_whitespace)
+    {
+        return None;
+    }
+    Some(PopupQuery {
+        start,
+        end: caret,
+        text: draft[start..caret].to_string(),
+        term: term_slice.to_string(),
+    })
+}
+
 fn rank_fields(term: &str, fields: &[String]) -> Option<i32> {
     let primary = fields.first().map(|s| s.as_str()).unwrap_or("");
     if let Some(score) = fuzzy_score(term, primary) {
@@ -368,6 +416,7 @@ mod tests {
         PopupRow {
             id: id.into(),
             label: insert.into(),
+            hint: String::new(),
             description: String::new(),
             insert: insert.into(),
             disabled: false,
@@ -452,5 +501,31 @@ mod tests {
         assert!(state.open());
         assert_eq!(state.rows().len(), 1);
         assert_eq!(state.rows()[0].id, "a");
+    }
+
+    #[test]
+    fn file_mention_trigger_stops_at_caret_and_respects_boundaries() {
+        // Inserting `@` right before an existing word does not swallow that word.
+        let q = find_file_mention_trigger("@foo", 1).unwrap();
+        assert_eq!(q.start, 0);
+        assert_eq!(q.end, 1);
+        assert_eq!(q.term, "");
+
+        let q = find_file_mention_trigger("look @src/app.rs now", 10).unwrap();
+        assert_eq!(q.start, 5);
+        assert_eq!(q.end, 10);
+        assert_eq!(q.term, "src/");
+
+        // Email address does not trigger.
+        assert!(find_file_mention_trigger("a@b.com", 3).is_none());
+
+        // UTF-8 prefix before `@` works safely.
+        let s = "看看 @文档";
+        let q = find_file_mention_trigger(s, s.len()).unwrap();
+        assert_eq!(q.term, "文档");
+
+        // Excessively long query (> 96 chars) closes.
+        let long = format!("@{}", "a".repeat(97));
+        assert!(find_file_mention_trigger(&long, long.len()).is_none());
     }
 }

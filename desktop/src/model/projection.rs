@@ -2212,6 +2212,7 @@ impl Core {
             target,
             deliver,
             attachments,
+            computer_ids,
             delivery,
             auto_approve,
         } = command
@@ -2353,6 +2354,7 @@ impl Core {
             &asid,
             &deliver,
             &attachments,
+            &computer_ids,
             delivery.as_deref(),
         )
         .await;
@@ -3744,6 +3746,7 @@ mod tests {
                         target: Target::Session(id("old-computers-session")),
                         deliver: Deliver::Prompt("must not be sent".into()),
                         attachments: Vec::new(),
+                        computer_ids: Vec::new(),
                         delivery: None,
                         auto_approve: false,
                     }))

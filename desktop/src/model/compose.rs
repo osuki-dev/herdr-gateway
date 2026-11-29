@@ -377,6 +377,8 @@ pub enum ComposeCommand {
         target: Target,
         deliver: Deliver,
         attachments: Vec<String>,
+        /// Immutable `server_id`s for `@computer` mentions resolved before dispatch.
+        computer_ids: Vec<String>,
         /// `queue` when the agent is busy, else the agent's default.
         delivery: Option<String>,
         /// Only enabled for explicit Smart Orchestration sessions so ordinary
@@ -535,6 +537,7 @@ pub struct BranchInfo {
 #[derive(Debug, Clone)]
 pub enum ComposerUpdate {
     Files {
+        generation: u64,
         hits: Vec<FileHit>,
     },
     SessionCatalogChanged(AgentSessionId),
@@ -577,22 +580,44 @@ fn push(inbox: &Inbox, update: ComposerUpdate) {
     inbox.push(Update::Composer(Box::new(update)));
 }
 
+/// Inspect a `POST .../command` response for a structured command error
+/// (`command_result.kind == "error"`), matching App `sendAgentCommand`.
+pub fn check_command_result(value: &Value) -> Result<(), HubError> {
+    let result = value.get("command_result").unwrap_or(value);
+    if result.get("kind").and_then(Value::as_str) == Some("error") {
+        let message = result
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or("Failed to run command");
+        return Err(HubError::Agent(
+            muqun_gateway::agents::ports::AgentError::RequestFailed(message.to_string()),
+        ));
+    }
+    Ok(())
+}
+
 /// Deliver `deliver` to a session the way the App does: a prompt with its
-/// files and delivery, a host command, or a skill (which takes no
-/// arguments -- `args` are said, not sent, by the caller).
+/// files, optional `@computer` references and delivery, a host command, or a
+/// skill (which takes no arguments -- `args` are said, not sent, by the caller).
 pub async fn deliver(
     hub: &dyn SessionHub,
     asid: &AgentSessionId,
     what: &Deliver,
     attachments: &[String],
+    computer_ids: &[String],
     delivery: Option<&str>,
 ) -> Result<(), HubError> {
     match what {
-        Deliver::Prompt(text) => hub.send(asid, text, attachments, delivery).await,
-        Deliver::Command { name, args } => hub
-            .run_command(asid, name, args, delivery)
-            .await
-            .map(|_| ()),
+        Deliver::Prompt(text) => {
+            hub.send_with_computers(asid, text, attachments, delivery, computer_ids)
+                .await
+        }
+        Deliver::Command { name, args } => {
+            let value = hub.run_command(asid, name, args, delivery).await?;
+            check_command_result(&value)
+        }
         // Agent-session skills take no wire arguments (App `invokeAgentSkill`);
         // typed args are said in the UI, not dropped silently.
         Deliver::Skill { name, .. } => hub.activate_skill(asid, name).await,
@@ -629,7 +654,7 @@ pub async fn run(
                 return None;
             }
             let hits = found.iter().filter_map(FileHit::from_value).collect();
-            push(&inbox, ComposerUpdate::Files { hits });
+            push(&inbox, ComposerUpdate::Files { generation, hits });
             None
         }
         ComposeCommand::Catalog {
@@ -1548,5 +1573,19 @@ mod tests {
 
         let _ = std::fs::remove_file(&outside);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn check_command_result_surfaces_structured_errors() {
+        assert!(check_command_result(&serde_json::Value::Null).is_ok());
+        assert!(check_command_result(&serde_json::json!({
+            "command_result": { "kind": "ok", "text": "done" }
+        }))
+        .is_ok());
+        let err = check_command_result(&serde_json::json!({
+            "command_result": { "kind": "error", "text": "unknown slash command" }
+        }))
+        .unwrap_err();
+        assert!(err.to_string().contains("unknown slash command"), "{err}");
     }
 }

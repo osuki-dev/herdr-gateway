@@ -518,9 +518,33 @@ fn scene_catalog() -> std::sync::Arc<crate::hub::CatalogView> {
 
 fn scene_mentions(s: &mut UiState) {
     s.peers = vec![
-        crate::hub::PeerMention { server_id: "local".into(), name: "studio".into(), reachable: true, current: true, url: None },
-        crate::hub::PeerMention { server_id: "m2".into(), name: "mini".into(), reachable: true, current: false, url: None },
-        crate::hub::PeerMention { server_id: "m3".into(), name: "build-box".into(), reachable: false, current: false, url: None },
+        crate::hub::PeerMention {
+            server_id: "local".into(),
+            name: "studio".into(),
+            reachable: true,
+            revoked: false,
+            current: true,
+            url: None,
+            machine_id: Some("srv-studio".into()),
+        },
+        crate::hub::PeerMention {
+            server_id: "m2".into(),
+            name: "mini".into(),
+            reachable: true,
+            revoked: false,
+            current: false,
+            url: None,
+            machine_id: Some("m2".into()),
+        },
+        crate::hub::PeerMention {
+            server_id: "m3".into(),
+            name: "build-box".into(),
+            reachable: false,
+            revoked: false,
+            current: false,
+            url: None,
+            machine_id: Some("m3".into()),
+        },
     ];
     s.file_hits = ["src/main.rs", "src/ui/composer.rs", "src/ui/timeline.rs", "README.md"]
         .iter()

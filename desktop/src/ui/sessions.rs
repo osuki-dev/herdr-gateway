@@ -175,7 +175,7 @@ fn scope(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             rune::row()
                 .key("sidebar-scope")
                 .h(28.0)
-                .px(7.0)
+                .px(10.0)
                 .gap(6.0)
                 .center_y()
                 .radius(k.radius.md)
@@ -750,8 +750,8 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         );
     } else {
         trigger = trigger
-            .border(1.0, k.c.border_weak)
-            .fill(k.c.layer_01.alpha(0.38));
+            .border(1.0, k.c.border_weak.alpha(0.65))
+            .fill(k.c.layer_01.alpha(0.32));
     }
 
     let mut menu = Menu::new("computer-switcher-menu")
@@ -844,8 +844,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let header_box = rune::col()
         .key("sidebar-header-box")
         .w_full()
-        .gap(8.0)
-        .pb(6.0)
+        .gap(6.0)
+        .pb(4.0)
         .child(
             rune::row()
                 .w_full()
@@ -863,17 +863,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .key("sidebar-new-session")
                         .size(32.0, 32.0)
                         .radius(k.radius.lg)
-                        .border(1.0, k.c.bg_accent.alpha(0.28))
-                        .fill(k.c.bg_accent.alpha(0.14)),
+                        .border(1.0, k.c.bg_accent.alpha(0.22))
+                        .fill(k.c.bg_accent.alpha(0.12)),
                 ),
         )
-        .child(search_toolbar(s, k, layer))
-        .child(
-            el().w_full()
-                .h(1.0)
-                .fill(k.c.border_muted.alpha(0.5))
-                .a11y_hidden(),
-        );
+        .child(search_toolbar(s, k, layer));
 
     let mut sidebar = Sidebar::new()
         .label(super::copy::tr_ref(language, "Sessions"))
@@ -1004,8 +998,8 @@ fn search_toolbar(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         )
         .child(
             search(s, k)
-                .w(28.0)
-                .min_w(28.0)
+                .w(32.0)
+                .min_w(32.0)
                 .grow(if expanded { 1.0 } else { 0.0 })
                 .motion(motion),
         )
@@ -1023,11 +1017,11 @@ fn search(s: &UiState, k: &Kit) -> El {
                     .h(28.0)
                     .center()
                     .radius(k.radius.md)
-                    .border(1.0, k.c.border_weak)
-                    .fill(k.c.layer_01.alpha(0.28))
+                    .fill(k.c.bg_base.alpha(0.0))
                     .role("button")
                     .label(super::copy::tr_ref(language, "Search sessions"))
-                    .child(rune::icon(&SEARCH, 13.0).color(k.c.text_muted)),
+                    .help(super::copy::tr_ref(language, "Search sessions"))
+                    .child(rune::icon(&SEARCH, 14.0).color(k.c.icon_muted)),
             )
             .on_press(|s: &mut UiState| {
                 s.menu = None;
@@ -1361,15 +1355,19 @@ mod tests {
                 server_id: "self".into(),
                 name: "studio".into(),
                 reachable: true,
+                revoked: false,
                 current: true,
                 url: None,
+                machine_id: None,
             },
             crate::hub::PeerMention {
                 server_id: "m2".into(),
                 name: "mini".into(),
                 reachable: true,
+                revoked: false,
                 current: false,
                 url: None,
+                machine_id: Some("m2".into()),
             },
         ];
 

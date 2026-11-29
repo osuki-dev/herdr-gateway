@@ -51,6 +51,8 @@ const MCP_HUB_CAPABILITY: &str = "mcp_hub_v1";
 const VCS_GIT_OPS_CAPABILITY: &str = "vcs_git_ops_v1";
 /// The capability `/api/agent-sessions/{asid}/vcs/prs` comes with.
 const VCS_PRS_CAPABILITY: &str = "vcs_prs_v1";
+/// The capability `POST /api/agent-sessions/{asid}/prompt` `computer_ids` comes with.
+const COMPUTER_CONTEXT_CAPABILITY: &str = "agent_computer_context_v1";
 
 fn now_unix_ms() -> u128 {
     std::time::SystemTime::now()
@@ -1165,6 +1167,17 @@ impl SessionHub for RemoteHub {
         attachments: &'a [String],
         delivery: Option<&'a str>,
     ) -> HubFuture<'a, ()> {
+        self.send_with_computers(asid, text, attachments, delivery, &[])
+    }
+
+    fn send_with_computers<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+        computer_ids: &'a [String],
+    ) -> HubFuture<'a, ()> {
         Box::pin(async move {
             let mut body = json!({"text": text});
             if !attachments.is_empty() {
@@ -1172,6 +1185,14 @@ impl SessionHub for RemoteHub {
             }
             if let Some(delivery) = delivery {
                 body["delivery"] = json!(delivery);
+            }
+            if !computer_ids.is_empty() {
+                if !self.has_capability(COMPUTER_CONTEXT_CAPABILITY).await? {
+                    return Err(HubError::Agent(AgentError::Unsupported(
+                        "Update Gateway to use computer references in this conversation.".into(),
+                    )));
+                }
+                body["computer_ids"] = json!(computer_ids);
             }
             Self::unit(
                 self.session_call(Method::POST, asid, &["prompt"], &[], Some(body))
@@ -1280,7 +1301,11 @@ impl SessionHub for RemoteHub {
         delivery: Option<&'a str>,
     ) -> HubFuture<'a, Value> {
         Box::pin(async move {
-            let mut body = json!({"name": name, "arguments": arguments});
+            let clean = name.trim().trim_start_matches('/');
+            let mut body = json!({"name": clean});
+            if !arguments.is_empty() {
+                body["arguments"] = json!(arguments);
+            }
             if let Some(delivery) = delivery {
                 body["delivery"] = json!(delivery);
             }
@@ -2288,31 +2313,64 @@ impl SessionHub for RemoteHub {
 
     fn list_peers(&self) -> HubFuture<'_, Vec<PeerMention>> {
         Box::pin(async move {
+            let meta = self
+                .call(Method::GET, &["api", "meta"], &[], None)
+                .await
+                .ok();
+            let meta_server_id = meta
+                .as_ref()
+                .and_then(|m| m.get("serverId").or_else(|| m.get("server_id")))
+                .and_then(Value::as_str)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let meta_label = meta
+                .as_ref()
+                .and_then(|m| m.get("label").or_else(|| m.get("name")))
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_string);
+            let self_name = meta_label.unwrap_or_else(|| {
+                if self.targets_local_machine() {
+                    super::local::computer_name()
+                } else {
+                    self.base.host_str().unwrap_or("remote").to_string()
+                }
+            });
             let mut peers = vec![PeerMention {
                 server_id: "self".into(),
-                name: super::local::computer_name(),
+                name: self_name,
                 reachable: true,
+                revoked: false,
                 current: self.targets_local_machine(),
                 url: Some(self.base.to_string()),
+                machine_id: meta_server_id,
             }];
             if let Ok(json) = self.call(Method::GET, &["api", "peers"], &[], None).await {
-                for peer in json
+                let raw_peers = json
                     .get("peers")
-                    .and_then(Value::as_array)
-                    .into_iter()
-                    .flatten()
-                {
+                    .or_else(|| json.pointer("/data/peers"))
+                    .and_then(Value::as_array);
+                for peer in raw_peers.into_iter().flatten() {
                     let text = |key: &str| peer.get(key).and_then(Value::as_str);
                     if let (Some(server_id), Some(name)) = (text("server_id"), text("name")) {
+                        let unauthorized = peer
+                            .get("unauthorized")
+                            .and_then(Value::as_bool)
+                            .unwrap_or(false);
+                        let reachable = !unauthorized
+                            && peer
+                                .get("reachable")
+                                .and_then(Value::as_bool)
+                                .unwrap_or(false);
                         peers.push(PeerMention {
                             server_id: server_id.to_string(),
                             name: name.to_string(),
-                            reachable: peer
-                                .get("reachable")
-                                .and_then(Value::as_bool)
-                                .unwrap_or(false),
+                            reachable,
+                            revoked: unauthorized,
                             current: false,
                             url: text("url").map(|u| u.to_string()),
+                            machine_id: Some(server_id.to_string()),
                         });
                     }
                 }

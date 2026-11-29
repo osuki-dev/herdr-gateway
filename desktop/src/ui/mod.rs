@@ -422,6 +422,9 @@ pub struct ComputerData {
     pub session_open_errors: HashMap<String, String>,
     pub pending_receipts: Vec<Update>,
     pub pending_submit: Option<(u64, Slot)>,
+    /// Submitted draft text and dropped skill args for non-echoed submits (`/` & `$`),
+    /// so we only clear matching drafts and toast `"Skill started"` after acceptance.
+    pub pending_submit_detail: Option<(u64, String, Option<String>)>,
     pub pending_start: Option<(String, u64)>,
     pub echoes: HashMap<String, Vec<echo::Echo>>,
     pub tile_tree: Option<crate::config::TileNode>,
@@ -527,6 +530,8 @@ pub struct UiState {
     pub staged: Vec<StagedFile>,
     pub queue: Vec<InboxItem>,
     pub file_hits: Vec<FileHit>,
+    /// Monotonic counter for `@` file searches; stale async results are dropped.
+    pub file_search_generation: u64,
     pub catalog: Option<Arc<CatalogView>>,
     catalog_request: u64,
     pub branches: HashMap<String, BranchInfo>,
@@ -553,6 +558,9 @@ pub struct UiState {
     pub pending_file_targets: HashMap<u64, (String, Option<String>)>,
     pub pending_image_uploads: std::collections::HashSet<u64>,
     pub pending_submit: Option<(u64, Slot)>,
+    /// Submitted draft text and dropped skill args for non-echoed submits (`/` & `$`),
+    /// so we only clear matching drafts and toast `"Skill started"` after acceptance.
+    pub pending_submit_detail: Option<(u64, String, Option<String>)>,
     /// Prompts shown before the gateway's row for them arrives, by session
     /// (`ui/echo.rs`).
     pub echoes: HashMap<String, Vec<echo::Echo>>,
@@ -851,6 +859,7 @@ impl UiState {
             staged: Vec::new(),
             queue: Vec::new(),
             file_hits: Vec::new(),
+            file_search_generation: 0,
             catalog: None,
             catalog_request: 0,
             branches: HashMap::new(),
@@ -868,6 +877,7 @@ impl UiState {
             pending_file_targets: Default::default(),
             pending_image_uploads: Default::default(),
             pending_submit: None,
+            pending_submit_detail: None,
             echoes: HashMap::new(),
             echo_rev: 0,
             echo_tokens: HashSet::new(),
@@ -1377,8 +1387,10 @@ impl UiState {
                     server_id: "local".into(),
                     name: self.computer_name("local"),
                     reachable: true,
+                    revoked: false,
                     current: curr == "local" || curr == "self",
                     url: None,
+                    machine_id: None,
                 },
             );
         }
@@ -1395,8 +1407,10 @@ impl UiState {
                         profile.name.clone()
                     },
                     reachable: true,
+                    revoked: false,
                     current: curr == id,
                     url: profile.url.clone(),
+                    machine_id: Some(id.clone()),
                 });
             }
         }
@@ -1603,6 +1617,7 @@ impl UiState {
         if prev != id {
             self.waiting_perms.clear();
             self.waiting_forms.clear();
+            self.clear_composer_popup_state();
             self.reset_panel_session_state(true);
             self.persist_draft(Slot::Session);
             let slot = self.take_slot();
@@ -1624,10 +1639,14 @@ impl UiState {
                     ),
                     std::mem::take(&mut self.start_cwd_explicit),
                 )),
-                start_draft: Some(std::mem::replace(&mut self.start_draft, TextEdit::new(""))),
+                start_draft: Some(std::mem::replace(
+                    &mut self.start_draft,
+                    composer::fresh(""),
+                )),
                 session_open_errors: std::mem::take(&mut self.session_open_errors),
                 pending_receipts: Vec::new(),
                 pending_submit: self.pending_submit.take(),
+                pending_submit_detail: self.pending_submit_detail.take(),
                 pending_start: self.pending_start.take(),
                 echoes: std::mem::take(&mut self.echoes),
                 tile_tree: Some(self.tile_tree.clone()),
@@ -1673,9 +1692,10 @@ impl UiState {
                     self.start_cwd_explicit = explicit;
                 }
                 self.form_inputs = restored.form_inputs;
-                self.start_draft = restored.start_draft.unwrap_or_else(|| TextEdit::new(""));
+                self.start_draft = restored.start_draft.unwrap_or_else(|| composer::fresh(""));
                 self.session_open_errors = restored.session_open_errors;
                 self.pending_submit = restored.pending_submit;
+                self.pending_submit_detail = restored.pending_submit_detail;
                 self.pending_start = restored.pending_start;
                 self.echoes = restored.echoes;
                 self.tile_tree = restored
@@ -1900,6 +1920,14 @@ impl UiState {
         token
     }
 
+    pub fn clear_composer_popup_state(&mut self) {
+        self.file_hits.clear();
+        self.file_search_generation = self.file_search_generation.wrapping_add(1);
+        self.popup_dismissed_at = None;
+        self.popup_active = None;
+        self.mention_file_tokens.clear();
+    }
+
     pub fn is_dark(&self, system: bool) -> bool {
         if self.cfg.appearance.theme_id == crate::theme::omarchy::ID {
             if let Some((id, scheme)) = crate::theme::apply::current_choice() {
@@ -2053,6 +2081,7 @@ impl UiState {
                 self.sync_watch();
             }
             self.load_draft(asid);
+            self.clear_composer_popup_state();
             self.menu = None;
             self.timelines.remove(asid);
             self.retain_timelines();
@@ -5018,7 +5047,11 @@ impl UiState {
 
     fn on_composer(&mut self, update: ComposerUpdate) {
         match update {
-            ComposerUpdate::Files { hits } => self.file_hits = hits,
+            ComposerUpdate::Files { generation, hits } => {
+                if generation == self.file_search_generation {
+                    self.file_hits = hits;
+                }
+            }
             ComposerUpdate::SessionCatalogChanged(asid) => {
                 if let Some(info) = self.session_by_id(&asid.0).cloned() {
                     self.request_session_catalog(&info);
@@ -5065,6 +5098,12 @@ impl UiState {
             }
             ComposerUpdate::Staged { id, result } => composer::finish_staging(self, id, result),
             ComposerUpdate::Submitted { token, ok } => {
+                let detail = self
+                    .pending_submit_detail
+                    .as_ref()
+                    .is_some_and(|(t, _, _)| *t == token)
+                    .then(|| self.pending_submit_detail.take())
+                    .flatten();
                 if !ok
                     && self
                         .pending_start
@@ -5090,15 +5129,30 @@ impl UiState {
                 }
                 self.pending_submit = None;
                 if ok {
+                    let submitted = detail.as_ref().map(|(_, text, _)| text.as_str());
+                    let should_clear = |draft: &TextEdit| {
+                        submitted.is_none_or(|sent| draft.text.trim() == sent.trim())
+                    };
                     match slot {
                         Slot::Session => {
-                            self.draft = TextEdit::new("");
-                            self.draft.focused = true;
+                            if should_clear(&self.draft) {
+                                self.draft = composer::fresh("");
+                                self.mention_file_tokens.clear();
+                                self.persist_draft(slot);
+                            }
                         }
-                        Slot::Start => self.start_draft = TextEdit::new(""),
+                        Slot::Start => {
+                            if should_clear(&self.start_draft) {
+                                self.start_draft = composer::fresh("");
+                                self.mention_file_tokens.clear();
+                                self.persist_draft(slot);
+                            }
+                        }
                     }
-                    self.persist_draft(slot);
                     self.staged.clear();
+                    if let Some((_, _, Some(args))) = detail {
+                        composer::toast_skill_args(self, &args);
+                    }
                     self.status = "Sent".into();
                 } else {
                     self.status = "Send failed".into();

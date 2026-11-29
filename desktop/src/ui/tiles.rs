@@ -3173,14 +3173,15 @@ mod tests {
         s.draft.anchor = 1;
         s.draft.focus = 1;
         s.draft.focused = true;
-        s.cfg.computers.insert(
-            "mini".into(),
-            crate::config::ComputerProfile {
-                url: Some("http://100.83.99.56:23847".into()),
-                token: Some("tok".into()),
-                ..Default::default()
-            },
-        );
+        s.peers.push(crate::hub::PeerMention {
+            server_id: "mini".into(),
+            name: "mini".into(),
+            reachable: true,
+            revoked: false,
+            current: false,
+            url: Some("http://100.83.99.56:23847".into()),
+            machine_id: Some("mini".into()),
+        });
 
         let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
         for _ in 0..4 {

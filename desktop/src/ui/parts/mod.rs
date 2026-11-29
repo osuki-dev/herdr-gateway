@@ -251,6 +251,19 @@ pub(crate) fn message_style(k: &Kit) -> MarkdownStyle {
         .quote(k.c.bg_accent.alpha(0.55), 2.0, 14.0, k.c.text_muted)
         .rule(k.c.border_muted.alpha(0.6))
         .list(24.0, 8.0)
+        // `list` shrinks the marker column from rune-kit's 32 px default to 24 px;
+        // set `left = 0` so task checkboxes align flush-left with surrounding prose
+        // and keep an 8 px gap (`24 - 0 - 16`) before the item text.
+        .task_checkbox(
+            16.0,
+            k.radius.sm,
+            0.0,
+            None,
+            k.c.surface_weak,
+            k.c.std_icon,
+            rune::Color::TRANSPARENT,
+            k.c.border_weak,
+        )
         .table(k.c.border_muted.alpha(0.45), k.c.bg_accent.alpha(0.08))
         .table_header_text(k.c.text_base.mix(k.c.text_accent, 0.75))
         .table_header_weight(650.0)
@@ -1172,5 +1185,51 @@ on:
         let files = build();
         assert!(!files.is_empty());
         assert!(!files[0].hunks.is_empty());
+    }
+
+    #[test]
+    fn task_list_checkbox_aligns_with_prose_and_keeps_gap_before_label() {
+        use super::{message_style, Kit, Markdown};
+        use rune::{Env, Runtime};
+
+        let body = "发布前必须完成：\n\n- [ ] **确定代码范围**：后台 132 个待发布\n- [x] **整理工作区**：区分 9 个项目";
+        let mut rt = Runtime::new(
+            body,
+            |src: &&str, _: &mut rune::Cx<&str>| {
+                let k = Kit::neutral(false);
+                Markdown::new(*src).style(message_style(&k)).build(&k)
+            },
+            (720.0, 400.0),
+            Env::new(false, 1.0),
+        );
+        rt.frame(0.0);
+        let nodes = rt.elements();
+        let checkbox = nodes
+            .iter()
+            .find(|n| n.role == "checkbox")
+            .expect("checkbox row");
+        let control = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("control"))
+            .expect("checkbox control circle");
+        let item_text = nodes
+            .iter()
+            .find(|n| {
+                n.rect[0] > control.rect[0] + control.rect[2]
+                    && (n.rect[1] - checkbox.rect[1]).abs() < 20.0
+            })
+            .expect("task item body");
+
+        assert!(
+            (control.rect[0] - checkbox.rect[0]).abs() < 0.5,
+            "checkbox control should align flush-left with prose ({} vs {})",
+            control.rect[0],
+            checkbox.rect[0]
+        );
+        let gap = item_text.rect[0] - (control.rect[0] + control.rect[2]);
+        assert!(
+            gap >= 7.5,
+            "checkbox should keep an 8px breathing gap before item text, got {gap}px"
+        );
     }
 }

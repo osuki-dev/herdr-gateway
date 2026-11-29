@@ -175,12 +175,100 @@ fn draft_of_mut(s: &mut UiState, slot: Slot) -> &mut TextEdit {
     }
 }
 
+/// Active agent discovery entry for `slot`, when discovery has reported it.
+fn agent_descriptor(
+    s: &UiState,
+    slot: Slot,
+) -> Option<&muqun_gateway::platform::discovery::AgentDiscoveryInfo> {
+    let id = match slot {
+        Slot::Session => s.current()?.agent_id.as_str(),
+        Slot::Start => s.start_agent.as_str(),
+    };
+    if id.is_empty() {
+        return None;
+    }
+    s.agents.iter().find(|a| a.id == id || a.kind == id)
+}
+
+fn can_slash_commands(s: &UiState, slot: Slot) -> bool {
+    agent_descriptor(s, slot).is_none_or(|a| a.features.slash_commands)
+}
+
+fn can_skills(s: &UiState, slot: Slot) -> bool {
+    agent_descriptor(s, slot).is_none_or(|a| a.features.skills)
+}
+
+fn can_mention_files(s: &UiState, slot: Slot) -> bool {
+    agent_descriptor(s, slot).is_none_or(|a| {
+        a.features
+            .extra
+            .get("fileMentions")
+            .and_then(serde_json::Value::as_bool)
+            != Some(false)
+    })
+}
+
+fn can_mention_computers(s: &UiState, slot: Slot) -> bool {
+    match slot {
+        Slot::Start => agent_descriptor(s, slot).is_none_or(|a| {
+            a.features
+                .extra
+                .get("computerTools")
+                .and_then(serde_json::Value::as_bool)
+                == Some(true)
+        }),
+        Slot::Session => agent_descriptor(s, slot).is_none_or(|a| {
+            a.features
+                .extra
+                .get("computerTools")
+                .and_then(serde_json::Value::as_bool)
+                != Some(false)
+        }),
+    }
+}
+
+/// Computers `@` may offer for `slot` (App `mentionComputers`): only the active
+/// gateway's linked peers (never unlinked paired profiles from `cfg.computers`).
+/// Home includes the current computer too; an already-open session lists linked peers.
+pub(super) fn mention_computers(s: &UiState, slot: Slot) -> Vec<crate::hub::PeerMention> {
+    if !can_mention_computers(s, slot) {
+        return Vec::new();
+    }
+    s.peers
+        .iter()
+        .filter(|p| !p.name.is_empty() && (slot == Slot::Start || !p.current))
+        .cloned()
+        .collect()
+}
+
+/// Resolve `@computer` mentions in `text` into immutable `computer_ids` for wire delivery.
+pub(super) fn resolve_prompt_computers(
+    s: &UiState,
+    slot: Slot,
+    text: &str,
+) -> Result<Vec<String>, String> {
+    let offered = mention_computers(s, slot);
+    crate::model::composer_mentions::resolve_computer_ids(text, &offered)
+}
+
 /// What `text` delivers — App `readSlashCommand` / `readSkillInvocation`.
 /// Attachments force a plain prompt (App: slash/skill only when `!hasAttachments`).
-pub(super) fn deliver_of(
+pub(super) fn deliver_of(s: &UiState, slot: Slot, text: &str, has_attachments: bool) -> Deliver {
+    deliver_of_catalog(
+        catalog_of(s, slot),
+        text,
+        has_attachments,
+        can_slash_commands(s, slot),
+        can_skills(s, slot),
+    )
+}
+
+fn deliver_of_catalog(
     catalog: Option<&crate::hub::CatalogView>,
     text: &str,
     has_attachments: bool,
+    allow_commands: bool,
+    allow_skills: bool,
 ) -> Deliver {
     use crate::model::composer_popup::{read_skill_invocation, read_slash_command, SlashCommand};
     if has_attachments {
@@ -189,37 +277,42 @@ pub(super) fn deliver_of(
     let Some(view) = catalog else {
         return Deliver::Prompt(text.to_string());
     };
-    let command_names: Vec<&str> = view
-        .catalog
-        .commands
-        .iter()
-        .map(|c| c.name.as_str())
-        .collect();
-    let slash_skills: Vec<&str> = view
-        .catalog
-        .skills
-        .iter()
-        .filter(|k| k.slash)
-        .map(|k| k.id.as_str())
-        .collect();
+    let command_names: Vec<&str> = if allow_commands {
+        view.catalog
+            .commands
+            .iter()
+            .map(|c| c.name.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
+    let slash_skills: Vec<&str> = if allow_skills {
+        view.catalog
+            .skills
+            .iter()
+            .filter(|k| k.slash)
+            .map(|k| k.id.as_str())
+            .collect()
+    } else {
+        Vec::new()
+    };
     if let Some(cmd) = read_slash_command(text, &command_names, &slash_skills) {
         return match cmd {
             SlashCommand::Server { name, args } => Deliver::Command { name, args },
             SlashCommand::Skill { name, args } => Deliver::Skill { name, args },
         };
     }
-    let all_skills: Vec<&str> = view.catalog.skills.iter().map(|k| k.id.as_str()).collect();
-    if let Some((name, args)) = read_skill_invocation(text, &all_skills) {
-        return Deliver::Skill { name, args };
+    if allow_skills {
+        let all_skills: Vec<&str> = view.catalog.skills.iter().map(|k| k.id.as_str()).collect();
+        if let Some((name, args)) = read_skill_invocation(text, &all_skills) {
+            return Deliver::Skill { name, args };
+        }
     }
     Deliver::Prompt(text.to_string())
 }
 
-/// App toast: agent skills take no wire arguments.
-pub(super) fn note_skill_args(s: &mut UiState, deliver: &Deliver) {
-    let Deliver::Skill { args, .. } = deliver else {
-        return;
-    };
+/// App toast: agent skills take no wire arguments (shown only after acceptance).
+pub(super) fn toast_skill_args(s: &mut UiState, args: &str) {
     if args.is_empty() {
         return;
     }
@@ -340,18 +433,38 @@ fn send_session(s: &mut UiState, queue: bool) {
     {
         return;
     }
-    s.record_prompt_history(&text);
     let busy = s.busy() || !s.queue.is_empty();
     let is_mao_session = super::orchestration::is_session_mao_enabled(s, &asid);
     let attachments: Vec<String> = s.staged.iter().map(|f| f.path.clone()).collect();
-    let deliver = deliver_of(catalog_of(s, Slot::Session), &text, !attachments.is_empty());
-    note_skill_args(s, &deliver);
+    let deliver = deliver_of(s, Slot::Session, &text, !attachments.is_empty());
+    let computer_ids = if matches!(&deliver, Deliver::Prompt(_)) {
+        match resolve_prompt_computers(s, Slot::Session, &text) {
+            Ok(ids) => ids,
+            Err(reason) => {
+                s.toast_error(
+                    tr_ref(s.cfg.general.language, "Computer unavailable"),
+                    Some(reason),
+                );
+                return;
+            }
+        }
+    } else {
+        Vec::new()
+    };
+    s.record_prompt_history(&text);
     let delivery = busy.then_some(if queue {
         super::echo::BusyDelivery::Queue
     } else {
         super::echo::BusyDelivery::Steer
     });
+    let skill_args = match &deliver {
+        Deliver::Skill { args, .. } if !args.is_empty() => Some(args.clone()),
+        _ => None,
+    };
     let token = s.token(Slot::Session);
+    if !matches!(&deliver, Deliver::Prompt(_)) {
+        s.pending_submit_detail = Some((token, text.clone(), skill_args));
+    }
     s.status = "Sending…".into();
     // A prompt shows in the timeline at once and leaves the draft; a queued
     // one is its inbox item in the queue strip, as before.
@@ -359,6 +472,7 @@ fn send_session(s: &mut UiState, queue: bool) {
         let staged = std::mem::take(&mut s.staged);
         s.echo_sent(&asid, token, words.clone(), &staged, delivery);
         s.draft = fresh("");
+        s.mention_file_tokens.clear();
         s.persist_draft(Slot::Session);
     }
     let run_mao_for_turn =
@@ -399,6 +513,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             target: Target::Session(AgentSessionId(asid)),
             deliver,
             attachments,
+            computer_ids,
             delivery: delivery.map(super::echo::BusyDelivery::wire),
             auto_approve: run_mao_for_turn,
         }));
@@ -437,23 +552,13 @@ fn mention_search_target(s: &UiState, slot: Slot) -> Option<(String, String)> {
     }
 }
 
-fn mention_tokens(s: &UiState) -> Vec<crate::model::composer_mentions::MentionToken> {
+fn mention_tokens(s: &UiState, slot: Slot) -> Vec<crate::model::composer_mentions::MentionToken> {
     use crate::model::composer_mentions::{MentionKind, MentionToken};
-    let mut tokens: Vec<_> = s
-        .all_computers()
-        .iter()
-        .flat_map(|p| {
-            let mut list = vec![MentionToken {
-                text: format!("@{}", p.name),
-                kind: MentionKind::Computer,
-            }];
-            if p.server_id != p.name && !p.server_id.is_empty() {
-                list.push(MentionToken {
-                    text: format!("@{}", p.server_id),
-                    kind: MentionKind::Computer,
-                });
-            }
-            list
+    let mut tokens: Vec<_> = mention_computers(s, slot)
+        .into_iter()
+        .map(|p| MentionToken {
+            text: format!("@{}", p.name),
+            kind: MentionKind::Computer,
         })
         .collect();
     tokens.extend(s.mention_file_tokens.iter().map(|path| MentionToken {
@@ -465,11 +570,16 @@ fn mention_tokens(s: &UiState) -> Vec<crate::model::composer_mentions::MentionTo
 
 /// Turn standing `@name` / file-path tokens into pills so they highlight and
 /// backspace as one chip (Rune `Mark::Pill`).
+///
+/// Computer tokens that end right at the active caret without trailing whitespace
+/// stay plain text so typing a longer prefix (e.g. `@mac` on the way to `@mac-mini`)
+/// is never locked into a pill prematurely.
 fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
     use crate::model::composer_mentions::{mention_ranges, MentionKind};
-    let tokens = mention_tokens(s);
+    let tokens = mention_tokens(s, slot);
     let draft = draft_of(s, slot);
     let text = draft.text.clone();
+    let caret = draft_caret(draft);
     let ranges = mention_ranges(&text, &tokens);
     if ranges.is_empty() {
         return;
@@ -480,6 +590,14 @@ fn ensure_mention_pills(s: &mut UiState, slot: Slot) {
         if covered
             .iter()
             .any(|&(a, b)| a <= range.start && range.end <= b)
+        {
+            continue;
+        }
+        if range.kind == MentionKind::Computer
+            && range.end == caret
+            && !text
+                .get(range.end..)
+                .is_some_and(|tail| tail.starts_with(char::is_whitespace))
         {
             continue;
         }
@@ -502,7 +620,7 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
 
     // App atomic backspace for typed mentions that are not yet pills.
     if !prev.is_empty() {
-        let ranges = mention_ranges(&prev, &mention_tokens(s));
+        let ranges = mention_ranges(&prev, &mention_tokens(s, slot));
         if let Some((_text, at)) = delete_mention_atomically(&prev, &next, &ranges, prev_caret) {
             let draft = draft_of_mut(s, slot);
             let end = draft_caret(draft).max(at);
@@ -520,6 +638,9 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
         file.draft_token
             .is_none_or(|id| live.contains(&format!("image:{id}")))
     });
+    if draft_of(s, slot).text.is_empty() {
+        s.mention_file_tokens.clear();
+    }
     ensure_mention_pills(s, slot);
     s.persist_draft(slot);
 
@@ -530,38 +651,43 @@ pub(super) fn on_draft_change(s: &mut UiState, slot: Slot) {
 
     // Forget an Esc dismissal once the trigger it belonged to is gone.
     if let Some(at) = s.popup_dismissed_at {
-        use crate::model::composer_popup::{scan_query, TriggerAnchor};
+        use crate::model::composer_popup::{find_file_mention_trigger, scan_query, TriggerAnchor};
+        let text = &draft_of(s, slot).text;
         let caret = draft_caret(draft_of(s, slot));
-        let still = ['/', '$', '@'].iter().any(|&ch| {
-            let anchor = if ch == '@' {
-                TriggerAnchor::Word
-            } else {
-                TriggerAnchor::Start
-            };
-            scan_query(&draft_of(s, slot).text, caret, ch, anchor).is_some_and(|q| q.start == at)
-        });
+        let still = scan_query(text, caret, '/', TriggerAnchor::Start)
+            .is_some_and(|q| q.start == at)
+            || scan_query(text, caret, '$', TriggerAnchor::Start).is_some_and(|q| q.start == at)
+            || find_file_mention_trigger(text, caret).is_some_and(|q| q.start == at);
         if !still {
             s.popup_dismissed_at = None;
         }
     }
+    sync_mention_file_search(s, slot);
+}
+
+fn sync_mention_file_search(s: &mut UiState, slot: Slot) {
     let caret = draft_caret(draft_of(s, slot));
-    let Some(query) = crate::model::composer_popup::scan_query(
-        &draft_of(s, slot).text,
-        caret,
-        '@',
-        crate::model::composer_popup::TriggerAnchor::Word,
-    )
-    .map(|q| q.term) else {
+    let Some(query) =
+        crate::model::composer_popup::find_file_mention_trigger(&draft_of(s, slot).text, caret)
+            .map(|q| q.term)
+    else {
+        s.file_search_generation = s.file_search_generation.wrapping_add(1);
         s.file_hits.clear();
         return;
     };
+    if !can_mention_files(s, slot) {
+        s.file_search_generation = s.file_search_generation.wrapping_add(1);
+        s.file_hits.clear();
+        return;
+    }
     let Some((agent, directory)) = mention_search_target(s, slot) else {
         // No folder to search: no stale hits from another one.
+        s.file_search_generation = s.file_search_generation.wrapping_add(1);
         s.file_hits.clear();
         return;
     };
-    let generation = s.next_token;
-    s.next_token += 1;
+    s.file_search_generation = s.file_search_generation.wrapping_add(1);
+    let generation = s.file_search_generation;
     s.send(Command::Compose(ComposeCommand::FindFiles {
         generation,
         agent,
@@ -576,7 +702,7 @@ enum PickKind {
     File,
 }
 
-/// Apply a popup pick into the draft (App `insertComposerPick`).
+/// Apply a popup pick into the draft (App `insertComposerPick` / `insertFileMention`).
 fn apply_pick(
     s: &mut UiState,
     slot: Slot,
@@ -585,22 +711,22 @@ fn apply_pick(
     kind: PickKind,
 ) {
     let draft = draft_of_mut(s, slot);
-    let tail_space = draft
+    let tail_ws = draft
         .text
         .get(query.end..)
-        .is_some_and(|t| t.starts_with(' '));
+        .is_some_and(|t| t.starts_with([' ', '\t']));
     draft.set_selection(query.start, query.end);
     match kind {
         PickKind::Computer => {
             let name = insert.trim_start_matches('@');
             draft.insert_pill(format!("computer:{name}"), insert);
-            if !tail_space {
+            if !tail_ws {
                 draft.insert(" ");
             }
         }
         PickKind::File => {
             draft.insert_pill(format!("file:{insert}"), insert);
-            if !tail_space {
+            if !tail_ws {
                 draft.insert(" ");
             }
             if !s.mention_file_tokens.iter().any(|p| p == insert) {
@@ -608,7 +734,7 @@ fn apply_pick(
             }
         }
         PickKind::Plain => {
-            let text = if tail_space {
+            let text = if tail_ws {
                 insert.to_string()
             } else {
                 format!("{insert} ")
@@ -616,6 +742,14 @@ fn apply_pick(
             draft.insert(&text);
         }
     }
+    if tail_ws {
+        let draft = draft_of_mut(s, slot);
+        let at = draft_caret(draft);
+        if let Some(ch) = draft.text.get(at..).and_then(|t| t.chars().next()) {
+            draft.set_caret(at + ch.len_utf8());
+        }
+    }
+    s.file_search_generation = s.file_search_generation.wrapping_add(1);
     s.file_hits.clear();
     s.popup_dismissed_at = None;
     s.draft_snap = draft_of(s, slot).text.clone();
@@ -1191,40 +1325,46 @@ use crate::model::composer_popup::{
 
 fn slash_trigger(s: &UiState, slot: Slot) -> Trigger {
     // `/` is host commands only. Skills live under `$` (App agent-composer).
-    let items = catalog_of(s, slot)
-        .map(|view| {
-            view.catalog
-                .commands
-                .iter()
-                .map(|c| {
-                    let name = if c.name.starts_with('/') {
-                        c.name.clone()
-                    } else {
-                        format!("/{}", c.name)
-                    };
-                    let mut description = c.description.clone().unwrap_or_default();
-                    // App shows argsHint as a placeholder; template present → "…"
-                    if c.template.as_ref().is_some_and(|t| !t.is_empty()) {
-                        if description.is_empty() {
-                            description = "…".into();
+    let items = if !can_slash_commands(s, slot) {
+        Vec::new()
+    } else {
+        catalog_of(s, slot)
+            .map(|view| {
+                let mut seen = std::collections::HashSet::new();
+                view.catalog
+                    .commands
+                    .iter()
+                    .filter_map(|c| {
+                        let name = if c.name.starts_with('/') {
+                            c.name.clone()
                         } else {
-                            description = format!("{description}  …");
+                            format!("/{}", c.name)
+                        };
+                        if !seen.insert(name.to_ascii_lowercase()) {
+                            return None;
                         }
-                    }
-                    TriggerItem {
-                        search: vec![name.clone(), description.clone()],
-                        row: PopupRow {
-                            id: format!("c:{}", c.name),
-                            label: name.clone(),
-                            description,
-                            insert: name,
-                            disabled: false,
-                        },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+                        let description = c.description.clone().unwrap_or_default();
+                        let hint = if c.template.as_ref().is_some_and(|t| !t.is_empty()) {
+                            "…".to_string()
+                        } else {
+                            String::new()
+                        };
+                        Some(TriggerItem {
+                            search: vec![name.clone(), description.clone()],
+                            row: PopupRow {
+                                id: format!("c:{}", c.name),
+                                label: name.clone(),
+                                hint,
+                                description,
+                                insert: name,
+                                disabled: false,
+                            },
+                        })
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     Trigger {
         char: '/',
         anchor: TriggerAnchor::Start,
@@ -1235,37 +1375,42 @@ fn slash_trigger(s: &UiState, slot: Slot) -> Trigger {
 
 fn skill_trigger(s: &UiState, slot: Slot) -> Trigger {
     // Every catalog skill, including ones the slash menu hides.
-    let items = catalog_of(s, slot)
-        .map(|view| {
-            view.catalog
-                .skills
-                .iter()
-                .map(|k| {
-                    let label = format!("${}", k.id);
-                    let description = if !k.name.is_empty()
-                        && !k.description.is_empty()
-                        && !k.name.eq_ignore_ascii_case(&k.id)
-                    {
-                        format!("{} · {}", k.name, k.description)
-                    } else if !k.description.is_empty() {
-                        k.description.clone()
-                    } else {
-                        k.name.clone()
-                    };
-                    TriggerItem {
-                        search: vec![k.id.clone(), k.name.clone(), k.description.clone()],
-                        row: PopupRow {
-                            id: format!("s:{}", k.id),
-                            label,
-                            description,
-                            insert: format!("${}", k.id),
-                            disabled: false,
-                        },
-                    }
-                })
-                .collect()
-        })
-        .unwrap_or_default();
+    let items = if !can_skills(s, slot) {
+        Vec::new()
+    } else {
+        catalog_of(s, slot)
+            .map(|view| {
+                view.catalog
+                    .skills
+                    .iter()
+                    .map(|k| {
+                        let label = format!("${}", k.id);
+                        let description = if !k.name.is_empty()
+                            && !k.description.is_empty()
+                            && !k.name.eq_ignore_ascii_case(&k.id)
+                        {
+                            format!("{} · {}", k.name, k.description)
+                        } else if !k.description.is_empty() {
+                            k.description.clone()
+                        } else {
+                            k.name.clone()
+                        };
+                        TriggerItem {
+                            search: vec![k.id.clone(), k.name.clone(), k.description.clone()],
+                            row: PopupRow {
+                                id: format!("s:{}", k.id),
+                                label,
+                                hint: String::new(),
+                                description,
+                                insert: format!("${}", k.id),
+                                disabled: false,
+                            },
+                        }
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    };
     Trigger {
         char: '$',
         anchor: TriggerAnchor::Start,
@@ -1280,6 +1425,7 @@ fn section_header(id: &str, label: &str) -> TriggerItem {
         row: PopupRow {
             id: id.into(),
             label: label.into(),
+            hint: String::new(),
             description: String::new(),
             insert: String::new(),
             disabled: true,
@@ -1287,38 +1433,29 @@ fn section_header(id: &str, label: &str) -> TriggerItem {
     }
 }
 
-/// The `@` popup (App `file-mention-panel`): computers whose name starts
-/// with the term (this one, then reachable, then offline, which cannot be
-/// picked) under their heading, then the gateway's file matches as it
-/// ranked them, headed only before anything is typed.
+/// The `@` popup (App `file-mention-panel`): linked computers whose name starts
+/// with the term (current, then reachable, then offline/revoked which cannot be
+/// picked) under their heading, then the gateway's file matches as it ranked
+/// them, headed only before anything is typed.
 fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
-    use crate::model::composer_popup::{scan_query, ClosedReason};
+    use crate::model::composer_popup::{find_file_mention_trigger, ClosedReason};
     let draft = draft_of(s, slot);
     let caret = draft_caret(draft);
-    let Some(query) = scan_query(&draft.text, caret, '@', TriggerAnchor::Word) else {
+    let Some(query) = find_file_mention_trigger(&draft.text, caret) else {
         return PopupState::Closed {
             reason: ClosedReason::NoQuery,
         };
     };
-    if s.popup_dismissed_at == Some(query.start) || query.term.chars().count() > 96 {
+    if s.popup_dismissed_at == Some(query.start) {
         return PopupState::Closed {
             reason: ClosedReason::Dismissed,
         };
     }
     let language = s.cfg.general.language;
     let term = query.term.to_lowercase();
-    let all_comps = s.all_computers();
-    let mut peers: Vec<_> = all_comps
+    let mut peers: Vec<_> = mention_computers(s, slot)
         .into_iter()
-        .filter(|p| {
-            // Skip stale unnamed computer profiles whose fallback label is a raw UUID.
-            let is_stale_uuid = uuid::Uuid::parse_str(&p.name).is_ok()
-                && !s.peers.iter().any(|peer| peer.server_id == p.server_id);
-            !is_stale_uuid
-                && (p.name.to_lowercase().starts_with(&term)
-                    || p.server_id.to_lowercase().starts_with(&term)
-                    || term.is_empty())
-        })
+        .filter(|p| term.is_empty() || p.name.to_lowercase().starts_with(&term))
         .collect();
     peers.sort_by_key(|p| {
         let is_local = matches!(p.server_id.as_str(), "local" | "self");
@@ -1333,36 +1470,39 @@ fn mention_popup(s: &UiState, slot: Slot) -> PopupState {
     if !peers.is_empty() {
         rows.push(section_header("hdr:computers", tr_ref(language, "Computers")).row);
         rows.extend(peers.into_iter().map(|p| {
-            let is_local = matches!(p.server_id.as_str(), "local" | "self");
-            let detail = if is_local {
-                tr_ref(language, "This computer")
-            } else if p.current {
-                tr_ref(language, "Online")
-            } else if p.reachable {
-                ""
+            let detail = if p.current {
+                tr_ref(language, "Current")
+            } else if p.revoked {
+                tr_ref(language, "Link revoked · re-linking…")
+            } else if !p.reachable {
+                tr_ref(language, "Unreachable")
             } else {
-                tr_ref(language, "Offline")
+                ""
             };
             PopupRow {
                 id: format!("p:{}", p.name),
                 label: format!("@{}", p.name),
+                hint: String::new(),
                 description: detail.into(),
                 insert: format!("@{}", p.name),
-                disabled: !p.reachable,
+                disabled: !p.reachable || p.revoked,
             }
         }));
     }
-    let files = s.file_hits.iter().take(MAX_FILE_ROWS);
-    if !s.file_hits.is_empty() && term.is_empty() {
-        rows.push(section_header("hdr:files", tr_ref(language, "Files in this project")).row);
+    if can_mention_files(s, slot) {
+        let files = s.file_hits.iter().take(MAX_FILE_ROWS);
+        if !s.file_hits.is_empty() && term.is_empty() {
+            rows.push(section_header("hdr:files", tr_ref(language, "Files in this project")).row);
+        }
+        rows.extend(files.map(|h| PopupRow {
+            id: format!("f:{}", h.path),
+            label: h.name.clone(),
+            hint: String::new(),
+            description: h.path.clone(),
+            insert: h.path.clone(),
+            disabled: false,
+        }));
     }
-    rows.extend(files.map(|h| PopupRow {
-        id: format!("f:{}", h.path),
-        label: h.name.clone(),
-        description: h.path.clone(),
-        insert: h.path.clone(),
-        disabled: false,
-    }));
     if rows.is_empty() {
         return PopupState::Closed {
             reason: ClosedReason::NoMatch,
@@ -1620,21 +1760,30 @@ fn mount_popup(
 
         item = item.child(rune::icon(glyph, 14.0).color(icon_color).a11y_hidden());
 
-        if !r.description.is_empty() {
-            item = item
-                .child(
-                    text(&r.label)
+        let label_el = text(&r.label)
+            .font(k.ty.ui_compact)
+            .color(if is_active {
+                k.c.text_accent
+            } else {
+                k.c.text_base
+            })
+            .shrink()
+            .truncate()
+            .a11y_hidden();
+
+        if !r.description.is_empty() || !r.hint.is_empty() {
+            item = item.child(label_el);
+            if !r.hint.is_empty() {
+                item = item.child(
+                    text(&r.hint)
+                        .key("hint")
                         .font(k.ty.ui_compact)
-                        .color(if is_active {
-                            k.c.text_accent
-                        } else {
-                            k.c.text_base
-                        })
-                        .shrink()
-                        .truncate()
+                        .color(k.c.text_faint)
                         .a11y_hidden(),
-                )
-                .child(
+                );
+            }
+            if !r.description.is_empty() {
+                item = item.child(
                     text(&r.description)
                         .key("desc")
                         .font(k.ty.ui_compact)
@@ -1648,20 +1797,9 @@ fn mount_popup(
                         .truncate()
                         .a11y_hidden(),
                 );
+            }
         } else {
-            item = item.child(
-                text(&r.label)
-                    .font(k.ty.ui_compact)
-                    .color(if is_active {
-                        k.c.text_accent
-                    } else {
-                        k.c.text_base
-                    })
-                    .grow(1.0)
-                    .shrink()
-                    .truncate()
-                    .a11y_hidden(),
-            );
+            item = item.child(label_el.grow(1.0));
         }
 
         if r.disabled {
@@ -3541,6 +3679,336 @@ mod tests {
             page1.rect[0],
             front.rect[0]
         );
+    }
+
+    fn test_catalog() -> std::sync::Arc<crate::hub::CatalogView> {
+        std::sync::Arc::new(crate::hub::CatalogView {
+            catalog: serde_json::from_value(serde_json::json!({
+                "models": [],
+                "modes": [],
+                "mcp": [],
+                "commands": [
+                    { "name": "/compact", "description": "Compact context", "template": "$ARGUMENTS" },
+                    { "name": "COMPACT", "description": "Duplicate compact" },
+                    { "name": "clear", "description": "Clear session" }
+                ],
+                "skills": [
+                    { "id": "review", "name": "Review", "description": "Code review", "slash": true },
+                    { "id": "triage", "name": "Triage", "description": "Bug triage", "slash": false }
+                ]
+            }))
+            .expect("catalog"),
+        })
+    }
+
+    fn test_peer(
+        id: &str,
+        name: &str,
+        reachable: bool,
+        revoked: bool,
+        current: bool,
+    ) -> crate::hub::PeerMention {
+        crate::hub::PeerMention {
+            server_id: id.into(),
+            name: name.into(),
+            reachable,
+            revoked,
+            current,
+            url: None,
+            machine_id: if id == "self" {
+                Some("srv-self".into())
+            } else {
+                Some(id.into())
+            },
+        }
+    }
+
+    fn test_agent(
+        id: &str,
+        slash_commands: bool,
+        skills: bool,
+        file_mentions: bool,
+        computer_tools: bool,
+    ) -> muqun_gateway::platform::discovery::AgentDiscoveryInfo {
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("fileMentions".into(), serde_json::json!(file_mentions));
+        extra.insert("computerTools".into(), serde_json::json!(computer_tools));
+        muqun_gateway::platform::discovery::AgentDiscoveryInfo {
+            id: id.into(),
+            name: id.into(),
+            kind: id.into(),
+            status: muqun_gateway::platform::discovery::AgentAvailability::Connected,
+            enabled: true,
+            endpoint: None,
+            version: None,
+            reason: None,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: muqun_gateway::platform::discovery::AgentFeatures {
+                streaming: true,
+                reasoning_effort: false,
+                model_selection: true,
+                tool_approvals: true,
+                worktrees: false,
+                revert: false,
+                staged_revert: false,
+                inbox: true,
+                modes: false,
+                skills,
+                slash_commands,
+                compaction: false,
+                background_shells: false,
+                attachments: true,
+                attachments_by_path: false,
+                extra,
+            },
+        }
+    }
+
+    #[test]
+    fn skill_submit_defers_args_toast_and_preserves_rich_draft_on_clear() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("ses-1".into());
+        s.mode = crate::ui::Mode::Session;
+        s.catalog = Some(test_catalog());
+        s.mention_file_tokens.push("src/main.rs".into());
+        s.draft = fresh("$review extra args");
+        while rx.try_recv().is_ok() {}
+
+        submit_session(&mut s);
+
+        // Must NOT toast "Skill started" before acceptance.
+        assert!(
+            s.toasts.iter().all(|t| t.title != "Skill started"),
+            "skill toast must wait for acceptance"
+        );
+        let token = s.pending_submit.expect("pending submit").0;
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                deliver: Deliver::Skill { ref name, ref args },
+                ..
+            }) if name == "review" && args == "extra args"
+        ));
+
+        // Failure keeps draft and does not toast "Skill started".
+        s.on_composer(crate::model::compose::ComposerUpdate::Submitted { token, ok: false });
+        assert_eq!(s.draft.text, "$review extra args");
+        assert!(s.toasts.iter().all(|t| t.title != "Skill started"));
+
+        // Re-submit and succeed: clears draft with rich mode intact and toasts args.
+        submit_session(&mut s);
+        let token2 = s.pending_submit.expect("pending submit 2").0;
+        s.on_composer(crate::model::compose::ComposerUpdate::Submitted {
+            token: token2,
+            ok: true,
+        });
+        assert!(s.draft.text.is_empty());
+        assert!(s.mention_file_tokens.is_empty());
+        assert!(s.toasts.iter().any(|t| t.title == "Skill started"));
+
+        // Rich mode must survive: inserting a pill still records a pill mark.
+        s.draft.insert_pill("computer:mini", "@mini");
+        assert!(s.draft.pills().any(|(_, id)| id == "computer:mini"));
+    }
+
+    #[test]
+    fn in_flight_command_success_does_not_clobber_edited_draft() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("ses-1".into());
+        s.mode = crate::ui::Mode::Session;
+        s.catalog = Some(test_catalog());
+        s.draft = fresh("/clear");
+
+        submit_session(&mut s);
+        let token = s.pending_submit.expect("pending submit").0;
+        // User starts typing something else before the command returns.
+        s.draft = fresh("next question");
+        s.on_composer(crate::model::compose::ComposerUpdate::Submitted { token, ok: true });
+        assert_eq!(s.draft.text, "next question");
+    }
+
+    #[test]
+    fn prefix_computer_name_stays_editable_until_whitespace() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Home;
+        s.peers = vec![
+            test_peer("srv-mac", "mac", true, false, false),
+            test_peer("srv-mini", "mac-mini", true, false, false),
+        ];
+        s.start_draft = fresh("@mac");
+        s.start_draft.set_caret(4);
+        on_draft_change(&mut s, Slot::Start);
+        // Caret at end of `@mac` without space: NOT turned into an atomic pill yet.
+        assert_eq!(s.start_draft.pills().count(), 0);
+
+        // User continues typing `-mini ` -> turns `@mac-mini` into a pill.
+        s.start_draft.insert("-mini ");
+        on_draft_change(&mut s, Slot::Start);
+        let pills: Vec<_> = s.start_draft.pills().map(|(_, id)| id).collect();
+        assert_eq!(pills, vec!["computer:mac-mini"]);
+    }
+
+    #[test]
+    fn mention_computers_excludes_unlinked_profiles_and_sends_computer_ids() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("ses-1".into());
+        s.mode = crate::ui::Mode::Session;
+        s.peers = vec![
+            test_peer("self", "studio", true, false, true),
+            test_peer("srv-mini", "mini", true, false, false),
+            test_peer("srv-rev", "revoked", false, true, false),
+        ];
+        // Paired in cfg.computers, but NOT linked in s.peers.
+        s.cfg.computers.insert(
+            "srv-unlinked".into(),
+            crate::config::ComputerProfile {
+                name: "unlinked-box".into(),
+                url: Some("https://unlinked.local".into()),
+                ..Default::default()
+            },
+        );
+
+        let offered = mention_computers(&s, Slot::Session);
+        let names: Vec<_> = offered.iter().map(|p| p.name.as_str()).collect();
+        assert_eq!(names, vec!["mini", "revoked"]);
+
+        // Revoked computer shows disabled row with App's revoked label and blocks send.
+        s.draft = fresh("@rev");
+        s.draft.set_caret(4);
+        let PopupState::Open { rows, .. } = mention_popup(&s, Slot::Session) else {
+            panic!("expected mention popup");
+        };
+        let rev_row = rows
+            .iter()
+            .find(|r| r.id == "p:revoked")
+            .expect("revoked row");
+        assert!(rev_row.disabled);
+        assert!(rev_row.description.contains("revoked") || rev_row.description.contains("Link"));
+
+        while rx.try_recv().is_ok() {}
+        s.draft = fresh("check @revoked");
+        submit_session(&mut s);
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .all(|c| !matches!(c, Command::Compose(ComposeCommand::Submit { .. }))),
+            "revoked computer must block send"
+        );
+        assert_eq!(s.draft.text, "check @revoked");
+
+        // Reachable linked peer resolves into `computer_ids`.
+        s.draft = fresh("check @mini");
+        submit_session(&mut s);
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                ref computer_ids,
+                ..
+            }) if computer_ids == &vec!["srv-mini".to_string()]
+        ));
+    }
+
+    #[test]
+    fn start_slash_and_skill_do_not_echo_or_clear_before_acceptance() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Home;
+        s.start_agent = "codex".into();
+        s.start_catalog = Some(test_catalog());
+        s.start_draft = fresh("$review focus");
+        while rx.try_recv().is_ok() {}
+
+        crate::ui::home::submit_start(&mut s);
+
+        let pending_asid = s.pending_start.as_ref().expect("pending start").0.clone();
+        assert!(
+            s.echoes_of(&pending_asid).is_empty(),
+            "skill submit from Home must not create a fake chat echo bubble"
+        );
+        assert_eq!(s.start_draft.text, "$review focus");
+        let cmd = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("submit command");
+        assert!(matches!(
+            cmd,
+            Command::Compose(ComposeCommand::Submit {
+                deliver: Deliver::Skill { ref name, .. },
+                ..
+            }) if name == "review"
+        ));
+    }
+
+    #[test]
+    fn capability_gates_dedup_hint_stale_files_and_caret_step() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = crate::ui::Mode::Home;
+        s.start_agent = "codex".into();
+        s.start_catalog = Some(test_catalog());
+        s.agents = vec![test_agent("codex", true, true, false, false)];
+        s.peers = vec![test_peer("srv-mini", "mini", true, false, false)];
+
+        // Slash trigger deduplicates case-insensitively and separates hint from description.
+        let trigger = slash_trigger(&s, Slot::Start);
+        assert_eq!(trigger.items.len(), 2);
+        let compact = &trigger.items[0];
+        assert_eq!(compact.row.label, "/compact");
+        assert_eq!(compact.row.hint, "…");
+        assert_eq!(compact.row.description, "Compact context");
+        assert!(!compact.search.iter().any(|f| f.contains('…')));
+
+        // fileMentions=false suppresses FindFiles and file rows; computerTools=false suppresses computers.
+        while rx.try_recv().is_ok() {}
+        s.start_draft = fresh("@src");
+        s.start_draft.set_caret(4);
+        on_draft_change(&mut s, Slot::Start);
+        assert!(
+            std::iter::from_fn(|| rx.try_recv().ok())
+                .all(|c| !matches!(c, Command::Compose(ComposeCommand::FindFiles { .. }))),
+            "FindFiles must not fire when fileMentions=false"
+        );
+        s.file_hits.push(crate::model::compose::FileHit {
+            path: "src/main.rs".into(),
+            name: "main.rs".into(),
+            kind: "file".into(),
+        });
+        assert!(!mention_popup(&s, Slot::Start).open());
+
+        // Stale file search results from an older generation are ignored.
+        let stale_gen = s.file_search_generation.wrapping_sub(1);
+        s.file_hits.clear();
+        s.on_composer(crate::model::compose::ComposerUpdate::Files {
+            generation: stale_gen,
+            hits: vec![crate::model::compose::FileHit {
+                path: "stale.rs".into(),
+                name: "stale.rs".into(),
+                kind: "file".into(),
+            }],
+        });
+        assert!(s.file_hits.is_empty());
+
+        // apply_pick advances caret past an existing trailing space without duplicating it.
+        s.start_draft = fresh("/co rest");
+        s.start_draft.set_caret(3);
+        let q = crate::model::composer_popup::PopupQuery {
+            start: 0,
+            end: 3,
+            text: "/co".into(),
+            term: "co".into(),
+        };
+        apply_pick(&mut s, Slot::Start, &q, "/compact", PickKind::Plain);
+        assert_eq!(s.start_draft.text, "/compact rest");
+        assert_eq!(draft_caret(&s.start_draft), "/compact ".len());
     }
 }
 

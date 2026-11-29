@@ -360,9 +360,29 @@ pub struct PeerMention {
     pub server_id: String,
     pub name: String,
     pub reachable: bool,
+    /// True when the peer rejected this gateway's token (`unauthorized` on `/api/peers`).
+    pub revoked: bool,
     /// The computer this composer already talks to.
     pub current: bool,
     pub url: Option<String>,
+    /// The gateway's real `server_id` when `server_id` is a local alias (`"self"` / `"local"`).
+    pub machine_id: Option<String>,
+}
+
+impl PeerMention {
+    /// Immutable gateway `server_id` suitable for `POST .../prompt` `computer_ids`.
+    pub fn wire_server_id(&self) -> Option<&str> {
+        let id = self
+            .machine_id
+            .as_deref()
+            .filter(|s| !s.is_empty())
+            .unwrap_or(self.server_id.as_str());
+        if id.is_empty() || matches!(id, "self" | "local" | "all") {
+            None
+        } else {
+            Some(id)
+        }
+    }
 }
 
 /// One delegated task, as `GET /api/tasks` lists it (the gateway's `TaskView`,
@@ -787,6 +807,18 @@ pub trait SessionHub: Send + Sync {
         attachments: &'a [String],
         delivery: Option<&'a str>,
     ) -> HubFuture<'a, ()>;
+    /// Send a prompt that also carries explicit `@computer` references (`computer_ids`).
+    fn send_with_computers<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+        computer_ids: &'a [String],
+    ) -> HubFuture<'a, ()> {
+        let _ = computer_ids;
+        self.send(asid, text, attachments, delivery)
+    }
     /// Files under `directory` matching `query`, as the agent finds them
     /// (`@` mentions). Each hit is the gateway's `{path, type}` object.
     fn find_files<'a>(

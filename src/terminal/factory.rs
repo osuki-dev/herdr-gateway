@@ -11,14 +11,10 @@ use crate::{api_error, SessionConfig};
 /// The label a new herdr-core session is given.
 pub(crate) const DEFAULT_BACKEND_LABEL: &str = "Terminal";
 
-/// How a session's endpoint reads in `backend list`-style output: the
-/// configured socket, or the gateway-managed one when none is.
-pub(crate) fn backend_endpoint(session: &SessionConfig) -> String {
-    if session.socket_path.is_empty() {
-        String::from("built-in terminal")
-    } else {
-        session.socket_path.clone()
-    }
+/// How a session's endpoint reads in `backend list`-style output: always
+/// the built-in terminal; its socket is not something to configure.
+pub(crate) fn backend_endpoint(_session: &SessionConfig) -> String {
+    String::from("built-in terminal")
 }
 
 /// The only call site that turns a session into a live backend.

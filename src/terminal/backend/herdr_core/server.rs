@@ -162,12 +162,137 @@ pub(crate) fn private_dir(dir: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// The socket a configured herdr-core session uses: its own `socket_path`
-/// when one is set (whose directory must be private), else the managed one.
+/// A debug build's override of the terminal socket, for tests that run the
+/// gateway binary on scratch state. Release builds never read it.
+#[cfg(debug_assertions)]
+pub const DEBUG_SOCKET_ENV: &str = "MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET";
+
+/// The socket the built-in terminal uses: always the gateway's own private
+/// one ([`default_socket`]). A `socket_path` an older config still carries
+/// is no longer a choice; it is followed only while a server of this
+/// gateway's own copy still holds live terminals there
+/// ([`retired_socket_choice`]), so moving to the default socket never
+/// orphans them. Unit tests point a session at a scratch server through it.
 pub fn session_socket(configured: &str) -> anyhow::Result<PathBuf> {
-    if configured.trim().is_empty() {
-        return default_socket();
+    #[cfg(debug_assertions)]
+    if let Some(debug) = std::env::var_os(DEBUG_SOCKET_ENV).filter(|v| !v.is_empty()) {
+        return checked_socket(&debug.to_string_lossy());
     }
+    #[cfg(test)]
+    if !configured.trim().is_empty() {
+        return checked_socket(configured);
+    }
+    let default = default_socket()?;
+    // Remembered in the state directory too, so a config written meanwhile
+    // (which drops `socket_path`) does not leave those terminals behind.
+    let note = crate::platform::store::state_dir()
+        .ok()
+        .map(|dir| dir.join("herdr-core").join("retired-socket"));
+    let legacy = match configured.trim() {
+        "" => note
+            .as_ref()
+            .and_then(|note| fs::read_to_string(note).ok())
+            .map(|text| text.trim().to_owned())
+            .unwrap_or_default(),
+        configured => configured.to_owned(),
+    };
+    if legacy.is_empty() || Path::new(&legacy) == default {
+        return Ok(default);
+    }
+    static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    let chosen = retired_socket_choice(Path::new(&legacy), default, &MOVED, held_by_own_server);
+    if let Some(note) = note {
+        if chosen == Path::new(&legacy) {
+            if fs::read_to_string(&note).ok().as_deref().map(str::trim) != Some(legacy.as_str()) {
+                let _ = fs::write(&note, &legacy);
+            }
+        } else {
+            let _ = fs::remove_file(&note);
+        }
+    }
+    Ok(chosen)
+}
+
+/// Where the terminals are while a retired `socket_path` is still in a
+/// config: `legacy` as long as `held` says a server of this gateway's own
+/// copy has live terminals there (asked at most every 15 s), else
+/// `default`, for good once moved (`moved`). Logged once each way.
+pub(crate) fn retired_socket_choice(
+    legacy: &Path,
+    default: PathBuf,
+    moved: &std::sync::atomic::AtomicBool,
+    held: impl Fn(&Path) -> bool,
+) -> PathBuf {
+    use std::sync::atomic::Ordering;
+    use std::sync::Mutex;
+    static CHECKED: Mutex<Option<(PathBuf, Instant, bool)>> = Mutex::new(None);
+    static KEPT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    if moved.load(Ordering::Acquire) {
+        return default;
+    }
+    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+    let still = match checked.as_ref() {
+        Some((path, at, still)) if path == legacy && at.elapsed() < Duration::from_secs(15) => {
+            *still
+        }
+        _ => {
+            let still = held(legacy);
+            *checked = Some((legacy.to_path_buf(), Instant::now(), still));
+            still
+        }
+    };
+    if still {
+        if !KEPT_LOGGED.swap(true, Ordering::AcqRel) {
+            tracing::warn!(
+                "the built-in terminal stays on {} while its terminals there are open; it moves \
+                 to {} once they are closed (socket_path is no longer a setting)",
+                legacy.display(),
+                default.display()
+            );
+        }
+        return legacy.to_path_buf();
+    }
+    if !moved.swap(true, Ordering::AcqRel) {
+        tracing::info!(
+            "the built-in terminal uses {}; the socket_path {} in the config is ignored and \
+             dropped when the config is next written",
+            default.display(),
+            legacy.display()
+        );
+    }
+    default
+}
+
+/// Whether a server running from this gateway's own copy may hold live
+/// terminals on `socket`. Nothing listening, or another copy's server (left
+/// alone as ever), is no reason to stay; a server of its own that does not
+/// answer clearly is, since moving away from it would leave its terminals
+/// unseen.
+fn held_by_own_server(socket: &Path) -> bool {
+    match probe(socket) {
+        Ok(None) => return false,
+        Ok(Some(_)) => {}
+        Err(_) => return true,
+    }
+    let Ok(root) = binary_root() else {
+        return true;
+    };
+    match ensure_own(socket, &root) {
+        Ok(()) => {}
+        Err(error) if error.downcast_ref::<ForeignServer>().is_some() => return false,
+        Err(_) => return true,
+    }
+    match request(socket, "terminal.list", json!({ "all": false })) {
+        Ok(Some(reply)) => match reply["result"]["terminals"].as_array() {
+            Some(terminals) => terminals.iter().any(|t| t["state"] == "live"),
+            None => true,
+        },
+        _ => true,
+    }
+}
+
+/// `configured` as a socket whose directory is private.
+fn checked_socket(configured: &str) -> anyhow::Result<PathBuf> {
     let socket = PathBuf::from(configured);
     let parent = socket
         .parent()
@@ -556,6 +681,30 @@ fn run(cmd: &mut Command, timeout: Duration) -> anyhow::Result<()> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    /// A retired socket is followed only while this gateway's own server
+    /// holds live terminals there; once it does not, the default socket is
+    /// used for good, even if the old one fills again.
+    #[test]
+    fn a_retired_socket_is_kept_only_while_it_holds_terminals() {
+        let moved = std::sync::atomic::AtomicBool::new(false);
+        let default = PathBuf::from("/private/default/hc.sock");
+        let held = Path::new("/old/held.sock");
+        assert_eq!(
+            retired_socket_choice(held, default.clone(), &moved, |_| true),
+            held
+        );
+        let empty = Path::new("/old/empty.sock");
+        assert_eq!(
+            retired_socket_choice(empty, default.clone(), &moved, |_| false),
+            default
+        );
+        let again = Path::new("/old/again.sock");
+        assert_eq!(
+            retired_socket_choice(again, default.clone(), &moved, |_| true),
+            default
+        );
+    }
 
     /// Under `/tmp` itself: socket paths built in it must stay short.
     fn scratch() -> tempfile::TempDir {

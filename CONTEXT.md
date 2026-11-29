@@ -591,9 +591,16 @@ atomic, rewritten when missing or its hash differs) and only ever runs that
 copy: no `PATH` lookup, no runtime download. The server runs as
 `HC_SESSION=muqun` (its state is herdr-core's own
 `$XDG_STATE_HOME/herdr-core/muqun`) on `$XDG_RUNTIME_DIR/muqun-gateway/hc.sock`,
-else `<state>/herdr-core/run/hc.sock`. A socket directory that is a symlink,
-not this user's, or too long fails closed, as does a configured
-`socket_path` whose directory is not private. Gateway-private and
+else `<state>/herdr-core/run/hc.sock`, always: a session's `socket_path` is
+no longer a setting. One an older config carries is read and dropped on the
+next config write (`SessionConfig::socket_path` is never serialized); the
+gateway follows it only while a server of its own copy there still holds
+live terminals (`server::retired_socket_choice`, re-checked every 15 s and
+remembered in `<state>/herdr-core/retired-socket` across config writes),
+then moves to the default socket for good, logging each once. The old
+server is left running; nothing is killed. A debug build takes the socket
+from `MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET` (subprocess tests). A socket
+directory that is a symlink, not this user's, or too long fails closed. Gateway-private and
 service-manager variables (`MUQUN_*`, `HERDR_*`, `HC_*`, `TMUX*`,
 `INVOCATION_ID`, ...) are removed from the server's environment, so user
 shells do not inherit them. The server gets `HC_QUIET_MS=50`, an

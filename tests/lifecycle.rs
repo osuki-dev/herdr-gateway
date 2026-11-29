@@ -100,6 +100,12 @@ impl Install {
                 "PATH",
                 format!("{}:/usr/bin:/bin", self.root.join("bin").display()),
             )
+            // The built-in terminal always uses its own socket; a debug build
+            // takes this one instead, under a plain file: no server starts.
+            .env(
+                "MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET",
+                self.root.join("not-a-directory/hc.sock"),
+            )
             .env("LC_CTYPE", "C.UTF-8")
             .env("MOCK_LOG", self.root.join("commands.log"))
             .env("MOCK_FAIL", "")

@@ -156,6 +156,11 @@ impl TestGateway {
             .env("XDG_STATE_HOME", root.join("xdg/state"))
             .env("MUQUN_GATEWAY_CONFIG_DIR", root.join("config"))
             .env("MUQUN_GATEWAY_STATE_DIR", root.join("state"))
+            // A debug gateway takes its terminal socket from here.
+            .env(
+                "MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET",
+                root.join("run/hc.sock"),
+            )
             .env("PATH", path)
             .env_remove("MUQUN_LOCAL_GATEWAY")
             .env_remove("INVOCATION_ID")

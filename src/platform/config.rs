@@ -450,7 +450,11 @@ impl Config {
 pub(crate) struct SessionConfig {
     pub(crate) id: String,
     pub(crate) label: String,
-    /// The herdr-core socket; empty for the gateway-managed one.
+    /// A `socket_path` an older config carried: no longer a setting (the
+    /// built-in terminal always uses the gateway's own socket, see
+    /// `server::session_socket`), never written back. Tests point a session
+    /// at a scratch server through it.
+    #[serde(default, skip_serializing)]
     pub(crate) socket_path: String,
     /// Always written, so a rolled-back binary (for which an absent
     /// `backend` meant Herdr) reads it as herdr-core.
@@ -1060,7 +1064,7 @@ mod tests {
             "listen": "127.0.0.1:23847",
             "public_url": "https://example.ts.net",
             "token_hash": "abc",
-            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock", "backend": "herdr-core" }]
+            "sessions": [{ "id": "default", "label": "Default", "backend": "herdr-core" }]
         });
         let config: Config = serde_json::from_value(existing.clone()).unwrap();
         assert!(config.agent_commands.is_empty());
@@ -1079,6 +1083,28 @@ mod tests {
         assert_eq!(
             config.agent_commands.get("claude").map(String::as_str),
             Some("claude-canary")
+        );
+    }
+
+    /// A config from before the terminal socket stopped being a setting
+    /// loads with its `socket_path`, and writing it back drops the key.
+    #[test]
+    fn an_old_socket_path_loads_and_is_not_written_back() {
+        let old = json!({
+            "server_id": "s1", "label": "mac", "listen": "127.0.0.1:23847",
+            "public_url": "", "token_hash": "abc",
+            "sessions": [{ "id": "hc", "label": "Terminal", "backend": "herdr-core",
+                           "socket_path": "/run/user/1000/muqun-hc.sock" }]
+        });
+        let config: Config = serde_json::from_value(old).unwrap();
+        assert_eq!(
+            config.sessions[0].socket_path,
+            "/run/user/1000/muqun-hc.sock"
+        );
+        let written = serde_json::to_value(&config).unwrap();
+        assert_eq!(
+            written["sessions"],
+            json!([{ "id": "hc", "label": "Terminal", "backend": "herdr-core" }])
         );
     }
 }

@@ -69,6 +69,10 @@ pub const LABEL_OWNER: &str = "muqun.owner";
 /// (`POST /api/pty/terminals`).
 pub const LABEL_ORIGIN: &str = "muqun.origin";
 
+/// The most typed input waits for herdr-core to acknowledge the detach. The
+/// acknowledgement takes about a millisecond, also on a terminal flooding
+/// output (measured); this is only the ceiling for a core that does not answer.
+const INPUT_SETTLE: Duration = Duration::from_millis(100);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// herdr-core sends `heartbeat` every 15 s on an event subscription.
 const EVENT_SILENCE_LIMIT: Duration = Duration::from_secs(45);
@@ -486,7 +490,27 @@ impl HerdrCoreBackend {
         .await?;
         let unavailable = |_| BackendError::Unavailable;
         attach.send(wire::DATA, bytes).await.map_err(unavailable)?;
-        attach.detach().await.map_err(unavailable)
+        attach.detach().await.map_err(unavailable)?;
+        // Leave only once herdr-core has acknowledged the detach (its CLOSE
+        // on this channel, or the end of the stream): that is the proof it
+        // read the typed bytes. Dropping the connection straight after the
+        // detach can lose them (a terminal that was just opened never saw
+        // `exit`), and a viewer cannot tell that from the outside. Output
+        // frames are discarded, never counted as progress, and the bound is
+        // one deadline for the whole wait, so a terminal that floods output
+        // cannot stretch it.
+        let channel = attach.channel;
+        let _ = tokio::time::timeout(INPUT_SETTLE, async {
+            while let Some(frame) = attach.frames.recv().await {
+                match frame {
+                    Ok((c, wire::CLOSE, _)) if c == channel => return,
+                    Ok(_) => {}
+                    Err(_) => return,
+                }
+            }
+        })
+        .await;
+        Ok(())
     }
 
     #[cfg(not(unix))]

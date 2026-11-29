@@ -3183,16 +3183,36 @@ pub(crate) fn revoke_managed_device(device_id: &str) -> anyhow::Result<bool> {
     }
 }
 
-pub(crate) fn local_management_addr(listen: SocketAddr) -> SocketAddr {
+/// Where this computer's CLI reaches the gateway's admin API. The admin token
+/// is honoured from a loopback peer only (`admin_loopback_gate`), so the answer
+/// is always a loopback address: a wildcard listen address is reached on
+/// loopback; a loopback one as itself; any other address (a LAN or tailnet IP)
+/// has its own loopback listener beside it, at the port the gateway recorded.
+pub(crate) fn local_management_addr(listen: SocketAddr) -> anyhow::Result<SocketAddr> {
     if listen.ip().is_unspecified() {
-        if listen.is_ipv6() {
+        return Ok(if listen.is_ipv6() {
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], listen.port()))
         } else {
             SocketAddr::from(([127, 0, 0, 1], listen.port()))
-        }
-    } else {
-        listen
+        });
     }
+    if listen.ip().is_loopback() {
+        return Ok(listen);
+    }
+    // The loopback listener takes the configured port when it is free, else
+    // another; the running gateway publishes the one it got. The record counts
+    // only for the process that holds the state lock, and nothing is guessed
+    // when there is none: the admin token never goes to an address no gateway
+    // vouched for.
+    let state = super::store::state_dir()?;
+    let Some(owner) = super::lifecycle::running_pid()? else {
+        return Err(crate::cli::local_api::GatewayNotRunning.into());
+    };
+    Some(owner)
+        .and_then(|pid| super::local_client::published_endpoint(&state, pid))
+        .context(format!(
+            "cannot tell where the gateway listening on {listen} answers on this computer: it has not published a loopback address"
+        ))
 }
 
 pub(crate) fn validate_public_url(value: &str) -> anyhow::Result<String> {
@@ -4006,15 +4026,18 @@ mod tests {
     }
 
     #[test]
-    fn management_connection_uses_the_actual_safe_listener() {
-        assert_eq!(
-            local_management_addr("0.0.0.0:23100".parse().unwrap()),
-            "127.0.0.1:23100".parse().unwrap()
-        );
-        assert_eq!(
-            local_management_addr("100.100.100.100:23100".parse().unwrap()),
-            "100.100.100.100:23100".parse().unwrap()
-        );
+    fn management_connection_is_always_on_loopback() {
+        for (listen, expected) in [
+            ("0.0.0.0:23100", "127.0.0.1:23100"),
+            ("[::]:23100", "[::1]:23100"),
+            ("127.0.0.1:23100", "127.0.0.1:23100"),
+            ("[::1]:23100", "[::1]:23100"),
+        ] {
+            assert_eq!(
+                local_management_addr(listen.parse().unwrap()).unwrap(),
+                expected.parse().unwrap()
+            );
+        }
     }
 
     #[test]

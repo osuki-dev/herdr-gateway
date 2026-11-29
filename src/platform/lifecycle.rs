@@ -16,6 +16,18 @@ const SERVICE_LOGS: &str =
 #[cfg(not(target_os = "macos"))]
 const SERVICE_LOGS: &str = "the service journal (`journalctl --user -u dev.osuki.muqun-gateway`)";
 
+/// The gateway is up: its process holds the state lock and serves HTTP on the
+/// loopback address that same process published. No credential is involved.
+pub(crate) fn gateway_ready(expected_pid: Option<u32>) -> anyhow::Result<bool> {
+    let Some(pid) = running_pid()? else {
+        return Ok(false);
+    };
+    if expected_pid.is_some_and(|expected| expected != pid) {
+        return Ok(false);
+    }
+    Ok(super::local_client::is_serving(&state_dir()?, pid))
+}
+
 pub(crate) fn running_pid() -> anyhow::Result<Option<u32>> {
     let state = state_dir()?;
     settled_owner(
@@ -268,10 +280,7 @@ impl Controller {
             })
             .context("gateway did not stop; no replacement was started")?;
         } else {
-            wait_for(Duration::from_secs(15), || {
-                Ok(running_pid()?.is_some() && crate::fetch_pending_pairing().is_ok())
-            })
-            .with_context(|| {
+            wait_for(Duration::from_secs(15), || gateway_ready(None)).with_context(|| {
                 let cause = startup_failure_cause()
                     .map(|cause| format!(": {cause}"))
                     .unwrap_or_default();

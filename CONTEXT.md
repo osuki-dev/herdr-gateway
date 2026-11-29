@@ -76,6 +76,15 @@ identifier remains only for migration compatibility.
     digest answer empty (the `agent_events` capability is no longer declared).
     No pane is watched for status or menus, so terminals raise no pushes.
   - `tasks.rs`, `approvals.rs`: task step logs and approval classification.
+  - `child_usage.rs`: per parent session, the last known usage of each
+    subagent child an adapter counted in the parent's token total (store
+    namespace `child_usage`; 256 children per parent, 65,536 rows overall,
+    least recently changed dropped first). A readable child replaces its row;
+    one that is gone (a deleted OpenCode child, a missing Codex rollout, an
+    unlisted DeepSeek subagent) contributes its retained row, so a total does
+    not shrink. Rows are dropped when the parent session is deleted. DeepSeek
+    children are `session/list` items with `origin: "subagent"` and
+    `parentSessionId` (forks carry no `origin` and are not counted).
 - `src/terminal/`: terminal control plane.
   - `backend/model.rs`: backend-neutral entities, commands, errors, and the
     `TerminalBackend` port. The port is the test surface for synchronous terminal

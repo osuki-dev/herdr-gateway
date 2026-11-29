@@ -161,33 +161,19 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
             .unwrap_or_default();
     let awaiting = activity::awaiting(items, waiting, tail);
     let selected = cx.selected(key);
-    let turn = if open {
-        0.0
-    } else {
-        -std::f32::consts::FRAC_PI_2
-    };
     let newest = summary.latest.map(|i| &items[i]);
     let newest_failed = newest.is_some_and(activity::failed);
     let mut line = row()
         .key("summary")
         .w_full()
         .h(32.0)
-        .px(10.0)
+        // As a single call's row: the icons line up, grouped or not. The
+        // open list below says the group is open; no disclosure arrow.
+        .px(6.0)
         .gap(8.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.bg_accent.alpha(0.07))
-        .child(
-            crate::ui::art::directional_arrow(
-                cx.s,
-                k,
-                11.0,
-                turn + std::f32::consts::FRAC_PI_2,
-                k.c.text_accent,
-            )
-            .key("chevron")
-            .a11y_hidden(),
-        );
+        .fill(k.c.bg_accent.alpha(0.07));
     let mut label = String::new();
     if let Some(item) = newest {
         let (glyph, verb, target) = latest(cx, item);

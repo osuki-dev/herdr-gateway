@@ -64,6 +64,35 @@ pub struct TokensUsage {
     pub cache_read: Option<u64>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub cache_write: Option<u64>,
+    /// The part of these totals the session's subagents spent, where the
+    /// agent records it apart (Claude Code). Already included above.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub subagents: Option<Box<TokensUsage>>,
+}
+
+impl TokensUsage {
+    /// These totals plus what was spent from `from` to `to`, counter by
+    /// counter (a later sample of the same cumulative or per-call figure).
+    pub fn moved_on(&self, from: &TokensUsage, to: &TokensUsage) -> TokensUsage {
+        let part = |base: Option<u64>, from: Option<u64>, to: Option<u64>| {
+            (base.is_some() || to.is_some()).then(|| {
+                base.unwrap_or(0)
+                    .saturating_add(to.unwrap_or(0).saturating_sub(from.unwrap_or(0)))
+            })
+        };
+        TokensUsage {
+            input: self
+                .input
+                .saturating_add(to.input.saturating_sub(from.input)),
+            output: self
+                .output
+                .saturating_add(to.output.saturating_sub(from.output)),
+            reasoning: part(self.reasoning, from.reasoning, to.reasoning),
+            cache_read: part(self.cache_read, from.cache_read, to.cache_read),
+            cache_write: part(self.cache_write, from.cache_write, to.cache_write),
+            subagents: None,
+        }
+    }
 }
 
 /// Current context occupancy, separate from cumulative session token usage.

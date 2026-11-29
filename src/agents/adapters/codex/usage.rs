@@ -17,6 +17,7 @@ pub(crate) fn tokens(value: &Value) -> Option<TokensUsage> {
     let written = value["cacheWriteInputTokens"].as_u64()?;
     let reasoning = value["reasoningOutputTokens"].as_u64()?;
     Some(TokensUsage {
+        subagents: None,
         input: input.checked_sub(cached)?.checked_sub(written)?,
         output: output.checked_sub(reasoning)?,
         reasoning: Some(reasoning),

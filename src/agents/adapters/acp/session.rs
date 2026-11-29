@@ -628,6 +628,8 @@ struct Session {
     finished: CancellationToken,
     retirement: Mutex<()>,
     usage_read: Mutex<()>,
+    /// A token refresh is waiting to read (`refresh_tokens`).
+    usage_refresh: AtomicBool,
     /// Prompts sent while a turn runs, handed over when it ends normally.
     inbox: StdMutex<Inbox<QueuedPrompt>>,
     /// Serializes queueing against a turn's end and a queued delivery, so
@@ -689,6 +691,8 @@ impl Drop for Admission<'_> {
 }
 
 const WARM_STANDBY_TTL: Duration = Duration::from_secs(90);
+/// How often an open turn's token total is read again (`P::TRANSCRIPT_USAGE`).
+const USAGE_REFRESH: Duration = Duration::from_secs(15);
 
 struct WarmStandby {
     directory: String,
@@ -2891,15 +2895,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         if P::TRANSCRIPT_USAGE {
             // Restoring the conversation must not wait for a lifetime usage
             // scan. Publish its result through the ordinary session event.
-            let (session, mirror, tx) = (session.clone(), self.mirror.clone(), self.tx.clone());
-            tokio::spawn(async move {
-                let _read = session.usage_read.lock().await;
-                if let Some(tokens) = Self::transcript_tokens(&session).await {
-                    if session.connected.load(Ordering::Acquire) {
-                        Self::publish_tokens(&session, &mirror, &tx, Some(tokens)).await;
-                    }
-                }
-            });
+            Self::refresh_tokens(&session, &self.mirror, &self.tx);
         }
         Ok(session)
     }
@@ -3261,6 +3257,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
             usage_read: Mutex::new(()),
+            usage_refresh: AtomicBool::new(false),
             inbox: StdMutex::new(Inbox::default()),
             turn_gate: Arc::new(Mutex::new(())),
         });
@@ -3917,6 +3914,30 @@ impl<P: AcpProvider> AcpDriver<P> {
             recorded.or(total)
         };
         Self::publish_tokens(session, mirror, tx, total).await;
+    }
+
+    /// Read the native store's token total again in the background and
+    /// publish it if it changed. One read runs at a time per session; asks
+    /// made while one waits fold into it, and one made during a read gets
+    /// one more read after it, so the total ends current without piling up.
+    fn refresh_tokens(
+        session: &Arc<Session>,
+        mirror: &Arc<MemoryMirror>,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+    ) {
+        if session.usage_refresh.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (session, mirror, tx) = (session.clone(), mirror.clone(), tx.clone());
+        tokio::spawn(async move {
+            let _read = session.usage_read.lock().await;
+            session.usage_refresh.store(false, Ordering::Release);
+            if let Some(tokens) = Self::transcript_tokens(&session).await {
+                if session.connected.load(Ordering::Acquire) {
+                    Self::publish_tokens(&session, &mirror, &tx, Some(tokens)).await;
+                }
+            }
+        });
     }
 
     /// The native store's token total for this session, when it keeps one.
@@ -4764,6 +4785,14 @@ impl<P: AcpProvider> AcpDriver<P> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Subagents spend while the main agent reports nothing (a turn
+            // held open on background work), so an open turn's total is
+            // also read on a timer.
+            let mut usage_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + USAGE_REFRESH,
+                USAGE_REFRESH,
+            );
+            usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut dormant_kind = DormantKind::Unexpected;
             let mut ended = "idle ACP session released its process";
             loop {
@@ -4781,7 +4810,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                             (dormant_kind, ended) = (DormantKind::Parked, "ACP session process stopped by the Gateway");
                             break;
                         }
-                        Ok(event) => if !Self::event(&session, &mirror, &tx, event).await { break; },
+                        Ok(event) => {
+                            let usage = P::TRANSCRIPT_USAGE && matches!(&event, AcpEvent::Notification { method, params }
+                                if method == "session/update" && params["update"]["sessionUpdate"] == "usage_update");
+                            if !Self::event(&session, &mirror, &tx, event).await { break; }
+                            if usage { Self::refresh_tokens(&session, &mirror, &tx); }
+                        }
                         Err(_) => { Self::status(&session, &mirror, &tx, AgentSessionStatus::Unknown, None).await; break; }
                     },
                     Some(result) = completed.recv() => {
@@ -4838,6 +4872,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                             }
                             Self::settle_queued(&session, &mirror, &tx, &item.id, &result).await;
                         });
+                    }
+                    _ = usage_tick.tick(), if P::TRANSCRIPT_USAGE => {
+                        if session.in_turn().await { Self::refresh_tokens(&session, &mirror, &tx); }
                     }
                     _ = tick.tick(), if P::IDLE_RETIREMENT => {
                         if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop).await {
@@ -7206,6 +7243,91 @@ mod session_model_tests {
         second.prepare_selected_session(&id).await.unwrap();
         assert_eq!(second.get_session(&id).await.unwrap().model, Some(chosen));
         second.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod live_usage_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+
+    /// Reads Claude Code's transcript layout, with `<id>.jsonl` (and its
+    /// `subagents/`) directly in the session's directory.
+    struct TranscriptUsage;
+    impl AcpProvider for TranscriptUsage {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript usage";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        const TRANSCRIPT_USAGE: bool = true;
+        fn transcript_usage<'a>(
+            directory: &'a str,
+            id: &'a str,
+        ) -> AgentFuture<'a, Option<TokensUsage>> {
+            let main = std::path::Path::new(directory).join(format!("{id}.jsonl"));
+            Box::pin(async move {
+                Ok(tokio::task::spawn_blocking(move || {
+                    crate::agents::adapters::claude::recovery::session_usage(&main)
+                })
+                .await
+                .unwrap())
+            })
+        }
+    }
+
+    /// A long turn's total moves while it runs: a usage report mid-turn
+    /// publishes what the transcript has spent so far, before the turn ends.
+    #[tokio::test]
+    async fn the_session_total_moves_while_its_turn_runs() {
+        let fixture = Fixture::new().await;
+        let (tx, mut events) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptUsage>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let id = driver
+            .create_session(None, None, None)
+            .await
+            .unwrap()
+            .asid
+            .0;
+        let record = json!({"type":"assistant","message":{"id":"msg-1","usage":{
+            "input_tokens":7,"output_tokens":5,"cache_read_input_tokens":900}}});
+        std::fs::write(
+            fixture.directory.join(format!("{id}.jsonl")),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        driver.send_prompt(&id, "spend", &[], None).await.unwrap();
+        let info = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentDomainEvent::SessionUpdated { info, .. }) = events.recv().await {
+                    if info.tokens.is_some() {
+                        return info;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a token update during the turn");
+        let tokens = info.tokens.unwrap();
+        assert_eq!(
+            (tokens.input, tokens.output, tokens.cache_read),
+            (7, 5, Some(900))
+        );
+        assert_eq!(
+            driver.get_session(&id).await.unwrap().status,
+            AgentSessionStatus::Busy
+        );
+        driver.shutdown().await;
     }
 }
 

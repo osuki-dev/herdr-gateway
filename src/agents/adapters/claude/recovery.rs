@@ -707,7 +707,6 @@ struct UsageScan {
     offset: u64,
     messages: HashMap<String, MessageUsage>,
     observed: Option<(u64, std::time::SystemTime)>,
-    cached_total: Option<TokensUsage>,
 }
 
 impl UsageScan {
@@ -783,44 +782,105 @@ impl UsageScan {
         Ok(())
     }
 
-    /// Disjoint counters, as the neutral shape has them: thinking is
-    /// reported inside `output_tokens` and is taken out of it.
+    #[cfg(test)]
     fn total(&self) -> TokensUsage {
         let mut total = TokensUsage::default();
-        let add = |slot: &mut Option<u64>, value: Option<u64>| {
-            if let Some(value) = value {
-                *slot = Some(slot.unwrap_or(0).saturating_add(value));
-            }
-        };
         for usage in self.messages.values() {
-            let thinking = usage
-                .output_tokens_details
-                .as_ref()
-                .and_then(|details| details.thinking_tokens)
-                .filter(|thinking| *thinking <= usage.output_tokens);
-            total.input = total.input.saturating_add(usage.input_tokens);
-            total.output = total
-                .output
-                .saturating_add(usage.output_tokens - thinking.unwrap_or(0));
-            add(&mut total.reasoning, thinking);
-            add(&mut total.cache_read, usage.cache_read_input_tokens);
-            add(&mut total.cache_write, usage.cache_creation_input_tokens);
+            add_usage(&mut total, usage);
         }
         total
     }
 }
 
-type UsageCache = std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<UsageScan>>>>;
+/// Add one response to disjoint counters, as the neutral shape has them:
+/// thinking is reported inside `output_tokens` and is taken out of it.
+fn add_usage(total: &mut TokensUsage, usage: &MessageUsage) {
+    let add = |slot: &mut Option<u64>, value: Option<u64>| {
+        if let Some(value) = value {
+            *slot = Some(slot.unwrap_or(0).saturating_add(value));
+        }
+    };
+    let thinking = usage
+        .output_tokens_details
+        .as_ref()
+        .and_then(|details| details.thinking_tokens)
+        .filter(|thinking| *thinking <= usage.output_tokens);
+    total.input = total.input.saturating_add(usage.input_tokens);
+    total.output = total
+        .output
+        .saturating_add(usage.output_tokens - thinking.unwrap_or(0));
+    add(&mut total.reasoning, thinking);
+    add(&mut total.cache_read, usage.cache_read_input_tokens);
+    add(&mut total.cache_write, usage.cache_creation_input_tokens);
+}
+
+/// A session's usage read so far: its own transcript and each subagent's
+/// (`<id>/subagents/*.jsonl`), every response counted once by message id
+/// across all of them.
+#[derive(Default)]
+struct SessionUsage {
+    files: HashMap<PathBuf, UsageScan>,
+}
+
+/// Subagent transcripts read per session; any beyond are left uncounted.
+const MAX_SUBAGENT_FILES: usize = 256;
+
+impl SessionUsage {
+    fn read(&mut self, main: &Path) -> Option<TokensUsage> {
+        let mut subagents: Vec<PathBuf> =
+            std::fs::read_dir(main.with_extension("").join("subagents"))
+                .into_iter()
+                .flatten()
+                .filter_map(|entry| entry.ok().map(|entry| entry.path()))
+                .filter(|path| path.extension().is_some_and(|ext| ext == "jsonl"))
+                .collect();
+        subagents.sort();
+        subagents.truncate(MAX_SUBAGENT_FILES);
+        self.files
+            .retain(|path, _| path == main || subagents.contains(path));
+        for path in std::iter::once(main).chain(subagents.iter().map(PathBuf::as_path)) {
+            let scan = self.files.entry(path.to_owned()).or_default();
+            if scan.read_file(path).is_err() && path == main {
+                return None;
+            }
+        }
+        let mut counted = std::collections::HashSet::new();
+        let mut total = TokensUsage::default();
+        let mut by_subagents = TokensUsage::default();
+        for path in std::iter::once(main).chain(subagents.iter().map(PathBuf::as_path)) {
+            let Some(scan) = self.files.get(path) else {
+                continue;
+            };
+            for (id, usage) in &scan.messages {
+                if counted.insert(id.as_str()) {
+                    add_usage(&mut total, usage);
+                    if path != main {
+                        add_usage(&mut by_subagents, usage);
+                    }
+                }
+            }
+        }
+        if counted.is_empty() {
+            return None;
+        }
+        if by_subagents != TokensUsage::default() {
+            total.subagents = Some(Box::new(by_subagents));
+        }
+        Some(total)
+    }
+}
+
+type UsageCache =
+    std::sync::Mutex<HashMap<PathBuf, std::sync::Arc<std::sync::Mutex<SessionUsage>>>>;
 const MAX_USAGE_SCANS: usize = 64;
 
-/// The session's cumulative token usage from its transcript. A transcript
-/// only grows, so each call reads what was appended since the last one.
-/// Subagent transcripts are separate sessions and are not counted.
+/// The session's cumulative token usage from its transcript and its
+/// subagents' (`SessionUsage`). A transcript only grows, so each call reads
+/// what was appended since the last one.
 pub(super) async fn transcript_usage(
     directory: &str,
     id: &str,
 ) -> Result<Option<TokensUsage>, AgentError> {
-    static CACHE: std::sync::OnceLock<UsageCache> = std::sync::OnceLock::new();
     if !valid_session_id(id) || !Path::new(directory).is_absolute() {
         return Ok(None);
     }
@@ -829,29 +889,35 @@ pub(super) async fn transcript_usage(
     };
     let (directory, id) = (directory.to_owned(), id.to_owned());
     Ok(tokio::task::spawn_blocking(move || {
-        let path = find_exact(&root, &directory, &id).ok()?;
-        let cache = CACHE.get_or_init(Default::default);
-        let entry = {
-            let mut entries = cache.lock().ok()?;
-            if !entries.contains_key(&path) && entries.len() >= MAX_USAGE_SCANS {
-                let evict = entries
-                    .iter()
-                    .find(|(_, entry)| std::sync::Arc::strong_count(entry) == 1)
-                    .map(|(key, _)| key.clone())?;
-                entries.remove(&evict);
-            }
-            entries.entry(path.clone()).or_default().clone()
-        };
-        let mut scan = entry.lock().ok()?;
-        scan.read_file(&path).ok()?
+        session_usage(&find_exact(&root, &directory, &id).ok()?)
     })
     .await
     .ok()
     .flatten())
 }
 
+/// [`transcript_usage`] of the session whose own transcript is `main`,
+/// continuing the read an earlier call left. Blocking.
+pub(crate) fn session_usage(main: &Path) -> Option<TokensUsage> {
+    static CACHE: std::sync::OnceLock<UsageCache> = std::sync::OnceLock::new();
+    let cache = CACHE.get_or_init(Default::default);
+    let entry = {
+        let mut entries = cache.lock().ok()?;
+        if !entries.contains_key(main) && entries.len() >= MAX_USAGE_SCANS {
+            let evict = entries
+                .iter()
+                .find(|(_, entry)| std::sync::Arc::strong_count(entry) == 1)
+                .map(|(key, _)| key.clone())?;
+            entries.remove(&evict);
+        }
+        entries.entry(main.to_owned()).or_default().clone()
+    };
+    let mut usage = entry.lock().ok()?;
+    usage.read(main)
+}
+
 impl UsageScan {
-    fn read_file(&mut self, path: &Path) -> std::io::Result<Option<TokensUsage>> {
+    fn read_file(&mut self, path: &Path) -> std::io::Result<()> {
         use std::io::{Seek, SeekFrom};
         let mut file = std::fs::File::open(path)?;
         let stat = file.metadata()?;
@@ -864,7 +930,7 @@ impl UsageScan {
         let identity = None;
         let stamp = stat.modified().ok().map(|mtime| (stat.len(), mtime));
         if self.file == identity && stamp.is_some() && self.observed == stamp {
-            return Ok(self.cached_total.clone());
+            return Ok(());
         }
         if self.file != identity
             || stat.len() < self.offset
@@ -879,9 +945,8 @@ impl UsageScan {
         }
         file.seek(SeekFrom::Start(self.offset))?;
         self.read(&mut std::io::BufReader::with_capacity(128 * 1024, file))?;
-        self.cached_total = (!self.messages.is_empty()).then(|| self.total());
         self.observed = stamp;
-        Ok(self.cached_total.clone())
+        Ok(())
     }
 }
 
@@ -1020,6 +1085,56 @@ mod tests {
         );
     }
 
+    /// Subagents spend in their own transcripts (`<id>/subagents/*.jsonl`);
+    /// a session's total counts every response there and in its own
+    /// transcript once, however often its records repeat.
+    #[test]
+    fn session_usage_counts_subagent_responses_once_each() {
+        let assistant = |id: &str, input: u64| {
+            json!({"type":"assistant","message":{"id":id,"usage":{
+                "input_tokens":input,"output_tokens":10,"cache_read_input_tokens":100}}})
+        };
+        let (dir, main) = write(&[assistant("main-1", 1)], "");
+        let subagents = main.with_extension("").join("subagents");
+        std::fs::create_dir_all(&subagents).unwrap();
+        let lines = |records: &[Value]| -> String {
+            records.iter().map(|record| format!("{record}\n")).collect()
+        };
+        // Streamed: one record per content block of the same response.
+        std::fs::write(
+            subagents.join("agent-a.jsonl"),
+            lines(&[assistant("sub-1", 20), assistant("sub-1", 20)]),
+        )
+        .unwrap();
+        // The main agent's response seen again in a subagent's transcript.
+        std::fs::write(
+            subagents.join("agent-b.jsonl"),
+            lines(&[assistant("main-1", 1), assistant("sub-2", 300)]),
+        )
+        .unwrap();
+        std::fs::write(subagents.join("agent-b.meta.json"), "{}").unwrap();
+        let mut usage = SessionUsage::default();
+        let total = usage.read(&main).unwrap();
+        assert_eq!(
+            (total.input, total.output, total.cache_read),
+            (321, 30, Some(300))
+        );
+        let by_subagents = total.subagents.unwrap();
+        assert_eq!((by_subagents.input, by_subagents.output), (320, 20));
+        // Read again with a new subagent response: only that one is added.
+        std::fs::write(
+            subagents.join("agent-a.jsonl"),
+            lines(&[
+                assistant("sub-1", 20),
+                assistant("sub-1", 20),
+                assistant("sub-3", 4000),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(usage.read(&main).unwrap().input, 4321);
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
     #[test]
     fn usage_streams_long_records_and_discards_rotated_totals() {
         use std::io::Write;
@@ -1037,13 +1152,16 @@ mod tests {
         };
         writeln!(file, "{}", assistant(7)).unwrap();
         let mut scan = UsageScan::default();
-        assert_eq!(scan.read_file(&path).unwrap().unwrap().input, 7);
+        scan.read_file(&path).unwrap();
+        assert_eq!(scan.total().input, 7);
         writeln!(file, "{}", assistant(9)).unwrap();
-        assert_eq!(scan.read_file(&path).unwrap().unwrap().input, 9);
+        scan.read_file(&path).unwrap();
+        assert_eq!(scan.total().input, 9);
         let replacement = dir.join("new.jsonl");
         std::fs::write(&replacement, "{}\n").unwrap();
         std::fs::rename(replacement, &path).unwrap();
-        assert!(scan.read_file(&path).unwrap().is_none());
+        scan.read_file(&path).unwrap();
+        assert!(scan.messages.is_empty());
         std::fs::remove_dir_all(dir).unwrap();
     }
 

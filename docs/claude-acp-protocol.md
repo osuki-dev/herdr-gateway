@@ -344,7 +344,7 @@ does not lock it.
 | Worktrees | `additionalDirectories` only | not supported as worktrees |
 | Changes panel (`agent_vcs_files`) | tool calls carry inputs; no VCS listing method | not implemented for any ACP agent (`get_vcs_diff` unsupported) |
 | Compaction | `/compact` slash command | available as a slash command (`available_commands_update`) |
-| Token usage / context pill | `usage_update {used, size, cost}`, prompt `usage` | implemented (shared reducer) |
+| Token usage / context pill | `usage_update {used, size, cost}` (context), session totals from the transcript and its `subagents/*.jsonl`, each response once by message id; read again on every `usage_update` and every 15 s of an open turn; `tokens.subagents` is the subagents' share | implemented (shared reducer) |
 | Account limits | Read-only `GET https://api.anthropic.com/api/oauth/usage` via `$CLAUDE_CONFIG_DIR/.credentials.json`, plus live `_meta["_claude/rateLimit"]` on `usage_update` and `data.rateLimit` on `rate_limit` errors | implemented (real-time refreshable 5h/7d/Opus/Sonnet windows, plan badge, resets, extra-usage spend/credits, and live ACP fallback) |
 | Idle retirement | transcript evidence | implemented |
 | Terminal-held sessions | Claude Code session registry | implemented (above) |

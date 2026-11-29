@@ -252,7 +252,8 @@ for line in sys.stdin:
         if content=='disconnect':sys.exit(0)
         data=read(); data[active].append(['user-'+str(turn),content,True])
         write(data)
-        if content in ('approval','hold'):
+        if content=='spend':update(active,{'sessionUpdate':'usage_update','used':1,'size':100})
+        if content in ('approval','hold','spend'):
             pending=message['id']
             if content=='approval':
                 update(active,{'sessionUpdate':'tool_call','toolCallId':'tool-1','name':'shell','title':'Run mock tool','status':'pending','rawInput':{'command':'pwd'}})

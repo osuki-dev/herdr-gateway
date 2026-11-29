@@ -80,6 +80,7 @@ pub fn last_failure(messages: &[Value]) -> Option<AgentErrorInfo> {
 
 fn map_tokens(val: &Value) -> TokensUsage {
     TokensUsage {
+        subagents: None,
         input: val.get("input").and_then(Value::as_u64).unwrap_or(0),
         output: val.get("output").and_then(Value::as_u64).unwrap_or(0),
         reasoning: val.get("reasoning").and_then(Value::as_u64),

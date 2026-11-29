@@ -82,7 +82,11 @@ struct LiveSession {
     tokens: Option<TokensUsage>,
     cost: Option<f64>,
     context_usage: Option<SessionContextUsage>,
-    native_usage: bool,
+    /// Pi's own lifetime total at its last read (`get_session_stats`), and
+    /// the live message total then; live usage since moves it on.
+    native_usage: Option<(TokensUsage, TokensUsage)>,
+    /// The total of the messages this process streamed.
+    live_tokens: TokensUsage,
     compacting: bool,
     failed: bool,
     /// Bytes of the file already seen, so the tail read is cheap.
@@ -110,7 +114,8 @@ impl LiveSession {
             tokens: None,
             cost: None,
             context_usage: None,
-            native_usage: false,
+            native_usage: None,
+            live_tokens: TokensUsage::default(),
             compacting: false,
             failed: false,
             offset: 0,
@@ -331,8 +336,12 @@ impl PiDriver {
         self.host.shutdown_all().await;
     }
 
-    pub(crate) fn has_native_usage(&self, session_id: &str) -> bool {
-        self.live.with(session_id, |s| s.native_usage) == Some(true)
+    /// The session's token total and cost as last folded (`apply`).
+    pub(crate) fn live_usage(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<TokensUsage>, Option<f64>)> {
+        self.live.with(session_id, |s| (s.tokens.clone(), s.cost))
     }
 
     /// A lost event may be an approval or terminal state. Stop the runtime
@@ -850,7 +859,10 @@ impl PiDriver {
                 s.tokens = info.tokens.clone();
                 s.cost = info.cost;
                 s.context_usage = info.context_usage.clone();
-                s.native_usage = stats.get("tokens").is_some();
+                s.native_usage = stats
+                    .get("tokens")
+                    .and(info.tokens.clone())
+                    .map(|native| (native, s.live_tokens.clone()));
             });
         }
     }
@@ -1008,9 +1020,13 @@ fn apply(session: &mut LiveSession, change: &LiveChange) {
         LiveChange::PermissionResolved(id) => session.pending.retain(|p| &p.id != id),
         LiveChange::Title(title) => session.title = Some(title.clone()),
         LiveChange::Usage { tokens, cost, .. } => {
-            if !session.native_usage {
-                session.tokens = Some(tokens.clone());
-                session.cost = *cost;
+            session.live_tokens = tokens.clone();
+            match &session.native_usage {
+                Some((native, at)) => session.tokens = Some(native.moved_on(at, tokens)),
+                None => {
+                    session.tokens = Some(tokens.clone());
+                    session.cost = *cost;
+                }
             }
         }
         LiveChange::Compaction { status, .. } => {
@@ -2017,6 +2033,31 @@ for raw in sys.stdin.buffer:
             PiDriver::new(cmd, store, true, idle_timeout, Vec::new()),
             dir,
         ))
+    }
+
+    /// After Pi's own lifetime total has been read, a running turn's usage
+    /// still moves it on: only what was spent since that read is added.
+    #[test]
+    fn a_running_turn_moves_the_native_total_on() {
+        let usage = |input, output, cache_read| TokensUsage {
+            input,
+            output,
+            reasoning: None,
+            cache_read: Some(cache_read),
+            cache_write: None,
+            subagents: None,
+        };
+        let mut session = LiveSession::new(&AgentSessionId::from("s"), None, "/".into(), 0);
+        let live = |tokens: TokensUsage| LiveChange::Usage {
+            tokens,
+            cost: None,
+            total_tokens: 0,
+        };
+        apply(&mut session, &live(usage(10, 1, 100)));
+        // Stats read now: the whole session so far, earlier runs included.
+        session.native_usage = Some((usage(5000, 700, 90000), session.live_tokens.clone()));
+        apply(&mut session, &live(usage(25, 4, 400)));
+        assert_eq!(session.tokens, Some(usage(5015, 703, 90300)));
     }
 
     /// Only known blank identities may retire before native persistence.

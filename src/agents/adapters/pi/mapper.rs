@@ -205,6 +205,7 @@ pub(super) fn apply_stats(info: &mut crate::agents::domain::AgentSessionInfo, st
             tokens.get("output").and_then(Value::as_u64),
         ) {
             info.tokens = Some(TokensUsage {
+                subagents: None,
                 input,
                 output,
                 reasoning: None,

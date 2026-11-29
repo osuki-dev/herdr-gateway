@@ -1845,6 +1845,7 @@ impl AgentManager {
         let tokens = data
             .get("tokens")
             .map(|t| crate::agents::domain::TokensUsage {
+                subagents: None,
                 input: t.get("input").and_then(Value::as_u64).unwrap_or(0),
                 output: t.get("output").and_then(Value::as_u64).unwrap_or(0),
                 reasoning: t.get("reasoning").and_then(Value::as_u64),

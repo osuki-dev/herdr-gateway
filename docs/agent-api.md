@@ -3175,7 +3175,9 @@ This Git snapshot does not replace the live directory-based Git endpoints.
 
 `context_usage: {tokens: TokensUsage | null, total_tokens: number, limit?:
 {context: number}}` is the latest reported context occupancy, distinct from
-cumulative session `tokens`. Prefer the explicitly reported `total_tokens` for
+cumulative session `tokens` (which may carry an optional `subagents` breakdown of
+the same counters: the part already included that the session's subagents spent,
+where the agent records it apart). Prefer the explicitly reported `total_tokens` for
 occupancy. The token breakdown uses disjoint input, output, reasoning, cache-read,
 and cache-write counters. Missing usage, limit, or cost is unknown. Streaming
 changes arrive in the existing `agent.session.updated` event.

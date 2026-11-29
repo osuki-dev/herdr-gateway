@@ -46,6 +46,8 @@ const CAPABILITIES_FRESH: Duration = Duration::from_secs(60);
 const AGENT_VISIBILITY_CAPABILITY: &str = "agent_visibility";
 /// The capability `POST /api/agents/{kind}/signin-check` comes with.
 const AGENT_SIGNIN_CAPABILITY: &str = "agent_signin_state";
+/// The capability `GET /api/agents/config` and `PATCH /api/agents/{kind}/config` come with.
+const AGENT_CONFIG_CAPABILITY: &str = "agent_config_v1";
 /// The capability `GET /api/search` comes with.
 const SEARCH_CAPABILITY: &str = "session_search_v1";
 /// The capability `/api/mcp/upstreams*` comes with.
@@ -994,6 +996,71 @@ impl SessionHub for RemoteHub {
                 )
                 .await,
             )
+        })
+    }
+
+    fn agent_config(&self) -> HubFuture<'_, super::AgentConfigs> {
+        Box::pin(async move {
+            if !self.has_capability(AGENT_CONFIG_CAPABILITY).await? {
+                return Ok(super::AgentConfigs::default());
+            }
+            let json = self
+                .call(Method::GET, &["api", "agents", "config"], &[], None)
+                .await?;
+            let agents = json
+                .get("agents")
+                .and_then(Value::as_object)
+                .into_iter()
+                .flatten()
+                .filter_map(|(kind, fields)| Some((kind.clone(), fields.as_object()?.clone())))
+                .collect();
+            Ok(super::AgentConfigs {
+                supported: true,
+                agents,
+            })
+        })
+    }
+
+    fn set_agent_config<'a>(
+        &'a self,
+        kind: &'a str,
+        mut changes: serde_json::Map<String, Value>,
+        revision: Option<String>,
+    ) -> HubFuture<'a, super::AgentConfigSave> {
+        Box::pin(async move {
+            if !self.has_capability(AGENT_CONFIG_CAPABILITY).await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "This Gateway cannot change agent configuration (agent_config_v1); update Muqun Gateway".into(),
+                )));
+            }
+            if let Some(revision) = revision {
+                changes.insert("revision".into(), Value::String(revision));
+            }
+            let (status, json, text) = self
+                .call_raw_json(
+                    Method::PATCH,
+                    &["api", "agents", kind, "config"],
+                    &[],
+                    Some(Value::Object(changes)),
+                )
+                .await?;
+            let code = json.pointer("/error/code").and_then(Value::as_str);
+            Ok(match (status, code) {
+                (200..=299, _) => super::AgentConfigSave::Saved,
+                (409, Some("config_changed")) => super::AgentConfigSave::Changed,
+                (400, Some("invalid_field")) => super::AgentConfigSave::Invalid {
+                    field: json
+                        .pointer("/error/field")
+                        .and_then(Value::as_str)
+                        .map(str::to_owned),
+                    message: json
+                        .pointer("/error/message")
+                        .and_then(Value::as_str)
+                        .unwrap_or("invalid value")
+                        .to_owned(),
+                },
+                _ => return Err(map_error(status, &json, "", &text)),
+            })
         })
     }
 
@@ -4402,6 +4469,130 @@ mod tests {
         assert!(!hub.agent_settings().await.unwrap().can_set_visibility);
         assert!(matches!(
             hub.set_agent_visibility("codex", true).await,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        assert!(writes.lock().unwrap().is_empty());
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn agent_config_changes_carry_the_revision_and_report_each_answer() {
+        async fn gateway(
+            capable: bool,
+        ) -> (
+            RemoteHub,
+            Arc<Mutex<Vec<Value>>>,
+            tokio::task::JoinHandle<()>,
+        ) {
+            let writes = Arc::new(Mutex::new(Vec::new()));
+            let seen = writes.clone();
+            let (url, server) = spawn_http_mock(move |method, path, body| {
+                let seen = seen.clone();
+                async move {
+                    match (method.as_str(), path.as_str()) {
+                        ("GET", "/api/meta") => {
+                            let caps = if capable { json!(["agent_config_v1"]) } else { json!([]) };
+                            (200, json!({ "capabilities": caps }).to_string())
+                        }
+                        ("GET", "/api/agents/config") => (
+                            200,
+                            json!({"agents": {"pi": {
+                                "enabled": true, "token": true, "session_dir": null, "revision": "r1"
+                            }}})
+                            .to_string(),
+                        ),
+                        ("PATCH", path) => {
+                            let body: Value = serde_json::from_str(&body).unwrap();
+                            seen.lock().unwrap().push(body.clone());
+                            match (path, body.get("revision").and_then(Value::as_str)) {
+                                ("/api/agents/pi/config", Some("stale")) => {
+                                    (409, json!({"error": {"code": "config_changed"}}).to_string())
+                                }
+                                ("/api/agents/pi/config", _) if body.get("session_dir").is_some() => (
+                                    400,
+                                    json!({"error": {"code": "invalid_field", "message": "must be absolute", "field": "session_dir"}})
+                                        .to_string(),
+                                ),
+                                ("/api/agents/pi/config", _) => (
+                                    200,
+                                    json!({"enabled": false, "revision": "r2", "restart_required": true}).to_string(),
+                                ),
+                                _ => (
+                                    403,
+                                    json!({"error": {"code": "forbidden", "message": "a linked computer cannot change agents"}})
+                                        .to_string(),
+                                ),
+                            }
+                        }
+                        _ => (404, json!({"error": {"code": "not_found"}}).to_string()),
+                    }
+                }
+            })
+            .await;
+            let hub = RemoteHub::client(
+                LocalGateway {
+                    url,
+                    token: "test-token".into(),
+                    device_id: None,
+                    transport_key: None,
+                },
+                reqwest::redirect::Policy::none(),
+            )
+            .unwrap();
+            (Arc::try_unwrap(hub).ok().unwrap(), writes, server)
+        }
+        fn change(field: &str, value: Value) -> serde_json::Map<String, Value> {
+            serde_json::Map::from_iter([(field.to_owned(), value)])
+        }
+
+        let (hub, writes, server) = gateway(true).await;
+        let config = hub.agent_config().await.unwrap();
+        assert!(config.supported);
+        assert_eq!(config.agents["pi"]["token"], json!(true));
+        assert_eq!(
+            hub.set_agent_config("pi", change("enabled", json!(false)), Some("r1".into()))
+                .await
+                .unwrap(),
+            crate::hub::AgentConfigSave::Saved
+        );
+        assert_eq!(
+            writes.lock().unwrap()[0],
+            json!({"enabled": false, "revision": "r1"}),
+            "only the changed field, against the revision read"
+        );
+        assert_eq!(
+            hub.set_agent_config("pi", change("session_dir", json!("rel")), Some("r1".into()))
+                .await
+                .unwrap(),
+            crate::hub::AgentConfigSave::Invalid {
+                field: Some("session_dir".into()),
+                message: "must be absolute".into()
+            }
+        );
+        assert_eq!(
+            hub.set_agent_config("pi", change("enabled", json!(true)), Some("stale".into()))
+                .await
+                .unwrap(),
+            crate::hub::AgentConfigSave::Changed
+        );
+        let refused = hub
+            .set_agent_config("codex", change("enabled", json!(true)), None)
+            .await
+            .unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("a linked computer cannot change agents"),
+            "the gateway's own words: {refused}"
+        );
+        server.abort();
+
+        // An older gateway: nothing to show, and a change is never sent.
+        let (hub, writes, server) = gateway(false).await;
+        assert!(!hub.agent_config().await.unwrap().supported);
+        assert!(matches!(
+            hub.set_agent_config("pi", change("enabled", json!(true)), None)
+                .await,
             Err(HubError::Agent(AgentError::Unsupported(_)))
         ));
         assert!(writes.lock().unwrap().is_empty());

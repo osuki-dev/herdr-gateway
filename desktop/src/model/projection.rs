@@ -1316,6 +1316,25 @@ impl Core {
                 let settings = self.hub.agent_settings().await.map_err(|e| e.to_string());
                 self.inbox.push(Update::AgentSettingsLoaded(settings));
             }
+            Command::LoadAgentConfig => {
+                let result = self.hub.agent_config().await.map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentConfigLoaded(result));
+            }
+            Command::SetAgentConfig {
+                kind,
+                changes,
+                revision,
+            } => {
+                let result = self
+                    .hub
+                    .set_agent_config(&kind, changes, revision)
+                    .await
+                    .map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentConfigWritten { kind, result });
+                // What the gateway stores now, whoever changed it last.
+                let config = self.hub.agent_config().await.map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentConfigLoaded(config));
+            }
             Command::RecheckAgentSignIn { kind } => {
                 let result = self
                     .hub

@@ -331,6 +331,13 @@ pub enum Update {
         kind: String,
         result: Result<(), String>,
     },
+    /// Every agent's configuration, as the gateway stores it now.
+    AgentConfigLoaded(Result<crate::hub::AgentConfigs, String>),
+    /// The gateway answered a configuration change (then it is re-read).
+    AgentConfigWritten {
+        kind: String,
+        result: Result<crate::hub::AgentConfigSave, String>,
+    },
     McpUpstreamsLoaded {
         result: Result<crate::hub::McpHubSnapshot, crate::hub::McpHubError>,
     },

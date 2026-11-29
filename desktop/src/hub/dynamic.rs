@@ -307,6 +307,21 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.set_agent_visibility(kind, hidden).await })
     }
 
+    fn agent_config(&self) -> HubFuture<'_, super::AgentConfigs> {
+        let active = self.active();
+        Box::pin(async move { active.agent_config().await })
+    }
+
+    fn set_agent_config<'a>(
+        &'a self,
+        kind: &'a str,
+        changes: serde_json::Map<String, serde_json::Value>,
+        revision: Option<String>,
+    ) -> HubFuture<'a, super::AgentConfigSave> {
+        let active = self.active();
+        Box::pin(async move { active.set_agent_config(kind, changes, revision).await })
+    }
+
     fn recheck_agent_sign_in<'a>(&'a self, kind: &'a str) -> HubFuture<'a, ()> {
         let active = self.active();
         Box::pin(async move { active.recheck_agent_sign_in(kind).await })

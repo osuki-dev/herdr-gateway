@@ -661,6 +661,30 @@ pub struct AgentSettings {
     pub can_recheck_sign_in: bool,
 }
 
+/// Every agent's configuration as the gateway stores it
+/// (`GET /api/agents/config`), keyed by agent kind. Each map holds the
+/// agent's fields and its `revision`; a secret field is `true` when set.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentConfigs {
+    /// `agent_config_v1`: the gateway reads and writes agent configuration.
+    pub supported: bool,
+    pub agents: std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
+}
+
+/// How the gateway answered a configuration change.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AgentConfigSave {
+    /// Stored; it applies after the gateway restarts.
+    Saved,
+    /// `400 invalid_field`: the gateway's words, about `field` when it names one.
+    Invalid {
+        field: Option<String>,
+        message: String,
+    },
+    /// `409 config_changed`: another change landed first.
+    Changed,
+}
+
 /// Where a hub's sessions run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubMode {
@@ -789,6 +813,28 @@ pub trait SessionHub: Send + Sync {
         Box::pin(async {
             Err(HubError::Agent(AgentError::Unsupported(
                 "agent visibility".into(),
+            )))
+        })
+    }
+    /// Every agent's configuration the gateway stores. Unsupported by default.
+    fn agent_config(&self) -> HubFuture<'_, AgentConfigs> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent configuration".into(),
+            )))
+        })
+    }
+    /// Change some of agent `kind`'s configuration fields, against the
+    /// `revision` last read. Unsupported by default.
+    fn set_agent_config<'a>(
+        &'a self,
+        _kind: &'a str,
+        _changes: serde_json::Map<String, serde_json::Value>,
+        _revision: Option<String>,
+    ) -> HubFuture<'a, AgentConfigSave> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent configuration".into(),
             )))
         })
     }

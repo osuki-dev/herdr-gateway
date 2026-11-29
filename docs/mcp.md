@@ -874,12 +874,13 @@ peer_server_id, remote_task_id, peer_name}`.
   (`exec.run(machine)`) run there as before.
 - A computer not heard from in the last 2 minutes is checked first; if it
   still does not answer, `machine_unreachable` and nothing is created.
-- One hop only: an agent working on a task another computer handed here
-  (the task or an ancestor has `origin: "peer"`) gets `delegation_loop` when
-  it names a linked computer; it may still delegate on this computer. This is
-  best effort: it needs the caller's own task, found as for the
-  [task tree](#task-tree); a call the gateway cannot tie to one task (none
-  or several fit) is not checked.
+- One hop only: the session running a task another computer handed here
+  holds only its task-session credential, so it cannot start anything,
+  here or elsewhere (`not_permitted`). Any other caller whose task or an
+  ancestor has `origin: "peer"` (a task an older gateway started in a
+  pane, say) gets `delegation_loop` when it names a linked computer; that
+  check needs the caller's own task, found as for the [task
+  tree](#task-tree).
 - The mirror follows the task there over one task socket per computer
   (`subscribe_tasks`, the frames the phone reads), while any mirror of it is
   open; when the socket is down, the driver's pass (every 60 s) reads the

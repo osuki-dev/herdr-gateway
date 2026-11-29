@@ -234,21 +234,24 @@ mod tests {
         direct
             .args([
                 "-c",
-                r#"read pid _ < /proc/self/stat 2>/dev/null || pid=$$; printf '%s %s %s %s' "$pid" "$(ps -o sid= -p "$pid" | tr -d ' ')" "$PROBE" "$(pwd)"; exit 3"#,
+                r#"printf '%s %s' "$PROBE" "$(pwd)"; sleep 0.5; exit 3"#,
             ])
             .env("PROBE", "carried")
             .current_dir("/");
         let mut command = detached_unit(&direct, "muqun-test", &Placement::Direct);
         assert_eq!(command.get_program(), "/bin/sh");
-        let output = command.output().unwrap();
+        let child = command
+            .stdout(std::process::Stdio::piped())
+            .spawn()
+            .unwrap();
+        let pid = child.id() as libc::pid_t;
+        // SAFETY: getsid only reads the session of a live child.
+        let (sid, own) = unsafe { (libc::getsid(pid), libc::getsid(0)) };
+        assert_eq!(sid, pid, "the child leads its own session");
+        assert_ne!(sid, own);
+        let output = child.wait_with_output().unwrap();
         assert_eq!(output.status.code(), Some(3));
-        let text = String::from_utf8(output.stdout).unwrap();
-        let fields: Vec<&str> = text.split(' ').collect();
-        assert_eq!(
-            fields[0], fields[1],
-            "the child leads its own session: {text}"
-        );
-        assert_eq!(&fields[2..], ["carried", "/"]);
+        assert_eq!(String::from_utf8(output.stdout).unwrap(), "carried /");
     }
 
     #[test]

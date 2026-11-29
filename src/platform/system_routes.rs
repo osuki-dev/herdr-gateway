@@ -1046,15 +1046,14 @@ mod tests {
 
         let prepared = PreparedCommand {
             exe: std::path::PathBuf::from("/bin/sh"),
-            args: vec![
-                "-c".to_owned(),
-                "printf 'sid=%s pid=%s\n' \"$(ps -o sid= -p $$ | tr -d ' ')\" \"$$\"; sleep 0.2"
-                    .to_owned(),
-            ],
+            args: vec!["-c".to_owned(), "sleep 0.5".to_owned()],
             log_file,
         };
         let mut child =
             spawn_prepared_command(prepared, &crate::platform::scope::Placement::Direct).unwrap();
+        let child_pid = child.id().unwrap() as libc::pid_t;
+        // SAFETY: getsid only reads the session of a live child.
+        let (child_sid, parent_sid) = unsafe { (libc::getsid(child_pid), libc::getsid(0)) };
         drop(lock);
         // StateLock must be immediately re-acquirable while the child is still sleeping
         // (proving CLOEXEC prevented fd leakage across exec).
@@ -1064,20 +1063,6 @@ mod tests {
 
         let status = child.wait().await.unwrap();
         assert!(status.success());
-        let logged = std::fs::read_to_string(&log_path).unwrap();
-        let parent_sid = unsafe { libc::getsid(0) };
-        let child_sid: i32 = logged
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("sid="))
-            .unwrap()
-            .parse()
-            .unwrap();
-        let child_pid: i32 = logged
-            .split_whitespace()
-            .find_map(|tok| tok.strip_prefix("pid="))
-            .unwrap()
-            .parse()
-            .unwrap();
         assert_eq!(
             child_sid, child_pid,
             "child must become its own session leader"

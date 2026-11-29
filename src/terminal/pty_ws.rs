@@ -552,7 +552,10 @@ async fn run_kept_pty(
         {
             Ok(terminal) => (terminal, false),
             Err(
-                error @ (KeptError::TooMany | KeptError::Unavailable(_) | KeptError::Invalid(..)),
+                error @ (KeptError::TooMany
+                | KeptError::Unavailable(_)
+                | KeptError::Foreign(_)
+                | KeptError::Invalid(..)),
             ) => {
                 refuse(socket, codec, error.code(), &error.message()).await;
                 return;

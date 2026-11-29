@@ -361,6 +361,16 @@ async fn read_secret_tool_json(
     username: &str,
     stop: &CancellationToken,
 ) -> Option<Value> {
+    serde_json::from_slice(&read_secret_tool(service, username, stop).await?).ok()
+}
+
+/// One secret from the user's keyring (`secret-tool lookup`), bounded.
+#[cfg(unix)]
+pub(crate) async fn read_secret_tool(
+    service: &str,
+    username: &str,
+    stop: &CancellationToken,
+) -> Option<Vec<u8>> {
     use std::process::Stdio;
     use tokio::io::AsyncReadExt as _;
 
@@ -401,7 +411,7 @@ async fn read_secret_tool_json(
         if !status.success() {
             return None;
         }
-        serde_json::from_slice::<Value>(&buf).ok()
+        Some(buf)
     };
 
     tokio::select! {

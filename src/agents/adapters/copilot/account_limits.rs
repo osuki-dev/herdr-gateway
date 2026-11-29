@@ -120,54 +120,98 @@ fn read_regular_json(path: &Path) -> Option<Value> {
     if buf.len() > MAX_CONFIG_BYTES {
         return None;
     }
-    serde_json::from_slice(&buf).ok()
+    serde_json::from_slice(&strip_json_comments(&buf)).ok()
 }
 
-pub(crate) fn parse_copilot_config_token(value: &Value) -> Option<(String, String)> {
-    let tokens = value.get("copilot_tokens")?.as_object()?;
-
-    if let Some(last) = value.get("last_logged_in_user").and_then(Value::as_object) {
-        if let (Some(host), Some(login)) = (
-            last.get("host")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-            last.get("login")
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|s| !s.is_empty()),
-        ) {
-            let candidates = if host.contains("://") {
-                vec![format!("{host}:{login}")]
-            } else {
-                vec![format!("{host}:{login}"), format!("https://{host}:{login}")]
-            };
-            for candidate in candidates {
-                if let Some(token) = tokens
-                    .get(&candidate)
-                    .and_then(Value::as_str)
-                    .and_then(valid_token)
-                {
-                    return Some((extract_domain_from_key(&candidate), token));
-                }
+/// Copilot CLI's config is JSON with `//` and `/* */` comments: drop them,
+/// leaving strings alone.
+fn strip_json_comments(bytes: &[u8]) -> Vec<u8> {
+    let mut out = Vec::with_capacity(bytes.len());
+    let (mut i, mut in_string) = (0, false);
+    while i < bytes.len() {
+        let b = bytes[i];
+        if in_string {
+            out.push(b);
+            if b == b'\\' && i + 1 < bytes.len() {
+                out.push(bytes[i + 1]);
+                i += 1;
+            } else if b == b'"' {
+                in_string = false;
             }
-        }
-    }
-
-    for (key, val) in tokens {
-        if key.starts_with("https://github.com:") || key.starts_with("github.com:") {
-            if let Some(token) = val.as_str().and_then(valid_token) {
-                return Some((extract_domain_from_key(key), token));
+        } else if bytes[i..].starts_with(b"//") {
+            while i < bytes.len() && bytes[i] != b'\n' {
+                i += 1;
             }
+            continue;
+        } else if bytes[i..].starts_with(b"/*") {
+            i += 2;
+            while i < bytes.len() && !bytes[i..].starts_with(b"*/") {
+                i += 1;
+            }
+            i += 2;
+            continue;
+        } else {
+            in_string = b == b'"';
+            out.push(b);
         }
+        i += 1;
     }
+    out
+}
 
-    for (key, val) in tokens {
-        if let Some(token) = val.as_str().and_then(valid_token) {
-            return Some((extract_domain_from_key(key), token));
-        }
-    }
-    None
+/// The account Copilot CLI runs as, from its config.
+#[derive(Debug, PartialEq, Eq)]
+pub(crate) enum CopilotLogin {
+    /// Its token, kept in the config itself.
+    Token { domain: String, token: String },
+    /// Its token is in the `copilot-cli` keyring under `username`.
+    Keyring { domain: String, username: String },
+}
+
+/// What the config says Copilot signs in as: the last logged-in user (the
+/// CLI's own camelCase keys, or the older snake_case ones) -- never some
+/// other account's token. Without one, a single stored token is used.
+pub(crate) fn copilot_login(value: &Value) -> Option<CopilotLogin> {
+    let field = |camel: &str, snake: &str| value.get(camel).or_else(|| value.get(snake));
+    let tokens = field("copilotTokens", "copilot_tokens").and_then(Value::as_object);
+    let text = |entry: &Value, key: &str| {
+        entry
+            .get(key)
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned)
+    };
+    let last = field("lastLoggedInUser", "last_logged_in_user")
+        .and_then(|last| Some((text(last, "host")?, text(last, "login")?)));
+    let Some((host, login)) = last else {
+        let mut stored = tokens?
+            .iter()
+            .filter_map(|(key, token)| Some((key, token.as_str().and_then(valid_token)?)));
+        return match (stored.next(), stored.next()) {
+            (Some((key, token)), None) => Some(CopilotLogin::Token {
+                domain: extract_domain_from_key(key),
+                token,
+            }),
+            _ => None,
+        };
+    };
+    let host = if host.contains("://") {
+        host
+    } else {
+        format!("https://{host}")
+    };
+    let username = format!("{host}:{login}");
+    let bare = username.split_once("://").map(|(_, rest)| rest.to_owned());
+    let token = [Some(username.as_str()), bare.as_deref()]
+        .into_iter()
+        .flatten()
+        .find_map(|key| tokens?.get(key)?.as_str().and_then(valid_token));
+    let domain = extract_domain_from_key(&username);
+    Some(match token {
+        Some(token) => CopilotLogin::Token { domain, token },
+        None => CopilotLogin::Keyring { domain, username },
+    })
 }
 
 pub(crate) fn parse_copilot_hosts_token(value: &Value) -> Option<(String, String)> {
@@ -253,12 +297,27 @@ async fn resolve_copilot_credential(stop: &CancellationToken) -> Option<(String,
     let copilot_cfg = non_empty_env_path("COPILOT_HOME")
         .or_else(|| dirs::home_dir().map(|h| h.join(".copilot")))
         .map(|d| d.join("config.json"));
-    if let Some(path) = copilot_cfg {
-        if let Some(json) = read_regular_json(&path) {
-            if let Some(hit) = parse_copilot_config_token(&json) {
-                return Some(hit);
-            }
+    // Once the config names the account Copilot runs as, only that
+    // account's token will do: another login's limits would be wrong.
+    match copilot_cfg.and_then(|path| copilot_login(&read_regular_json(&path)?)) {
+        Some(CopilotLogin::Token { domain, token }) => return Some((domain, token)),
+        Some(CopilotLogin::Keyring { domain, username }) => {
+            #[cfg(unix)]
+            let token = crate::agents::adapters::antigravity::account_limits::read_secret_tool(
+                "copilot-cli",
+                &username,
+                stop,
+            )
+            .await
+            .and_then(|bytes| valid_token(std::str::from_utf8(&bytes).ok()?));
+            #[cfg(not(unix))]
+            let token = {
+                let _ = username;
+                None
+            };
+            return token.map(|token| (domain, token));
         }
+        None => {}
     }
 
     let legacy_dir = non_empty_env_path("XDG_CONFIG_HOME")
@@ -581,8 +640,11 @@ mod tests {
             }
         });
         assert_eq!(
-            parse_copilot_config_token(&cfg),
-            Some(("ghe.example.com".to_owned(), "gho_alice_token".to_owned()))
+            copilot_login(&cfg),
+            Some(CopilotLogin::Token {
+                domain: "ghe.example.com".to_owned(),
+                token: "gho_alice_token".to_owned()
+            })
         );
 
         let fallback_cfg = json!({
@@ -591,8 +653,11 @@ mod tests {
             }
         });
         assert_eq!(
-            parse_copilot_config_token(&fallback_cfg),
-            Some(("github.com".to_owned(), "gho_bob_token".to_owned()))
+            copilot_login(&fallback_cfg),
+            Some(CopilotLogin::Token {
+                domain: "github.com".to_owned(),
+                token: "gho_bob_token".to_owned()
+            })
         );
 
         let hosts = json!({
@@ -613,6 +678,33 @@ mod tests {
             Some("https://api.ghe.example.com/copilot_internal/user")
         );
         assert_eq!(copilot_user_url("github.com/evil"), None);
+    }
+
+    /// The CLI's real config: comments, camelCase keys, the token in the
+    /// keyring. It names the account Copilot runs as, so that account's
+    /// keyring entry is the one to read -- not `gh`'s, which may be someone
+    /// else.
+    #[test]
+    fn the_cli_config_names_the_keyring_entry_of_the_account_copilot_uses() {
+        let text = br#"// User settings belong in settings.json.
+// This file is managed automatically.
+{
+  "firstLaunchAt": "2026-08-14T10:01:00.000Z",
+  "loggedInUsers": [
+    { "host": "https://github.com", "login": "alice", "kind": "user" },
+    { "host": "https://github.com", "login": "bob", "kind": "user" }
+  ],
+  "lastLoggedInUser": { "host": "https://github.com", "login": "alice" }
+}
+"#;
+        let config: Value = serde_json::from_slice(&strip_json_comments(text)).unwrap();
+        assert_eq!(
+            copilot_login(&config),
+            Some(CopilotLogin::Keyring {
+                domain: "github.com".to_owned(),
+                username: "https://github.com:alice".to_owned()
+            })
+        );
     }
 
     #[tokio::test]

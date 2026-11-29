@@ -6,6 +6,16 @@ Gateway now resolves the stable and preview channels on muqun.dev. Each version 
 
 On a fresh computer with Muqun Desktop, Gateway can pair before Desktop opens and discover the bundled terminal when it starts. Existing tmux and Herdr configurations are preserved.
 
+## Built-in terminals (herdr-core)
+
+Gateway now carries its own terminal server, herdr-core 0.1.22 (protocol generation 1, Apache-2.0; see `THIRD-PARTY.md`), on Linux and macOS for x86-64 and ARM64. You do not install herdr-core: it ships, updates and upgrades with Gateway, which writes it under its state directory and runs only that copy. A fresh install uses it by default and no longer needs tmux or Herdr; tmux and Herdr are still configured beside it when present, and existing tmux and Herdr configurations keep working as before.
+
+herdr-core is used for terminals only. Spawning a terminal agent or delegating a task to one is refused on a herdr-core backend before any pane is made (discovery marks such a backend `terminalsOnly`); agents keep running through ACP.
+
+Terminals opened through the remote PTY can now be kept: a client that sends `persistent: true` gets a terminal that survives disconnects and can be reattached by the same device with `terminal_id`. A client that does not ask still gets the ephemeral terminal it always had. A device keeps at most 16 terminals, sees only its own, and the terminals of a revoked device are ended. `GET`/`POST /api/pty/terminals` list and create a device's kept terminals. The capabilities `herdr_core_backend_v1`, `persistent_pty_v1` and `pty_terminals_v1` are advertised only while herdr-core is actually running.
+
+When a Gateway upgrade carries a newer herdr-core, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer herdr-core running. Restarting or stopping Gateway never closes terminals.
+
 ## Agents, messages and history
 
 - **Multi-agent account limits, balances & reset dates**:
@@ -52,6 +62,6 @@ On a fresh computer with Muqun Desktop, Gateway can pair before Desktop opens an
 
 ## Compatibility and upgrade
 
-Linux and macOS packages are available for x86-64 and ARM64. Herdr 0.7.5 or later remains supported. Herdr collaboration features require 0.9.0 or later. Existing Apps can continue using their current endpoints. Optional capabilities such as retained history windows and pending-request recovery require client support.
+Linux and macOS packages are available for x86-64 and ARM64, each with herdr-core 0.1.22 built in. Herdr 0.7.5 or later remains supported. Older Apps keep using the existing endpoints and get ephemeral remote terminals; kept terminals need an App or Desktop that checks `persistent_pty_v1`. Installs configured during this preview's development with a herdr-core backend should be checked once: the managed socket moved to `$XDG_RUNTIME_DIR/muqun-gateway/hc.sock`, and a terminal server left on an older path keeps running until stopped. Herdr collaboration features require 0.9.0 or later. Existing Apps can continue using their current endpoints. Optional capabilities such as retained history windows and pending-request recovery require client support.
 
 Back up the Gateway store before upgrading, particularly from an older stable release. Finish any active agent turns and restart Gateway to load the new binary. Startup applies pending store migrations. If rollback crosses a schema change, restore the database backup that matches the earlier binary. Existing transport-encrypted pairings carry over. Older unencrypted devices must pair again on a Gateway configured to require encrypted transport.

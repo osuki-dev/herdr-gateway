@@ -78,6 +78,14 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
     use cases, including topology, terminal I/O, agents, and optional worktrees.
   - `backend/herdr.rs`: Herdr protocol-17 socket adapter and subscription.
   - `backend/tmux.rs`: argv-only tmux adapter and polling event source.
+  - `backend/herdr_core/`: the built-in herdr-core backend, terminals only
+    (`mod.rs`), the gateway-owned server (`server.rs`: embedded executable,
+    private socket, start, generation check, upgrade), the framed attach with
+    its reader task (`attach.rs`, `wire.rs`), and the blocking client Desktop
+    still links (`sync.rs`, transitional). See "herdr-core" below.
+  - `kept.rs`: kept terminals -- owner labels, the per-device cap, the
+    revoked-device sweep, the herdr-core supervisor, and
+    `GET`/`POST /api/pty/terminals`. `pty_ws.rs`: `/api/pty/ws`.
   - `backend/registry.rs`: static adapter registry for construction,
     availability checks, endpoint rendering, and setup defaults.
   - `backend/compat.rs`: maps neutral models into the legacy Herdr-shaped API.
@@ -442,8 +450,11 @@ instruction; source/fixture evidence does not replace the required acceptance.
 - Prefer small neutral model additions over copying a use case per backend.
 - Add a shipped backend once in `backend/registry.rs`; route and Manager code
   must not grow backend-kind presentation or construction branches.
-- Optional backend capabilities return `BackendError::Unsupported`; application
-  workflows choose a fallback without inspecting backend kind.
+- Optional backend capabilities return `BackendError::Unsupported` (`501
+  backend_unsupported` at the HTTP edge); application workflows choose a
+  fallback without inspecting backend kind. A backend whose panes cannot run
+  agents says so with `TerminalBackend::runs_agents`, checked before a pane
+  is made for one.
 
 ## Configuration and deployment
 
@@ -540,6 +551,121 @@ or shell access.
 open tasks here; the phone's switch writes it (`PUT /api/fleet/settings`),
 changing only that key in `config.json`.
 
+### herdr-core
+
+herdr-core (`hc`) is built into the gateway and used only for terminals;
+agents go through ACP. Users never install it. `build.rs` embeds the release
+pinned in `herdr-core.pin` (version and per-target sha256 from
+`https://releases.herdr.dev/core/latest.json`) for the build *target*: a
+verified `vendor/herdr-core/<version>/` cache, else a verified `curl`
+download into it; `MUQUN_HERDR_CORE_ARCHIVE` names a local archive (verified)
+and `MUQUN_HERDR_CORE_BINARY` an executable (unverified, development only).
+Release and preview jobs run `scripts/fetch-herdr-core.sh <target>` on the
+host first, so `cross` containers need no network. Targets without an
+upstream build and non-Unix targets compile without it (`server::EMBEDDED`
+false): setup then defaults to tmux and nothing herdr-core is advertised.
+Bumping herdr-core is editing `herdr-core.pin` (and `PROTOCOL_GENERATION`
+when the generation moves).
+
+The gateway writes the embedded executable to
+`<state>/herdr-core/<version>/herdr-core` (directories `0700`, file `0755`,
+atomic, rewritten when missing or its hash differs) and only ever runs that
+copy: no `PATH` lookup, no runtime download. The server runs as
+`HC_SESSION=muqun` (its state is herdr-core's own
+`$XDG_STATE_HOME/herdr-core/muqun`) on `$XDG_RUNTIME_DIR/muqun-gateway/hc.sock`,
+else `<state>/herdr-core/run/hc.sock`. A socket directory that is a symlink,
+not this user's, or too long fails closed, as does a configured
+`socket_path` whose directory is not private. Gateway-private and
+service-manager variables (`MUQUN_*`, `HERDR_*`, `HC_*`, `TMUX*`,
+`INVOCATION_ID`, ...) are removed from the server's environment, so user
+shells do not inherit them. The server gets `HC_QUIET_MS=50`, an
+undocumented knob of the pinned release, so a key press right after typing
+is not held for herdr-core's 3 s agent-delivery quiet period.
+
+`terminal::kept::supervise` always runs for a configured herdr-core session
+(it is not an `autostart_backends` entry): every 15 s it probes `hello`,
+starts the server when nothing answers, and checks it. A server of another
+protocol generation is an error and is left running. A server *older* than
+the embedded version is upgraded in place with `herdr-core update --from
+<embedded>`, herdr-core's planned restart: running programs stay in the
+holder process that owns them, so users' terminals and shells survive a
+gateway upgrade, and new terminals go to the new holder. The check runs on
+every pass because an old holder resurrects an old core from its own path if
+the new core dies. A *newer* server (the gateway was rolled back) is kept:
+herdr-core state only moves forward. Old version directories are never
+deleted, since old holders run from them. Failures are logged as errors (once
+per reason), retried with backoff up to 60 s, and turn the herdr-core
+capabilities off. Gateway restart or shutdown never stops herdr-core or its
+terminals (`KillMode=process`).
+
+The backend maps terminals onto workspaces/tabs/panes through `muqun.*`
+labels. Agent operations are unsupported (`list_agents` is empty,
+`runs_agents` false, discovery `features.terminalsOnly: true`). Input goes
+through a `resumed` attach at the terminal's current size (an observer may
+not type), so typing never resizes; an unwatched terminal sits at
+herdr-core's headless size (200x120 unless configured), to which herdr-core
+returns it whenever its last viewer detaches. Terminals are created with
+`rm`, and closing one kills then removes it, so finished terminals do not
+accumulate. Reads are the screen plus history as plain text: no ANSI, no
+ranges (`range: None`).
+
+### Kept terminals (Desktop/App API)
+
+Capabilities, always together and advertised only while kept terminals work
+(the build carries herdr-core, a herdr-core session is configured, and its
+server is up): `herdr_core_backend_v1`, `persistent_pty_v1`,
+`pty_terminals_v1`. Every route takes a paired device's credentials; the
+local desktop presents the `local-client.json` token on loopback and acts as
+device `local-desktop`. A device sees, reattaches and counts only its own
+kept terminals (label `muqun.owner`), at most 16 live at once. The kept
+terminals of a device whose pairing is revoked are ended within one
+supervisor pass (15 s); the local desktop's never are.
+
+`GET /api/pty/ws` (WebSocket, protocol 1). The first client frame is
+`{"t":"open","cwd"?,"cols"?,"rows"?,"px_w"?,"px_h"?,"persistent"?,"terminal_id"?,"history"?}`:
+- `persistent` absent or `false`, no `terminal_id`: the ephemeral PTY,
+  unchanged (`opened` is `{"t":"opened","cwd"}`; closing ends the shell).
+- `persistent: true`: a new kept terminal (`muqun.origin=pty`) at
+  `cols`x`rows`; `opened` is
+  `{"t":"opened","cwd","terminal_id":"t7","persistent":true}`.
+- `terminal_id`: reattach to one of this device's kept terminals, first
+  repainting `history` scrollback lines (default 2000 on reattach and 0 for a
+  new terminal, capped at 10000). Only local addresses (`t` then digits and
+  lower-case letters) are accepted.
+- A refusal is `{"t":"error","code","message"}` then a close, never another
+  shell: `persistent_unavailable` (no herdr-core session, or its server is
+  down), `terminal_not_found` (unknown, finished, another device's, or not
+  an address), `too_many_terminals`, `pty_spawn_failed`, `device_revoked`.
+
+Client frames after `open`: `input` / `automatic_input` `{"data":base64}`,
+`resize {"cols","rows","px_w"?,"px_h"?}` (pixel sizes reach herdr-core as a
+display fact), `focus {"focused"}`, `ping`, `close {"kill"?}`. `kill: true`
+ends the kept terminal; otherwise it is detached and keeps running. Server
+frames: `output {"data"}`, `exit {"code"}` or `{"signal"}` (also when the
+terminal ends during the attach), `pong`, and `error` with
+`herdr_core_disconnected` when herdr-core drops the stream (the terminal may
+still run and can be reattached).
+
+`GET /api/pty/terminals` answers `200 {"terminals":[Terminal]}`: this
+device's live kept terminals. `POST /api/pty/terminals` with
+`{"cwd"?,"label"?,"input"?}` (unknown fields refused; `cwd` falls back to the
+home directory; `label` at most 128 characters without control characters;
+`input` is typed into the new shell, e.g. `"make test\n"`) answers
+`201 Terminal` (`origin: "api"`, headless size). `Terminal` is
+`{"terminal_id","session_id","origin":"pty"|"api","label","cwd","title","cols","rows","created_ms"}`;
+`label`, `cwd`, `title` and `created_ms` may be null. Errors:
+`404 herdr_core_not_configured`, `503 herdr_core_unavailable`,
+`429 too_many_terminals`, `400 invalid_label`, `413 text_too_large`,
+`502 backend_error`, and the usual `401`/`426`.
+
+Everything else uses the existing pane routes with the listing's
+`session_id` and `pane_id` = `terminal_id`: `POST .../panes/{id}/send-text`
+(`{"text","mode":"keys"|"paste"}`), `POST .../panes/{id}/send-keys`,
+`GET .../panes/{id}/output`, `DELETE .../panes/{id}` (kills and removes),
+and `GET .../panes` (every herdr-core terminal, kept or not). Those are not
+owner-checked, as on every backend. Older Apps never send `persistent` and
+keep getting ephemeral PTYs.
+
 ## Verification
 
 Run `cargo fmt --check`, `cargo test --offline`, `cargo clippy --offline --all-targets
@@ -548,7 +674,10 @@ Run `cargo fmt --check`, `cargo test --offline`, `cargo clippy --offline --all-t
 checks on every push and pull request; the audit job is what keeps a RustSec
 advisory from landing unnoticed. The ignored Herdr and
 tmux contracts use isolated sockets and should be run when adapter behavior
-changes. Never mutate a user's active Herdr session in a test. Startup/delivery
+changes. Never mutate a user's active Herdr session in a test. herdr-core
+tests run the embedded executable on a scratch socket and state directory
+(`herdr_core::test_core::TestCore`, stopped on drop) and are skipped in a
+build without it. Startup/delivery
 changes additionally require real paired App checks on an explicitly isolated
 QA session, following the trust/approval and proxy rules in `AGENTS.md`. The tmux contract test now also asserts
 that disjoint absolute ranges tile a pane exactly; it needs a real tmux

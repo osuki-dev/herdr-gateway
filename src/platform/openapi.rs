@@ -420,7 +420,7 @@ pub fn openapi_spec() -> Value {
                     "responses": ok_response()
                 }
             },
-            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents: empty, since herdr-core terminals run no gateway-driven agents") },
+            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents: empty, since terminals run no gateway-driven agents") },
             "/api/sessions/{sessionId}/agents/{target}": { "get": {
                 "summary": "Removed: read a pane agent",
                 "description": "Always 501 feature_unsupported, as are POST .../focus, .../send and .../skill.",

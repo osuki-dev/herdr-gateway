@@ -172,7 +172,7 @@ pub fn unkept_notice(meta: &Value) -> &'static str {
     }
     match kept["reason"].as_str() {
         Some("server_foreign") => {
-            "Gateway's terminal server socket is held by another herdr-core, so terminals are \
+            "Gateway's terminal server socket is held by another program, so terminals are \
              not kept until it is stopped (see Gateway's log). This shell ends when its tab \
              closes or the connection drops"
         }

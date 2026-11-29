@@ -235,7 +235,7 @@ pub(crate) async fn dispatch(cli: Cli) -> anyhow::Result<()> {
                                 |devices| devices.len().to_string(),
                             );
                         println!(
-                            "==> Left the Herdr plugin pairing at {} alone: {reason}.\n    \
+                            "==> Left the plugin pairing at {} alone: {reason}.\n    \
                              The plugin pairing has {plugin_devices} paired device(s). If those \
                              are the devices you use, stop the gateway\n    \
                              (`muqun-gateway service uninstall`, then `muqun-gateway stop`), \

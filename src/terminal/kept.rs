@@ -107,14 +107,14 @@ impl KeptError {
 
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::NotConfigured => "this gateway has no herdr-core terminal backend".to_owned(),
-            Self::Unavailable(detail) => format!("herdr-core is unavailable: {detail}"),
+            Self::NotConfigured => "this gateway has no terminal service".to_owned(),
+            Self::Unavailable(_) => "the terminal service is not running".to_owned(),
             Self::TooMany => {
                 format!("this device already keeps {MAX_KEPT_PER_DEVICE} terminals")
             }
             Self::NotFound => "no such terminal of this device".to_owned(),
             Self::Invalid(_, message) => (*message).to_owned(),
-            Self::Backend(_) => "herdr-core request failed".to_owned(),
+            Self::Backend(_) => "terminal request failed".to_owned(),
         }
     }
 
@@ -220,9 +220,10 @@ pub(crate) fn supervise(state: AppState) {
         return;
     }
     if !server::EMBEDDED {
-        let message = "the configuration has a herdr-core backend, but this build does not \
-                       include herdr-core";
-        tracing::error!("{message}");
+        let message = "terminals are not available on this build";
+        tracing::error!(
+            "the configuration has a herdr-core backend, but this build does not include herdr-core"
+        );
         set_health(Err(message.to_owned()));
         return;
     }
@@ -247,14 +248,20 @@ pub(crate) fn supervise(state: AppState) {
                 }
                 Err(error) => {
                     let message = error.message();
-                    if last_error.as_deref() != Some(message.as_str()) {
+                    let logged = match &error {
+                        KeptError::Unavailable(detail) => {
+                            format!("herdr-core is unavailable: {detail}")
+                        }
+                        _ => message.clone(),
+                    };
+                    if last_error.as_deref() != Some(logged.as_str()) {
                         tracing::error!(
-                            "{message}; kept terminals and the herdr-core backend are \
+                            "{logged}; kept terminals and the herdr-core backend are \
                              unavailable until it recovers"
                         );
                     }
                     set_health(Err(message.clone()));
-                    last_error = Some(message);
+                    last_error = Some(logged);
                     tokio::time::sleep(retry).await;
                     retry = (retry * 2).min(MAX_RETRY);
                 }

@@ -514,6 +514,16 @@ fn sessions_on_load<'de, D: serde::Deserializer<'de>>(
     Ok(sessions)
 }
 
+/// The label herdr-core sessions carried before they were named "Terminal":
+/// shown as "Terminal" now; a label the user chose is kept.
+fn migrated_label(label: String) -> String {
+    if label == "Herdr Core" {
+        crate::terminal::factory::DEFAULT_BACKEND_LABEL.to_owned()
+    } else {
+        label
+    }
+}
+
 /// [`sessions_on_load`]'s mapping: the sessions kept, and the retired ones
 /// as `<id> (<backend>)`.
 fn map_stored_sessions(stored: Vec<StoredSession>) -> (Vec<SessionConfig>, Vec<String>) {
@@ -524,14 +534,14 @@ fn map_stored_sessions(stored: Vec<StoredSession>) -> (Vec<SessionConfig>, Vec<S
         match session.backend.as_deref() {
             Some("herdr-core") => sessions.push(SessionConfig {
                 id: session.id,
-                label: session.label,
+                label: migrated_label(session.label),
                 socket_path: session.socket_path,
                 backend: BackendKind::HerdrCore,
             }),
             other => {
                 let kind = match other {
                     None | Some("herdr") if session.id == DESKTOP_TERMINAL_ID => "Desktop terminal",
-                    None | Some("herdr") => "Herdr",
+                    None | Some("herdr") => "legacy terminal",
                     Some("tmux") => "tmux",
                     Some(_) => "unknown backend",
                 };
@@ -771,7 +781,7 @@ mod tests {
             retired,
             [
                 "old-tmux-7f1 (tmux)",
-                "old-herdr-7f1 (Herdr)",
+                "old-herdr-7f1 (legacy terminal)",
                 "desktop-terminal (Desktop terminal)"
             ]
         );
@@ -798,6 +808,20 @@ mod tests {
         );
         assert_eq!(reloaded.len(), 1);
         assert!(retired.is_empty(), "{retired:?}");
+    }
+
+    #[test]
+    fn only_the_old_default_label_is_renamed() {
+        let stored = |label: &str| {
+            serde_json::from_value(json!([{
+                "id": "hc", "label": label, "socket_path": "", "backend": "herdr-core"
+            }]))
+            .unwrap()
+        };
+        let (old, _) = super::map_stored_sessions(stored("Herdr Core"));
+        let (custom, _) = super::map_stored_sessions(stored("Build box"));
+        assert_eq!(old[0].label, "Terminal");
+        assert_eq!(custom[0].label, "Build box");
     }
 
     /// The mapped session serves terminals: its backend is herdr-core, here

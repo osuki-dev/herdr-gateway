@@ -29,8 +29,6 @@ pub(super) const JA: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "牧群（ぼくぐん）のプッシュ通知が接続されました。"),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Expo プッシュサービスへのリクエストが失敗しました"),
-    ("Herdr did not return the created pane id", "Herdr が作成したパネルの id を返しませんでした"),
-    ("Herdr is unavailable", "Herdr に接続できません"),
     ("No terminal pane belongs to the calling process", "呼び出し元のプロセスに対応するターミナルパネルがありません"),
     ("Task not found", "タスクが見つかりません"),
     ("Token expired", "トークンの有効期限が切れています"),

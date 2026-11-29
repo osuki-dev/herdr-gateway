@@ -27,8 +27,6 @@ pub(super) const FR: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Les notifications push de Muqun sont connectées."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Échec de la requête au service push Expo"),
-    ("Herdr did not return the created pane id", "Herdr n’a pas renvoyé l’id du panneau créé"),
-    ("Herdr is unavailable", "Herdr est indisponible"),
     ("No terminal pane belongs to the calling process", "Aucun panneau de terminal n'appartient au processus appelant"),
     ("Task not found", "Tâche introuvable"),
     ("Token expired", "Jeton expiré"),

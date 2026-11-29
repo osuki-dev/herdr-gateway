@@ -572,7 +572,7 @@ pub static ENTRIES: &[Entry] = &[
             A::TermPrefix,
             G::Terminal,
             "ctrl+space",
-            "Herdr prefix (c new, k close, n/p tab, h/v split, [ find, ; focus)",
+            "Terminal prefix (c new, k close, n/p tab, h/v split, [ find, ; focus)",
         ),
         Owner::Terminal,
     ),

@@ -79,7 +79,7 @@ pub fn materialise(root: &Path) -> anyhow::Result<PathBuf> {
     #[cfg(not(herdr_core_embedded))]
     {
         let _ = root;
-        anyhow::bail!("this build of muqun-gateway does not include herdr-core")
+        anyhow::bail!("this build of muqun-gateway does not include the terminal service")
     }
 }
 

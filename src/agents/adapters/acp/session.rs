@@ -823,6 +823,12 @@ pub struct AcpDriver<P: AcpProvider> {
     /// the original asid.
     native_ids: StdMutex<HashMap<String, String>>,
     mcp_servers: StdMutex<Value>,
+    /// Sessions started for a task that may not hold the driver-wide
+    /// credential (`create_scoped_session`): app asid → their own
+    /// `mcpServers`, given again whenever the session is loaded or resumed in
+    /// this process. After a restart the store says such a session is
+    /// isolated and it gets none ([`AcpDriver::start_servers`]).
+    scoped_servers: StdMutex<HashMap<String, Value>>,
     terminal: StdMutex<Option<Arc<dyn TerminalBridge>>>,
     /// Terminal-held history read by `loaded_timeline`, with the store
     /// modification it was read at.
@@ -995,6 +1001,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             store: std::sync::OnceLock::new(),
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
+            scoped_servers: StdMutex::new(HashMap::new()),
             terminal: StdMutex::new(None),
             terminal_history: StdMutex::new(HashMap::new()),
             followers: StdMutex::new(HashMap::new()),
@@ -1179,8 +1186,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                             P::LABEL
                         )));
                     };
+                    // The same identity: it keeps its credential.
+                    let servers = self.start_servers(Some(id)).await;
                     match self
-                        .open_launch(&directory, None, self.launch_bypassed(id))
+                        .open_launch(&directory, None, self.launch_bypassed(id), Some(servers))
                         .await
                     {
                         Ok(fresh) => self.adopt_empty_launch_rebind(id, fresh).await,
@@ -1317,14 +1326,58 @@ impl<P: AcpProvider> AcpDriver<P> {
             })
     }
 
-    /// Add `mcpServers` and the provider's [`AcpProvider::session_meta`] to
-    /// the params of a session start.
-    fn add_mcp_servers(&self, params: &mut Value) {
-        let servers = self.mcp_servers.lock().unwrap().clone();
+    /// Add `servers` as `mcpServers`, and the provider's
+    /// [`AcpProvider::session_meta`] for them, to the params of a session start.
+    fn add_mcp_servers(params: &mut Value, servers: Value) {
         if let Some(meta) = P::session_meta(&servers) {
             params["_meta"] = meta;
         }
         params["mcpServers"] = servers;
+    }
+
+    /// The `mcpServers` for (re)starting the session the App knows as
+    /// `app_id` (`None`: a new session). A session started with its own
+    /// credential gets that again; one the store says is isolated -- started
+    /// for another computer's work, here or by an earlier run -- gets none,
+    /// and so does any session when the store cannot answer. Only other
+    /// sessions get the driver-wide credential.
+    async fn start_servers(&self, app_id: Option<&str>) -> Value {
+        let Some(id) = app_id else {
+            return self.mcp_servers.lock().unwrap().clone();
+        };
+        if let Some(servers) = self.scoped_servers.lock().unwrap().get(id) {
+            return servers.clone();
+        }
+        if self.isolated(id).await {
+            return json!([]);
+        }
+        self.mcp_servers.lock().unwrap().clone()
+    }
+
+    /// Whether session `id` may not hold the driver-wide credential.
+    async fn isolated(&self, id: &str) -> bool {
+        if self.scoped_servers.lock().unwrap().contains_key(id) {
+            return true;
+        }
+        // Without the store nothing proves the session is an ordinary one.
+        let Some(db) = self.store.get() else {
+            tracing::warn!(
+                provider = P::KIND,
+                "no store to tell whether a session is isolated; giving it no tools"
+            );
+            return true;
+        };
+        let (agent, asid) = (P::KIND, id.to_owned());
+        match db
+            .call(move |c| crate::mcp::session_tokens::session_isolated(c, agent, &asid))
+            .await
+        {
+            Ok(isolated) => isolated,
+            Err(error) => {
+                tracing::warn!(%error, "could not read whether a session is isolated; giving it no tools");
+                true
+            }
+        }
     }
 
     pub fn set_terminal_bridge(&self, bridge: Arc<dyn TerminalBridge>) {
@@ -2924,6 +2977,82 @@ impl<P: AcpProvider> AcpDriver<P> {
         Ok(info)
     }
 
+    /// A new session; `scoped`: its own `mcpServers`, kept for its later
+    /// starts in this process (`create_scoped_session`).
+    async fn create_with(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        scoped: Option<Value>,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        if model.is_some() && !P::MODEL_SELECTION {
+            return Err(AgentError::Unsupported("ACP model selection".into()));
+        }
+        if mode.is_some() && !P::SESSION_MODES {
+            return Err(AgentError::Unsupported("ACP mode selection".into()));
+        }
+        let directory = directory.unwrap_or(&self.default_directory);
+        if !std::path::Path::new(directory).is_dir() {
+            return Err(AgentError::WorkspaceMissing(directory.into()));
+        }
+        let _mutation = self.mutations.lock().await;
+        self.invalidate_session_lists().await;
+        let launch_bypass = P::LAUNCH_BYPASS.is_some()
+            && (auto_approve
+                || mode.is_some_and(|m| crate::agents::auto_approve::is_elevating(P::KIND, m)));
+        let opened = self
+            .open_launch(directory, None, launch_bypass, scoped.clone())
+            .await;
+        self.invalidate_session_lists().await;
+        let session = opened?;
+        if let Some(servers) = scoped {
+            let id = session.state.lock().await.info.asid.0.clone();
+            self.scoped_servers.lock().unwrap().insert(id, servers);
+        }
+        if launch_bypass {
+            let id = session.state.lock().await.info.asid.0.clone();
+            self.launch_bypass.lock().unwrap().insert(id.clone());
+            self.save_launch_bypass(&id, true).await;
+        }
+        if let Some(model) = model {
+            if let Err(error) = self.select_model(&session, model).await {
+                let id = session.state.lock().await.info.asid.0.clone();
+                return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
+            }
+        }
+        // An elevating mode (a remembered one, sent back by the App) is
+        // applied only when this session's own list offers it; otherwise
+        // the session keeps the adapter's default.
+        let mode = match mode {
+            Some(mode) if crate::agents::session_defaults::ELEVATING_MODES.contains(&mode) => {
+                let state = session.state.lock().await;
+                let offered = state.catalog.modes.iter().any(|m| m.id == mode);
+                if !offered {
+                    tracing::info!(
+                        mode,
+                        "the new session does not offer this mode; keeping its default"
+                    );
+                }
+                offered.then_some(mode)
+            }
+            other => other,
+        };
+        if let Some(mode) = mode {
+            if let Err(error) = self.select_mode(&session, mode).await {
+                let id = session.state.lock().await.info.asid.0.clone();
+                return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but mode selection failed: {error}; do not retry creation")));
+            }
+        }
+        let info = session.state.lock().await.info.clone();
+        drop(_mutation);
+        if auto_approve && !launch_bypass {
+            let _ = self.set_auto_approve(&info.asid.0, true).await;
+        }
+        Ok(info)
+    }
+
     async fn open(
         &self,
         directory: &str,
@@ -2940,17 +3069,19 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .get(&info.asid.0)
                     .is_some_and(|native| self.launch_bypassed(native))
         });
-        self.open_launch(directory, existing, bypass).await
+        self.open_launch(directory, existing, bypass, None).await
     }
 
     /// `bypass`: start the child with the provider's launch bypass flag. Used
     /// for an empty launch-bypass rebind that must `session/new` under the
-    /// flag (there is no existing native id to load).
+    /// flag (there is no existing native id to load). `servers`: the
+    /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
     async fn open_launch(
         &self,
         directory: &str,
         existing: Option<AgentSessionInfo>,
         bypass: bool,
+        servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
         {
             let sessions = self.sessions.lock().unwrap();
@@ -3008,7 +3139,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             "session/new"
         };
         let mut params = json!({ "cwd": directory });
-        self.add_mcp_servers(&mut params);
+        let servers = match servers {
+            Some(servers) => servers,
+            None => self.start_servers(app_id.as_deref()).await,
+        };
+        Self::add_mcp_servers(&mut params, servers);
         if let Some(id) = &acp_id {
             params["sessionId"] = json!(id);
         }
@@ -4445,7 +4580,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             )
         };
         let mut params = json!({ "sessionId": acp_id, "cwd": directory });
-        self.add_mcp_servers(&mut params);
+        Self::add_mcp_servers(&mut params, self.start_servers(Some(id)).await);
         if let Some(prompt) = self.system_prompt(Some(id)) {
             params["systemPrompt"] = prompt;
         }
@@ -5212,65 +5347,33 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         mode: Option<&'a str>,
         auto_approve: bool,
     ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(self.create_with(directory, model, mode, auto_approve, None))
+    }
+    fn scoped_session_credentials(&self) -> bool {
+        true
+    }
+    fn create_scoped_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
-            if model.is_some() && !P::MODEL_SELECTION {
-                return Err(AgentError::Unsupported("ACP model selection".into()));
+            if !mcp_servers.is_array() {
+                return Err(AgentError::InvalidRequest(
+                    "mcpServers must be a list".into(),
+                ));
             }
-            if mode.is_some() && !P::SESSION_MODES {
-                return Err(AgentError::Unsupported("ACP mode selection".into()));
-            }
-            let directory = directory.unwrap_or(&self.default_directory);
-            if !std::path::Path::new(directory).is_dir() {
-                return Err(AgentError::WorkspaceMissing(directory.into()));
-            }
-            let _mutation = self.mutations.lock().await;
-            self.invalidate_session_lists().await;
-            let launch_bypass = P::LAUNCH_BYPASS.is_some()
-                && (auto_approve
-                    || mode.is_some_and(|m| crate::agents::auto_approve::is_elevating(P::KIND, m)));
-            let opened = self.open_launch(directory, None, launch_bypass).await;
-            self.invalidate_session_lists().await;
-            let session = opened?;
-            if launch_bypass {
-                let id = session.state.lock().await.info.asid.0.clone();
-                self.launch_bypass.lock().unwrap().insert(id.clone());
-                self.save_launch_bypass(&id, true).await;
-            }
-            if let Some(model) = model {
-                if let Err(error) = self.select_model(&session, model).await {
-                    let id = session.state.lock().await.info.asid.0.clone();
-                    return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
-                }
-            }
-            // An elevating mode (a remembered one, sent back by the App) is
-            // applied only when this session's own list offers it; otherwise
-            // the session keeps the adapter's default.
-            let mode = match mode {
-                Some(mode) if crate::agents::session_defaults::ELEVATING_MODES.contains(&mode) => {
-                    let state = session.state.lock().await;
-                    let offered = state.catalog.modes.iter().any(|m| m.id == mode);
-                    if !offered {
-                        tracing::info!(
-                            mode,
-                            "the new session does not offer this mode; keeping its default"
-                        );
-                    }
-                    offered.then_some(mode)
-                }
-                other => other,
-            };
-            if let Some(mode) = mode {
-                if let Err(error) = self.select_mode(&session, mode).await {
-                    let id = session.state.lock().await.info.asid.0.clone();
-                    return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but mode selection failed: {error}; do not retry creation")));
-                }
-            }
-            let info = session.state.lock().await.info.clone();
-            drop(_mutation);
-            if auto_approve && !launch_bypass {
-                let _ = self.set_auto_approve(&info.asid.0, true).await;
-            }
-            Ok(info)
+            self.create_with(
+                directory,
+                model,
+                mode,
+                auto_approve,
+                Some(mcp_servers.clone()),
+            )
+            .await
         })
     }
     fn get_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
@@ -5711,7 +5814,14 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .as_deref()
                 .ok_or_else(|| protocol("source session has no directory"))?;
             let mut params = operations::fork_params(id, directory, message_id)?;
-            self.add_mcp_servers(&mut params);
+            // A fork of an isolated session is a new session no task is
+            // bound to: it gets no credential at all.
+            let servers = if self.isolated(id).await {
+                json!([])
+            } else {
+                self.start_servers(None).await
+            };
+            Self::add_mcp_servers(&mut params, servers);
             let (client, _events, capabilities) = self.initialized(directory).await?;
             if !operations::supports_operation(&capabilities, "fork") {
                 client.shutdown().await;
@@ -7404,3 +7514,85 @@ mod live_usage_tests {
 #[cfg(all(test, unix))]
 #[path = "idle_tests.rs"]
 mod idle_tests;
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use crate::agents::adapters::qoder::driver::QoderProvider;
+
+    fn driver() -> Arc<AcpDriver<QoderProvider>> {
+        let driver = AcpDriver::<QoderProvider>::new(
+            "/nonexistent/qoder".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("qoder")),
+            broadcast::channel(16).0,
+        );
+        driver.set_mcp_servers(json!([{ "name": "muqun", "owner": true }]));
+        driver
+    }
+
+    /// Which `mcpServers` a session is (re)started with: the shared
+    /// credential only for a session the store proves ordinary; a session
+    /// with a credential of its own gets that; anything the store cannot
+    /// vouch for -- no store, a failed read, a recorded task session -- gets
+    /// none.
+    #[tokio::test]
+    async fn only_a_session_the_store_proves_ordinary_gets_the_shared_credential() {
+        let owner = json!([{ "name": "muqun", "owner": true }]);
+        let none = json!([]);
+
+        // No store: a new session is the owner's; an existing one is not proven.
+        let bare = driver();
+        assert_eq!(bare.start_servers(None).await, owner);
+        assert_eq!(bare.start_servers(Some("loaded")).await, none);
+        assert!(bare.isolated("loaded").await);
+
+        let path =
+            crate::test_state_dir().join(format!("isolation-{}.sqlite3", uuid::Uuid::new_v4()));
+        let db = crate::platform::store::sqlite::SqliteStore::open(
+            &path,
+            None,
+            crate::platform::store::sqlite::ALL_MIGRATIONS,
+        )
+        .unwrap();
+        let driver = driver();
+        driver.attach_store(db.clone()).await;
+        assert_eq!(driver.start_servers(Some("ordinary")).await, owner);
+        assert!(!driver.isolated("ordinary").await);
+
+        // A session started for a task: its own servers in this process,
+        // none once only the store remembers it (after a restart).
+        let own = json!([{ "name": "muqun", "task": true }]);
+        driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .insert("scoped".into(), own.clone());
+        assert_eq!(driver.start_servers(Some("scoped")).await, own);
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('qoder', 'recorded', 't_x', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.start_servers(Some("recorded")).await, none);
+        assert!(
+            driver.isolated("recorded").await,
+            "a fork of it gets none too"
+        );
+
+        // The store cannot answer: no session is proven ordinary.
+        db.call(|c| {
+            c.execute("DROP TABLE task_scoped_sessions", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.start_servers(Some("ordinary")).await, none);
+        assert_eq!(driver.start_servers(None).await, owner);
+    }
+}

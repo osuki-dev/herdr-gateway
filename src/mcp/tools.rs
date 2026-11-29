@@ -193,7 +193,15 @@ fn task_error(error: TaskError) -> CallToolResult {
         ),
         TaskError::DelegationScopeUnsupported => fail(
             "delegation_scope_unsupported",
-            "This agent cannot isolate computer credentials for delegated work. Nothing was started.",
+            "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer. Nothing was started.",
+        ),
+        // A linked computer said the agent there cannot take this
+        // computer's work (or it runs a gateway that cannot at all).
+        TaskError::PeerRefused { machine, code } if code == "delegation_scope_unsupported" => fail(
+            &code,
+            &format!(
+                "{machine} cannot run that agent for another computer: its sessions share one tool credential there, or {machine} runs a gateway too old to isolate one. Nothing was started. Name an agent that gives each session its own credential (claude, cursor, antigravity, copilot, qoder, fx), or leave agent_id out."
+            ),
         ),
         TaskError::LineageUnresolved => fail(
             "lineage_unresolved",
@@ -615,6 +623,9 @@ pub(crate) struct MuqunMcp {
     /// Antigravity whose tool-name validator forbids dots. `tools/call`
     /// always accepts both dotted and underscore spellings.
     underscore_tool_names: bool,
+    /// A task-session token (`session_tokens`): only
+    /// [`super::session_tokens::ALLOWED_TOOLS`] are listed and served.
+    task_session: bool,
     tool_router: ToolRouter<Self>,
 }
 
@@ -679,6 +690,13 @@ pub(crate) async fn uses_underscore_tool_names(
     if session_uses_underscore_tool_names(session) {
         return true;
     }
+    if let crate::mcp::tokens::TokenBinding::Task { .. } = &session.binding {
+        if super::session_tokens::agent_of_label(&session.label)
+            .is_some_and(agent_uses_underscore_tool_names)
+        {
+            return true;
+        }
+    }
     let Some(task) = task_of(state, session).await else {
         return false;
     };
@@ -724,8 +742,20 @@ impl MuqunMcp {
             in_task: false,
             fleet: None,
             underscore_tool_names,
+            task_session: false,
             tool_router,
         }
+    }
+
+    /// The handler for a task-session token: its own task, nothing more.
+    pub(crate) fn task_session(mut self, task_session: bool) -> Self {
+        self.task_session = task_session;
+        self
+    }
+
+    /// Whether this caller may call (and see) the tool `name` (canonical).
+    fn permits(&self, name: &str) -> bool {
+        !self.task_session || super::session_tokens::ALLOWED_TOOLS.contains(&name)
     }
 
     /// The computers the task's agent may hand work to ([`fleet_line`]).
@@ -1648,6 +1678,14 @@ impl ServerHandler for MuqunMcp {
                 request.name = std::borrow::Cow::Borrowed(canonical);
             }
         }
+        if !self.permits(request.name.as_ref()) {
+            return Ok(fail(
+                "not_permitted",
+                "This session was started for a task another computer sent; it can read and \
+                 complete its own task only (tasks.read, tasks.complete).",
+            )
+            .into());
+        }
         let tcc = rmcp::handler::server::tool::ToolCallContext::new(self, request, context);
         self.tool_router.call(tcc).await
     }
@@ -1664,6 +1702,7 @@ impl ServerHandler for MuqunMcp {
             .tool_router
             .list_all()
             .into_iter()
+            .filter(|tool| self.permits(tool.name.as_ref()))
             .map(|tool| self.format_tool(tool))
             .collect();
         Ok(rmcp::model::ListToolsResult {
@@ -1680,6 +1719,7 @@ impl ServerHandler for MuqunMcp {
         let lookup = canonical_tool_name(name).unwrap_or(name);
         self.tool_router
             .get(lookup)
+            .filter(|_| self.permits(lookup))
             .cloned()
             .map(|tool| self.format_tool(tool))
     }

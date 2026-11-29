@@ -3434,6 +3434,9 @@ async fn do_delete_agent_session(
         .await;
     state.preview_cache.delete(&state.db, asid).await;
     super::child_usage::forget(&state.db, manager.agent().kind(), asid).await;
+    // A session started for another computer's task takes its credential
+    // with it.
+    crate::mcp::session_tokens::session_deleted(state, manager.agent().kind(), asid).await;
     // A deleted session can no longer be resumed, so it stops withholding the
     // agent's runtime credential (see `store_sqlite::RuntimeBlock`).
     let (kind, gone) = (manager.agent().kind().to_owned(), asid.to_owned());

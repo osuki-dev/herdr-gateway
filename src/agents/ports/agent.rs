@@ -465,6 +465,31 @@ pub trait AgentPort: Send + Sync {
         false
     }
 
+    /// Whether a session can be started with MCP servers of its own, which
+    /// it keeps through loads and resumes and never trades for the agent's
+    /// shared credential ([`AgentPort::create_scoped_session`]). Work from
+    /// another computer runs only on such an agent.
+    fn scoped_session_credentials(&self) -> bool {
+        false
+    }
+
+    /// [`AgentPort::create_session_with_auto_approve`] with `mcp_servers`
+    /// (ACP `mcpServers`) for this session alone, in place of the agent's own.
+    fn create_scoped_session<'a>(
+        &'a self,
+        _directory: Option<&'a str>,
+        _model: Option<&'a ModelRef>,
+        _mode: Option<&'a str>,
+        _auto_approve: bool,
+        _mcp_servers: &'a serde_json::Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(async {
+            Err(AgentError::Unsupported(
+                "per-session MCP credentials".into(),
+            ))
+        })
+    }
+
     /// Check the selected thread's catalog, not only the provider's global catalog.
     fn session_mcp_connected<'a>(
         &'a self,

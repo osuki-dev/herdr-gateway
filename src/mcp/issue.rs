@@ -71,12 +71,43 @@ pub(crate) fn valid_task_id(id: &str) -> bool {
 
 /// Kept done/failed delegations may run explicit follow-ups. Cancellation or
 /// deletion ends authority; another task in the same pane never inherits it.
+/// The only authority the issuance helper may mint a task token for.
+fn codex_pane_authority(task: &Task) -> bool {
+    task.kind == TaskKind::Delegation
+        && task.state != TaskState::Cancelled
+        && matches!(&task.binding, TaskBinding::Pane { agent_id: Some(agent), .. } if agent == "codex")
+}
+
+pub(crate) async fn codex_task_authority(
+    state: &AppState,
+    id: &str,
+) -> anyhow::Result<Option<Task>> {
+    Ok(state
+        .tasks
+        .task(&TaskId(id.to_owned()))
+        .await?
+        .filter(codex_pane_authority))
+}
+
+/// The task a task-bound token acts for, while it may: a Codex pane task
+/// as above, or the session delegation a task-session token was minted for
+/// (`session_tokens::session_authority`: open and never reopened).
 pub(crate) async fn task_authority(state: &AppState, id: &str) -> anyhow::Result<Option<Task>> {
-    Ok(state.tasks.task(&TaskId(id.to_owned())).await?.filter(|task| {
-        task.kind == TaskKind::Delegation
-            && task.state != TaskState::Cancelled
-            && matches!(&task.binding, TaskBinding::Pane { agent_id: Some(agent), .. } if agent == "codex")
-    }))
+    Ok(state
+        .tasks
+        .task(&TaskId(id.to_owned()))
+        .await?
+        .filter(|task| {
+            codex_pane_authority(task)
+                || (task.kind == TaskKind::Delegation
+                    && super::session_tokens::session_authority(task))
+        }))
+}
+
+/// Whether a task-bound token for `task` is a task-session token: bound to
+/// anything but a Codex pane task.
+pub(crate) fn is_task_session(task: &Task) -> bool {
+    !codex_pane_authority(task)
 }
 
 #[derive(Debug, PartialEq, Eq)]
@@ -163,7 +194,7 @@ pub(crate) async fn issue_for_caller(
             });
     }
     if let Some(task_id) = request.task_id {
-        if !matches!(task_authority(state, &task_id).await, Ok(Some(_))) {
+        if !matches!(codex_task_authority(state, &task_id).await, Ok(Some(_))) {
             return Err(api_error(
                 StatusCode::NOT_FOUND,
                 "task_not_available",

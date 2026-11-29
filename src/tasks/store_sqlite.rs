@@ -797,7 +797,15 @@ pub(crate) fn runtime_block(
             found.insert(session.asid.clone(), session);
         }
     }
-    let details: Vec<RestrictedSession> = found.into_values().collect();
+    // A session started with its task's own credential is never given the
+    // shared one (the ACP driver asks `session_isolated` on every start), so
+    // it does not withhold that credential from the agent's other sessions.
+    let mut details = Vec::new();
+    for session in found.into_values() {
+        if !crate::mcp::session_tokens::scoped_session(c, agent_id, &session.asid)? {
+            details.push(session);
+        }
+    }
     Ok((unrecorded || !details.is_empty()).then(|| RuntimeBlock {
         agent_id: agent_id.to_owned(),
         sessions: details.iter().map(|d| d.asid.clone()).collect(),
@@ -1065,7 +1073,7 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[MIGRATION],
+            &[MIGRATION, crate::mcp::session_tokens::MIGRATION],
         )
         .unwrap()
     }
@@ -1236,6 +1244,57 @@ mod tests {
             .call(|c| runtime_registration_allowed(c, "codex"))
             .await
             .unwrap());
+    }
+
+    /// A session started for another computer's task with its own
+    /// credential never gets the shared one (the driver isolates it), so it
+    /// does not withhold that credential from the agent's other sessions --
+    /// before or after its task is purged. An isolated-but-unrecorded one
+    /// (a shared credential could reach it) still does.
+    #[tokio::test]
+    async fn a_task_session_with_its_own_credential_does_not_withhold_the_shared_one() {
+        let db = temp_store("scoped-sessions");
+        let store = SqliteTaskStore::new(db.clone());
+        for asid in ["scoped", "unscoped"] {
+            let mut remote = task("peer");
+            remote.origin = TaskOrigin::Peer;
+            remote.created_by.kind = PrincipalKind::Gateway;
+            remote.state = TaskState::Done;
+            remote.binding = TaskBinding::AgentSession {
+                agent_id: "claude".into(),
+                asid: asid.into(),
+            };
+            store.insert(&remote).await.unwrap();
+        }
+        let blocked = || async {
+            db.call(|c| runtime_block(c, "claude"))
+                .await
+                .unwrap()
+                .map(|block| block.sessions)
+        };
+        assert_eq!(blocked().await.unwrap(), ["scoped", "unscoped"]);
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('claude', 'scoped', 't', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        store.purge_ended(now_ms() + 1).await.unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        for (asid, isolated) in [("scoped", true), ("unscoped", true), ("chat", false)] {
+            assert_eq!(
+                db.call(move |c| crate::mcp::session_tokens::session_isolated(c, "claude", asid))
+                    .await
+                    .unwrap(),
+                isolated,
+                "{asid}"
+            );
+        }
     }
 
     /// The mini's state: an OpenCode session delegated from a peer, and the

@@ -17,6 +17,7 @@ pub(crate) mod inject;
 pub(crate) mod issue;
 pub(crate) mod lineage;
 pub(crate) mod reducer;
+pub(crate) mod session_tokens;
 pub(crate) mod skills;
 pub(crate) mod token_routes;
 pub(crate) mod tokens;
@@ -393,8 +394,21 @@ async fn serve(
             Ok(session) => session,
             Err(refusal) => return refusal.into_response(),
         };
+    let mut task_session = false;
     if let tokens::TokenBinding::Task { task_id } = &session.binding {
-        if !matches!(issue::task_authority(&state, task_id).await, Ok(Some(_))) {
+        let authority = issue::task_authority(&state, task_id).await;
+        task_session = match &authority {
+            Ok(Some(task)) => issue::is_task_session(task),
+            _ => false,
+        };
+        if !matches!(authority, Ok(Some(_))) {
+            // A task-session token outlives nothing: revoked at its first
+            // use after its task ended, if the revoker has not got to it.
+            if matches!(authority, Ok(None))
+                && session_tokens::agent_of_label(&session.label).is_some()
+            {
+                let _ = state.mcp_tokens.revoke(&session.token_id).await;
+            }
             return crate::api_error(
                 axum::http::StatusCode::FORBIDDEN,
                 "task_not_available",
@@ -415,7 +429,8 @@ async fn serve(
             Ok(tools::MuqunMcp::new(state.clone(), session.clone())
                 .in_task(in_task)
                 .fleet(fleet.clone())
-                .underscore_tool_names(underscore_tool_names))
+                .underscore_tool_names(underscore_tool_names)
+                .task_session(task_session))
         },
         Arc::new(NeverSessionManager::default()),
         config(),
@@ -1207,5 +1222,171 @@ mod tests {
         let status_msg = task_body["result"]["statusMessage"].as_str().unwrap();
         assert!(!status_msg.contains("eyJhbGciOiJIUzI1NiJ9"), "{status_msg}");
         assert!(status_msg.contains("Bearer [REDACTED]"), "{status_msg}");
+    }
+
+    /// The token a session started for another computer's goal is given:
+    /// it reads and completes its own task over `/mcp` and nothing else, and
+    /// is dead the moment that task ends.
+    #[tokio::test]
+    async fn a_task_session_token_acts_for_its_own_task_only() {
+        use crate::tasks::domain::{PrincipalKind, Requested, TaskOrigin, TaskPrincipal};
+        let state = crate::test_state("admin", Vec::new());
+        let mut agent = crate::test_support::FakeAgent::new("claude");
+        let scoped = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+        agent.scoped = Some(scoped.clone());
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+        let from_peer = || Requested {
+            forwarding: crate::tasks::domain::ForwardingContext::Unknown,
+            by: TaskPrincipal {
+                kind: PrincipalKind::Device,
+                id: "studio".into(),
+            },
+            origin: TaskOrigin::Peer,
+            parent: None,
+            name: Some("studio".into()),
+            server_id: Some("server-studio".into()),
+        };
+        let request = |goal: &str| crate::tasks::service::DelegateRequest {
+            computer_ids: Vec::new(),
+            delivery: None,
+            goal: goal.into(),
+            cwd: Some("/work".into()),
+            agent_id: None,
+            mode: None,
+            model: None,
+            variant: None,
+            machine: None,
+            label: None,
+            mentions: Vec::new(),
+            client_ref: None,
+            session_id: None,
+            attachments: Vec::new(),
+        };
+        let own = state
+            .tasks
+            .delegate(&state, from_peer(), request("fix the build"))
+            .await
+            .unwrap();
+        let other = state
+            .tasks
+            .delegate(&state, from_peer(), request("another goal"))
+            .await
+            .unwrap();
+        let servers = scoped.lock().unwrap()[0].clone();
+        let header = servers[0]["headers"][0]["value"].as_str().unwrap();
+        let token = header.strip_prefix("Bearer ").unwrap().to_owned();
+        let call = |name: &'static str, arguments: Value| {
+            rpc(
+                "127.0.0.1:5",
+                Some(&token),
+                &[("mcp-name", name)],
+                "tools/call",
+                json!({ "name": name, "arguments": arguments }),
+            )
+        };
+        let error_of = |body: &Value| -> Option<String> {
+            let result = &body["result"];
+            let text = result["content"][0]["text"].as_str()?;
+            let answer: Value = serde_json::from_str(text).ok()?;
+            (result["isError"] == true).then(|| answer["error"].as_str().unwrap().to_owned())
+        };
+
+        // It sees only what its task needs.
+        let (status, body) = send(&state, post("127.0.0.1:5", Some(&token), &[])).await;
+        assert_eq!(status, StatusCode::OK, "{body}");
+        let mut names: Vec<&str> = body["result"]["tools"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .map(|tool| tool["name"].as_str().unwrap())
+            .collect();
+        names.sort_unstable();
+        let mut allowed = session_tokens::ALLOWED_TOOLS.to_vec();
+        allowed.sort_unstable();
+        assert_eq!(names, allowed);
+
+        // Its own task: read without and with its id.
+        let (_, body) = send(&state, call("tasks.read", json!({ "what": "summary" }))).await;
+        assert_eq!(
+            body["result"]["structuredContent"]["your_task"]["task_id"], own.task_id,
+            "{body}"
+        );
+        let (_, body) = send(
+            &state,
+            call(
+                "tasks.read",
+                json!({ "task_id": own.task_id, "what": "summary" }),
+            ),
+        )
+        .await;
+        assert_eq!(error_of(&body), None, "{body}");
+        // Another task, even one from the same computer, is not found.
+        for (name, arguments) in [
+            (
+                "tasks.read",
+                json!({ "task_id": other.task_id, "what": "summary" }),
+            ),
+            (
+                "tasks.complete",
+                json!({ "task_id": other.task_id, "summary": "x" }),
+            ),
+        ] {
+            let (_, body) = send(&state, call(name, arguments)).await;
+            assert_eq!(
+                error_of(&body).as_deref(),
+                Some("task_not_found"),
+                "{name}: {body}"
+            );
+        }
+        // No onward work, on another computer or here, and no owner tools.
+        for (name, arguments) in [
+            ("tasks.delegate", json!({ "goal": "g", "machine": "mini" })),
+            (
+                "exec.run",
+                json!({ "cwd": "~", "command": "true", "machine": "mini" }),
+            ),
+            ("exec.run", json!({ "cwd": "/tmp", "command": "true" })),
+            ("tasks.delegate", json!({ "goal": "g" })),
+            ("fleet.list", json!({})),
+            ("fleet.describe", json!({ "machine": "mini" })),
+            ("files.present", json!({ "path": "/etc/hostname" })),
+            ("tasks.cancel", json!({ "task_id": other.task_id })),
+            (
+                "tasks.wait",
+                json!({ "task_id": other.task_id, "timeout_s": 1 }),
+            ),
+        ] {
+            let (_, body) = send(&state, call(name, arguments)).await;
+            assert_eq!(
+                error_of(&body).as_deref(),
+                Some("not_permitted"),
+                "{name}: {body}"
+            );
+        }
+        assert_eq!(
+            state
+                .tasks
+                .task(&crate::tasks::domain::TaskId(other.task_id.clone()))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::tasks::domain::TaskState::Working,
+            "nothing reached the other task"
+        );
+
+        // It completes its own task, and then it is dead and revoked.
+        let (_, body) = send(
+            &state,
+            call("tasks.complete", json!({ "summary": "built" })),
+        )
+        .await;
+        assert_eq!(error_of(&body), None, "{body}");
+        let (status, body) = send(&state, call("tasks.read", json!({ "what": "summary" }))).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{body}");
+        assert_eq!(
+            state.mcp_tokens.resolve(&token).await.unwrap(),
+            tokens::Resolved::Invalid
+        );
     }
 }

@@ -577,7 +577,7 @@ fn create_failed(error: TaskError) -> (StatusCode, Json<Value>) {
             StatusCode::CONFLICT,
             Json(json!({"error": {
                 "code": "delegation_scope_unsupported",
-                "message": "This agent cannot isolate computer credentials for delegated work",
+                "message": "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer; claude, cursor, antigravity, copilot, qoder and fx can",
                 "delivery": "not_sent"
             }})),
         ),

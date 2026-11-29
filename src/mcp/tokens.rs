@@ -135,9 +135,7 @@ pub(crate) trait AssistantTokenStore: Send + Sync {
     fn resolve<'a>(&'a self, token: &'a str) -> TaskFuture<'a, Resolved>;
     /// Whether a live token was revoked.
     fn revoke<'a>(&'a self, token_id: &'a str) -> TaskFuture<'a, bool>;
-    /// How many live tokens for `binding` were revoked. Only tests revoke
-    /// by binding today.
-    #[cfg(test)]
+    /// How many live tokens for `binding` were revoked.
     fn revoke_binding<'a>(&'a self, binding: &'a TokenBinding) -> TaskFuture<'a, usize>;
     /// How many live tokens were revoked.
     fn revoke_all<'a>(&'a self) -> TaskFuture<'a, usize>;

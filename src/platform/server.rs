@@ -273,6 +273,11 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     if state.config.mcp.enabled {
         crate::mcp::issue::spawn_sweeper(state.clone());
     }
+    // Before the reconcile and before `/mcp` serves: the tasks another
+    // computer sent that the last run left open end here, with their
+    // credentials; from now on a task's credential goes when it ends.
+    crate::mcp::session_tokens::end_after_restart(&state).await;
+    crate::mcp::session_tokens::spawn_revoker(state.clone());
     // Regardless of `mcp.enabled`: the phone's task list needs it too.
     crate::tasks::driver::spawn(state.clone());
     crate::tasks::driver::spawn_follower(state.clone());

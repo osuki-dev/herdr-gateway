@@ -146,6 +146,29 @@ impl SessionService {
         Ok(info)
     }
 
+    /// [`Self::create_session_with_auto_approve`] with MCP servers of the
+    /// session's own (`AgentPort::create_scoped_session`).
+    pub async fn create_scoped_session(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        mcp_servers: &serde_json::Value,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        let mut info = self
+            .agent
+            .create_scoped_session(directory, model, mode, auto_approve, mcp_servers)
+            .await?;
+        self.stamp(&mut info);
+        self.observe_runtime(&mut info).await;
+        self.mirror.update_session(info.clone()).await;
+        if let Some(memory) = &self.memory {
+            memory.mark_history_initialized(&info.asid).await;
+        }
+        Ok(info)
+    }
+
     pub async fn fork_session(
         &self,
         asid: &str,

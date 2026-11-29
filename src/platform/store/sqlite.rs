@@ -28,6 +28,7 @@ pub(crate) const ALL_MIGRATIONS: &[Migration] = &[
     crate::tasks::store_sqlite::MIGRATION,
     crate::orchestration::MIGRATION,
     crate::mcp::tokens::MIGRATION,
+    crate::mcp::session_tokens::MIGRATION,
     crate::fleet::peers::MIGRATION,
     crate::fleet::home_grants::MIGRATION,
     crate::terminal::history_sqlite::MIGRATION,

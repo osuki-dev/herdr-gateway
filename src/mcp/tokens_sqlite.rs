@@ -115,7 +115,6 @@ impl AssistantTokenStore for SqliteTokenStore {
         }))
     }
 
-    #[cfg(test)]
     fn revoke_binding<'a>(&'a self, binding: &'a TokenBinding) -> TaskFuture<'a, usize> {
         let owner_key = binding.owner_key();
         Box::pin(self.db.call(move |c| {
@@ -189,7 +188,11 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[crate::tasks::store_sqlite::MIGRATION, MIGRATION],
+            &[
+                crate::tasks::store_sqlite::MIGRATION,
+                MIGRATION,
+                crate::mcp::session_tokens::MIGRATION,
+            ],
         )
         .unwrap()
     }

@@ -1265,6 +1265,9 @@ pub(crate) struct FakeAgent {
     pub account_limits: Option<agents::domain::account_limits::AccountLimits>,
     /// When true, `find_files` returns `AgentError::Unsupported` (like ACP/T3/Pi).
     pub unsupported_find_files: bool,
+    /// An agent that gives a session MCP servers of its own (as the ACP
+    /// drivers do): the `mcpServers` each scoped session was created with.
+    pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
 }
 
 /// A fake agent service's MCP registration.
@@ -1297,6 +1300,7 @@ impl FakeAgent {
             deliveries: Arc::default(),
             http_404: Vec::new(),
             session_deletion: false,
+            scoped: None,
             mcp: None,
             reply_permission_gone: false,
             reply_form_gone: false,
@@ -1379,6 +1383,29 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn adds_mcp_servers(&self) -> bool {
         self.mcp.is_some()
+    }
+
+    fn scoped_session_credentials(&self) -> bool {
+        self.scoped.is_some()
+    }
+
+    fn create_scoped_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a agents::domain::ModelRef>,
+        mode: Option<&'a str>,
+        _auto_approve: bool,
+        mcp_servers: &'a serde_json::Value,
+    ) -> agents::ports::agent::AgentFuture<'a, agents::domain::AgentSessionInfo> {
+        Box::pin(async move {
+            let Some(scoped) = &self.scoped else {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "scoped".into(),
+                ));
+            };
+            scoped.lock().unwrap().push(mcp_servers.clone());
+            self.create_session(directory, model, mode).await
+        })
     }
 
     fn mcp_server_connected<'a>(

@@ -432,7 +432,7 @@ impl std::fmt::Display for TaskError {
             ),
             Self::DelegationScopeUnsupported => write!(
                 f,
-                "This agent cannot isolate computer credentials for delegated work"
+                "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer"
             ),
             Self::PeerRefused { machine, code } => write!(f, "{machine} refused the task ({code})"),
             Self::AgentUnavailable(agent) => write!(f, "agent '{agent}' is not available"),
@@ -1369,7 +1369,31 @@ impl TaskService {
                 return Err(TaskError::PaneAgentsUnsupported(kind.to_owned()));
             }
         }
-        let manager = agent_for(state, request.agent_id.as_deref()).await?;
+        // Work another computer handed here may not hold this computer's
+        // shared agent credential: its session gets a token of its own,
+        // bound to this task (`mcp::session_tokens`), on an agent that can
+        // give one session its own MCP servers. Any other refusal of
+        // forwarding (an unresolved lineage) stays a refusal.
+        let scoped = match self.allow_forwarding(&by, "shared agent runtime").await {
+            Ok(()) => false,
+            Err(TaskError::DelegationLoop(_)) => true,
+            Err(_) => return Err(TaskError::DelegationScopeUnsupported),
+        };
+        if scoped
+            && (existing.is_some()
+                || !request.computer_ids.is_empty()
+                || !crate::mcp::inject::enabled(&state.config))
+        {
+            return Err(TaskError::DelegationScopeUnsupported);
+        }
+        let manager = if scoped && request.agent_id.is_none() {
+            scoped_agent(state).await?
+        } else {
+            agent_for(state, request.agent_id.as_deref()).await?
+        };
+        if scoped && !manager.agent().scoped_session_credentials() {
+            return Err(TaskError::DelegationScopeUnsupported);
+        }
         let agent_id = manager.agent().kind();
         let existing_session = if let Some(asid) = existing {
             let info = manager.sessions().get_session(asid).await?;
@@ -1383,15 +1407,6 @@ impl TaskService {
         } else {
             None
         };
-        // No supported session adapter currently supplies a credential bound
-        // to this new task. Refuse before registration, task or session creation.
-        if self
-            .allow_forwarding(&by, "shared agent runtime")
-            .await
-            .is_err()
-        {
-            return Err(TaskError::DelegationScopeUnsupported);
-        }
         if !request.computer_ids.is_empty()
             && (!manager.agent().adds_mcp_servers() || !crate::mcp::inject::enabled(&state.config))
         {
@@ -1472,7 +1487,10 @@ impl TaskService {
             .await?;
         // Configure the shared provider before starting a native thread so its
         // initial tool catalog includes Muqun. No extra MCP process is started.
-        if manager.agent().adds_mcp_servers() && crate::mcp::inject::enabled(&state.config) {
+        if !scoped
+            && manager.agent().adds_mcp_servers()
+            && crate::mcp::inject::enabled(&state.config)
+        {
             if let Err(error) = crate::mcp::inject::prepare_session_agent(
                 &state.config,
                 state.mcp_tokens.as_ref(),
@@ -1492,6 +1510,27 @@ impl TaskService {
         }
         let created = if let Some(session) = existing_session {
             Ok(session)
+        } else if scoped {
+            match crate::mcp::session_tokens::mint(state, &task.id, agent_id).await {
+                Ok((_, servers)) => {
+                    manager
+                        .sessions()
+                        .create_scoped_session(
+                            request.cwd.as_deref(),
+                            model.as_ref(),
+                            request.mode.as_deref(),
+                            auto_approve,
+                            &servers,
+                        )
+                        .await
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not mint a task session's MCP token");
+                    Err(AgentError::Protocol(
+                        "Could not prepare the task's tool credential".into(),
+                    ))
+                }
+            }
         } else {
             manager
                 .sessions()
@@ -1509,9 +1548,34 @@ impl TaskService {
                 let error = TaskError::from(error);
                 self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
                     .await;
+                if scoped {
+                    crate::mcp::session_tokens::revoke_for_task(
+                        state.mcp_tokens.as_ref(),
+                        &task.id.0,
+                    )
+                    .await;
+                }
                 return Err(error);
             }
         };
+        // Recorded before the goal is sent: after a restart the session is
+        // known to be isolated even if its task is gone.
+        if scoped {
+            if let Err(error) =
+                crate::mcp::session_tokens::record(state, agent_id, &asid.0, &task.id).await
+            {
+                tracing::warn!(%error, "could not record a task session");
+                let _ = manager.agent().delete_session(&asid.0).await;
+                crate::mcp::session_tokens::revoke_for_task(state.mcp_tokens.as_ref(), &task.id.0)
+                    .await;
+                let error = TaskError::from(AgentError::Protocol(
+                    "Could not record the task's session".into(),
+                ));
+                self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
+                    .await;
+                return Err(error);
+            }
+        }
         let initial_session_title = {
             let trimmed = initial_title.trim();
             (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
@@ -3388,6 +3452,28 @@ async fn agent_for(
                 .ok_or_else(|| TaskError::AgentUnavailable("any".into()))
         }
     }
+}
+
+/// The agent another computer's goal runs on when it names none: the first
+/// attached one, by the usual preference, that can give a session MCP
+/// servers of its own.
+async fn scoped_agent(state: &AppState) -> Result<Arc<AgentManager>, TaskError> {
+    let runtime = &state.agent_runtime;
+    for id in AGENT_PREFERENCE {
+        if let Some(manager) = runtime.manager_for_agent(id).await {
+            if manager.agent().scoped_session_credentials() {
+                return Ok(manager);
+            }
+        }
+    }
+    let managers = runtime.all_managers().await;
+    if managers.is_empty() {
+        return Err(TaskError::AgentUnavailable("any".into()));
+    }
+    managers
+        .into_iter()
+        .find(|manager| manager.agent().scoped_session_credentials())
+        .ok_or(TaskError::DelegationScopeUnsupported)
 }
 
 async fn session_manager(
@@ -5441,13 +5527,20 @@ mod tests {
         }
     }
 
+    /// A goal from another computer runs only on an agent that gives its
+    /// session a credential of its own, bound to the task; an agent whose
+    /// sessions share one credential refuses it, typed, before anything is
+    /// made. A local goal runs on either with the agent's own credential.
     #[tokio::test]
-    async fn a_peer_goal_for_claude_or_codex_is_refused_while_a_local_one_runs_natively() {
-        for kind in ["claude", "codex"] {
-            let mut state = test_state("admin", Vec::new());
-            state.config.agent_commands.insert(kind.into(), "sh".into());
+    async fn a_peer_goal_needs_a_per_session_credential_a_local_one_does_not() {
+        for (kind, scoped) in [("codex", false), ("opencode", false), ("claude", true)] {
+            let state = test_state("admin", Vec::new());
             assert!(crate::mcp::inject::enabled(&state.config));
-            let agent = FakeAgent::new(kind).with_sessions(&[("native_new", 1)]);
+            let mut agent = FakeAgent::new(kind).with_sessions(&[("native_new", 1)]);
+            let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            if scoped {
+                agent.scoped = Some(servers.clone());
+            }
             let calls = agent.calls.clone();
             state.agent_runtime.attach_for_test(agent.manager()).await;
             let asked = || {
@@ -5456,21 +5549,42 @@ mod tests {
                 asked
             };
 
-            // From another computer: the native session would inherit the
-            // shared runtime credential, and no pane takes the goal instead,
-            // so it is refused before the native adapter is asked anything.
-            let peer = state
-                .tasks
-                .delegate(&state, from_peer(), asked())
-                .await
-                .unwrap_err();
-            assert!(
-                matches!(peer, TaskError::DelegationScopeUnsupported),
-                "{kind}: {peer:?}"
-            );
-            assert!(calls.lock().unwrap().is_empty(), "{kind}");
+            let peer = state.tasks.delegate(&state, from_peer(), asked()).await;
+            if scoped {
+                let peer = peer.unwrap();
+                assert!(matches!(peer.binding, TaskBinding::AgentSession { .. }));
+                assert_eq!(*calls.lock().unwrap(), ["create_session", "send_prompt"]);
+                let given = servers.lock().unwrap()[0].clone();
+                let bearer = given[0]["headers"][0]["value"].as_str().unwrap();
+                let session = state
+                    .mcp_tokens
+                    .resolve(bearer.strip_prefix("Bearer ").unwrap())
+                    .await
+                    .unwrap()
+                    .live()
+                    .expect("a live token");
+                assert_eq!(
+                    session.binding,
+                    crate::mcp::tokens::TokenBinding::Task {
+                        task_id: peer.task_id.clone()
+                    }
+                );
+                calls.lock().unwrap().clear();
+            } else {
+                assert!(
+                    matches!(peer, Err(TaskError::DelegationScopeUnsupported)),
+                    "{kind}: {peer:?}"
+                );
+                assert!(calls.lock().unwrap().is_empty(), "{kind}");
+                assert!(state
+                    .tasks
+                    .open_tasks(Default::default())
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
 
-            // From this computer: the agent's native session.
+            // From this computer: the agent's native session, no own token.
             let local = state
                 .tasks
                 .delegate(&state, Requested::mcp(assistant("a")), asked())
@@ -5482,6 +5596,31 @@ mod tests {
                 local.binding
             );
             assert_eq!(*calls.lock().unwrap(), ["create_session", "send_prompt"]);
+            assert!(servers.lock().unwrap().len() <= 1, "{kind}");
         }
+    }
+
+    /// Without an agent named, another computer's goal goes to an attached
+    /// agent that can isolate it, not to the primary one.
+    #[tokio::test]
+    async fn a_peer_goal_without_an_agent_picks_one_that_isolates_it() {
+        let state = test_state("admin", Vec::new());
+        state
+            .agent_runtime
+            .attach_for_test(FakeAgent::new("opencode").manager())
+            .await;
+        let mut claude = FakeAgent::new("claude");
+        claude.scoped = Some(Arc::default());
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+        let peer = state
+            .tasks
+            .delegate(&state, from_peer(), request(None))
+            .await
+            .unwrap();
+        assert!(
+            matches!(&peer.binding, TaskBinding::AgentSession { agent_id, .. } if agent_id == "claude"),
+            "{:?}",
+            peer.binding
+        );
     }
 }

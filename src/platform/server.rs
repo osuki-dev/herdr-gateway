@@ -91,6 +91,8 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // spot and leave this gateway believing it owned a directory it had
     // already released.
     let _state_lock = state_lock::StateLock::acquire_owner(&state_dir()?)?;
+    // Before any helper starts: groups a crashed previous run left behind.
+    super::helpers::reap_recorded();
     super::service::spawn_unit_upgrade();
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;

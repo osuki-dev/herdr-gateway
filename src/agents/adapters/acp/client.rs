@@ -287,6 +287,7 @@ impl AcpClient {
             .map_err(|_| format!("Could not start {provider} ACP"))?;
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        let recorded = crate::platform::helpers::Recorded::new(child.id());
         let mut stdin = child
             .stdin
             .take()
@@ -416,6 +417,8 @@ impl AcpClient {
 
         let lifecycle = state.clone();
         tokio::spawn(async move {
+            // Recorded until this task has killed and reaped the group.
+            let _recorded = recorded;
             #[cfg(unix)]
             if let Some(group) = process_group {
                 let (still_owned, exit_observed) = tokio::select! {

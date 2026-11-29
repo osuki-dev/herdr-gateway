@@ -556,7 +556,10 @@ async fn start_child_with_tracking(
         failure: Mutex::new(None),
     });
     let finished = exit.clone();
+    let recorded = crate::platform::helpers::Recorded::new(child.id());
     tokio::spawn(async move {
+        // Recorded until this task has stopped and reaped the app-server.
+        let _recorded = recorded;
         let mut observations = tokio::time::interval(Duration::from_millis(25));
         let mut stop_deadline = None;
         let exited = loop {

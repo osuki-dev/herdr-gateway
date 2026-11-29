@@ -1845,6 +1845,7 @@ impl AgentManager {
         let tokens = data
             .get("tokens")
             .map(|t| crate::agents::domain::TokensUsage {
+                subagents: None,
                 input: t.get("input").and_then(Value::as_u64).unwrap_or(0),
                 output: t.get("output").and_then(Value::as_u64).unwrap_or(0),
                 reasoning: t.get("reasoning").and_then(Value::as_u64),
@@ -1854,12 +1855,26 @@ impl AgentManager {
         if cost.is_none() && tokens.is_none() {
             return;
         }
-        if let Some((seq, info)) = ctx.mirror.update_usage(asid, cost, tokens).await {
-            ctx.emit(AgentDomainEvent::SessionUpdated {
-                asid: asid.clone(),
-                info: Box::new(info),
-                seq,
-            });
+        // Subagents' spend is part of the sessions that spawned them.
+        use crate::agents::adapters::opencode::child_usage;
+        let (children, above) = child_usage::after_spend(&asid.0).await.unwrap_or_default();
+        let tokens = match (tokens, children) {
+            (Some(own), Some(children)) => Some(own.with_subagents(&children)),
+            (tokens, _) => tokens,
+        };
+        let updates = std::iter::once((asid.clone(), cost, tokens)).chain(
+            above
+                .into_iter()
+                .map(|(id, total)| (AgentSessionId(id), None, Some(total))),
+        );
+        for (asid, cost, tokens) in updates {
+            if let Some((seq, info)) = ctx.mirror.update_usage(&asid, cost, tokens).await {
+                ctx.emit(AgentDomainEvent::SessionUpdated {
+                    asid,
+                    info: Box::new(info),
+                    seq,
+                });
+            }
         }
     }
 

@@ -534,6 +534,13 @@ impl Context {
                 } else if let Some(info) = self.mirror.session_info(&asid).await {
                     self.update_info(info).await;
                 }
+                // A spawned thread's spend moves the threads that spawned it.
+                for spawner in self.driver.spawners(thread).await {
+                    let spawner = AgentSessionId(spawner);
+                    if let Some(info) = self.mirror.session_info(&spawner).await {
+                        self.update_info(info).await;
+                    }
+                }
             }
             "thread/name/updated" => {
                 let _ = self.driver.refresh_metadata(thread).await;

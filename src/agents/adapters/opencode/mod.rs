@@ -1,5 +1,6 @@
 #![allow(unused_imports)]
 
+pub(crate) mod child_usage;
 pub mod client;
 pub mod discovery;
 pub mod driver;

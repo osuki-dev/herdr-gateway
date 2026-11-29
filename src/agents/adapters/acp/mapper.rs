@@ -324,6 +324,7 @@ pub(crate) fn turn_usage(
         )
     };
     let mut tokens = TokensUsage {
+        subagents: None,
         input: usage["inputTokens"].as_u64()?,
         output: usage["outputTokens"].as_u64()?,
         cache_read: optional(read)?,
@@ -387,6 +388,7 @@ impl SessionUsage {
                 next.reasoning
             };
             Some(TokensUsage {
+                subagents: None,
                 input,
                 output,
                 cache_read,
@@ -1900,6 +1902,7 @@ mod tests {
     #[test]
     fn session_totals_require_complete_history_and_every_authoritative_turn() {
         let turn = TokensUsage {
+            subagents: None,
             input: 10,
             output: 4,
             ..Default::default()
@@ -1914,12 +1917,14 @@ mod tests {
         let mut overflow = SessionUsage::new(true);
         overflow
             .finish(Some(TokensUsage {
+                subagents: None,
                 input: u64::MAX,
                 ..Default::default()
             }))
             .unwrap();
         assert!(overflow
             .finish(Some(TokensUsage {
+                subagents: None,
                 input: 1,
                 ..Default::default()
             }))

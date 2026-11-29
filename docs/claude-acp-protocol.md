@@ -90,10 +90,16 @@ set with `session/set_config_option`; `mode` (permission mode), `fast`,
 `ultracode` and `agent` are not exposed (permission modes: below). No model is listed before a session
 has been opened in this Gateway run (no static catalog is guessed).
 
-On `session/load` the session's last model and effort are read from the
-transcript's final assistant record (`requestedModel` or `message.model`,
-`effort`) and set with `session/set_config_option` before any prompt: the exact
-offered value, else its family alias (`claude-haiku-5-5` → `haiku`, logged).
+On `session/load` the session comes back on the model and effort last selected
+in it (through the Gateway, or a `/model` typed into the session, which the
+adapter reports as `config_option_update`), kept per session in the shared
+store's `acp_session_models` across restarts, unless the transcript's final
+assistant record (`requestedModel` or `message.model`, `effort`, skipping the
+`<synthetic>` record Claude Code writes for an interrupted turn) is newer than
+that choice -- a switch made in a terminal shows only there. A session with no
+stored choice uses that record. Either is set with `session/set_config_option`
+before any prompt: the exact offered value, else its family alias
+(`claude-haiku-5-5` → `haiku`, logged).
 A model that is not offered leaves the adapter's choice, which the session
 catalog shows. Without a read-only catalog, discovery keeps offering the models
 the last live session listed after its process is released; before any session
@@ -339,7 +345,7 @@ does not lock it.
 | Worktrees | `additionalDirectories` only | not supported as worktrees |
 | Changes panel (`agent_vcs_files`) | tool calls carry inputs; no VCS listing method | not implemented for any ACP agent (`get_vcs_diff` unsupported) |
 | Compaction | `/compact` slash command | available as a slash command (`available_commands_update`) |
-| Token usage / context pill | `usage_update {used, size, cost}`, prompt `usage` | implemented (shared reducer) |
+| Token usage / context pill | `usage_update {used, size, cost}` (context), session totals from the transcript and its `subagents/*.jsonl`, each response once by message id; read again on every `usage_update` and every 15 s of an open turn; `tokens.subagents` is the subagents' share | implemented (shared reducer) |
 | Account limits | Read-only `GET https://api.anthropic.com/api/oauth/usage` via `$CLAUDE_CONFIG_DIR/.credentials.json`, plus live `_meta["_claude/rateLimit"]` on `usage_update` and `data.rateLimit` on `rate_limit` errors | implemented (real-time refreshable 5h/7d/Opus/Sonnet windows, plan badge, resets, extra-usage spend/credits, and live ACP fallback) |
 | Idle retirement | transcript evidence | implemented |
 | Terminal-held sessions | Claude Code session registry | implemented (above) |

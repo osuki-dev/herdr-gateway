@@ -193,11 +193,12 @@ async fn apply_change(asid: &AgentSessionId, change: LiveChange, ctx: &PiEventCo
                     .await,
             );
         }
-        LiveChange::Usage { tokens, cost, .. } => {
-            if ctx.driver.has_native_usage(&asid.0) {
+        LiveChange::Usage { .. } => {
+            // The fold already moved the session's total on (`apply`).
+            let Some((tokens, cost)) = ctx.driver.live_usage(&asid.0) else {
                 return;
-            }
-            if let Some((seq, info)) = ctx.mirror.update_usage(asid, cost, Some(tokens)).await {
+            };
+            if let Some((seq, info)) = ctx.mirror.update_usage(asid, cost, tokens).await {
                 ctx.emit(AgentDomainEvent::SessionUpdated {
                     asid: asid.clone(),
                     info: Box::new(info),

@@ -2,6 +2,7 @@
 mod account_limits;
 mod async_questions;
 mod budget;
+pub(crate) mod child_usage;
 pub mod client;
 pub(crate) mod daemon;
 mod driver;

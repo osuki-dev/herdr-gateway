@@ -559,7 +559,7 @@ pub(crate) mod codex {
     }
 }
 
-mod opencode {
+pub(crate) mod opencode {
     use super::*;
     use rusqlite::{Connection, OpenFlags};
 
@@ -571,7 +571,8 @@ mod opencode {
         Some(data.join("opencode").join("opencode.db"))
     }
 
-    fn open() -> anyhow::Result<Connection> {
+    /// OpenCode's own store, opened read-only.
+    pub(crate) fn open() -> anyhow::Result<Connection> {
         let path = store().ok_or_else(|| anyhow::anyhow!("no home directory"))?;
         let c = Connection::open_with_flags(
             path,

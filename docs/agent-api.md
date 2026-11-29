@@ -3175,7 +3175,14 @@ This Git snapshot does not replace the live directory-based Git endpoints.
 
 `context_usage: {tokens: TokensUsage | null, total_tokens: number, limit?:
 {context: number}}` is the latest reported context occupancy, distinct from
-cumulative session `tokens`. Prefer the explicitly reported `total_tokens` for
+cumulative session `tokens` (which may carry an optional `subagents` breakdown of
+the same counters: the part already included that the session's subagents spent,
+where the agent records it apart). A subagent the session's own agent started is
+counted in its parent, transitively, and keeps its own total as its own session:
+Claude Code's `subagents/` transcripts, OpenCode `task` children (`parent_id`
+without `fork_session_id`), Codex threads with a `thread_spawn_edges` edge. Forks,
+resumed copies, compaction successors and delegated tasks are never counted.
+Prefer the explicitly reported `total_tokens` for
 occupancy. The token breakdown uses disjoint input, output, reasoning, cache-read,
 and cache-write counters. Missing usage, limit, or cost is unknown. Streaming
 changes arrive in the existing `agent.session.updated` event.

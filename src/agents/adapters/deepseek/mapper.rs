@@ -71,6 +71,7 @@ pub fn map_session(raw: &Value) -> Option<AgentSessionInfo> {
             let cache_read = tu.get("cacheReadTokens").and_then(Value::as_u64);
             let cache_write = tu.get("cacheWriteTokens").and_then(Value::as_u64);
             TokensUsage {
+                subagents: None,
                 input: uncached + cache_read.unwrap_or(0),
                 output,
                 reasoning: None,
@@ -795,6 +796,7 @@ pub fn map_usage(usage: &Value) -> Option<TokensUsage> {
     }
     let cache_read = usage.get("cacheReadTokens").and_then(Value::as_u64);
     Some(TokensUsage {
+        subagents: None,
         input: input.unwrap_or(0) + cache_read.unwrap_or(0),
         output: output.unwrap_or(0),
         reasoning: usage.get("reasoningTokens").and_then(Value::as_u64),

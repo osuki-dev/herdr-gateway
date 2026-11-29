@@ -89,7 +89,7 @@ impl AcpProvider for ClaudeProvider {
     fn transcript_model<'a>(
         directory: &'a str,
         id: &'a str,
-    ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+    ) -> AgentFuture<'a, Option<crate::agents::adapters::acp::session::TranscriptModel>> {
         Box::pin(super::recovery::transcript_model(directory, id))
     }
     fn transcript_usage<'a>(

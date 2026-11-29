@@ -85,6 +85,9 @@ impl AcpProvider for AntigravityProvider {
             Ok(super::account_limits::read_account_limits(store, signin_failure, stop, None).await)
         })
     }
+    fn signed_in_account<'a>(stop: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async move { Ok(super::account_limits::signed_in_account(stop).await) })
+    }
     const KIND: &'static str = "antigravity";
     const LABEL: &'static str = "Antigravity";
     const ARGS: &'static [&'static str] = &["acp"];

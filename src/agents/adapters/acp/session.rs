@@ -13,6 +13,7 @@ use super::idle::{IdleSignals, IdleVerdict, Warm};
 use super::mapper::{self, Permission, Projection};
 use super::operations::{self, PromptCapabilities};
 use super::recovery::{self, Checkpoint, NativeSnapshot, TurnEvidence};
+use super::session_models;
 use super::{AcpClient, AcpEvent};
 use crate::agents::adapters::codex::process_tree::ProcessKey;
 use crate::agents::adapters::inbox::{Delivery, Inbox, Queued};
@@ -179,6 +180,14 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// `AgentSessionManager`'s 30s `AccountLimitsCache` invalidates immediately.
     const USES_LIVE_LIMITS_EPOCH: bool = false;
     fn observe_authenticate(_store: &ObservedLimitsStore, _result: &Value) {}
+    /// An opaque key of the account the agent's single stored login names
+    /// now, which a child started now runs as. A child started as another
+    /// account than the limits read last saw ([`ObservedLimitsStore::account`])
+    /// is retired once idle (`retire_idle`): `agy` writes the login it holds
+    /// back to the shared slot, so a kept child would bring an old login back.
+    fn signed_in_account<'a>(_stop: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
     fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
     fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
@@ -235,7 +244,7 @@ pub trait AcpProvider: Send + Sync + 'static {
     fn transcript_model<'a>(
         _directory: &'a str,
         _id: &'a str,
-    ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+    ) -> AgentFuture<'a, Option<TranscriptModel>> {
         Box::pin(async { Ok(None) })
     }
     /// The session's cumulative token usage as the native store records it,
@@ -588,6 +597,23 @@ impl ObservedLimitsStore {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// The account the stored login named at the last limits read.
+    pub fn account(&self) -> Option<u64> {
+        self.read(|state| state.get("account").and_then(Value::as_u64))
+    }
+
+    pub fn record_account(&self, account: u64) {
+        self.update(|state| {
+            if !state.is_object() {
+                *state = json!({});
+            }
+            let Some(root) = state.as_object_mut() else {
+                return false;
+            };
+            root.insert("account".into(), json!(account)) != Some(json!(account))
+        });
+    }
+
     pub fn update(&self, f: impl FnOnce(&mut Value) -> bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if f(&mut guard) {
@@ -610,10 +636,16 @@ struct Session {
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
     limits_store: Arc<ObservedLimitsStore>,
+    /// The account the child was started as (`P::signed_in_account`).
+    account: Option<u64>,
+    /// Where the model selected in this session is remembered.
+    store: Option<Arc<crate::platform::store::sqlite::SqliteStore>>,
     prompt_capabilities: PromptCapabilities,
     finished: CancellationToken,
     retirement: Mutex<()>,
     usage_read: Mutex<()>,
+    /// A token refresh is waiting to read (`refresh_tokens`).
+    usage_refresh: AtomicBool,
     /// Prompts sent while a turn runs, handed over when it ends normally.
     inbox: StdMutex<Inbox<QueuedPrompt>>,
     /// Serializes queueing against a turn's end and a queued delivery, so
@@ -675,6 +707,8 @@ impl Drop for Admission<'_> {
 }
 
 const WARM_STANDBY_TTL: Duration = Duration::from_secs(90);
+/// How often an open turn's token total is read again (`P::TRANSCRIPT_USAGE`).
+const USAGE_REFRESH: Duration = Duration::from_secs(15);
 
 struct WarmStandby {
     directory: String,
@@ -780,9 +814,10 @@ pub struct AcpDriver<P: AcpProvider> {
     launch: StdMutex<Option<AcpLaunch>>,
     /// Sessions whose child is launched with the provider's bypass flag
     /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
-    /// `persist_launch_bypass` is attached so per-session choices survive restarts.
+    /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
-    launch_bypass_store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
+    /// The shared store: launch-bypass flags and selected session models.
+    store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// App-facing asid → current ACP `sessionId` after an empty launch-bypass
     /// rebind. Later `session/load`s must use the native id; the App keeps
     /// the original asid.
@@ -834,6 +869,15 @@ pub(crate) const LAUNCH_BYPASS_MIGRATION: crate::platform::store::sqlite::Migrat
             PRIMARY KEY (agent_id, asid)
         );"],
     };
+
+/// The model a session's last reply ran with, from its native store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptModel {
+    pub model: String,
+    pub effort: Option<String>,
+    /// When that reply was written, when the store says.
+    pub at_ms: Option<u64>,
+}
 
 fn unsupported<'a, T: Send + 'a>(feature: &'static str) -> AgentFuture<'a, T> {
     Box::pin(async move { Err(AgentError::Unsupported(feature.into())) })
@@ -948,7 +992,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             skills_observed: AtomicBool::new(false),
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
-            launch_bypass_store: std::sync::OnceLock::new(),
+            store: std::sync::OnceLock::new(),
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
             terminal: StdMutex::new(None),
@@ -977,12 +1021,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.owned.lock().unwrap() = OwnedSessions::load(path);
     }
 
-    /// Load persisted per-session launch-bypass flags from SQLite and remember
-    /// `db` so subsequent toggles survive restarts.
-    pub(crate) async fn persist_launch_bypass(
-        &self,
-        db: Arc<crate::platform::store::sqlite::SqliteStore>,
-    ) {
+    /// Keep per-session choices (selected models, launch-bypass flags) in
+    /// `db` from now on, and load the launch-bypass flags a previous run left.
+    pub(crate) async fn attach_store(&self, db: Arc<crate::platform::store::sqlite::SqliteStore>) {
+        let _ = self.store.set(db.clone());
         if P::LAUNCH_BYPASS.is_none() {
             return;
         }
@@ -1012,11 +1054,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                 "ACP launch-bypass flags could not be loaded: {error:#}"
             ),
         }
-        let _ = self.launch_bypass_store.set(db);
     }
 
     async fn save_launch_bypass(&self, id: &str, enabled: bool) {
-        let Some(db) = self.launch_bypass_store.get() else {
+        let Some(db) = self.store.get() else {
             return;
         };
         let agent = P::KIND;
@@ -1981,6 +2022,13 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.select_config(session, P::EFFORT_CONFIG, effort)
                 .await?;
         }
+        let (asid, selected) = {
+            let state = session.state.lock().await;
+            (state.info.asid.0.clone(), state.info.model.clone())
+        };
+        if let (Some(db), Some(selected)) = (&session.store, selected) {
+            session_models::save(db, P::KIND, &asid, &selected).await;
+        }
         Ok(())
     }
 
@@ -2764,15 +2812,55 @@ impl<P: AcpProvider> AcpDriver<P> {
         let directory = info.directory.clone()
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
-        let session = self.open(&directory, Some(info)).await?;
-        if dormant
+        // The model to come back on: the one this run held the session with,
+        // else the newer of the one last selected in it (kept across
+        // restarts) and the one its transcript's last reply ran with -- a
+        // switch made where the Gateway cannot see it (a terminal) shows
+        // only as a later reply.
+        let held = dormant
             .as_ref()
-            .is_none_or(|entry| entry.info.model.is_none())
-        {
-            if let Ok(Some((model, effort))) = P::transcript_model(&directory, id).await {
-                self.restore_recorded_model(&session, id, &model, effort.as_deref())
-                    .await;
+            .is_some_and(|entry| entry.info.model.is_some());
+        let (selected, recorded) = if held {
+            (None, None)
+        } else {
+            let selected = match self.store.get() {
+                Some(db) => session_models::load(db, P::KIND, id).await,
+                None => None,
+            };
+            let recorded = P::transcript_model(&directory, id).await.ok().flatten();
+            match (selected, recorded) {
+                (Some((_, selected_ms)), Some(recorded))
+                    if recorded.at_ms.is_some_and(|at| at > selected_ms) =>
+                {
+                    (None, Some(recorded))
+                }
+                (Some((model, _)), _) => (Some(model), None),
+                (None, recorded) => (None, recorded),
             }
+        };
+        let session = self.open(&directory, Some(info)).await?;
+        if let Some(model) = selected {
+            let provider = session
+                .state
+                .lock()
+                .await
+                .info
+                .model
+                .as_ref()
+                .map(|current| current.provider_id.clone());
+            if P::PROVIDER_CONFIG && provider.as_ref() != Some(&model.provider_id) {
+                if let Err(error) = self
+                    .select_config(&session, "provider", &model.provider_id)
+                    .await
+                {
+                    tracing::warn!(session = id, %error, "could not restore the selected provider");
+                }
+            }
+            self.restore_recorded_model(&session, id, &model.model_id, model.variant.as_deref())
+                .await;
+        } else if let Some(recorded) = recorded {
+            self.restore_recorded_model(&session, id, &recorded.model, recorded.effort.as_deref())
+                .await;
         }
         if let Some(entry) = dormant {
             session.state.lock().await.owned_mutations = entry.owned_mutations || self.owns(id);
@@ -2788,15 +2876,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         if P::TRANSCRIPT_USAGE {
             // Restoring the conversation must not wait for a lifetime usage
             // scan. Publish its result through the ordinary session event.
-            let (session, mirror, tx) = (session.clone(), self.mirror.clone(), self.tx.clone());
-            tokio::spawn(async move {
-                let _read = session.usage_read.lock().await;
-                if let Some(tokens) = Self::transcript_tokens(&session).await {
-                    if session.connected.load(Ordering::Acquire) {
-                        Self::publish_tokens(&session, &mirror, &tx, Some(tokens)).await;
-                    }
-                }
-            });
+            Self::refresh_tokens(&session, &self.mirror, &self.tx);
         }
         Ok(session)
     }
@@ -3135,6 +3215,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.commands_observed.store(true, Ordering::Release);
         }
         state.last_activity = tokio::time::Instant::now();
+        let account = P::signed_in_account(&self.stop).await.ok().flatten();
         let session = Arc::new(Session {
             client,
             state: Mutex::new(state),
@@ -3154,9 +3235,12 @@ impl<P: AcpProvider> AcpDriver<P> {
             native_capabilities: capabilities,
             commands_observed: self.commands_observed.clone(),
             limits_store: self.limits_store.clone(),
+            account,
+            store: self.store.get().cloned(),
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
             usage_read: Mutex::new(()),
+            usage_refresh: AtomicBool::new(false),
             inbox: StdMutex::new(Inbox::default()),
             turn_gate: Arc::new(Mutex::new(())),
         });
@@ -3441,7 +3525,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         let old_info = state.info.clone();
         let old_commands = state.catalog.commands.clone();
-        match Self::reduce(&mut state, &params["update"]) {
+        let reduced = Self::reduce(&mut state, &params["update"]);
+        // A switch made inside the agent (Claude Code's `/model` typed as a
+        // prompt) is the session's selection as much as one made here.
+        if let (Ok(_), Some(db), Some(model)) = (&reduced, &session.store, &state.info.model) {
+            if old_info.model.as_ref() != Some(model) {
+                session_models::save(db, P::KIND, &asid.0, model).await;
+            }
+        }
+        match reduced {
             Ok(Some(row)) => {
                 let event = mirror.record_timeline_upsert(&asid, vec![row]).await;
                 Self::emit(mirror, tx, event);
@@ -3805,6 +3897,30 @@ impl<P: AcpProvider> AcpDriver<P> {
             recorded.or(total)
         };
         Self::publish_tokens(session, mirror, tx, total).await;
+    }
+
+    /// Read the native store's token total again in the background and
+    /// publish it if it changed. One read runs at a time per session; asks
+    /// made while one waits fold into it, and one made during a read gets
+    /// one more read after it, so the total ends current without piling up.
+    fn refresh_tokens(
+        session: &Arc<Session>,
+        mirror: &Arc<MemoryMirror>,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+    ) {
+        if session.usage_refresh.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (session, mirror, tx) = (session.clone(), mirror.clone(), tx.clone());
+        tokio::spawn(async move {
+            let _read = session.usage_read.lock().await;
+            session.usage_refresh.store(false, Ordering::Release);
+            if let Some(tokens) = Self::transcript_tokens(&session).await {
+                if session.connected.load(Ordering::Acquire) {
+                    Self::publish_tokens(&session, &mirror, &tx, Some(tokens)).await;
+                }
+            }
+        });
     }
 
     /// The native store's token total for this session, when it keeps one.
@@ -4481,7 +4597,18 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        let window = Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire));
+        // A child started as an account the login no longer names is let go
+        // as soon as it is idle, not after the warm window.
+        let signed_out = session.account.is_some()
+            && session
+                .limits_store
+                .account()
+                .is_some_and(|now| Some(now) != session.account);
+        let window = if signed_out {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
+        };
         let (id, acp_id, directory, evidence, baseline) = {
             let state = session.state.lock().await;
             let warm = Warm {
@@ -4652,6 +4779,14 @@ impl<P: AcpProvider> AcpDriver<P> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Subagents spend while the main agent reports nothing (a turn
+            // held open on background work), so an open turn's total is
+            // also read on a timer.
+            let mut usage_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + USAGE_REFRESH,
+                USAGE_REFRESH,
+            );
+            usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut dormant_kind = DormantKind::Unexpected;
             let mut ended = "idle ACP session released its process";
             loop {
@@ -4669,7 +4804,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                             (dormant_kind, ended) = (DormantKind::Parked, "ACP session process stopped by the Gateway");
                             break;
                         }
-                        Ok(event) => if !Self::event(&session, &mirror, &tx, event).await { break; },
+                        Ok(event) => {
+                            let usage = P::TRANSCRIPT_USAGE && matches!(&event, AcpEvent::Notification { method, params }
+                                if method == "session/update" && params["update"]["sessionUpdate"] == "usage_update");
+                            if !Self::event(&session, &mirror, &tx, event).await { break; }
+                            if usage { Self::refresh_tokens(&session, &mirror, &tx); }
+                        }
                         Err(_) => { Self::status(&session, &mirror, &tx, AgentSessionStatus::Unknown, None).await; break; }
                     },
                     Some(result) = completed.recv() => {
@@ -4677,6 +4817,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                         while let Ok(event) = events.try_recv() { if !Self::event(&session, &mirror, &tx, event).await { break; } }
                         if !session.connected.load(Ordering::Acquire) { break; }
                         Self::finish_usage(&session, &mirror, &tx, result.as_ref().ok()).await;
+                        if let Some(db) = &session.store {
+                            let asid = session.state.lock().await.info.asid.0.clone();
+                            session_models::touch(db, P::KIND, &asid).await;
+                        }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
                         if normal_end {
                             P::observe_turn_end(&session.limits_store);
@@ -4726,6 +4870,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                             }
                             Self::settle_queued(&session, &mirror, &tx, &item.id, &result).await;
                         });
+                    }
+                    _ = usage_tick.tick(), if P::TRANSCRIPT_USAGE => {
+                        if session.in_turn().await { Self::refresh_tokens(&session, &mirror, &tx); }
                     }
                     _ = tick.tick(), if P::IDLE_RETIREMENT => {
                         if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop).await {
@@ -5623,6 +5770,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.launch_bypass.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
+            if let Some(db) = self.store.get() {
+                session_models::forget(db, P::KIND, id).await;
+            }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
                 self.save_launch_bypass(&native, false).await;
@@ -7019,6 +7169,234 @@ mod inbox_tests {
         let mirrored = driver.mirror.session_info(&info.asid).await.unwrap();
         assert_eq!(mirrored.status, AgentSessionStatus::Idle);
         assert_eq!(mirrored.mode.as_deref(), Some("plan"));
+        driver.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_model_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+    use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
+
+    /// What the provider's transcript says the last reply ran with.
+    static TRANSCRIPT: StdMutex<Option<TranscriptModel>> = StdMutex::new(None);
+
+    struct TranscriptProvider;
+    impl AcpProvider for TranscriptProvider {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        fn transcript_model<'a>(
+            _directory: &'a str,
+            _id: &'a str,
+        ) -> AgentFuture<'a, Option<TranscriptModel>> {
+            let recorded = TRANSCRIPT.lock().unwrap().clone();
+            Box::pin(async move { Ok(recorded) })
+        }
+    }
+
+    fn model(id: &str, effort: &str) -> ModelRef {
+        ModelRef {
+            provider_id: "mock-provider".into(),
+            model_id: id.into(),
+            variant: Some(effort.into()),
+        }
+    }
+
+    fn driver(fixture: &Fixture, db: Arc<SqliteStore>) -> Arc<AcpDriver<TranscriptProvider>> {
+        let (tx, _) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let _ = driver.store.set(db);
+        driver
+    }
+
+    /// The transcript's last reply, relative to the stored choice.
+    enum Reply<'a> {
+        /// Before the choice, on the agent's default.
+        BeforeChoice,
+        /// After it, in a turn the Gateway ran, recorded under another
+        /// spelling of the model (an id where the choice was an alias).
+        InGatewayTurn(&'a str),
+        /// After it, on a model switched to in a terminal.
+        InTerminal(&'a str, &'a str),
+    }
+
+    /// Select `chosen` in a new session, then load it again as after a
+    /// restart (a new driver, the store file reopened, a new agent process
+    /// that starts on its default) and say which model it came back on.
+    async fn restored_after_restart(
+        fixture: &Fixture,
+        chosen: &ModelRef,
+        reply: Reply<'_>,
+    ) -> Option<ModelRef> {
+        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
+        let first = driver(fixture, open());
+        let id = first.create_session(None, None, None).await.unwrap().asid.0;
+        first.switch_model(&id, chosen).await.unwrap();
+        let recorded = |model: &str, effort: Option<&str>, at_ms| TranscriptModel {
+            model: model.into(),
+            effort: effort.map(Into::into),
+            at_ms: Some(at_ms),
+        };
+        *TRANSCRIPT.lock().unwrap() = Some(match reply {
+            Reply::BeforeChoice => recorded("mock-model", Some("low"), 1),
+            Reply::InGatewayTurn(model) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let at = crate::tasks::domain::now_ms();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                first.send_prompt(&id, "hello", &[], None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while first.get_session(&id).await.unwrap().status != AgentSessionStatus::Idle {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorded(model, None, at)
+            }
+            Reply::InTerminal(model, effort) => {
+                recorded(model, Some(effort), crate::tasks::domain::now_ms() + 60_000)
+            }
+        });
+        first.shutdown().await;
+        let second = driver(fixture, open());
+        second.prepare_selected_session(&id).await.unwrap();
+        let model = second.get_session(&id).await.unwrap().model;
+        second.shutdown().await;
+        model
+    }
+
+    /// The model selected in a session comes back after a Gateway restart
+    /// ahead of the transcript's last reply, which ran before the choice.
+    #[tokio::test]
+    async fn the_selected_model_survives_a_restart_ahead_of_the_transcript() {
+        let fixture = Fixture::new().await;
+        let chosen = model("other-model", "high");
+        let restored = restored_after_restart(&fixture, &chosen, Reply::BeforeChoice).await;
+        assert_eq!(restored, Some(chosen));
+    }
+
+    /// A reply the Gateway's own turn produced on the choice is no switch:
+    /// the stored choice still comes back, not the reply's spelling of it.
+    #[tokio::test]
+    async fn a_gateway_turn_after_the_choice_keeps_the_choice() {
+        let fixture = Fixture::new().await;
+        let chosen = model("other-model", "high");
+        let restored =
+            restored_after_restart(&fixture, &chosen, Reply::InGatewayTurn("mock-model")).await;
+        assert_eq!(restored, Some(chosen));
+    }
+
+    /// A reply after the stored choice ran on another model (switched where
+    /// the Gateway cannot see, a terminal): that newer model comes back.
+    #[tokio::test]
+    async fn a_reply_after_the_stored_choice_wins_over_it() {
+        let fixture = Fixture::new().await;
+        let restored = restored_after_restart(
+            &fixture,
+            &model("mock-model", "low"),
+            Reply::InTerminal("other-model", "high"),
+        )
+        .await;
+        assert_eq!(restored, Some(model("other-model", "high")));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod live_usage_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+
+    /// Reads Claude Code's transcript layout, with `<id>.jsonl` (and its
+    /// `subagents/`) directly in the session's directory.
+    struct TranscriptUsage;
+    impl AcpProvider for TranscriptUsage {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript usage";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        const TRANSCRIPT_USAGE: bool = true;
+        fn transcript_usage<'a>(
+            directory: &'a str,
+            id: &'a str,
+        ) -> AgentFuture<'a, Option<TokensUsage>> {
+            let main = std::path::Path::new(directory).join(format!("{id}.jsonl"));
+            Box::pin(async move {
+                Ok(tokio::task::spawn_blocking(move || {
+                    crate::agents::adapters::claude::recovery::session_usage(&main)
+                })
+                .await
+                .unwrap())
+            })
+        }
+    }
+
+    /// A long turn's total moves while it runs: a usage report mid-turn
+    /// publishes what the transcript has spent so far, before the turn ends.
+    #[tokio::test]
+    async fn the_session_total_moves_while_its_turn_runs() {
+        let fixture = Fixture::new().await;
+        let (tx, mut events) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptUsage>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let id = driver
+            .create_session(None, None, None)
+            .await
+            .unwrap()
+            .asid
+            .0;
+        let record = json!({"type":"assistant","message":{"id":"msg-1","usage":{
+            "input_tokens":7,"output_tokens":5,"cache_read_input_tokens":900}}});
+        std::fs::write(
+            fixture.directory.join(format!("{id}.jsonl")),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        driver.send_prompt(&id, "spend", &[], None).await.unwrap();
+        let info = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentDomainEvent::SessionUpdated { info, .. }) = events.recv().await {
+                    if info.tokens.is_some() {
+                        return info;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a token update during the turn");
+        let tokens = info.tokens.unwrap();
+        assert_eq!(
+            (tokens.input, tokens.output, tokens.cache_read),
+            (7, 5, Some(900))
+        );
+        assert_eq!(
+            driver.get_session(&id).await.unwrap().status,
+            AgentSessionStatus::Busy
+        );
         driver.shutdown().await;
     }
 }

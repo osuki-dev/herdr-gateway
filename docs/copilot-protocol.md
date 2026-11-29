@@ -201,8 +201,12 @@ session totals and cost remained unavailable rather than being inferred.
 
 When `COPILOT_OFFLINE` is not enabled, `GET /api/agents/copilot/account-limits`
 reads existing host credentials read-only (`COPILOT_GITHUB_TOKEN`, `GH_TOKEN`,
-`GITHUB_TOKEN`, `$COPILOT_HOME/config.json`, legacy
-`github-copilot/{hosts,apps}.json`, or `gh auth token --hostname github.com`,
-without spawning Copilot ACP or triggering OS keychain prompts) and queries
+`GITHUB_TOKEN`; else the account `$COPILOT_HOME/config.json` names as
+`lastLoggedInUser` -- the file has `//` comments -- with its token from the
+config or the `copilot-cli` keyring entry `<host>:<login>`; only when the
+config names no account, legacy `github-copilot/{hosts,apps}.json` or
+`gh auth token --hostname github.com`, which may be another GitHub account.
+A named account whose token cannot be read shows limits as unavailable. No
+Copilot ACP child is spawned) and queries
 `https://api.<host>/copilot_internal/user` for `copilot_plan`,
 `quota_snapshots`, and `quota_reset_date` / `quota_reset_date_utc`.

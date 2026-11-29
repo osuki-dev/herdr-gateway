@@ -136,7 +136,7 @@ impl AntigravityState {
             driver.set_mcp_servers(servers);
         }
         if let Some(db) = runtime.store() {
-            driver.persist_launch_bypass(db).await;
+            driver.attach_store(db).await;
         }
         let _ = self.driver.set(driver);
         runtime

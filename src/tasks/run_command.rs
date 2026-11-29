@@ -20,7 +20,9 @@ use crate::backend::{
     CreateTab, OutputFormat, OutputSource, PaneId, ReadPane, SendTextMode, TabId, TerminalBackend,
 };
 use crate::platform::config::SessionConfig;
-use crate::terminal::exit_marker::{command_line, find_exit_after_command, output_after_command};
+use crate::terminal::exit_marker::{
+    command_line, find_exit_after_command, output_after_command, script_line,
+};
 use crate::{terminal_backend, AppState};
 
 /// The longest a call blocks; the caller polls again after that.
@@ -39,6 +41,39 @@ const PANE_UNVERIFIED: &str = "the task's pane identity could not be verified";
 pub(crate) const ENDED_UNREPORTED: &str =
     "the command ended without reporting its exit code (its shell is back at the prompt); exit unknown";
 pub(crate) const NEVER_DISPATCHED: &str = "never dispatched";
+/// The longest line typed into the new tab as it is. Its shell may not be
+/// reading yet, so the line can land in the terminal's canonical-mode buffer,
+/// which silently drops a line longer than `MAX_CANON` (1024 bytes on macOS,
+/// 4096 on Linux): the command would never run. A longer command is staged
+/// in a file and a short line runs it.
+const TYPED_LINE_MAX: usize = 768;
+const STAGED_DIR: &str = "exec-commands";
+
+/// The line to type for `command`, staging it in [`staged_script`] when the
+/// typed line would be longer than [`TYPED_LINE_MAX`]. The file is the
+/// owner's alone and removes itself before the command runs.
+fn typed_line(command: &str, job_id: &str) -> anyhow::Result<String> {
+    let line = command_line(command, job_id);
+    if line.len() <= TYPED_LINE_MAX {
+        return Ok(line);
+    }
+    let script = staged_script(job_id)?;
+    if let Some(dir) = script.parent() {
+        crate::platform::store::ensure_secret_dir(dir)?;
+    }
+    crate::platform::store::write_secret_file(
+        &script,
+        format!("rm -f -- \"$0\"\n{command}\n").as_bytes(),
+    )
+    .context("stage the command")?;
+    Ok(script_line(&script.to_string_lossy(), job_id))
+}
+
+fn staged_script(job_id: &str) -> anyhow::Result<PathBuf> {
+    Ok(crate::platform::store::state_dir()?
+        .join(STAGED_DIR)
+        .join(format!("{job_id}.sh")))
+}
 
 pub(crate) struct RunRequest {
     pub cwd: PathBuf,
@@ -186,14 +221,18 @@ async fn launch(
             return Err(error);
         }
     };
-    let line = command_line(&request.command, &task.id.0);
     let typed = async {
+        let line = typed_line(&request.command, &task.id.0)?;
         backend
             .send_text(&pane_id, &line, SendTextMode::Paste)
             .await?;
-        backend.send_keys(&pane_id, &["Enter".to_owned()]).await
+        backend.send_keys(&pane_id, &["Enter".to_owned()]).await?;
+        anyhow::Ok(())
     };
     if let Err(error) = typed.await {
+        if let Ok(script) = staged_script(&task.id.0) {
+            let _ = std::fs::remove_file(script);
+        }
         let why = format!("the command could not be typed: {error:#}");
         let failed = TaskChange {
             summary: Some(super::domain::one_line(&why, super::service::SUMMARY_CHARS)),
@@ -201,7 +240,7 @@ async fn launch(
             ..change(TaskState::Failed)
         };
         store.transition(&task.id, failed).await?;
-        return Err(anyhow!(error).context("type the command"));
+        return Err(error.context("type the command"));
     }
     let task = store
         .transition(&task.id, change(TaskState::Working))
@@ -673,6 +712,29 @@ mod tests {
         assert!(
             !live(pane_of(&passing.task)).await,
             "a success closes its terminal"
+        );
+
+        // Longer than any terminal's canonical-mode line, which dropped it
+        // unrun when typed into a shell not yet reading (macOS: 1 KiB).
+        let wide = format!(": {}; echo real-hc-wide-ok", "x".repeat(6000));
+        let wide = launch(
+            &state,
+            &store,
+            principal(),
+            request(&wide, Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wide.exit_code, Some(0), "{}", wide.stdout_tail);
+        assert!(
+            wide.stdout_tail.contains("real-hc-wide-ok"),
+            "{}",
+            wide.stdout_tail
+        );
+        assert!(
+            !staged_script(&wide.task.id.0).unwrap().exists(),
+            "the staged command is removed"
         );
 
         let long = launch(

@@ -35,9 +35,19 @@ const ECHOED_FORMAT: &str = "muqun-exit:%s";
 /// and the like would open a pager there and wait for a key nobody presses:
 /// the command would never end. It runs with [`NO_PAGER`].
 pub(crate) fn command_line(command: &str, job_id: &str) -> String {
+    typed_line("sh -c", command, job_id)
+}
+
+/// As [`command_line`], for a command staged in the file `script`: the inner
+/// `sh` reads it from there.
+pub(crate) fn script_line(script: &str, job_id: &str) -> String {
+    typed_line("sh", script, job_id)
+}
+
+fn typed_line(inner: &str, arg: &str, job_id: &str) -> String {
     format!(
-        "sh -c '{NO_PAGER} sh -c \"$1\"; printf \"\\037{TAG}%s:%d\\037\\n\" \"$2\" \"$?\"' sh {} {job_id}",
-        shell_word(command)
+        "sh -c '{NO_PAGER} {inner} \"$1\"; printf \"\\037{TAG}%s:%d\\037\\n\" \"$2\" \"$?\"' sh {} {job_id}",
+        shell_word(arg)
     )
 }
 

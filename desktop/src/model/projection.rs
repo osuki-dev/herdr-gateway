@@ -1330,10 +1330,12 @@ impl Core {
                     .set_agent_config(&kind, changes, revision)
                     .await
                     .map_err(|e| e.to_string());
-                self.inbox.push(Update::AgentConfigWritten { kind, result });
-                // What the gateway stores now, whoever changed it last.
+                // What the gateway stores now, whoever changed it last; read
+                // before the answer unlocks the controls, so the next change
+                // carries the new revision.
                 let config = self.hub.agent_config().await.map_err(|e| e.to_string());
                 self.inbox.push(Update::AgentConfigLoaded(config));
+                self.inbox.push(Update::AgentConfigWritten { kind, result });
             }
             Command::RecheckAgentSignIn { kind } => {
                 let result = self

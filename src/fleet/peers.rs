@@ -1005,6 +1005,11 @@ impl PeerService {
 
     /// Flip the switch and write it to `config.json`, changing only
     /// `fleet.accept_delegations` in what is on disk now (`edit_config`).
+    /// The configuration file this gateway runs from, when it has one.
+    pub(crate) fn config_path(&self) -> Option<&std::path::Path> {
+        self.config_path.as_deref()
+    }
+
     pub(crate) fn set_accepts_delegations(&self, on: bool) -> anyhow::Result<()> {
         if let Some(path) = &self.config_path {
             crate::platform::store::edit_config(path, |config| {

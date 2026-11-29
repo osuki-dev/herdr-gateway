@@ -367,6 +367,41 @@ computers the user `@`-named when opening a task (`POST /api/tasks`
 (`Task::mentions`) and reach the agent only through `tasks.read` of its own
 task, never through its conversation.
 
+### Agent configuration (`agent_config_v1`)
+
+`src/agents/config_routes.rs`. Owner only (`require_pairing_manager`: the
+admin token, the local desktop, a paired App; a linked computer's token is
+refused on both verbs). Reads and writes the gateway's own `config.json`
+(the path it runs from) under `acquire_config_lock`, changing only that
+agent's block.
+
+- `GET /api/agents/config` → `{"agents":{"<kind>":{<fields>,"revision"}}}`
+  for `opencode`, `deepseek`, `t3`, `pi`, `codex`, `fx`, `qoder`, `copilot`,
+  `claude`, `antigravity`, `cursor`, every field present (unset optionals
+  `null`). Secrets (`deepseek.token`/`secret`, `t3.token`/`pairing_token`)
+  answer `true`/`false` (set or not), never their value.
+- Fields: opencode `enabled, autostart, binary`; deepseek `enabled,
+  autostart, endpoint, token, secret`; t3 `enabled, url, token,
+  pairing_token, runtime_mode`; pi `enabled, binary, session_dir, approvals,
+  idle_timeout_secs`; codex, copilot `enabled, binary`; claude `enabled,
+  binary, acp_package, idle_timeout_secs`; fx, qoder, antigravity, cursor
+  `enabled, binary, idle_timeout_secs`.
+- `PATCH /api/agents/{kind}/config`: the changed fields only, plus optional
+  `revision` from the GET; answers the stored block (same shape) with
+  `"restart_required": true`. `null` clears an optional field or secret.
+- Validation: `binary` an absolute (or `~/`) path to an existing executable
+  file, no `..`; `session_dir` an existing directory; `acp_package`
+  `[@scope/]name[@version]` in npm's name characters (nothing npm or `npx`
+  reads as an option, path or URL); `url`/`endpoint` http(s) with a host and
+  no credentials; `runtime_mode` `full-access|approval-required|auto-accept-edits|auto`;
+  `approvals` `ask|never`; `idle_timeout_secs` 60-604800; secrets 1-4096
+  characters, no whitespace. Errors: `400 invalid_field {field, message}`
+  (nothing written), `404 unknown_agent`, `409 config_changed` when
+  `revision` no longer matches the stored block (a digest of it, secrets
+  included), `503 config_locked`/`config_unavailable`.
+- Every field applies when the gateway next starts: agent runtimes read their
+  block once, at start, and none reconfigures live today.
+
 ### Agent upstream contract baselines
 
 OpenCode's upstream baseline is **2.0.27**, released October 12, 2026. The

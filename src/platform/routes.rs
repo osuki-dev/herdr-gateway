@@ -197,6 +197,14 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
             axum::routing::put(api_set_agent_visibility),
         )
         .route(
+            "/api/agents/config",
+            get(crate::agents::config_routes::get_config),
+        )
+        .route(
+            "/api/agents/{agent_id}/config",
+            axum::routing::patch(crate::agents::config_routes::patch_config),
+        )
+        .route(
             "/api/agents/{agent_id}/signin-check",
             axum::routing::post(api_agent_signin_check),
         )

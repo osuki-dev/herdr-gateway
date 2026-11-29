@@ -6,6 +6,7 @@ pub(crate) mod attachment_images;
 pub(crate) mod auto_approve;
 pub mod compose;
 pub(crate) mod computer_context;
+pub(crate) mod config_routes;
 pub mod directories;
 pub mod domain;
 pub mod manager;

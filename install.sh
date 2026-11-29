@@ -24,7 +24,7 @@ while [ "$#" -gt 0 ]; do
     # Accepted for older callers (install-desktop.sh); Desktop's terminals
     # are the gateway's own herdr-core terminals now.
     --desktop-terminal) shift ;;
-    *) echo 'Usage: install.sh [--channel stable|preview] [--desktop-terminal]' >&2; exit 1 ;;
+    *) echo 'Usage: install.sh [--channel stable|preview]' >&2; exit 1 ;;
   esac
 done
 case "$channel" in stable|preview) ;; *) echo 'Channel must be stable or preview.' >&2; exit 1 ;; esac

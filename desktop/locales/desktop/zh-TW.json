@@ -1494,5 +1494,8 @@
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} 還不能為其他電腦開啟檔案，請更新它的 Muqun Gateway。",
   "{computers} refused this desktop. Pair it again.": "{computers} 拒絕了此桌面端，請重新配對。",
   "{computers} is not paired with this desktop.": "{computers} 尚未與此桌面端配對。",
-  "Look on other computers": "在其他電腦上尋找"
+  "Look on other computers": "在其他電腦上尋找",
+  "Loading from {computers}…": "正在從 {computers} 載入…",
+  "Too large to show here": "太大，無法在這裡顯示",
+  "Open in viewer": "在檢視器中開啟"
 }

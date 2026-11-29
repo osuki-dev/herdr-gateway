@@ -734,6 +734,10 @@ pub struct UiState {
     /// (`ui/file_lookup.rs`), and the last lookup's number.
     pub file_lookup: Option<file_lookup::FileLookup>,
     pub file_lookup_attempts: u64,
+    /// Pictures from other computers the timeline shows, by what was asked
+    /// (`ui/file_lookup.rs`); asked for while a row is built.
+    pub pictures:
+        std::cell::RefCell<HashMap<crate::model::media::PictureKey, crate::model::media::Picture>>,
     /// Sessions open side by side (empty when one session fills the pane).
     pub tiles: Vec<Tile>,
     /// The tile the keyboard and the composer belong to.
@@ -993,6 +997,7 @@ impl UiState {
             viewer: None,
             file_lookup: None,
             file_lookup_attempts: 0,
+            pictures: Default::default(),
             voice: None,
             palette: None,
             tile_pick_query: TextEdit::new(""),
@@ -4270,6 +4275,7 @@ impl UiState {
                     path,
                     result,
                 } => self.remote_file_loaded(&computer, &path, result),
+                Update::ComputerPicture { key, picture } => self.picture_loaded(key, picture),
                 Update::FileProbed {
                     attempt,
                     computer,

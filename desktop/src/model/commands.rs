@@ -78,6 +78,9 @@ pub enum Command {
         path: String,
         computers: Vec<String>,
     },
+    /// Fetch a picture a timeline row names from the first of its computers
+    /// that has it (`Update::ComputerPicture`).
+    LoadComputerPicture(crate::model::media::PictureKey),
     /// Read `path` from the linked computer `computer` with this desktop's
     /// own pairing, whichever computer the session runs on.
     ReadComputerFile {

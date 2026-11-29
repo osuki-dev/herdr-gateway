@@ -843,6 +843,7 @@ fn viewer_with(s: &mut UiState, name: &str, kind: crate::model::viewer::FileKind
         image_viewport: [0.0; 2],
         image_pan_start: None,
         source: false,
+        read: None,
     });
     s.show_file_window();
 }

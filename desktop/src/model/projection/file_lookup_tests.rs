@@ -26,6 +26,18 @@ use crate::ui::UiState;
 /// the `server_id` it puts in its answers; `capable` whether it declares
 /// `mcp_file_present_v1`.
 async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)]) -> String {
+    fake_computer_counted(answers_as, capable, files).await.0
+}
+
+/// [`fake_computer`], and how many times a file's bytes were read from it.
+/// A file whose bytes are `HUGE` says it weighs 26 MiB.
+async fn fake_computer_counted(
+    answers_as: &str,
+    capable: bool,
+    files: &[(&str, Vec<u8>)],
+) -> (String, Arc<std::sync::atomic::AtomicUsize>) {
+    let reads = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+    let counted = reads.clone();
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let answers_as = answers_as.to_string();
@@ -37,7 +49,7 @@ async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)
     );
     tokio::spawn(async move {
         while let Ok((stream, _)) = listener.accept().await {
-            let (answers_as, files) = (answers_as.clone(), files.clone());
+            let (answers_as, files, counted) = (answers_as.clone(), files.clone(), counted.clone());
             tokio::spawn(async move {
                 let mut stream = BufReader::new(stream);
                 let mut line = String::new();
@@ -79,7 +91,8 @@ async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)
                             Some(bytes) => (
                                 200,
                                 json!({"state": "done", "server_id": answers_as, "machine": "m",
-                                    "files": [{"id": "as_1", "path": path, "size": bytes.len(),
+                                    "files": [{"id": "as_1", "path": path,
+                                        "size": if bytes == b"HUGE" { 26 << 20 } else { bytes.len() },
                                         "name": path.rsplit('/').next(), "mime": "image/png"}]})
                                 .to_string()
                                 .into(),
@@ -93,6 +106,7 @@ async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)
                         }
                     }
                     ("GET", "/api/assets/as_1/content") => {
+                        counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
                         (200, files.values().next().cloned().unwrap_or_default())
                     }
                     _ => (404, b"{}".to_vec()),
@@ -107,7 +121,7 @@ async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)
             });
         }
     });
-    url
+    (url, reads)
 }
 
 /// Nothing listens here.
@@ -200,7 +214,9 @@ async fn settle(ui: &mut UiState, core: &Arc<Core>, rx: &mut CommandReceiver) ->
         while let Ok(command) = rx.try_recv() {
             if matches!(
                 command,
-                Command::LocateFile { .. } | Command::ReadComputerFile { .. }
+                Command::LocateFile { .. }
+                    | Command::ReadComputerFile { .. }
+                    | Command::LoadComputerPicture(_)
             ) {
                 idle = false;
                 ran.push(command.clone());
@@ -218,7 +234,12 @@ async fn settle(ui: &mut UiState, core: &Arc<Core>, rx: &mut CommandReceiver) ->
         let loading = ui
             .viewer
             .as_ref()
-            .is_some_and(|v| matches!(v.body, Body::Loading));
+            .is_some_and(|v| matches!(v.body, Body::Loading))
+            || ui
+                .pictures
+                .borrow()
+                .values()
+                .any(|p| *p == crate::model::media::Picture::Loading);
         if idle && !looking && !loading {
             break;
         }
@@ -634,4 +655,170 @@ fn an_answer_from_another_computer_never_fills_the_viewer() {
     assert!(
         matches!(&ui.viewer.as_ref().unwrap().body, Body::Text { text, .. } if &**text == "mini's")
     );
+}
+
+/// A Muqun call that presented `path` from the computer `server_id`.
+fn presented(id: &str, path: &str, server_id: &str) -> TimelineItem {
+    let call = serde_json::from_value(json!({
+        "id": id, "name": "mcp__muqun__files_present", "state": "completed", "status": "completed",
+        "input": {"path": path, "machine": "mini"},
+        "output": {"state": "done", "server_id": server_id, "machine": "mini",
+            "files": [{"path": path, "name": "shot.png", "size": 10}]},
+    }))
+    .unwrap();
+    let mut item = ran_on(id, "mini", server_id);
+    item.part = AgentPart::Tool(call);
+    item
+}
+
+/// What a row would show for the pictures of `item` that are elsewhere:
+/// the computers asked, and the state, as the row's build asks for them.
+fn shown_pictures(
+    ui: &UiState,
+    item: &TimelineItem,
+) -> Vec<
+    Result<
+        (
+            crate::model::media::PictureKey,
+            crate::model::media::Picture,
+        ),
+        bool,
+    >,
+> {
+    let call = match &item.part {
+        AgentPart::Tool(call) => Some(call),
+        _ => None,
+    };
+    crate::ui::parts::images::elsewhere(ui, "here", item, call)
+        .into_iter()
+        .map(|p| {
+            let computers = ui.picture_sources("here", &p.path, p.origin.as_deref())?;
+            let key = crate::model::media::PictureKey {
+                path: p.path,
+                computers,
+            };
+            let state = ui.picture(&key);
+            Ok((key, state))
+        })
+        .collect()
+}
+
+fn unique(path: &str) -> String {
+    format!("/Users/okk/{}/{path}", uuid::Uuid::new_v4().simple())
+}
+
+#[tokio::test]
+async fn a_picture_from_the_computer_a_call_ran_on_is_drawn_inline_and_fetched_once() {
+    use crate::model::media::Picture;
+    let path = unique("shot.png");
+    let (mini, reads) = fake_computer_counted("mini-id", true, &[(&path, png())]).await;
+    let item = presented("p1", &path, "mini-id");
+    let (mut ui, core, mut rx) =
+        desktop(&[("mini-id", profile("mini", &mini))], vec![item.clone()]);
+
+    let first = shown_pictures(&ui, &item);
+    let Ok((key, Picture::Loading)) = &first[0] else {
+        panic!("{first:?}")
+    };
+    assert_eq!(key.computers, ["mini-id"]);
+    settle(&mut ui, &core, &mut rx).await;
+    let Ok((_, Picture::Ready { computer, file })) = &shown_pictures(&ui, &item)[0] else {
+        panic!("not drawn")
+    };
+    assert_eq!(computer, "mini-id");
+    assert_eq!(image::image_dimensions(file).unwrap(), (3, 2));
+    // Drawn again (and after the desktop forgot it): the same file, read once.
+    ui.pictures.borrow_mut().clear();
+    shown_pictures(&ui, &item);
+    settle(&mut ui, &core, &mut rx).await;
+    assert!(matches!(
+        &shown_pictures(&ui, &item)[0],
+        Ok((_, Picture::Ready { .. }))
+    ));
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+}
+
+#[tokio::test]
+async fn a_picture_on_a_computer_the_session_never_used_is_not_fetched() {
+    let path = unique("shot.png");
+    let studio = fake_computer("studio-id", true, &[(&path, png())]).await;
+    // Named as studio's by the output, but the session never ran there.
+    let item = presented("p1", &path, "studio-id");
+    let text = TimelineItem {
+        part: AgentPart::Text {
+            text: format!("Here: ![shot]({path})"),
+        },
+        ..ran_on("a1", "x", "x")
+    };
+    let (mut ui, core, mut rx) = desktop(
+        &[("studio-id", profile("studio", &studio))],
+        vec![text.clone()],
+    );
+
+    for row in [&item, &text] {
+        assert_eq!(
+            shown_pictures(&ui, row),
+            [Err(true)],
+            "offered, not fetched"
+        );
+    }
+    assert!(settle(&mut ui, &core, &mut rx).await.is_empty());
+    assert!(ui.pictures.borrow().is_empty());
+}
+
+#[tokio::test]
+async fn an_oversized_picture_says_so_instead_of_drawing() {
+    use crate::model::media::Picture;
+    let path = unique("huge.png");
+    let mini = fake_computer("mini-id", true, &[(&path, b"HUGE".to_vec())]).await;
+    let item = presented("p1", &path, "mini-id");
+    let (mut ui, core, mut rx) =
+        desktop(&[("mini-id", profile("mini", &mini))], vec![item.clone()]);
+
+    shown_pictures(&ui, &item);
+    settle(&mut ui, &core, &mut rx).await;
+    assert!(matches!(
+        &shown_pictures(&ui, &item)[0],
+        Ok((_, Picture::TooLarge { computer })) if computer == "mini-id"
+    ));
+}
+
+#[tokio::test]
+async fn a_picture_answer_from_a_computer_not_asked_is_ignored() {
+    use crate::model::media::{Picture, PictureKey};
+    let path = unique("shot.png");
+    let (mut ui, _core, _rx) = desktop(&[("mini-id", profile("mini", DOWN))], vec![]);
+    let key = PictureKey {
+        path,
+        computers: vec!["mini-id".into()],
+    };
+    assert_eq!(ui.picture(&key), Picture::Loading);
+    ui.apply_updates(vec![crate::model::inbox::Update::ComputerPicture {
+        key: key.clone(),
+        picture: Picture::Ready {
+            computer: "studio-id".into(),
+            file: "/tmp/x.png".into(),
+        },
+    }]);
+    assert_eq!(ui.picture(&key), Picture::Loading);
+}
+
+#[tokio::test]
+async fn an_unreachable_computers_picture_can_be_asked_again() {
+    use crate::model::media::Picture;
+    let path = unique("shot.png");
+    let item = presented("p1", &path, "mini-id");
+    let (mut ui, core, mut rx) = desktop(&[("mini-id", profile("mini", DOWN))], vec![item.clone()]);
+    shown_pictures(&ui, &item);
+    settle(&mut ui, &core, &mut rx).await;
+    let Ok((key, Picture::Unreachable)) = shown_pictures(&ui, &item).remove(0) else {
+        panic!("unreachable")
+    };
+    ui.retry_picture(&key);
+    assert!(matches!(
+        &shown_pictures(&ui, &item)[0],
+        Ok((_, Picture::Loading))
+    ));
+    let ran = settle(&mut ui, &core, &mut rx).await;
+    assert!(matches!(ran.as_slice(), [Command::LoadComputerPicture(_)]));
 }

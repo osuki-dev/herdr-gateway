@@ -77,6 +77,7 @@ fn found_shot() -> crate::hub::FileProbe {
 fn remote_file_scenes() -> Vec<Scene> {
     use crate::hub::FileProbe;
     vec![
+        ("inline-pictures", inline_pictures_scene),
         ("remote-file-looking", |s| remote_files_lookup(s, &[])),
         // Neither computer the session used has it: the others wait for
         // the owner's word.
@@ -129,3 +130,79 @@ fn remote_file_scenes() -> Vec<Scene> {
     ]
 }
 
+
+/// A session on this computer whose rows name pictures on this computer and
+/// on the linked Mac and studio, each in one of its states. The states come
+/// through the real row build (which asks for each picture) and the answers
+/// a linked computer would give.
+fn inline_pictures_scene(s: &mut UiState) {
+    use crate::model::media::{Picture, PictureKey};
+    use TimelineRole::{Assistant, User};
+    remote_files_state(s);
+    let local = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/themes/cover-courier/paper-light.png");
+    let mut before_after = item("a2", Assistant, AgentPart::Text {
+        text: "Before (here) and after (on the Mac): ![after](/Users/okk/muqun/after.png)".into(),
+    });
+    before_after.attachments = Some(vec![local.to_string()]);
+    let items = vec![
+        item("u1", User, AgentPart::Text { text: "Show me the window before and after the fix.".into() }),
+        tool_item("x1", "mcp__muqun__exec_run", "completed", json!({
+            "input": { "command": "screencapture -x ~/muqun/after.png", "cwd": "~", "machine": "mini" },
+            "output": { "state": "done", "exit_code": 0, "stdout_tail": "", "machine": "mini", "server_id": "mini-id" },
+        })),
+        tool_item("x2", "mcp__muqun__exec_run", "completed", json!({
+            "input": { "command": "ls ~/shots", "cwd": "~", "machine": "studio" },
+            "output": { "state": "done", "exit_code": 0, "stdout_tail": "", "machine": "studio", "server_id": "studio-id" },
+        })),
+        before_after,
+        tool_item("p1", "mcp__muqun__files_present", "completed", json!({
+            "input": { "path": "~/muqun/recording-frames.png", "machine": "mini" },
+            "output": { "state": "done", "server_id": "mini-id", "machine": "mini", "files": [
+                { "path": "/Users/okk/muqun/recording-frames.png", "name": "recording-frames.png", "size": 31_457_280 },
+                { "path": "/Users/okk/muqun/settings-page.png", "name": "settings-page.png", "size": 812_000 },
+            ] },
+        })),
+        item("a3", Assistant, AgentPart::Text {
+            text: "The studio copy: ![studio](/home/ryu/shots/studio-window.png)".into(),
+        }),
+    ];
+    s.apply_updates(vec![crate::model::inbox::Update::Snapshot(Box::new(
+        muqun_gateway::agents::ports::AgentSessionSnapshot {
+            info: s.sessions[0].clone(),
+            timeline: items.clone(),
+            permissions: vec![],
+            forms: vec![],
+            inbox: vec![],
+            seq: 2,
+        },
+    ))]);
+    let asid = s.sessions[0].asid.0.clone();
+    let mut answers = Vec::new();
+    for row in &items {
+        let call = match &row.part {
+            AgentPart::Tool(call) => Some(call),
+            _ => None,
+        };
+        for p in super::parts::images::elsewhere(s, &asid, row, call) {
+            let Ok(computers) = s.picture_sources(&asid, &p.path, p.origin.as_deref()) else {
+                continue;
+            };
+            let key = PictureKey { path: p.path.clone(), computers };
+            s.picture(&key);
+            let picture = if p.path.ends_with("after.png") {
+                Some(Picture::Ready { computer: "mini-id".into(), file: SCENE_PICTURE.into() })
+            } else if p.path.ends_with("recording-frames.png") {
+                Some(Picture::TooLarge { computer: "mini-id".into() })
+            } else if p.path.ends_with("studio-window.png") {
+                Some(Picture::Unreachable)
+            } else {
+                None // settings-page.png: still on its way
+            };
+            if let Some(picture) = picture {
+                answers.push(crate::model::inbox::Update::ComputerPicture { key, picture });
+            }
+        }
+    }
+    s.apply_updates(answers);
+    s.demo = true;
+}

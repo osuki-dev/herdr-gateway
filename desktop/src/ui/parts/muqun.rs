@@ -188,15 +188,18 @@ pub fn card(cx: &Tcx, item: &TimelineItem, call: &ToolCall, m: &Muqun) -> El {
             .map(|f| std::path::PathBuf::from(&f.path))
             .filter(|p| super::images::image_ext(p) && p.is_file())
             .collect();
-        card.preview = Some(match super::images::gallery(cx, &item.id, &pictures) {
-            Some(g) => col()
-                .key("presented")
-                .w_full()
-                .gap(8.0)
-                .child(g)
-                .child(list),
-            None => list,
-        });
+        let away = super::images::elsewhere(cx.s, cx.asid, item, Some(call));
+        card.preview = Some(
+            match super::images::gallery_with(cx, &item.id, &pictures, 0, &away, 240.0) {
+                Some(g) => col()
+                    .key("presented")
+                    .w_full()
+                    .gap(8.0)
+                    .child(g)
+                    .child(list),
+                None => list,
+            },
+        );
     }
     let mut body = col().key("muqun").w_full().gap(8.0);
     let mut any = false;

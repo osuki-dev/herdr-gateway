@@ -25,6 +25,10 @@ use crate::hub::FileProbe;
 use crate::model::commands::Command;
 use crate::model::tool_view as tv;
 
+/// How many pictures from other computers are remembered before the
+/// settled failures are forgotten (and asked again when shown).
+const PICTURES_REMEMBERED: usize = 512;
+
 /// One lookup: the path and each asked computer's answer (`None` while it
 /// is still being asked), in the order they are preferred.
 #[derive(Debug, Clone)]
@@ -433,20 +437,33 @@ impl UiState {
         ids
     }
 
-    /// The selected session's items, newest last.
-    fn session_items(&self) -> &[TimelineItem] {
-        self.selected
-            .as_deref()
-            .and_then(|asid| self.timelines.get(asid))
+    /// The session a click in the timeline belongs to: the selected one,
+    /// else (the viewer's window has the focus) the session tile's.
+    fn lookup_asid(&self) -> Option<&str> {
+        self.selected.as_deref().or_else(|| {
+            self.tiles
+                .iter()
+                .filter_map(|t| t.asid.as_deref())
+                .find(|asid| self.timelines.contains_key(*asid))
+        })
+    }
+
+    /// A session's items, newest last.
+    fn items_of(&self, asid: Option<&str>) -> &[TimelineItem] {
+        asid.and_then(|asid| self.timelines.get(asid))
             .map(|t| t.items.as_slice())
             .unwrap_or_default()
     }
 
-    /// The computers the selected session's Muqun calls ran on, most recent
-    /// first, as this desktop's computer ids.
     fn touched_computers(&self) -> Vec<String> {
+        self.touched_in(self.lookup_asid())
+    }
+
+    /// The computers a session's Muqun calls ran on, most recent first, as
+    /// this desktop's computer ids.
+    fn touched_in(&self, asid: Option<&str>) -> Vec<String> {
         let mut out: Vec<String> = Vec::new();
-        for item in self.session_items().iter().rev() {
+        for item in self.items_of(asid).iter().rev() {
             let AgentPart::Tool(call) = &item.part else {
                 continue;
             };
@@ -461,10 +478,14 @@ impl UiState {
         out
     }
 
-    /// The kind of computer `id` is, as the session's fleet calls described it.
     fn known_family(&self, id: &str) -> Option<Family> {
+        self.known_family_in(self.lookup_asid(), id)
+    }
+
+    /// The kind of computer `id` is, as a session's fleet calls described it.
+    fn known_family_in(&self, asid: Option<&str>, id: &str) -> Option<Family> {
         let name = self.computer_name(id);
-        self.session_items().iter().rev().find_map(|item| {
+        self.items_of(asid).iter().rev().find_map(|item| {
             let AgentPart::Tool(call) = &item.part else {
                 return None;
             };
@@ -474,5 +495,83 @@ impl UiState {
                 .find(|m| m.label.eq_ignore_ascii_case(&name))
                 .and_then(|m| os_family(m.os.as_deref()?))
         })
+    }
+
+    /// The computers to fetch a picture at `path` (not on this computer) from
+    /// automatically, for a row of session `asid`: the one the reference
+    /// names when that is believed, else those the session's calls ran on
+    /// that could have it. `None`: none may be asked without the owner's
+    /// word, though other paired computers could be (empty when there are
+    /// none at all).
+    pub(crate) fn picture_sources(
+        &self,
+        asid: &str,
+        path: &str,
+        origin: Option<&str>,
+    ) -> Result<Vec<String>, bool> {
+        let touched = self.touched_in(Some(asid));
+        if let Some(origin) = origin.filter(|o| touched.iter().any(|c| c == o)) {
+            if self.remote_gateway_for(origin).is_some() {
+                return Ok(vec![origin.to_string()]);
+            }
+        }
+        let paired = self.paired_computers();
+        let ran_on: Vec<String> = candidates(path, &touched, &paired, |c| {
+            self.known_family_in(Some(asid), c)
+        })
+        .into_iter()
+        .filter(|c| touched.contains(c))
+        .collect();
+        if ran_on.is_empty() {
+            Err(!paired.is_empty())
+        } else {
+            Ok(ran_on)
+        }
+    }
+
+    /// Where a picture from another computer stands, asking for it the
+    /// first time a row shows it (rows are built only near the viewport, so
+    /// a long session fetches only what is looked at).
+    pub(crate) fn picture(
+        &self,
+        key: &crate::model::media::PictureKey,
+    ) -> crate::model::media::Picture {
+        use crate::model::media::Picture;
+        let mut pictures = self.pictures.borrow_mut();
+        if let Some(known) = pictures.get(key) {
+            return known.clone();
+        }
+        if pictures.len() >= PICTURES_REMEMBERED {
+            pictures.retain(|_, p| matches!(p, Picture::Loading | Picture::Ready { .. }));
+        }
+        pictures.insert(key.clone(), Picture::Loading);
+        self.send(Command::LoadComputerPicture(key.clone()));
+        Picture::Loading
+    }
+
+    /// Ask again for a picture that could not be fetched.
+    pub(crate) fn retry_picture(&mut self, key: &crate::model::media::PictureKey) {
+        self.pictures.borrow_mut().remove(key);
+    }
+
+    /// A `Command::LoadComputerPicture` ended. Only a computer the key asked
+    /// may answer for it.
+    pub(crate) fn picture_loaded(
+        &mut self,
+        key: crate::model::media::PictureKey,
+        picture: crate::model::media::Picture,
+    ) {
+        use crate::model::media::Picture;
+        let from = match &picture {
+            Picture::Ready { computer, .. } | Picture::TooLarge { computer } => Some(computer),
+            _ => None,
+        };
+        if from.is_some_and(|c| !key.computers.contains(c)) {
+            return;
+        }
+        let mut pictures = self.pictures.borrow_mut();
+        if pictures.contains_key(&key) {
+            pictures.insert(key, picture);
+        }
     }
 }

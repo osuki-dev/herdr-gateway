@@ -33,6 +33,81 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 const LIST_TIMEOUT: Duration = Duration::from_secs(6);
 /// How long one linked computer has to say whether it has a file.
 const FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
+/// How long a timeline picture from another computer may take to arrive.
+const PICTURE_TIMEOUT: Duration = Duration::from_secs(30);
+/// Timeline pictures fetched from one computer at once.
+const PICTURES_PER_COMPUTER: usize = 2;
+
+/// The fetch slots of `computer`'s timeline pictures, shared by a remote
+/// session's pictures and another computer's pictures in a local session.
+fn picture_slots(computer: &str) -> Arc<tokio::sync::Semaphore> {
+    static SLOTS: std::sync::OnceLock<Mutex<HashMap<String, Arc<tokio::sync::Semaphore>>>> =
+        std::sync::OnceLock::new();
+    SLOTS
+        .get_or_init(Default::default)
+        .lock()
+        .unwrap()
+        .entry(computer.to_string())
+        .or_insert_with(|| Arc::new(tokio::sync::Semaphore::new(PICTURES_PER_COMPUTER)))
+        .clone()
+}
+
+/// The picture at `path` from the first of `hubs` that has it, into the
+/// media cache. Each computer is asked in turn, one fetch slot at a time.
+async fn load_computer_picture(
+    path: &str,
+    hubs: Vec<(String, Option<Arc<crate::hub::RemoteHub>>)>,
+) -> super::media::Picture {
+    use super::media::Picture;
+    use crate::hub::FileProbe;
+    let mut unreachable = false;
+    let mut refused = None;
+    for (computer, hub) in hubs {
+        let Some(hub) = hub else {
+            refused.get_or_insert(FileProbe::NotPaired);
+            continue;
+        };
+        let slots = picture_slots(&computer);
+        let Ok(_slot) = slots.acquire().await else {
+            continue;
+        };
+        let fetched = tokio::time::timeout(PICTURE_TIMEOUT, async {
+            let asset = hub.present_file(&computer, path).await?;
+            let size = asset.size.unwrap_or(0);
+            if size > super::media::COMPUTER_PICTURE_MAX {
+                return Err(FileProbe::TooLarge);
+            }
+            let target = super::media::computer_picture_target(&computer, path, size)
+                .ok_or(FileProbe::Busy)?;
+            if target.is_file() {
+                return Ok(target);
+            }
+            let bytes = hub.asset_bytes(&asset.id).await?;
+            if bytes.len() as u64 > super::media::COMPUTER_PICTURE_MAX {
+                return Err(FileProbe::TooLarge);
+            }
+            super::media::write(&target, &bytes)
+                .then_some(target)
+                .ok_or(FileProbe::Busy)
+        })
+        .await
+        .unwrap_or(Err(FileProbe::Unreachable));
+        match fetched {
+            Ok(file) => return Picture::Ready { computer, file },
+            Err(FileProbe::TooLarge) => return Picture::TooLarge { computer },
+            Err(FileProbe::Missing) => {}
+            Err(FileProbe::Unreachable | FileProbe::Busy) => unreachable = true,
+            Err(other) => {
+                refused.get_or_insert(other);
+            }
+        }
+    }
+    match (unreachable, refused) {
+        (true, _) => Picture::Unreachable,
+        (false, Some(probe)) => Picture::Unavailable(probe),
+        (false, None) => Picture::Missing,
+    }
+}
 const SESSION_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_LIST_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
@@ -855,6 +930,18 @@ impl Core {
                         });
                     });
                 }
+            }
+            Command::LoadComputerPicture(key) => {
+                let hubs: Vec<_> = key
+                    .computers
+                    .iter()
+                    .map(|c| (c.clone(), self.remote_gateway_for(c).ok()))
+                    .collect();
+                let inbox = self.inbox.clone();
+                tokio::spawn(async move {
+                    let picture = load_computer_picture(&key.path, hubs).await;
+                    inbox.push(Update::ComputerPicture { key, picture });
+                });
             }
             Command::ReadComputerFile { computer, path } => {
                 let result = match self.remote_gateway_for(&computer) {
@@ -2877,7 +2964,9 @@ impl Core {
                 Arc::clone(&self.inbox),
                 Arc::clone(&self.state().fetching),
             );
+            let slots = picture_slots(&self.connection.lock().unwrap().computer.clone());
             crate::hub::spawn_connected(async move {
+                let _slot = slots.acquire_owned().await;
                 let landed = match hub.media(&url).await {
                     Ok(bytes) => super::media::target(&url)
                         .is_some_and(|path| super::media::write(&path, &bytes)),

@@ -2788,11 +2788,11 @@ impl SessionHub for RemoteHub {
 }
 
 /// The file a `files.present` answer offers.
-struct PresentedAsset {
-    id: String,
-    name: String,
-    mime: Option<String>,
-    size: Option<u64>,
+pub(crate) struct PresentedAsset {
+    pub(crate) id: String,
+    pub(crate) name: String,
+    pub(crate) mime: Option<String>,
+    pub(crate) size: Option<u64>,
 }
 
 /// A `files.present` answer's status, as a [`super::FileProbe`].
@@ -2811,7 +2811,7 @@ impl RemoteHub {
     /// Ask this gateway (the computer `server_id` names) for `path` under its
     /// `files.present` policy: the asset id and name it will serve. Nothing
     /// is read yet. An answer from another computer is refused.
-    async fn present_file(
+    pub(crate) async fn present_file(
         &self,
         server_id: &str,
         path: &str,
@@ -2878,6 +2878,24 @@ impl RemoteHub {
         })
     }
 
+    /// The bytes of an asset [`Self::present_file`] offered.
+    pub(crate) async fn asset_bytes(&self, id: &str) -> Result<Vec<u8>, super::FileProbe> {
+        let (status, bytes) = self
+            .call_bytes(
+                Method::GET,
+                &["api", "assets", id, "content"],
+                &[],
+                None,
+                None,
+            )
+            .await
+            .map_err(|_| super::FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(bytes)
+    }
+
     /// Whether this gateway has `path` and will hand it over.
     pub(crate) async fn probe_file(&self, server_id: &str, path: &str) -> super::FileProbe {
         match self.present_file(server_id, path).await {
@@ -2897,19 +2915,7 @@ impl RemoteHub {
         path: &str,
     ) -> Result<super::RemoteFile, super::FileProbe> {
         let asset = self.present_file(server_id, path).await?;
-        let (status, bytes) = self
-            .call_bytes(
-                Method::GET,
-                &["api", "assets", &asset.id, "content"],
-                &[],
-                None,
-                None,
-            )
-            .await
-            .map_err(|_| super::FileProbe::Unreachable)?;
-        if !(200..300).contains(&status) {
-            return Err(probe_of_status(status));
-        }
+        let bytes = self.asset_bytes(&asset.id).await?;
         Ok(super::RemoteFile {
             name: asset.name,
             mime: asset.mime,

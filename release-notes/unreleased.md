@@ -96,6 +96,8 @@ Linux and macOS packages are available for x86-64 and ARM64, each with the built
 
 Technical: the built-in terminal is herdr-core 0.1.22 (protocol generation 1, Apache-2.0; see `THIRD-PARTY.md`).
 
+**Updating from an earlier preview on a LAN or tailnet address.** If Gateway listens on a specific non-loopback address, the updater in earlier builds reports the update as failed and puts the old binary back, although the new Gateway had started. Install this version once with the installer (`curl -fsSL https://muqun.dev/gateway.sh | sh -s -- --channel preview`) or by replacing the binary from the release; later updates work normally.
+
 Back up the Gateway store before upgrading, particularly from an older stable release. Finish any active agent turns and restart Gateway to load the new binary; that first start rewrites a tmux/Herdr config as described above and keeps the file as it was beside it as `config.json.before-herdr-core`. Released Gateways before this one do not know the `herdr-core` backend and cannot load the rewritten file: to roll back, restore that copy. Startup applies pending store migrations. If rollback crosses a schema change, restore the database backup that matches the earlier binary. Existing transport-encrypted pairings carry over. Older unencrypted devices must pair again on a Gateway configured to require encrypted transport.
 
 - The built-in terminal always uses Gateway's own private socket. A `socket_path` on a terminal session in `config.json` is ignored and removed the next time the config is written. If Gateway's own terminal server is still running at that older path with open terminals, they stay reachable there until they are closed; then Gateway moves to its own socket. Nothing is stopped.

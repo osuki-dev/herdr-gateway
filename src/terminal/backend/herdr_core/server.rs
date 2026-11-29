@@ -68,7 +68,17 @@ pub fn binary_root() -> anyhow::Result<PathBuf> {
     Ok(crate::platform::store::state_dir()?.join("herdr-core"))
 }
 
-/// Write the embedded executable to `<root>/<version>/herdr-core` unless an
+/// The file name of the written executable. macOS shows it to the user: as
+/// the program asking in privacy prompts (Documents, Desktop, external
+/// disks) and in Activity Monitor, so there it is a Muqun name. Renaming
+/// keeps the executable's code signature and so the user's grants.
+pub(crate) const EXECUTABLE: &str = if cfg!(target_os = "macos") {
+    "Muqun Terminal"
+} else {
+    "herdr-core"
+};
+
+/// Write the embedded executable to `<root>/<version>/<EXECUTABLE>` unless an
 /// identical copy is already there, and return its path. The directories are
 /// `0700`, the file `0755`, the write atomic.
 pub fn materialise(root: &Path) -> anyhow::Result<PathBuf> {
@@ -92,7 +102,7 @@ pub(crate) fn materialise_bytes(
     private_dir(root)?;
     let dir = root.join(version);
     private_dir(&dir)?;
-    let path = dir.join("herdr-core");
+    let path = dir.join(EXECUTABLE);
     if file_sha256(&path).as_deref() == Some(sha256) {
         fs::set_permissions(&path, fs::Permissions::from_mode(0o755))?;
         return Ok(path);

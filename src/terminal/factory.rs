@@ -65,11 +65,6 @@ pub(crate) fn backend_api_parts(error: &BackendError) -> (StatusCode, &'static s
             "backend_unavailable",
             "terminal backend is unavailable",
         ),
-        BackendError::Unsupported(_) => (
-            StatusCode::NOT_IMPLEMENTED,
-            "backend_unsupported",
-            "this terminal backend does not support that operation",
-        ),
         BackendError::InvalidResponse(_) | BackendError::Refused { .. } => (
             StatusCode::BAD_GATEWAY,
             "backend_error",

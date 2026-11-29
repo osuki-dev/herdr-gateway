@@ -432,8 +432,7 @@ instruction; source/fixture evidence does not replace the required acceptance.
 - Errors returned to clients are bounded and generic; detailed backend errors
   belong in local logs. Avoid logging bearer or admin tokens.
 - Prefer small neutral model additions over copying a use case per backend.
-- Optional backend capabilities return `BackendError::Unsupported` (`501
-  backend_unsupported` at the HTTP edge). A removed feature a client may still
+- A removed feature a client may still
   call answers `501 feature_unsupported`, the code Apps read as "not on this
   gateway" rather than an outage to retry.
 

@@ -988,9 +988,10 @@ impl TerminalBackend for FakeTerminalBackend {
     ) -> crate::backend::BackendFuture<'a, crate::backend::Workspace> {
         self.record("workspace.create", json!({}));
         Box::pin(async {
-            Err(crate::backend::BackendError::Unsupported(
-                "workspaces in the fake",
-            ))
+            Err(crate::backend::BackendError::Refused {
+                code: None,
+                message: "the fake has no workspaces".into(),
+            })
         })
     }
     fn focus_workspace<'a>(

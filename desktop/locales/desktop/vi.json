@@ -1468,5 +1468,18 @@
   "tool call": "lệnh gọi công cụ",
   "Group tool calls": "Gộp các lệnh gọi công cụ",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Các lệnh gọi công cụ giữa hai tin nhắn được gộp thành một dòng hiển thị lệnh gọi mới nhất; bấm để xem toàn bộ danh sách.",
-  "Show the first failed call": "Hiện lệnh gọi lỗi đầu tiên"
+  "Show the first failed call": "Hiện lệnh gọi lỗi đầu tiên",
+  "File not found": "Không tìm thấy tệp",
+  "Could not open this file": "Không thể mở tệp này",
+  "Looking on {computers}…": "Đang tìm trên {computers}…",
+  "Open from which computer?": "Mở từ máy tính nào?",
+  "This file is on more than one computer.": "Tệp này có trên nhiều máy tính.",
+  "Found on {computers}.": "Đã tìm thấy trên {computers}.",
+  "Not found on {computers}.": "Không có trên {computers}.",
+  "On {computers}, but too large to open (over 25 MB).": "Có trên {computers} nhưng quá lớn để mở (trên 25 MB).",
+  "{computers} was busy. Try again.": "{computers} đang bận. Hãy thử lại.",
+  "{computers} could not be reached.": "Không kết nối được với {computers}.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} chưa thể mở tệp cho máy tính khác. Hãy cập nhật Muqun Gateway của máy đó.",
+  "{computers} refused this desktop. Pair it again.": "{computers} đã từ chối máy này. Hãy ghép nối lại.",
+  "{computers} is not paired with this desktop.": "{computers} chưa được ghép nối với máy này."
 }

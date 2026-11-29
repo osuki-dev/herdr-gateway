@@ -69,6 +69,19 @@ pub enum Command {
         asid: AgentSessionId,
         path: String,
     },
+    /// Ask each linked computer in `computers` whether it has `path`
+    /// (`Update::FileProbed`, one per computer as it answers).
+    LocateFile {
+        attempt: u64,
+        path: String,
+        computers: Vec<String>,
+    },
+    /// Read `path` from the linked computer `computer` with this desktop's
+    /// own pairing, whichever computer the session runs on.
+    ReadComputerFile {
+        computer: String,
+        path: String,
+    },
     /// An agent's account rate windows (`Update::AccountLimits`).
     LoadAccountLimits {
         agent: String,

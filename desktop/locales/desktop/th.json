@@ -1468,5 +1468,18 @@
   "tool call": "การเรียกใช้เครื่องมือ",
   "Group tool calls": "จัดกลุ่มการเรียกใช้เครื่องมือ",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "การเรียกใช้เครื่องมือระหว่างสองข้อความจะรวมเป็นบรรทัดเดียวที่แสดงการเรียกล่าสุด คลิกเพื่อดูรายการทั้งหมด",
-  "Show the first failed call": "แสดงการเรียกที่ล้มเหลวครั้งแรก"
+  "Show the first failed call": "แสดงการเรียกที่ล้มเหลวครั้งแรก",
+  "File not found": "ไม่พบไฟล์",
+  "Could not open this file": "เปิดไฟล์นี้ไม่ได้",
+  "Looking on {computers}…": "กำลังค้นหาบน {computers}…",
+  "Open from which computer?": "เปิดจากคอมพิวเตอร์เครื่องใด",
+  "This file is on more than one computer.": "ไฟล์นี้อยู่บนคอมพิวเตอร์มากกว่าหนึ่งเครื่อง",
+  "Found on {computers}.": "พบบน {computers}",
+  "Not found on {computers}.": "ไม่พบบน {computers}",
+  "On {computers}, but too large to open (over 25 MB).": "อยู่บน {computers} แต่ใหญ่เกินกว่าจะเปิดได้ (เกิน 25 MB)",
+  "{computers} was busy. Try again.": "{computers} ไม่ว่าง ลองอีกครั้ง",
+  "{computers} could not be reached.": "ติดต่อ {computers} ไม่ได้",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} ยังเปิดไฟล์ให้คอมพิวเตอร์เครื่องอื่นไม่ได้ อัปเดต Muqun Gateway ของเครื่องนั้น",
+  "{computers} refused this desktop. Pair it again.": "{computers} ปฏิเสธเดสก์ท็อปนี้ จับคู่ใหม่อีกครั้ง",
+  "{computers} is not paired with this desktop.": "{computers} ยังไม่ได้จับคู่กับเดสก์ท็อปนี้"
 }

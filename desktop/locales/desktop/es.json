@@ -1468,5 +1468,18 @@
   "tool call": "llamada a herramienta",
   "Group tool calls": "Agrupar llamadas a herramientas",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Las llamadas a herramientas entre dos mensajes se agrupan en una línea que muestra la última; haz clic para ver la lista completa.",
-  "Show the first failed call": "Mostrar la primera llamada fallida"
+  "Show the first failed call": "Mostrar la primera llamada fallida",
+  "File not found": "No se encontró el archivo",
+  "Could not open this file": "No se pudo abrir este archivo",
+  "Looking on {computers}…": "Buscando en {computers}…",
+  "Open from which computer?": "¿Abrir desde qué ordenador?",
+  "This file is on more than one computer.": "Este archivo está en más de un ordenador.",
+  "Found on {computers}.": "Encontrado en {computers}.",
+  "Not found on {computers}.": "No está en {computers}.",
+  "On {computers}, but too large to open (over 25 MB).": "Está en {computers}, pero es demasiado grande para abrirlo (más de 25 MB).",
+  "{computers} was busy. Try again.": "{computers} estaba ocupado. Inténtalo de nuevo.",
+  "{computers} could not be reached.": "No se pudo conectar con {computers}.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} aún no puede abrir archivos para otros ordenadores. Actualiza su Muqun Gateway.",
+  "{computers} refused this desktop. Pair it again.": "{computers} rechazó este escritorio. Vuelve a emparejarlo.",
+  "{computers} is not paired with this desktop.": "{computers} no está emparejado con este escritorio."
 }

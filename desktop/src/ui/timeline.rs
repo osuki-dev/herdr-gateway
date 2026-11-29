@@ -442,7 +442,7 @@ impl SessionTimeline {
 
 /// A linked path without a trailing position: `:line`, `:line:column` or
 /// `#L…`. A path that has none is returned unchanged.
-fn without_position(path: &str) -> &str {
+pub(super) fn without_position(path: &str) -> &str {
     if let Some((file, anchor)) = path.rsplit_once('#') {
         if anchor.starts_with('L') && !file.is_empty() {
             return file;
@@ -477,20 +477,18 @@ impl UiState {
         });
     }
 
-    /// Open a file a timeline card names (a presented file, a glob or grep
-    /// hit) in the viewer. Relative paths are the selected session's; `~/` is
-    /// home. On a remote session, forward the path directly to the remote file
-    /// viewer instead of checking the local filesystem.
+    /// Open a file a timeline card or message names (a presented file, a
+    /// glob or grep hit, a link) on the computer it is on
+    /// ([`UiState::open_timeline_file_on`] without a known origin).
     pub fn open_timeline_file(&mut self, path: &str) {
-        let path = path.trim();
-        let path = path.strip_prefix("file://").unwrap_or(path);
-        let path = path.strip_prefix("localhost").unwrap_or(path);
-        if Self::is_remote_computer_id(&self.active_session_computer()) {
-            if !path.is_empty() {
-                self.open_file(std::path::PathBuf::from(path));
-            }
-            return;
-        }
+        self.open_timeline_file_on(path, None);
+    }
+
+    /// `path` on this computer, if it is here. Relative paths are the
+    /// selected session's; `~/` is home; a trailing position (`notes.md:64`,
+    /// `lib.rs:12:5`, `a.rs#L20`) is dropped when the path with it is not a
+    /// file.
+    pub(super) fn local_timeline_path(&self, path: &str) -> Option<std::path::PathBuf> {
         let resolved = if let Some(rest) = path.strip_prefix("~/") {
             dirs::home_dir().map(|h| h.join(rest))
         } else if std::path::Path::new(path).is_absolute() {
@@ -499,27 +497,12 @@ impl UiState {
             self.current()
                 .and_then(|i| i.directory.as_deref())
                 .map(|d| std::path::Path::new(d).join(path))
-        };
-        // A link may carry a position (`notes.md:64`, `lib.rs:12:5`, `a.rs#L20`);
-        // the file is the path without it.
-        let resolved = resolved.map(|p| {
-            if p.exists() {
-                p
-            } else {
-                p.to_str()
-                    .map(without_position)
-                    .map(std::path::PathBuf::from)
-                    .unwrap_or(p)
-            }
-        });
-        match resolved.filter(|p| p.exists()) {
-            Some(p) => self.open_file(p),
-            None => {
-                let title =
-                    super::copy::tr(self.cfg.general.language, "File not found on this computer");
-                self.toast(title, Some(path.to_string()));
-            }
+        }?;
+        if resolved.exists() {
+            return Some(resolved);
         }
+        let bare = std::path::PathBuf::from(without_position(resolved.to_str()?));
+        bare.exists().then_some(bare)
     }
 
     pub fn session_busy(&self, asid: &str) -> bool {

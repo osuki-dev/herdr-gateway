@@ -1,0 +1,453 @@
+//! A file reference that is not on this computer, looked for on the linked
+//! ones.
+//!
+//! A timeline names files by path: in a tool card that ran on another
+//! computer (its result's `server_id` says which), or in plain prose. A path
+//! that carries its computer opens there. A bare one opens here when it is
+//! here; otherwise each linked computer this desktop is paired with is asked,
+//! at once, through its own `files.present` policy (`POST
+//! /api/mcp/files/present`, the explicit-file read the App uses for another
+//! computer's file) with this desktop's own credential for it. One that has
+//! it opens it in the viewer; two or more are offered to choose from; none
+//! says which computers were asked and which could not be.
+
+use muqun_gateway::agents::{AgentPart, TimelineItem};
+
+use super::copy::tr_ref;
+use super::UiState;
+use crate::config::Language;
+use crate::hub::FileProbe;
+use crate::model::commands::Command;
+use crate::model::tool_view as tv;
+
+/// One lookup: the path and each asked computer's answer (`None` while it
+/// is still being asked), in the order they are preferred.
+#[derive(Debug, Clone)]
+pub struct FileLookup {
+    pub attempt: u64,
+    pub path: String,
+    pub asked: Vec<(String, Option<FileProbe>)>,
+}
+
+/// Where a lookup stands.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum Outcome {
+    /// Some computers have not answered yet: these.
+    Looking(Vec<String>),
+    /// Exactly this one has it.
+    Open(String),
+    /// More than one has it: the owner picks.
+    Choose(Vec<String>),
+    /// None has it, or none that answered.
+    Failed,
+}
+
+impl FileLookup {
+    pub fn outcome(&self) -> Outcome {
+        let pending: Vec<String> = self
+            .asked
+            .iter()
+            .filter(|(_, probe)| probe.is_none())
+            .map(|(computer, _)| computer.clone())
+            .collect();
+        if !pending.is_empty() {
+            return Outcome::Looking(pending);
+        }
+        let mut found: Vec<String> = self
+            .asked
+            .iter()
+            .filter(|(_, probe)| matches!(probe, Some(FileProbe::Found { .. })))
+            .map(|(computer, _)| computer.clone())
+            .collect();
+        match found.len() {
+            0 => Outcome::Failed,
+            1 => Outcome::Open(found.remove(0)),
+            _ => Outcome::Choose(found),
+        }
+    }
+
+    /// Whether asking again could change the answer: a computer was
+    /// unreachable or busy.
+    pub fn retryable(&self) -> bool {
+        self.asked
+            .iter()
+            .any(|(_, probe)| matches!(probe, Some(FileProbe::Unreachable | FileProbe::Busy)))
+    }
+}
+
+/// Which kind of computer a path can only belong to, from its shape. A hint
+/// to skip a computer that certainly cannot have it, never proof that one
+/// does.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Family {
+    Mac,
+    Linux,
+    Windows,
+}
+
+pub fn path_family(path: &str) -> Option<Family> {
+    let b = path.as_bytes();
+    if b.len() >= 3 && b[0].is_ascii_alphabetic() && b[1] == b':' && matches!(b[2], b'\\' | b'/') {
+        return Some(Family::Windows);
+    }
+    if [
+        "/Users/",
+        "/Volumes/",
+        "/Applications/",
+        "/Library/",
+        "/System/",
+    ]
+    .iter()
+    .any(|root| path.starts_with(root))
+    {
+        return Some(Family::Mac);
+    }
+    if ["/home/", "/root/", "/snap/"]
+        .iter()
+        .any(|root| path.starts_with(root))
+    {
+        return Some(Family::Linux);
+    }
+    None
+}
+
+/// A fleet manifest's `os` (`std::env::consts::OS` on the gateway).
+pub fn os_family(os: &str) -> Option<Family> {
+    match os.trim().to_ascii_lowercase().as_str() {
+        "macos" | "darwin" | "mac" | "osx" => Some(Family::Mac),
+        "linux" => Some(Family::Linux),
+        "windows" => Some(Family::Windows),
+        _ => None,
+    }
+}
+
+/// Whether a path names a place on some computer by itself (absolute, `~/`
+/// or a drive), so another computer can be asked for it.
+pub fn is_rooted(path: &str) -> bool {
+    (path.starts_with('/') && !path.starts_with("//"))
+        || path.starts_with("~/")
+        || path_family(path) == Some(Family::Windows)
+}
+
+/// The order to ask in: the computers the session's own calls ran on (most
+/// recent first), then every other one this desktop is paired with, leaving
+/// out any whose known kind cannot have a path of this shape.
+pub fn candidates(
+    path: &str,
+    touched: &[String],
+    paired: &[String],
+    os_of: impl Fn(&str) -> Option<Family>,
+) -> Vec<String> {
+    let family = path_family(path);
+    let mut out: Vec<String> = Vec::new();
+    for computer in touched.iter().chain(paired) {
+        if !paired.contains(computer) || out.contains(computer) {
+            continue;
+        }
+        if let (Some(want), Some(is)) = (family, os_of(computer)) {
+            if want != is {
+                continue;
+            }
+        }
+        out.push(computer.clone());
+    }
+    out
+}
+
+/// One computer's answer, worded.
+pub fn probe_line(language: Language, name: &str, probe: &FileProbe) -> String {
+    let template = match probe {
+        FileProbe::Found { .. } => "Found on {computers}.",
+        FileProbe::Missing => "Not found on {computers}.",
+        FileProbe::TooLarge => "On {computers}, but too large to open (over 25 MB).",
+        FileProbe::Busy => "{computers} was busy. Try again.",
+        FileProbe::Unreachable => "{computers} could not be reached.",
+        FileProbe::Unsupported => {
+            "{computers} cannot open files for other computers. Update its Muqun Gateway."
+        }
+        FileProbe::Refused => "{computers} refused this desktop. Pair it again.",
+        FileProbe::NotPaired => "{computers} is not paired with this desktop.",
+    };
+    tr_ref(language, template).replace("{computers}", name)
+}
+
+/// What the lookup's notice says, and offers.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Summary {
+    pub title: String,
+    pub detail: String,
+    /// Computers to open it from (id, name): the picker.
+    pub choices: Vec<(String, String)>,
+    pub retry: bool,
+}
+
+impl UiState {
+    /// Open a file a timeline card or message names, on the computer it is
+    /// on. `origin` is the computer the reference came from (a tool result's
+    /// `server_id`) when it says; otherwise the path alone decides.
+    pub fn open_timeline_file_on(&mut self, path: &str, origin: Option<&str>) {
+        let path = path.trim();
+        let path = path.strip_prefix("file://").unwrap_or(path);
+        let path = path.strip_prefix("localhost").unwrap_or(path);
+        if path.is_empty() {
+            return;
+        }
+        let session = self.active_session_computer();
+        if let Some(origin) = origin.filter(|o| Self::is_remote_computer_id(o) && *o != session) {
+            if self.remote_gateway_for(origin).is_some() {
+                self.file_lookup = None;
+                self.open_computer_file(origin, super::timeline::without_position(path));
+                return;
+            }
+            if self.is_other_linked_computer(origin) {
+                let language = self.cfg.general.language;
+                let line = probe_line(language, &self.computer_name(origin), &FileProbe::NotPaired);
+                self.toast_error(
+                    tr_ref(language, "Could not open this file"),
+                    Some(format!("{line}\n{path}")),
+                );
+                return;
+            }
+            // Neither paired nor linked: this computer's own id, or one
+            // unknown here. A file that is here opens here.
+            if Self::is_remote_computer_id(&session) {
+                if let Some(local) = self.local_timeline_path(path) {
+                    self.open_file(local);
+                    return;
+                }
+            }
+        }
+        if Self::is_remote_computer_id(&session) {
+            // The session's computer reads it, relative paths included.
+            self.open_file(std::path::PathBuf::from(super::timeline::without_position(
+                path,
+            )));
+            return;
+        }
+        match self.local_timeline_path(path) {
+            Some(local) => self.open_file(local),
+            None => self.look_elsewhere(path),
+        }
+    }
+
+    /// A linked computer of this computer's gateway that is not this one.
+    fn is_other_linked_computer(&self, id: &str) -> bool {
+        self.peers.iter().any(|p| {
+            !matches!(p.server_id.as_str(), "self" | "local")
+                && (p.server_id == id || p.machine_id.as_deref() == Some(id))
+        })
+    }
+
+    /// Ask the linked computers for `path`, which is not on this one.
+    fn look_elsewhere(&mut self, path: &str) {
+        let language = self.cfg.general.language;
+        let file = super::timeline::without_position(path).to_string();
+        let asked = if is_rooted(&file) {
+            let touched = self.touched_computers();
+            let paired = self.paired_computers();
+            candidates(&file, &touched, &paired, |c| self.known_family(c))
+        } else {
+            Vec::new()
+        };
+        if asked.is_empty() {
+            self.file_lookup = None;
+            self.toast(
+                tr_ref(language, "File not found on this computer"),
+                Some(path.to_string()),
+            );
+            return;
+        }
+        self.start_lookup(file, asked);
+    }
+
+    fn start_lookup(&mut self, path: String, computers: Vec<String>) {
+        self.file_lookup_attempts += 1;
+        let attempt = self.file_lookup_attempts;
+        self.file_lookup = Some(FileLookup {
+            attempt,
+            path: path.clone(),
+            asked: computers.iter().map(|c| (c.clone(), None)).collect(),
+        });
+        self.send(Command::LocateFile {
+            attempt,
+            path,
+            computers,
+        });
+    }
+
+    /// One computer answered `Command::LocateFile`.
+    pub fn file_probed(&mut self, attempt: u64, computer: &str, probe: FileProbe) {
+        let Some(lookup) = self.file_lookup.as_mut().filter(|l| l.attempt == attempt) else {
+            return;
+        };
+        if let Some(slot) = lookup.asked.iter_mut().find(|(c, _)| c == computer) {
+            slot.1 = Some(probe);
+        }
+        if let Outcome::Open(found) = lookup.outcome() {
+            let path = lookup.path.clone();
+            self.file_lookup = None;
+            self.open_computer_file(&found, &path);
+        }
+    }
+
+    /// The owner picked `computer` from the lookup's choices.
+    pub fn open_looked_up(&mut self, computer: &str) {
+        if let Some(lookup) = self.file_lookup.take() {
+            self.open_computer_file(computer, &lookup.path);
+        }
+    }
+
+    /// Ask the same computers again.
+    pub fn retry_lookup(&mut self) {
+        if let Some(lookup) = self.file_lookup.take() {
+            let computers = lookup.asked.into_iter().map(|(c, _)| c).collect();
+            self.start_lookup(lookup.path, computers);
+        }
+    }
+
+    pub fn file_lookup_summary(&self) -> Option<Summary> {
+        let lookup = self.file_lookup.as_ref()?;
+        let language = self.cfg.general.language;
+        let names = |ids: &[String]| {
+            ids.iter()
+                .map(|id| self.computer_name(id))
+                .collect::<Vec<_>>()
+                .join(", ")
+        };
+        Some(match lookup.outcome() {
+            Outcome::Looking(pending) => Summary {
+                title: tr_ref(language, "Looking on {computers}…")
+                    .replace("{computers}", &names(&pending)),
+                detail: lookup.path.clone(),
+                choices: Vec::new(),
+                retry: false,
+            },
+            Outcome::Choose(found) => Summary {
+                title: tr_ref(language, "Open from which computer?").to_string(),
+                detail: format!(
+                    "{}\n{}",
+                    tr_ref(language, "This file is on more than one computer."),
+                    lookup.path
+                ),
+                choices: found
+                    .iter()
+                    .map(|id| (id.clone(), self.computer_name(id)))
+                    .collect(),
+                retry: false,
+            },
+            // Opened as it arrives; drawn only for the frame in between.
+            Outcome::Open(_) => return None,
+            Outcome::Failed => {
+                let everywhere_missing = lookup
+                    .asked
+                    .iter()
+                    .all(|(_, p)| matches!(p, Some(FileProbe::Missing)));
+                // This computer was checked first, and has no such file.
+                let mut missing = vec![self.computer_name("local")];
+                let mut lines = Vec::new();
+                let mut others: Vec<(&FileProbe, Vec<String>)> = Vec::new();
+                for (id, probe) in &lookup.asked {
+                    let Some(probe) = probe else { continue };
+                    if *probe == FileProbe::Missing {
+                        missing.push(self.computer_name(id));
+                    } else if let Some((_, ids)) = others.iter_mut().find(|(p, _)| *p == probe) {
+                        ids.push(id.clone());
+                    } else {
+                        others.push((probe, vec![id.clone()]));
+                    }
+                }
+                lines.push(probe_line(
+                    language,
+                    &missing.join(", "),
+                    &FileProbe::Missing,
+                ));
+                for (probe, ids) in others {
+                    lines.push(probe_line(language, &names(&ids), probe));
+                }
+                lines.push(lookup.path.clone());
+                Summary {
+                    title: tr_ref(
+                        language,
+                        if everywhere_missing {
+                            "File not found"
+                        } else {
+                            "Could not open this file"
+                        },
+                    )
+                    .to_string(),
+                    detail: lines.join("\n"),
+                    choices: Vec::new(),
+                    retry: lookup.retryable(),
+                }
+            }
+        })
+    }
+
+    /// The paired remote computers this desktop can ask, most likely first:
+    /// reachable before not, then by name.
+    fn paired_computers(&self) -> Vec<String> {
+        let mut ids: Vec<String> = self
+            .cfg
+            .computers
+            .keys()
+            .filter(|id| self.remote_gateway_for(id).is_some())
+            .cloned()
+            .collect();
+        let unreachable = |id: &str| self.peer_by_id(id).is_some_and(|p| !p.reachable);
+        ids.sort_by_key(|id| (unreachable(id), self.computer_name(id)));
+        ids
+    }
+
+    /// The selected session's items, newest last.
+    fn session_items(&self) -> &[TimelineItem] {
+        self.selected
+            .as_deref()
+            .and_then(|asid| self.timelines.get(asid))
+            .map(|t| t.items.as_slice())
+            .unwrap_or_default()
+    }
+
+    /// The computers the selected session's Muqun calls ran on, most recent
+    /// first, as this desktop's computer ids.
+    fn touched_computers(&self) -> Vec<String> {
+        let mut out: Vec<String> = Vec::new();
+        for item in self.session_items().iter().rev() {
+            let AgentPart::Tool(call) = &item.part else {
+                continue;
+            };
+            let Some(m) = tv::muqun(call) else { continue };
+            let id = m
+                .server_id
+                .filter(|id| self.cfg.computers.contains_key(id))
+                .or_else(|| self.computer_named(m.machine.as_deref()?));
+            if let Some(id) = id.filter(|id| !out.contains(id)) {
+                out.push(id);
+            }
+        }
+        out
+    }
+
+    /// The paired computer called `name`.
+    fn computer_named(&self, name: &str) -> Option<String> {
+        self.cfg
+            .computers
+            .keys()
+            .find(|id| self.computer_name(id).eq_ignore_ascii_case(name))
+            .cloned()
+    }
+
+    /// The kind of computer `id` is, as the session's fleet calls described it.
+    fn known_family(&self, id: &str) -> Option<Family> {
+        let name = self.computer_name(id);
+        self.session_items().iter().rev().find_map(|item| {
+            let AgentPart::Tool(call) = &item.part else {
+                return None;
+            };
+            tv::muqun(call)?
+                .machines
+                .iter()
+                .find(|m| m.label.eq_ignore_ascii_case(&name))
+                .and_then(|m| os_family(m.os.as_deref()?))
+        })
+    }
+}

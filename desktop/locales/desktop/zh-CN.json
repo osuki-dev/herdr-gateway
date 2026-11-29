@@ -1480,5 +1480,18 @@
   "tool call": "次工具调用",
   "Group tool calls": "合并工具调用",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "两条消息之间的工具调用合并为一行，显示最新的调用；点击可展开完整列表。",
-  "Show the first failed call": "查看第一个失败的调用"
+  "Show the first failed call": "查看第一个失败的调用",
+  "File not found": "找不到文件",
+  "Could not open this file": "无法打开此文件",
+  "Looking on {computers}…": "正在 {computers} 上查找…",
+  "Open from which computer?": "从哪台电脑打开？",
+  "This file is on more than one computer.": "不止一台电脑上有这个文件。",
+  "Found on {computers}.": "在 {computers} 上找到。",
+  "Not found on {computers}.": "{computers} 上没有找到。",
+  "On {computers}, but too large to open (over 25 MB).": "在 {computers} 上，但文件太大无法打开（超过 25 MB）。",
+  "{computers} was busy. Try again.": "{computers} 正忙，请重试。",
+  "{computers} could not be reached.": "无法连接 {computers}。",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} 还不能为其他电脑打开文件，请更新它的 Muqun Gateway。",
+  "{computers} refused this desktop. Pair it again.": "{computers} 拒绝了此桌面端，请重新配对。",
+  "{computers} is not paired with this desktop.": "{computers} 尚未与此桌面端配对。"
 }

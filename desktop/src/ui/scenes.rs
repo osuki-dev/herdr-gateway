@@ -762,6 +762,7 @@ include!("scenes_search.rs");
 include!("scenes_composer.rs");
 include!("scenes_lists.rs");
 include!("scenes_tool_groups.rs");
+include!("scenes_remote_files.rs");
 const VIEWER_CODE: &str = r#"//! Retry a flaky request with capped exponential backoff.
 
 use std::time::Duration;
@@ -1007,6 +1008,7 @@ pub fn scenes() -> &'static [Scene] {
         all.extend(composer_scenes());
         all.extend(list_scenes());
         all.extend(tool_group_scenes());
+        all.extend(remote_file_scenes());
         all
     })
 }

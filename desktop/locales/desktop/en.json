@@ -1480,5 +1480,18 @@
   "tool call": "tool call",
   "Group tool calls": "Group tool calls",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.",
-  "Show the first failed call": "Show the first failed call"
+  "Show the first failed call": "Show the first failed call",
+  "File not found": "File not found",
+  "Could not open this file": "Could not open this file",
+  "Looking on {computers}…": "Looking on {computers}…",
+  "Open from which computer?": "Open from which computer?",
+  "This file is on more than one computer.": "This file is on more than one computer.",
+  "Found on {computers}.": "Found on {computers}.",
+  "Not found on {computers}.": "Not found on {computers}.",
+  "On {computers}, but too large to open (over 25 MB).": "On {computers}, but too large to open (over 25 MB).",
+  "{computers} was busy. Try again.": "{computers} was busy. Try again.",
+  "{computers} could not be reached.": "{computers} could not be reached.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} cannot open files for other computers. Update its Muqun Gateway.",
+  "{computers} refused this desktop. Pair it again.": "{computers} refused this desktop. Pair it again.",
+  "{computers} is not paired with this desktop.": "{computers} is not paired with this desktop."
 }

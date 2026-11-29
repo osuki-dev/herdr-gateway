@@ -200,6 +200,18 @@ pub enum Update {
         path: String,
         result: Result<crate::hub::RemoteFile, String>,
     },
+    /// One linked computer's answer to `Command::LocateFile`.
+    FileProbed {
+        attempt: u64,
+        computer: String,
+        probe: crate::hub::FileProbe,
+    },
+    /// A file read from a named linked computer (`Command::ReadComputerFile`).
+    ComputerFileLoaded {
+        computer: String,
+        path: String,
+        result: Result<crate::hub::RemoteFile, crate::hub::FileProbe>,
+    },
     /// An agent's account rate windows as the gateway words them (`None`:
     /// the agent has none to show).
     AccountLimits {
@@ -478,6 +490,8 @@ impl Inbox {
                 | Update::ComputerPairingOutcome { .. }
                 | Update::RemoteComputerInspected { .. }
                 | Update::RemoteComputerAction { .. }
+                | Update::FileProbed { .. }
+                | Update::ComputerFileLoaded { .. }
         ) {
             if let Some(origin) = crate::hub::connection_origin() {
                 let kept = self.computers.lock().unwrap().accept(origin, update);

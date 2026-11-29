@@ -894,8 +894,12 @@ impl UiState {
         editor: &str,
     ) {
         self.close_viewer();
+        // The session's folder is a place on the file's computer only when
+        // the session runs there.
+        let same_computer = self.active_session_computer() == computer;
         let workspace = self
             .current()
+            .filter(|_| same_computer)
             .and_then(|info| info.directory.clone())
             .filter(|d| !d.trim().is_empty())
             .map(PathBuf::from)

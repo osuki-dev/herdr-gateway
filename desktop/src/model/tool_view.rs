@@ -1297,6 +1297,8 @@ pub enum MuqunStatus {
 #[derive(Debug, Clone, PartialEq)]
 pub struct PresentedFile {
     pub path: String,
+    /// The computer the file is on: the result's `server_id`.
+    pub server_id: String,
     pub name: String,
     pub mime: Option<String>,
     pub size: Option<u64>,
@@ -1317,6 +1319,8 @@ pub struct Muqun {
     pub status: MuqunStatus,
     pub files: Vec<PresentedFile>,
     pub machine: Option<String>,
+    /// The computer the call ran on, when its result names it.
+    pub server_id: Option<String>,
     pub task_id: Option<String>,
     pub cwd: Option<String>,
     pub command: Option<String>,
@@ -1410,20 +1414,24 @@ fn result_record(value: &Value, depth: usize) -> Option<Map<String, Value>> {
     }
 }
 
-fn presented_files(result: &Map<String, Value>) -> Vec<PresentedFile> {
-    let server_ok = result
+/// A result's `server_id` when it is a plausible gateway id.
+fn result_server_id(result: &Map<String, Value>) -> Option<&str> {
+    result
         .get("server_id")
         .and_then(Value::as_str)
-        .is_some_and(|id| {
+        .filter(|id| {
             !id.is_empty()
                 && id.len() <= 128
                 && id
                     .bytes()
                     .all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-')
-        });
-    if !server_ok {
+        })
+}
+
+fn presented_files(result: &Map<String, Value>) -> Vec<PresentedFile> {
+    let Some(server_id) = result_server_id(result) else {
         return Vec::new();
-    }
+    };
     let mut out = Vec::new();
     for file in result
         .get("files")
@@ -1454,6 +1462,7 @@ fn presented_files(result: &Map<String, Value>) -> Vec<PresentedFile> {
         }
         out.push(PresentedFile {
             path: path.into(),
+            server_id: server_id.to_string(),
             name,
             mime: pick(rec, &["mime"]).map(str::to_string),
             size: rec.get("size").and_then(Value::as_u64),
@@ -1591,6 +1600,14 @@ pub fn muqun(call: &ToolCall) -> Option<Muqun> {
         machine: text_of(get("machine"))
             .or_else(|| text_of(binding.and_then(|b| b.get("peer_name"))))
             .or_else(|| text_of(input.get("machine"))),
+        server_id: r
+            .and_then(result_server_id)
+            .or_else(|| {
+                binding
+                    .and_then(|b| b.get("peer_server_id"))
+                    .and_then(Value::as_str)
+            })
+            .map(str::to_string),
         task_id: text_of(get("task_id")).or_else(|| text_of(input.get("task_id"))),
         cwd: text_of(input.get("cwd")),
         command,

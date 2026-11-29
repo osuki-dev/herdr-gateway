@@ -1468,5 +1468,18 @@
   "tool call": "개 도구 호출",
   "Group tool calls": "도구 호출 묶기",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "두 메시지 사이의 도구 호출을 최신 호출을 보여 주는 한 줄로 묶습니다. 클릭하면 전체 목록이 열립니다.",
-  "Show the first failed call": "처음 실패한 호출 보기"
+  "Show the first failed call": "처음 실패한 호출 보기",
+  "File not found": "파일을 찾을 수 없음",
+  "Could not open this file": "이 파일을 열 수 없음",
+  "Looking on {computers}…": "{computers}에서 찾는 중…",
+  "Open from which computer?": "어느 컴퓨터에서 열까요?",
+  "This file is on more than one computer.": "이 파일이 여러 컴퓨터에 있습니다.",
+  "Found on {computers}.": "{computers}에서 찾았습니다.",
+  "Not found on {computers}.": "{computers}에서 찾지 못했습니다.",
+  "On {computers}, but too large to open (over 25 MB).": "{computers}에 있지만 너무 커서 열 수 없습니다(25MB 초과).",
+  "{computers} was busy. Try again.": "{computers}이(가) 사용 중이었습니다. 다시 시도하세요.",
+  "{computers} could not be reached.": "{computers}에 연결할 수 없습니다.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers}은(는) 다른 컴퓨터를 위해 파일을 열 수 없습니다. Muqun Gateway를 업데이트하세요.",
+  "{computers} refused this desktop. Pair it again.": "{computers}이(가) 이 데스크톱을 거부했습니다. 다시 페어링하세요.",
+  "{computers} is not paired with this desktop.": "{computers}은(는) 이 데스크톱과 페어링되지 않았습니다."
 }

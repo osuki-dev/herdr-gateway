@@ -52,6 +52,8 @@ const AGENT_CONFIG_CAPABILITY: &str = "agent_config_v1";
 const SEARCH_CAPABILITY: &str = "session_search_v1";
 /// The capability `/api/mcp/upstreams*` comes with.
 const MCP_HUB_CAPABILITY: &str = "mcp_hub_v1";
+/// The capability `POST /api/mcp/files/present` comes with.
+const FILE_PRESENT_CAPABILITY: &str = "mcp_file_present_v1";
 /// The capability `/api/agent-sessions/{asid}/vcs/{overview,stage,unstage,checkout,commit,sync,commits}` comes with.
 const VCS_GIT_OPS_CAPABILITY: &str = "vcs_git_ops_v1";
 /// The capability `/api/agent-sessions/{asid}/vcs/prs` comes with.
@@ -2782,6 +2784,138 @@ impl SessionHub for RemoteHub {
 
     fn task_events(&self) -> Option<broadcast::Receiver<TaskHubEvent>> {
         Some(self.task_events.subscribe())
+    }
+}
+
+/// The file a `files.present` answer offers.
+struct PresentedAsset {
+    id: String,
+    name: String,
+    mime: Option<String>,
+    size: Option<u64>,
+}
+
+/// A `files.present` answer's status, as a [`super::FileProbe`].
+fn probe_of_status(status: u16) -> super::FileProbe {
+    use super::FileProbe;
+    match status {
+        400 | 404 => FileProbe::Missing,
+        413 => FileProbe::TooLarge,
+        401 | 403 | 426 => FileProbe::Refused,
+        500..=599 => FileProbe::Busy,
+        _ => FileProbe::Unreachable,
+    }
+}
+
+impl RemoteHub {
+    /// Ask this gateway (the computer `server_id` names) for `path` under its
+    /// `files.present` policy: the asset id and name it will serve. Nothing
+    /// is read yet. An answer from another computer is refused.
+    async fn present_file(
+        &self,
+        server_id: &str,
+        path: &str,
+    ) -> Result<PresentedAsset, super::FileProbe> {
+        use super::FileProbe;
+        let (status, meta) = self
+            .status_json(Method::GET, &["api", "meta"], &[], None)
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        let offers = meta
+            .get("capabilities")
+            .and_then(Value::as_array)
+            .is_some_and(|caps| {
+                caps.iter()
+                    .any(|c| c.as_str() == Some(FILE_PRESENT_CAPABILITY))
+            });
+        if !offers {
+            return Err(FileProbe::Unsupported);
+        }
+        let (status, answer) = self
+            .status_json(
+                Method::POST,
+                &["api", "mcp", "files", "present"],
+                &[],
+                Some(json!({ "path": path })),
+            )
+            .await
+            .map_err(|_| FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        if answer.get("server_id").and_then(Value::as_str) != Some(server_id) {
+            return Err(FileProbe::Refused);
+        }
+        let file = answer.pointer("/files/0").ok_or(FileProbe::Missing)?;
+        let id = file
+            .get("id")
+            .and_then(Value::as_str)
+            .filter(|id| !id.is_empty() && !id.contains('/'))
+            .ok_or(FileProbe::Missing)?;
+        let name = file
+            .get("name")
+            .and_then(Value::as_str)
+            .filter(|n| !n.is_empty())
+            .map(str::to_owned)
+            .unwrap_or_else(|| {
+                Path::new(path)
+                    .file_name()
+                    .map(|n| n.to_string_lossy().into_owned())
+                    .unwrap_or_else(|| path.to_owned())
+            });
+        Ok(PresentedAsset {
+            id: id.to_owned(),
+            name,
+            mime: file
+                .get("mime")
+                .and_then(Value::as_str)
+                .filter(|m| !m.is_empty())
+                .map(str::to_owned),
+            size: file.get("size").and_then(Value::as_u64),
+        })
+    }
+
+    /// Whether this gateway has `path` and will hand it over.
+    pub(crate) async fn probe_file(&self, server_id: &str, path: &str) -> super::FileProbe {
+        match self.present_file(server_id, path).await {
+            Ok(asset) => super::FileProbe::Found {
+                name: asset.name,
+                size: asset.size,
+            },
+            Err(probe) => probe,
+        }
+    }
+
+    /// Read `path` from this gateway under the same policy as
+    /// [`Self::probe_file`].
+    pub(crate) async fn read_presented_file(
+        &self,
+        server_id: &str,
+        path: &str,
+    ) -> Result<super::RemoteFile, super::FileProbe> {
+        let asset = self.present_file(server_id, path).await?;
+        let (status, bytes) = self
+            .call_bytes(
+                Method::GET,
+                &["api", "assets", &asset.id, "content"],
+                &[],
+                None,
+                None,
+            )
+            .await
+            .map_err(|_| super::FileProbe::Unreachable)?;
+        if !(200..300).contains(&status) {
+            return Err(probe_of_status(status));
+        }
+        Ok(super::RemoteFile {
+            name: asset.name,
+            mime: asset.mime,
+            size: asset.size,
+            bytes,
+        })
     }
 }
 

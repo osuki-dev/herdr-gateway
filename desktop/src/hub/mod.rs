@@ -155,6 +155,30 @@ pub struct RemoteFile {
     pub bytes: Vec<u8>,
 }
 
+/// What one linked computer answered about a file path, asked with this
+/// desktop's own pairing through its `files.present` policy
+/// (`POST /api/mcp/files/present`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum FileProbe {
+    /// It has the file and will serve it.
+    Found { name: String, size: Option<u64> },
+    /// No such file there, or none it shares (hidden, a symlink, outside
+    /// home and temp): the gateway answers both alike.
+    Missing,
+    /// Larger than the gateway hands over (25 MiB).
+    TooLarge,
+    /// Its file reader was busy or slow: worth another try.
+    Busy,
+    /// It did not answer in time, or could not be reached at all.
+    Unreachable,
+    /// Its Gateway predates opening a file by path (`mcp_file_present_v1`).
+    Unsupported,
+    /// It refused this desktop's pairing, or answered as another computer.
+    Refused,
+    /// This desktop holds no pairing for it.
+    NotPaired,
+}
+
 /// Transport definition for one upstream MCP server in Muqun's unified MCP Hub.
 #[derive(Debug, Clone, PartialEq, Eq, serde::Serialize, serde::Deserialize)]
 #[serde(tag = "kind", rename_all = "snake_case")]

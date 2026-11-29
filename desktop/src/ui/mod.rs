@@ -15,6 +15,7 @@ mod desktop_update;
 mod download_panel;
 mod dwindle;
 mod echo;
+pub(crate) mod file_lookup;
 pub mod fx;
 mod gateway_setup;
 pub(crate) mod git_panel;
@@ -729,6 +730,10 @@ pub struct UiState {
     pub voice_form: voice::VoiceForm,
     /// The file viewer overlay ([`UiState::open_file`]).
     pub viewer: Option<viewer::Viewer>,
+    /// A file reference being looked for on the linked computers
+    /// (`ui/file_lookup.rs`), and the last lookup's number.
+    pub file_lookup: Option<file_lookup::FileLookup>,
+    pub file_lookup_attempts: u64,
     /// Sessions open side by side (empty when one session fills the pane).
     pub tiles: Vec<Tile>,
     /// The tile the keyboard and the composer belong to.
@@ -986,6 +991,8 @@ impl UiState {
             demo: false,
             storage: None,
             viewer: None,
+            file_lookup: None,
+            file_lookup_attempts: 0,
             voice: None,
             palette: None,
             tile_pick_query: TextEdit::new(""),
@@ -4258,7 +4265,25 @@ impl UiState {
                 }
                 Update::Ui(action) => self.on_action(action),
                 Update::Detail { asid, result } => self.on_detail(asid, result),
-                Update::RemoteFileLoaded { path, result } => self.remote_file_loaded(&path, result),
+                Update::RemoteFileLoaded { path, result } => {
+                    self.remote_file_loaded(None, &path, result)
+                }
+                Update::FileProbed {
+                    attempt,
+                    computer,
+                    probe,
+                } => self.file_probed(attempt, &computer, probe),
+                Update::ComputerFileLoaded {
+                    computer,
+                    path,
+                    result,
+                } => {
+                    let language = self.cfg.general.language;
+                    let result = result.map_err(|probe| {
+                        file_lookup::probe_line(language, &self.computer_name(&computer), &probe)
+                    });
+                    self.remote_file_loaded(Some(&computer), &path, result)
+                }
                 Update::AccountLimits { agent, limits } => {
                     self.account_limits_loading.remove(&agent);
                     self.account_limits.insert(agent, limits);
@@ -5531,7 +5556,7 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>) -> El {
     shortcuts::mount(s, &k, &mut layer);
     pair_computer::mount(s, &k, &mut layer);
     desktop_update::mount(s, &k, &mut layer);
-    if s.error.is_some() || !s.toasts.is_empty() {
+    if s.error.is_some() || !s.toasts.is_empty() || s.file_lookup.is_some() {
         layer.push(notifications::region(s, &k));
     }
     rune_kit::root(body, layer)

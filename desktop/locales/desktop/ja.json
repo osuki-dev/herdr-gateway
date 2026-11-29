@@ -1468,5 +1468,18 @@
   "tool call": "件のツール呼び出し",
   "Group tool calls": "ツール呼び出しをまとめる",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "2 つのメッセージの間のツール呼び出しを 1 行にまとめ、最新の呼び出しを表示します。クリックすると一覧を表示します。",
-  "Show the first failed call": "最初に失敗した呼び出しを表示"
+  "Show the first failed call": "最初に失敗した呼び出しを表示",
+  "File not found": "ファイルが見つかりません",
+  "Could not open this file": "このファイルを開けませんでした",
+  "Looking on {computers}…": "{computers} で探しています…",
+  "Open from which computer?": "どのコンピュータから開きますか？",
+  "This file is on more than one computer.": "このファイルは複数のコンピュータにあります。",
+  "Found on {computers}.": "{computers} で見つかりました。",
+  "Not found on {computers}.": "{computers} にはありません。",
+  "On {computers}, but too large to open (over 25 MB).": "{computers} にありますが、大きすぎて開けません（25 MB 超）。",
+  "{computers} was busy. Try again.": "{computers} は処理中でした。もう一度お試しください。",
+  "{computers} could not be reached.": "{computers} に接続できませんでした。",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} は他のコンピュータ向けにファイルを開けません。Muqun Gateway を更新してください。",
+  "{computers} refused this desktop. Pair it again.": "{computers} がこのデスクトップを拒否しました。もう一度ペアリングしてください。",
+  "{computers} is not paired with this desktop.": "{computers} はこのデスクトップとペアリングされていません。"
 }

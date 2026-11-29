@@ -61,7 +61,7 @@ fn size_label(bytes: u64) -> String {
 /// A presented file: its name and folder, a click opens it.
 fn file_row(cx: &Tcx, i: usize, file: &tv::PresentedFile) -> El {
     let k = cx.k;
-    let path = file.path.clone();
+    let (path, origin) = (file.path.clone(), file.server_id.clone());
     let mut meta = tv::dirname(&file.path).to_string();
     if let Some(size) = file.size {
         meta = format!("{} · {meta}", size_label(size));
@@ -110,7 +110,7 @@ fn file_row(cx: &Tcx, i: usize, file: &tv::PresentedFile) -> El {
     .cursor(Cursor::Pointer)
     .label(file.name.clone())
     .help(file.path.clone())
-    .on_press(move |s: &mut UiState| s.open_timeline_file(&path))
+    .on_press(move |s: &mut UiState| s.open_timeline_file_on(&path, Some(&origin)))
 }
 
 fn task_goal(k: &rune_kit::Kit, goal: &str) -> El {

@@ -2,10 +2,10 @@
 
 Capabilities: `mcp_server` (the `/mcp` endpoint; present only while
 `mcp.enabled` is true), `fleet`, `task_ledger`, `task_ledger_create`
-(`POST /api/tasks` and the task tree), `task_ledger_pane` (a terminal agent
-as `agent_id`, bound to its pane), `task_ledger_delivery` (`POST /api/tasks`
-takes `delivery: "session" | "pane"`; each discovery agent entry says what
-it can do as `ledgerDelivery`), `task_ledger_complete` (a delegation is
+(`POST /api/tasks` and the task tree), `task_ledger_delivery` (`POST /api/tasks`
+takes `delivery: "session"`; `"pane"` is `501 feature_unsupported`, since
+agents are no longer started in terminal panes; each discovery agent entry
+says what it can do as `ledgerDelivery`), `task_ledger_complete` (a delegation is
 `done` only on an explicit signal: `tasks.complete`, the `MUQUN_TASK_DONE`
 marker, or the device's `POST /api/tasks/{id}/complete`; see
 [Finishing a delegation](#finishing-a-delegation)), `task_ledger_delete`
@@ -206,7 +206,7 @@ says `"truncated": true` when it left older ones out. `tasks.wait` and
 | `fleet.describe` | `machine?`: `"self"` (default, any case), this computer's `machineId` or label, or a linked computer's name (any case) or `machineId` from `fleet.list`; a linked computer's name wins over this computer's label | A compact manifest of that computer: `GET /api/fleet/self`'s fields, but each agent is only `{id, kind, status, version, modes, modelCount}` (mode ids, no model catalog) and each terminal backend `{sessionId, label, kind, connected, version}`. For this computer it also carries `peers`: one `{name, reachable, lastSeen, capabilities, agents, suitableFor}` per linked computer, answered at once from what this gateway last heard (`reachable` is `null` while it was not checked in the last minute; see [Linked computers](#linked-computers)). Naming a linked computer answers its cached manifest at once when it is known to answer; only a computer not checked lately, or with no manifest yet, is waited on: one check and, when it answers, one manifest fetch. What a computer offers: its agents, terminal backends, toolchains with versions, task counts and what it is suitable for. Without machine, this computer plus a short entry per linked computer (peers). |
 | `files.present` | `path`: one absolute path or `~/…`; `machine?`: linked computer selector | Resolves a file using the same explicit-open permissions and asset descriptor as local session files. The App opens or saves it through its saved pairing to `server_id`; no public URL or credentials are returned. Unsupported preview formats remain downloadable. Recognized paths in command and task results also use this handoff, without requiring agents to format a special response. References do not grant permission: access is checked when opened. |
 | `exec.run` | `cwd`: absolute directory (with `machine`: a directory on that computer inside its home, `~` allowed); `command`: shell command, run as `sh -c <command>` with `PAGER=cat` and `GIT_PAGER=cat` (its output goes to the pane's terminal, where a pager would wait for a key; at most 16 KiB); `timeout_s?`: 1..=45, default 30; `machine?`: `"self"` (default) or a linked computer's name, as for `tasks.delegate` | `{task_id, state, exit_code, stdout_tail, duration_ms, pane}`; with `machine`, `{task_id, state, exit_code, stdout_tail, machine}`. Run a shell command in a visible terminal pane on this computer, or on a linked one (see [Commands on another computer](#commands-on-another-computer)), and return its exit code and output tail. Blocks up to timeout_s (max 45); if still running, returns a task_id for tasks.wait. `exit_code` is null while it runs; `pane` is `{session_id, pane_id}`. |
-| `tasks.delegate` | `goal` (at most 32 KiB); `cwd?`: absolute directory; `agent_id?` (default: the primary agent; a terminal agent kind such as `codex` or `claude` starts it in a new pane instead, see [Delegating to a terminal agent](#delegating-to-a-terminal-agent)); `mode?` (for example `build` or `plan`); `model?`: a model id from the agent's catalog for `cwd` (for example `claude-haiku-5-5`), or `<provider_id>/<model_id>` to pick one provider; default: the agent's default. An unknown id is `invalid_arguments` and nothing is created; `variant?`: the model's variant (reasoning effort, for example `high`), applied when the session is created so the first turn uses it; applied only together with `model` (ignored otherwise), and must be one of the model's catalog variants when it lists any (else `invalid_arguments`); `machine?`: `"self"` (default, any case), this computer's `machineId` or label, or a linked computer's name (any case) or `machineId` -- a linked computer's name wins over this computer's label, and `self` always means this one; `cwd`, `agent_id`, `model` and `variant` are then checked by that computer (`~` allowed in `cwd`) | A task view (see [Tasks API](#tasks-api)), filed under the caller's task when the gateway can tell which one it is (see [Task tree](#task-tree)); for a linked computer, a mirror of the task there (see [Delegating to another computer](#delegating-to-another-computer)), with a `note` when the request got no answer. Start a sub-task on an agent, on this computer or (machine) on a linked one: a new session in cwd with your goal as the first prompt (for a terminal agent such as codex or claude, a new terminal pane running it). Returns task_id. If the work will take long, end your turn after delegating; you will be told when it finishes. Use tasks.wait only for short jobs. One hop only: a task another computer handed here cannot hand work to a linked computer (delegation_loop). |
+| `tasks.delegate` | `goal` (at most 32 KiB); `cwd?`: absolute directory; `agent_id?` (default: the primary agent; an agent with no session adapter here, such as a terminal-only CLI, is refused with `feature_unsupported` -- see [Delegating to a terminal agent](#delegating-to-a-terminal-agent)); `mode?` (for example `build` or `plan`); `model?`: a model id from the agent's catalog for `cwd` (for example `claude-haiku-5-5`), or `<provider_id>/<model_id>` to pick one provider; default: the agent's default. An unknown id is `invalid_arguments` and nothing is created; `variant?`: the model's variant (reasoning effort, for example `high`), applied when the session is created so the first turn uses it; applied only together with `model` (ignored otherwise), and must be one of the model's catalog variants when it lists any (else `invalid_arguments`); `machine?`: `"self"` (default, any case), this computer's `machineId` or label, or a linked computer's name (any case) or `machineId` -- a linked computer's name wins over this computer's label, and `self` always means this one; `cwd`, `agent_id`, `model` and `variant` are then checked by that computer (`~` allowed in `cwd`) | A task view (see [Tasks API](#tasks-api)), filed under the caller's task when the gateway can tell which one it is (see [Task tree](#task-tree)); for a linked computer, a mirror of the task there (see [Delegating to another computer](#delegating-to-another-computer)), with a `note` when the request got no answer. Start a sub-task on an agent, on this computer or (machine) on a linked one: a new session in cwd with your goal as the first prompt. Returns task_id. If the work will take long, end your turn after delegating; you will be told when it finishes. Use tasks.wait only for short jobs. One hop only: a task another computer handed here cannot hand work to a linked computer (delegation_loop). |
 | `tasks.wait` | `task_id`; `timeout_s?`: 1..=45, default 30 | The task view, plus `stdout_tail` for a command, and `answer` for a session delegation that is done or `idle_unconfirmed`: the agent's last message in full (`summary` holds only its first 240 characters, on one line). Returns once the task is done, failed, cancelled, `waiting` or `idle_unconfirmed` (its agent stopped without saying it is finished), or when the time is up. Wait up to timeout_s (max 45) for a task to reach done/failed/waiting, or idle_unconfirmed (its agent stopped without completing). Returns the current state and summary. If the work will take long, end your turn after delegating; you will be told when it finishes. Use tasks.wait only for short jobs. |
 | `tasks.read` | `task_id?`: default, the task the calling session works on; `what`: `summary` or `timeline`; `cursor?` (timeline only) | `summary`: the task view. `timeline`: `{task_id, items, cursor}`, the most recent agent items after `cursor`; pass the returned `cursor` to read on. Read a task you created, or (without task_id) the one this session was given: its summary or recent timeline. Your own task's summary lists the computers the user named for it (`mentions`). A command has no timeline. The session's own task is found as `tasks.complete` finds it (see [Finishing a delegation](#finishing-a-delegation)); none found is `task_not_found`. |
 | `tasks.cancel` | `task_id` | The task view after the cancel. Interrupt a task you created. |
@@ -532,152 +532,13 @@ error line as `summary`, or `done` -- since the task and its session exist.
 
 ### Delegating to a terminal agent
 
-`agent_id` may also name a terminal agent the agent catalog lists (`GET
-/api/agents/catalog`: `codex`, `claude`, ...) that is not a session agent
-(`opencode`, `deepseek` and `t3` are session agents: unattached, they are
-`503 agent_unavailable`, never started in a pane). Then, for `POST /api/tasks`
-and `tasks.delegate` alike, the gateway opens a new tab in `cwd` in the first
-reachable terminal session (or the one `session_id` names, see below), names the tab and pane after the task (its
-`title`, see [Tasks API](#tasks-api)), starts the agent in it
-exactly as `POST /api/sessions/{id}/agents/spawn` does (its bypass launch
-arguments, `agent_env`, folder trust for `cwd`) and gives it the goal as its
-first prompt. Claude Code and Codex on a tmux session get it on their command
-line, `claude <launch args> -- '<goal>'` and `codex <launch args> -- '<goal>'`
-(one shell word, quoted so that sh, bash, zsh and fish all read it back
-unchanged: newlines, quotes, `$` and backticks are data, never shell syntax).
-That line is typed at the pane's shell, so the goal ends up in that shell's
-history and, while the agent runs, in the local process list.
-A goal with a backslash or any other control character (a Tab, an Esc, ...), any
-other agent, and every agent on Herdr (whose start waits for an idle agent)
-has it typed once the agent is up instead. Folder trust: Codex gets a `-c
-projects={...}` override for this run (only for directories inside the
-user's home); for Claude Code,
-`projects["<cwd>"].hasTrustDialogAccepted` is set in its user config
-(`$CLAUDE_CONFIG_DIR/.claude.json`, from `agent_env` or the gateway's
-environment, else `~/.claude.json`): merged in place, key order kept, only
-for a directory inside the user's home named without `..`, skipped when the
-file cannot be read. Neither agent's folder trust is set with
-`"agent_trust_folders": false` in `config.json` (see [Agent API](agent-api.md)). `cwd` defaults to the most recent
-task directory for that device (or home if it has none) for `POST /api/tasks`,
-and to wherever the backend opens the tab for `tasks.delegate`; it is not held
-to the spawn route's "a directory the session already has open" fence, as no
-other `POST /api/tasks` directory is. `mode` does not apply and is ignored.
-
-`model` and `variant` are passed to the agent's launch, for this run only
-(the user's own config is never touched): Codex gets `-c model="<model>"`
-and `-c model_reasoning_effort="<variant>"`; Claude Code gets `--model
-<model>` and `--effort <variant>`, each only when its `--help` lists the
-flag -- asked of the binary the user's interactive login shell runs for
-`claude` (with `agent_env`), as a pane's shell would -- a version
-manager's shim is run as found, never resolved through -- and kept until its
-`--version` changes. It is asked in the background, at start and whenever a
-launch finds another program or version; a launch never waits for it and
-uses what is known then (no flag before the first answer). One that fails is
-not asked again for 10 minutes and is warned about once; a flag it lacks is left out (logged), and the task shows what
-did run. As for a session agent, `variant` applies only together
-with `model`. Each must be 1 to 128 of `A-Z a-z 0-9 . _ : / @ + -`, not
-starting with `-` (else `400 unknown_model`). The binding and the task view
-carry the `model` and `variant` the launch passed; for what was not
-passed, Codex's own config (`model`, `model_reasoning_effort`); else
-`model: "default"`, the agent's own. `GET
-/api/tasks/defaults?agent_id=<kind>[&model=..&variant=..]` answers from the
-same resolution for a task not yet made, so the dock and the task row
-agree. `session_id` (`tasks.delegate`: `terminal`) chooses the terminal
-session by its id in `config.json` -- a tmux session or Herdr -- instead of
-the first that answers; an id this computer has no session for is `400
-terminal_unknown` (`invalid_arguments` from `tasks.delegate`), one that does
-not answer `503 no_terminal`. Nothing is created in either case. A delegation
-to a linked computer passes all three on, checked there.
-
-The task is a `delegation`, bound to the pane:
-
-```json
-"binding": { "kind": "pane", "session_id": "default", "pane_id": "w1:p9",
-             "tab_id": "w1:t9", "shell_pid": 4242, "agent_id": "codex" }
-```
-
-The answer comes as soon as the pane exists: the task is `dispatching`, and
-the answer of `POST /api/tasks` carries `"pane_id"` (the pane to open)
-instead of `"asid"`. The agent is started and given the goal in the
-background (that can take up to half a minute); the task then moves to
-`working`, or to `failed` with a `summary` naming the step (`agent: …`,
-`prompt: …`, or `the agent start failed: …` if the start itself broke),
-published as `task.updated`. A typed goal (not one given on the command
-line) must leave the agent's input
-box: the pane is read every second, Enter is pressed once more after 8 s,
-and a goal still sitting there 8 s later fails the task with `the goal was
-not accepted by the agent` (a pane with no input box drawn as rules -- Claude
-Code's -- cannot be told and counts as sent). A task cancelled (or failed) while its agent
-starts is not typed into. A command task's pane binding has
-no `agent_id`, so `binding.kind == "pane"` with an `agent_id` is how a client
-tells a terminal agent's task from a command. A terminal agent that is not on
-`PATH` is `503 agent_unavailable`, and no reachable terminal session `503
-no_terminal` (the same codes over MCP), with nothing created; a pane that
-could not be made is `502 agent_error`, the task recorded `failed`.
-
-An idle terminal agent is not a finished one -- it pauses to think, run a
-tool or wait on a long build, and comes back -- so only an explicit signal
-finishes the task. The agent is given its goal alone (the stored `goal`
-is the goal as given); how to finish is declared by the MCP server, not
-written into the conversation (see [Finishing a delegation](#finishing-a-delegation)).
-A marker line the agent prints
-stays in its pane: a terminal shows what was written. The marker is looked for in the
-pane's recent output (its last 200 lines, unwrapped), not only on its screen,
-so one that scrolled off still counts. It counts when `MUQUN_TASK_DONE:`
-starts a line (after any bullet or markup the agent draws) or follows the
-agent's own words on it (`Done.MUQUN_TASK_DONE: …`; not inside a word, not
-quoted after a backtick or quote mid-sentence), runs to the line's end
-(that rest is the summary), lies below the last line that echoes the
-goal's end (the shell's launch line and the agent's echo of the goal; nothing
-in the goal can complete its task, and a marker whose text the goal holds
-never counts), carries a summary that is not the placeholder or a piece of
-it (`<…`, `…`), and the agent is not working, starting or blocked at that
-poll. The task is then `done` with that summary (one line, at most 240
-characters). The blocked marker, `MUQUN_TASK_BLOCKED: <reason>`, is read by
-the same rules (the last marker line of either kind counts) and makes the
-task [blocked](#blocked).
-
-The task follows the pane as the terminal backend reports it (Herdr's own
-agent state; on tmux, the state read off the screen), polled every 2 s (every
-12 s while it is `idle_unconfirmed` or blocked, backing off to every 60 s
-while nothing changes), recorded with source `pane_follower` (a blocked
-marker: `marker_blocked`) and
-published as `task.updated` like every change. The marker is checked first on
-every poll:
-
-| The pane | The task |
-|---|---|
-| the marker, as above | `done`, `summary` = the marker's summary |
-| a blocked marker not acted on before, the agent not busy | `waiting`, `summary` = the reason |
-| blocked: the agent idle, or still busy before it was seen idle on two polls | stays `waiting` |
-| blocked: the agent working after it was seen idle on two polls (the user answered) | `working` |
-| the agent working | `working` (from `dispatching`, or back from `waiting` or `idle_unconfirmed`); an agent still starting, or idle, while its task is `dispatching` (within the start grace) leaves it there. Claude Code counts as working only with its `esc to interrupt` footer on screen or a new `⏺` row since the poll before |
-| the agent blocked on a menu: an approval or a question | `waiting`, `summary` = the screen's last meaningful line (as for a pause's hint) |
-| the agent idle on two polls in a row, after it was seen working (or after its Herdr state sequence moved), or 30 s after the start | `idle_unconfirmed`, `summary` = a hint: the agent's last prose block when the gateway has a transcript dictionary for it (Claude Code, Codex, ...), else the screen's last line with any letter or digit in it |
-| no agent running in the pane, on two polls in a row, and no marker (a `dispatching` task's agent is given its start timeout plus 15 s first) | `failed`, `summary` = `the agent exited before it finished: <last screen line>` |
-| the pane is gone (or another shell holds its id), and no marker was read before | `failed`, `summary` = `the pane closed: <the last screen line read>` |
-
-`idle_unconfirmed` is a pause, not an end: the task stays open, and moves back
-to `working` when the agent runs again. The backend exposes no assistant
-message and no exit code for a pane agent, so there is no `answer` from
-`tasks.wait` and no `exit_code`, and an agent that leaves its pane without
-printing the marker fails whatever its exit status. The marker is checked on
-the follower's first poll too, so after a gateway restart a task whose agent
-finished meanwhile is settled `done` at once. An assistant in the pane that
-holds the pane's own token can also call `tasks.complete` (see [Finishing a
-delegation](#finishing-a-delegation)).
-
-`tasks.wait` on such a task waits for that follower to record `done`,
-`failed`, `cancelled` or `waiting`; `tasks.read` has no timeline for it
-(`invalid_arguments`); cancelling sends the agent its interrupt key (the key
-the pane interrupt route sends) and marks the task `cancelled`, leaving the
-pane open. The startup and 60 s reconcile restarts the follower of such a task
-when none runs, so a gateway restart does not orphan it. An assistant running
-in the pane that calls `exec.run` or `tasks.delegate` with a pane-bound token
-is filed under this task (see [Task tree](#task-tree)).
-
-There is no separate rate limit, as for the other device routes that start
-work (`POST /api/agent-sessions`, `POST /api/sessions/{id}/tasks`).
+Removed. The gateway no longer starts agents in terminal panes: `tasks.delegate`
+and `POST /api/tasks` with an agent that no session adapter serves (a
+terminal-only CLI from the old catalog, or a custom `agent_commands` entry), or
+with `delivery: "pane"`, answer `feature_unsupported` and record nothing. A
+pane delegation an older gateway recorded fails on the first reconcile pass
+with that reason; its agent is left alone in its terminal. Claude Code, Codex
+and the other native agents take tasks as agent sessions.
 
 ### Finishing a delegation
 

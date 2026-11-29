@@ -7,10 +7,10 @@ name = "muqun-gateway"
 version = "0.14.0"
 edition = "2021"
 license = "Apache-2.0"
-description = "Token-protected mobile gateway for Herdr and tmux terminal workspaces."
+description = "Token-protected mobile gateway for terminal workspaces and agent sessions."
 repository = "https://github.com/osuki-dev/muqun-gateway"
 readme = "README.md"
-keywords = ["terminal", "gateway", "tmux", "herdr", "tailscale"]
+keywords = ["terminal", "gateway", "agents", "pty", "tailscale"]
 categories = ["command-line-utilities"]
 
 [lib]

@@ -678,20 +678,25 @@ impl CodexDriver {
         let parent = tokio::task::spawn_blocking(move || {
             super::child_usage::may_have_children(&check.0, &check.1)
         });
-        if !parent.await.unwrap_or(false) {
-            return;
+        // A thread whose spawn edges are gone may still have children
+        // counted before.
+        let mut live = crate::agents::child_usage::Live::new();
+        if parent.await.unwrap_or(false) {
+            let followed: HashMap<String, TokensUsage> = self
+                .usage
+                .lock()
+                .await
+                .iter()
+                .filter_map(|(id, usage)| Some((id.clone(), usage.total()?.clone())))
+                .collect();
+            let read = id.clone();
+            let spawned = tokio::task::spawn_blocking(move || {
+                super::child_usage::spawned(&home, &read, &followed)
+            });
+            live.insert(id.clone(), spawned.await.unwrap_or_default());
         }
-        let live: HashMap<String, TokensUsage> = self
-            .usage
-            .lock()
-            .await
-            .iter()
-            .filter_map(|(id, usage)| Some((id.clone(), usage.total()?.clone())))
-            .collect();
-        let spawned = tokio::task::spawn_blocking(move || {
-            super::child_usage::spawned_total(&home, &id, &live)
-        });
-        if let Ok(Some(spawned)) = spawned.await {
+        let totals = crate::agents::child_usage::totals(super::KIND, vec![id], live).await;
+        if let Some(spawned) = totals.into_values().next() {
             info.tokens = Some(
                 info.tokens
                     .clone()

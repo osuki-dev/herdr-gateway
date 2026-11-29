@@ -4,6 +4,7 @@ pub mod adapters;
 pub mod approvals;
 pub(crate) mod attachment_images;
 pub(crate) mod auto_approve;
+pub(crate) mod child_usage;
 pub mod compose;
 pub(crate) mod computer_context;
 pub(crate) mod config_routes;

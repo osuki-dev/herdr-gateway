@@ -112,8 +112,8 @@ pub(crate) fn open_store(
 }
 
 /// Attach the durable store to `runtime`: open it, then persist T3
-/// credentials (only when encrypted), restore native Codex sessions and
-/// persist session routes.
+/// credentials (only when encrypted), restore native Codex sessions, keep
+/// counted subagents' usage and persist session routes.
 pub async fn attach_store(
     runtime: &Arc<AgentRuntime>,
     state_dir: &Path,
@@ -134,5 +134,6 @@ pub(crate) async fn attach_opened_store(
         runtime.persist_t3_credentials(db.clone());
     }
     runtime.restore_native_codex_sessions(db.clone());
+    super::child_usage::attach(db.clone());
     runtime.persist_session_routes(db.clone()).await;
 }

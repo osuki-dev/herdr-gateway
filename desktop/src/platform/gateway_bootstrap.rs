@@ -125,11 +125,26 @@ fn packaged_installer(executable: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
 }
 
+/// A development build installs with the repository's own installers (the
+/// channel is stable unless `MUQUN_GATEWAY_CHANNEL=preview`). Only on the
+/// owner's explicit Install: first launch never installs on its own.
+#[cfg(debug_assertions)]
+fn source_installer() -> Option<PathBuf> {
+    let root = Path::new(env!("CARGO_MANIFEST_DIR")).parent()?;
+    let script = root.join("install-desktop.sh");
+    (script.is_file() && root.join("install.sh").is_file()).then_some(script)
+}
+
+#[cfg(not(debug_assertions))]
+fn source_installer() -> Option<PathBuf> {
+    None
+}
+
 pub fn initialize(state_dir: PathBuf, inbox: Arc<Inbox>) {
     let Ok(executable) = std::env::current_exe() else {
         return;
     };
-    let installer = packaged_installer(&executable);
+    let installer = packaged_installer(&executable).or_else(source_installer);
     // An unpackaged Cargo build runs directly from its build profile directory.
     // A damaged installed package still has to pass the Gateway check.
     if installer.is_none()

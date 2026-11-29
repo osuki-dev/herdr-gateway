@@ -118,6 +118,13 @@ pub fn is_preview_build() -> bool {
     INSTALLED.contains("-preview.")
 }
 
+/// Whether Gateway installs and updates follow the preview channel: a
+/// preview Desktop does, and `MUQUN_GATEWAY_CHANNEL=preview` makes any build
+/// do so (development and testing; a stable build is unchanged without it).
+pub fn prefers_preview_gateway() -> bool {
+    is_preview_build() || std::env::var("MUQUN_GATEWAY_CHANNEL").is_ok_and(|c| c == "preview")
+}
+
 pub fn installed_package() -> bool {
     Package::current().is_ok()
 }
@@ -227,7 +234,7 @@ pub async fn check_gateway(installed: Option<String>, is_local: bool) -> Gateway
         GATEWAY_RELEASE_API,
         installed,
         is_local,
-        is_preview_build(),
+        prefers_preview_gateway(),
         gateway_installer_script().is_some(),
         false,
     )
@@ -239,7 +246,7 @@ pub async fn check_gateway_fresh(installed: Option<String>, is_local: bool) -> G
         GATEWAY_RELEASE_API,
         installed,
         is_local,
-        is_preview_build(),
+        prefers_preview_gateway(),
         gateway_installer_script().is_some(),
         true,
     )

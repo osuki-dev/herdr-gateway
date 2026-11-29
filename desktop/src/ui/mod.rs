@@ -643,6 +643,8 @@ pub struct UiState {
     pub agent_inputs: HashMap<String, TextEdit>,
     pub agent_errors: HashMap<String, String>,
     pub mcp_hub: settings::mcp_hub::McpHubState,
+    /// Settings → Agents: the connected gateway's agent settings.
+    pub agent_settings: settings::agents::AgentSettingsView,
     pub cwd_input: TextEdit,
     /// Themes: the library, the gallery, running installs, the link field.
     pub theme_library: Arc<Vec<ThemeEntry>>,
@@ -934,6 +936,7 @@ impl UiState {
             agent_inputs: HashMap::new(),
             agent_errors: HashMap::new(),
             mcp_hub: Default::default(),
+            agent_settings: Default::default(),
             cwd_input,
             theme_library: Arc::new(Vec::new()),
             theme_gallery: Arc::new(GalleryView::default()),
@@ -4296,6 +4299,10 @@ impl UiState {
                     orchestration::poll_active_gateway_runs(self, true);
                 }
                 Update::TasksFailed(why) => self.tasks_view.error = Some(why),
+                Update::AgentSettingsLoaded(result) => self.agent_settings.apply_loaded(result),
+                Update::AgentSettingWritten { kind, result } => {
+                    self.agent_settings.apply_written(kind, result)
+                }
                 Update::McpUpstreamsLoaded { result } => self.mcp_hub.apply_loaded(result),
                 Update::McpUpstreamSaved { id, result } => self.mcp_hub.apply_saved(id, result),
                 Update::McpUpstreamDeleted { id, result } => self.mcp_hub.apply_deleted(id, result),

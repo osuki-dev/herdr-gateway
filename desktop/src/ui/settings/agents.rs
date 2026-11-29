@@ -5,11 +5,171 @@
 use rune::{col, el, row as hrow, text, El};
 use rune_kit::Kit;
 
-use super::{empty, status, Tone};
+use super::{empty, flag_disabled, row, status, Tone};
+use crate::hub::AgentSettings;
 use crate::model::commands::Command;
 use crate::ui::agents::Standing;
 use crate::ui::copy::tr_ref;
 use crate::ui::UiState;
+
+/// What the page knows of the gateway's agent settings. Every value shown
+/// is the gateway's own, as last read: a change is sent, then read back.
+#[derive(Debug, Default)]
+pub struct AgentSettingsView {
+    pub loading: bool,
+    pub loaded: Option<AgentSettings>,
+    /// Why the gateway could not be read.
+    pub error: Option<String>,
+    /// Agents with a change on its way.
+    pub pending: std::collections::HashSet<String>,
+    /// The gateway's refusal of the last change, per agent kind.
+    pub refused: std::collections::HashMap<String, String>,
+}
+
+impl AgentSettingsView {
+    pub fn apply_loaded(&mut self, result: Result<AgentSettings, String>) {
+        self.loading = false;
+        match result {
+            Ok(settings) => {
+                self.loaded = Some(settings);
+                self.error = None;
+            }
+            Err(err) => {
+                // Not reachable: nothing it holds is known now.
+                self.loaded = None;
+                self.error = Some(err);
+            }
+        }
+    }
+
+    pub fn apply_written(&mut self, kind: String, result: Result<(), String>) {
+        self.pending.remove(&kind);
+        match result {
+            Ok(()) => {
+                self.refused.remove(&kind);
+            }
+            Err(err) => {
+                self.refused.insert(kind, err);
+            }
+        }
+    }
+}
+
+impl UiState {
+    pub fn refresh_agent_settings(&mut self) {
+        if self.current_computer() == "all" {
+            return;
+        }
+        self.agent_settings.loading = true;
+        self.send(Command::LoadAgentSettings);
+    }
+
+    fn set_agent_visibility(&mut self, kind: String, hidden: bool) {
+        if !self.agent_settings.pending.insert(kind.clone()) {
+            return;
+        }
+        self.agent_settings.refused.remove(&kind);
+        self.send(Command::SetAgentVisibility { kind, hidden });
+    }
+
+    fn recheck_agent_sign_in(&mut self, kind: String) {
+        if !self.agent_settings.pending.insert(kind.clone()) {
+            return;
+        }
+        self.agent_settings.refused.remove(&kind);
+        self.send(Command::RecheckAgentSignIn { kind });
+    }
+}
+
+/// The settings the gateway holds for agent `id`, as rows.
+fn gateway_rows(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
+    let language = s.cfg.general.language;
+    let view = &s.agent_settings;
+    let picker = tr_ref(language, "Show in new-session pickers");
+    let Some(settings) = view.loaded.as_ref() else {
+        let words = match &view.error {
+            Some(err) => format!(
+                "{}: {err}",
+                tr_ref(language, "Gateway settings unavailable")
+            ),
+            None => tr_ref(language, "Reading the Gateway's settings…").to_string(),
+        };
+        let tone = if view.error.is_some() {
+            Tone::Bad
+        } else {
+            Tone::Quiet
+        };
+        return vec![status(k, &format!("agent-settings-{id}"), tone, words)];
+    };
+    let Some(agent) = settings.agents.iter().find(|a| a.id == id) else {
+        return Vec::new();
+    };
+    let kind = agent.kind.clone();
+    let busy = view.pending.contains(&kind);
+    let mut rows = Vec::new();
+    let (detail, can) = match (&agent.visibility, settings.can_set_visibility) {
+        (Some(_), true) => (
+            tr_ref(
+                language,
+                "Every device of this Gateway lists it when starting a session.",
+            ),
+            true,
+        ),
+        _ => (
+            tr_ref(
+                language,
+                "This Gateway cannot change it (needs agent_visibility): update Muqun Gateway.",
+            ),
+            false,
+        ),
+    };
+    let shown = agent.visibility.as_deref() != Some("hidden");
+    let flag_kind = kind.clone();
+    rows.push(row(
+        k,
+        &format!("agent-visibility-{id}"),
+        picker,
+        detail,
+        flag_disabled(
+            k,
+            &format!("visible-{id}"),
+            shown,
+            picker,
+            !can || busy,
+            move |s: &mut UiState| s.set_agent_visibility(flag_kind.clone(), shown),
+        ),
+    ));
+    if agent.sign_in_failed {
+        let check_kind = kind.clone();
+        let control = super::button(tr_ref(language, "Check again"))
+            .disabled(!settings.can_recheck_sign_in || busy)
+            .on_press(move |s: &mut UiState| s.recheck_agent_sign_in(check_kind.clone()))
+            .build(k)
+            .key(format!("agent-signin-{id}"));
+        rows.push(row(
+            k,
+            &format!("agent-signin-row-{id}"),
+            tr_ref(language, "Sign-in"),
+            tr_ref(
+                language,
+                "The last session open found it signed out. Sign in on that computer, then check again.",
+            ),
+            control,
+        ));
+    }
+    if let Some(refusal) = view.refused.get(&kind) {
+        rows.push(status(
+            k,
+            &format!("agent-refused-{id}"),
+            Tone::Bad,
+            format!(
+                "{}: {refusal}",
+                tr_ref(language, "Gateway refused the change")
+            ),
+        ));
+    }
+    rows
+}
 
 /// The agent's header: its mark, name, version and standing.
 fn head(s: &UiState, k: &Kit, id: &str, standing: Standing, version: Option<&str>) -> El {
@@ -155,6 +315,7 @@ pub(super) fn actions(s: &UiState, k: &Kit) -> Vec<El> {
         .on_press(|s: &mut UiState| {
             s.send(Command::Refresh);
             s.refresh_account_limits(true);
+            s.refresh_agent_settings();
         })
         .build(k)
         .key("agents-refresh")]
@@ -196,6 +357,7 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                         rows.push(usage_card(s, k, &a.id));
                     }
                 }
+                rows.extend(gateway_rows(s, k, &a.id));
                 let expanded = s.agent_details.contains(&a.id);
                 let id = a.id.clone();
                 rows.push(

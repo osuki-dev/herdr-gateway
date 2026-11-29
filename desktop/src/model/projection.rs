@@ -1300,6 +1300,36 @@ impl Core {
                 });
             }
             Command::RefreshTasks => self.refresh_tasks().await,
+            Command::LoadAgentSettings => {
+                let result = self.hub.agent_settings().await.map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentSettingsLoaded(result));
+            }
+            Command::SetAgentVisibility { kind, hidden } => {
+                let result = self
+                    .hub
+                    .set_agent_visibility(&kind, hidden)
+                    .await
+                    .map_err(|e| e.to_string());
+                self.inbox
+                    .push(Update::AgentSettingWritten { kind, result });
+                // What the gateway holds now, whoever changed it last.
+                let settings = self.hub.agent_settings().await.map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentSettingsLoaded(settings));
+            }
+            Command::RecheckAgentSignIn { kind } => {
+                let result = self
+                    .hub
+                    .recheck_agent_sign_in(&kind)
+                    .await
+                    .map_err(|e| e.to_string());
+                self.inbox
+                    .push(Update::AgentSettingWritten { kind, result });
+                let settings = self.hub.agent_settings().await.map_err(|e| e.to_string());
+                self.inbox.push(Update::AgentSettingsLoaded(settings));
+                if let Ok(agents) = self.hub.agents().await {
+                    self.inbox.push(Update::Agents(agents));
+                }
+            }
             Command::LoadMcpUpstreams => {
                 let result = match self.hub.list_mcp_upstreams().await {
                     Ok(list) => Ok(list),

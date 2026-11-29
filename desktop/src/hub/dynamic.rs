@@ -297,6 +297,21 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.snapshot(asid).await })
     }
 
+    fn agent_settings(&self) -> HubFuture<'_, super::AgentSettings> {
+        let active = self.active();
+        Box::pin(async move { active.agent_settings().await })
+    }
+
+    fn set_agent_visibility<'a>(&'a self, kind: &'a str, hidden: bool) -> HubFuture<'a, ()> {
+        let active = self.active();
+        Box::pin(async move { active.set_agent_visibility(kind, hidden).await })
+    }
+
+    fn recheck_agent_sign_in<'a>(&'a self, kind: &'a str) -> HubFuture<'a, ()> {
+        let active = self.active();
+        Box::pin(async move { active.recheck_agent_sign_in(kind).await })
+    }
+
     fn account_limits<'a>(
         &'a self,
         agent: &'a str,

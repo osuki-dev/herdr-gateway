@@ -16,7 +16,7 @@ pub(crate) mod local_gateway;
 pub(crate) mod remote_computer;
 pub(super) mod revoke_device;
 pub use diagnostics::DiagnosticFilter;
-mod agents;
+pub(super) mod agents;
 mod appearance;
 mod general;
 mod keys;
@@ -141,7 +141,10 @@ pub(super) fn open(s: &mut UiState, tab: SettingsTab) {
             s.refresh_local_pairings();
             s.refresh_local_gateway_control();
         }
-        SettingsTab::Agents => s.refresh_account_limits(false),
+        SettingsTab::Agents => {
+            s.refresh_account_limits(false);
+            s.refresh_agent_settings();
+        }
         SettingsTab::McpHub => s.refresh_mcp_upstreams(),
         SettingsTab::Themes => s.send(Command::ThemeRefresh),
         SettingsTab::Plugins => s.refresh_runtimes(),

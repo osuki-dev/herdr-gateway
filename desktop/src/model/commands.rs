@@ -419,6 +419,17 @@ pub enum Command {
     },
     /// Load external upstream MCP servers from the active Gateway's MCP Hub.
     LoadMcpUpstreams,
+    /// Read the connected gateway's agent settings.
+    LoadAgentSettings,
+    /// Show or hide an agent in new-session pickers on the gateway.
+    SetAgentVisibility {
+        kind: String,
+        hidden: bool,
+    },
+    /// Ask the gateway to forget an agent's failed sign-in.
+    RecheckAgentSignIn {
+        kind: String,
+    },
     /// Create or update one upstream MCP server in the active Gateway's MCP Hub.
     UpsertMcpUpstream {
         id: String,

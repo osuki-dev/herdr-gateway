@@ -67,6 +67,12 @@ USAGE
       IFS= read -r version < "$(dirname "$helper")/VERSION"
       case "$version" in *-preview.*) channel=preview ;; esac
     fi
+    # Development and testing only: pick the Gateway channel explicitly.
+    case "${MUQUN_GATEWAY_CHANNEL:-}" in
+      '') ;;
+      stable|preview) channel=$MUQUN_GATEWAY_CHANNEL ;;
+      *) echo 'MUQUN_GATEWAY_CHANNEL must be stable or preview' >&2; exit 2 ;;
+    esac
     echo "Installing $channel Gateway using its official installer."
     exec sh "$helper" --channel "$channel" ;;
 esac

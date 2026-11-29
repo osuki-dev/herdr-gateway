@@ -638,6 +638,29 @@ pub struct SearchPage {
     pub indexing: SearchIndexing,
 }
 
+/// One agent's settings as the gateway holds them (`GET /api/discovery`).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSetting {
+    pub id: String,
+    /// What `PUT /api/agents/{kind}/visibility` addresses.
+    pub kind: String,
+    /// `"auto"` or `"hidden"`; `None` from a gateway that does not report it.
+    pub visibility: Option<String>,
+    /// The last session open failed because the agent was not signed in.
+    pub sign_in_failed: bool,
+}
+
+/// The agent settings a gateway exposes, and which of them it lets a
+/// client change (its capabilities).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AgentSettings {
+    pub agents: Vec<AgentSetting>,
+    /// `agent_visibility`: `PUT /api/agents/{kind}/visibility`.
+    pub can_set_visibility: bool,
+    /// `agent_signin_state`: `POST /api/agents/{kind}/signin-check`.
+    pub can_recheck_sign_in: bool,
+}
+
 /// Where a hub's sessions run.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubMode {
@@ -752,6 +775,32 @@ pub trait SessionHub: Send + Sync {
     /// The same snapshot, read without preparing anything where the hub can
     /// (the gateway's mirror): for re-reading a session that is already open.
     fn snapshot<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, AgentSessionSnapshot>;
+    /// The agent settings this gateway holds. Unsupported by default.
+    fn agent_settings(&self) -> HubFuture<'_, AgentSettings> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent settings".into(),
+            )))
+        })
+    }
+    /// Show (`hidden = false`) or hide an agent in new-session pickers, for
+    /// every device of this gateway. Unsupported by default.
+    fn set_agent_visibility<'a>(&'a self, _kind: &'a str, _hidden: bool) -> HubFuture<'a, ()> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent visibility".into(),
+            )))
+        })
+    }
+    /// Forget a failed sign-in so the next session open asks the agent
+    /// again. Unsupported by default.
+    fn recheck_agent_sign_in<'a>(&'a self, _kind: &'a str) -> HubFuture<'a, ()> {
+        Box::pin(async {
+            Err(HubError::Agent(AgentError::Unsupported(
+                "agent sign-in check".into(),
+            )))
+        })
+    }
     /// The agent's provider-account rate windows (`GET /api/agents/{id}/account-limits`),
     /// as the gateway words them. Unsupported by default.
     fn account_limits<'a>(

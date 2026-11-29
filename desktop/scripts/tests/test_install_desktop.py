@@ -331,6 +331,19 @@ cp "$FIXTURES/$name" "$out"''',
                        check=True, capture_output=True)
         self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel stable\n")
 
+    def test_gateway_channel_override_selects_preview_for_testing(self):
+        directory = self.root / "installed helpers"
+        directory.mkdir()
+        shutil.copy2(ROOT / "install-desktop.sh", directory)
+        (directory / "install.sh").write_bytes(self.helper)
+        env = {**self.env, "MUQUN_GATEWAY_CHANNEL": "preview"}
+        subprocess.run(["sh", directory / "install-desktop.sh", "--gateway-only"], env=env,
+                       check=True, capture_output=True)
+        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel preview\n")
+        bad = subprocess.run(["sh", directory / "install-desktop.sh", "--gateway-only"],
+                             env={**self.env, "MUQUN_GATEWAY_CHANNEL": "nightly"}, capture_output=True)
+        self.assertNotEqual(bad.returncode, 0)
+
     def test_incomplete_gateway_keeps_desktop_and_allows_manual_retry(self):
         self.fixture(STABLE)
         self.env["GATEWAY_EXIT"] = "1"

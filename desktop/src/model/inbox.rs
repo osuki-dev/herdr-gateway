@@ -324,6 +324,13 @@ pub enum Update {
         files: Vec<(String, usize, usize)>,
     },
     /// Built-in Muqun MCP server + upstream MCP Hub servers loaded from Gateway.
+    /// The gateway's agent settings, as read now.
+    AgentSettingsLoaded(Result<crate::hub::AgentSettings, String>),
+    /// A change to one agent's settings was answered (then re-read).
+    AgentSettingWritten {
+        kind: String,
+        result: Result<(), String>,
+    },
     McpUpstreamsLoaded {
         result: Result<crate::hub::McpHubSnapshot, crate::hub::McpHubError>,
     },

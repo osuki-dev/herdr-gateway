@@ -42,6 +42,10 @@ const WS_WRITE_TIMEOUT: Duration = Duration::from_secs(10);
 /// How long an answer about the gateway's capabilities holds: a gateway
 /// upgraded under a running desktop is noticed within this.
 const CAPABILITIES_FRESH: Duration = Duration::from_secs(60);
+/// The capability `PUT /api/agents/{kind}/visibility` comes with.
+const AGENT_VISIBILITY_CAPABILITY: &str = "agent_visibility";
+/// The capability `POST /api/agents/{kind}/signin-check` comes with.
+const AGENT_SIGNIN_CAPABILITY: &str = "agent_signin_state";
 /// The capability `GET /api/search` comes with.
 const SEARCH_CAPABILITY: &str = "session_search_v1";
 /// The capability `/api/mcp/upstreams*` comes with.
@@ -942,6 +946,73 @@ impl SessionHub for RemoteHub {
                 .cloned()
                 .unwrap_or(Value::Array(Vec::new()));
             decode(agents)
+        })
+    }
+
+    fn agent_settings(&self) -> HubFuture<'_, super::AgentSettings> {
+        Box::pin(async move {
+            let json = self
+                .call(Method::GET, &["api", "discovery"], &[], None)
+                .await?;
+            let agents = json
+                .pointer("/planes/agents/agents")
+                .and_then(Value::as_array)
+                .into_iter()
+                .flatten()
+                .filter_map(|agent| {
+                    let id = agent["id"].as_str()?.to_owned();
+                    Some(super::AgentSetting {
+                        kind: agent["kind"].as_str().unwrap_or(&id).to_owned(),
+                        visibility: agent["visibility"].as_str().map(str::to_owned),
+                        sign_in_failed: agent.get("signInFailedAtMs").is_some(),
+                        id,
+                    })
+                })
+                .collect();
+            Ok(super::AgentSettings {
+                agents,
+                can_set_visibility: self.has_capability(AGENT_VISIBILITY_CAPABILITY).await?,
+                can_recheck_sign_in: self.has_capability(AGENT_SIGNIN_CAPABILITY).await?,
+            })
+        })
+    }
+
+    fn set_agent_visibility<'a>(&'a self, kind: &'a str, hidden: bool) -> HubFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.has_capability(AGENT_VISIBILITY_CAPABILITY).await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "This Gateway cannot change agent visibility (agent_visibility); update Muqun Gateway".into(),
+                )));
+            }
+            let visibility = if hidden { "hidden" } else { "auto" };
+            Self::unit(
+                self.call(
+                    Method::PUT,
+                    &["api", "agents", kind, "visibility"],
+                    &[],
+                    Some(json!({ "visibility": visibility })),
+                )
+                .await,
+            )
+        })
+    }
+
+    fn recheck_agent_sign_in<'a>(&'a self, kind: &'a str) -> HubFuture<'a, ()> {
+        Box::pin(async move {
+            if !self.has_capability(AGENT_SIGNIN_CAPABILITY).await? {
+                return Err(HubError::Agent(AgentError::Unsupported(
+                    "This Gateway cannot re-check a sign-in (agent_signin_state); update Muqun Gateway".into(),
+                )));
+            }
+            Self::unit(
+                self.call(
+                    Method::POST,
+                    &["api", "agents", kind, "signin-check"],
+                    &[],
+                    None,
+                )
+                .await,
+            )
         })
     }
 
@@ -4248,6 +4319,93 @@ mod tests {
             }
         });
         (base_url, handle)
+    }
+
+    /// A gateway with or without `agent_visibility`, recording the writes it got.
+    async fn agent_settings_gateway(
+        capable: bool,
+    ) -> (
+        RemoteHub,
+        Arc<Mutex<Vec<String>>>,
+        tokio::task::JoinHandle<()>,
+    ) {
+        let writes = Arc::new(Mutex::new(Vec::new()));
+        let seen = writes.clone();
+        let (url, server) = spawn_http_mock(move |method, path, body| {
+            let seen = seen.clone();
+            async move {
+                match (method.as_str(), path.as_str()) {
+                    ("GET", "/api/meta") => {
+                        let caps = if capable {
+                            json!(["agent_visibility", "agent_signin_state"])
+                        } else {
+                            json!([])
+                        };
+                        (200, json!({ "capabilities": caps }).to_string())
+                    }
+                    ("GET", "/api/discovery") => (
+                        200,
+                        json!({"planes": {"agents": {"agents": [
+                            {"id": "codex", "kind": "codex", "visibility": "auto"}
+                        ]}}})
+                        .to_string(),
+                    ),
+                    ("PUT", "/api/agents/codex/visibility") => {
+                        seen.lock().unwrap().push(body);
+                        (
+                            403,
+                            json!({"error": {"code": "forbidden", "message": "only the owner may change agents"}})
+                                .to_string(),
+                        )
+                    }
+                    _ => (404, json!({"error": {"code": "not_found"}}).to_string()),
+                }
+            }
+        })
+        .await;
+        let hub = RemoteHub::client(
+            LocalGateway {
+                url,
+                token: "test-token".into(),
+                device_id: None,
+                transport_key: None,
+            },
+            reqwest::redirect::Policy::none(),
+        )
+        .unwrap();
+        let hub = Arc::try_unwrap(hub).ok().unwrap();
+        (hub, writes, server)
+    }
+
+    #[tokio::test]
+    async fn agent_settings_follow_the_gateway_its_refusals_and_its_capabilities() {
+        let (hub, writes, server) = agent_settings_gateway(true).await;
+        let settings = hub.agent_settings().await.unwrap();
+        assert!(settings.can_set_visibility);
+        assert_eq!(settings.agents[0].visibility.as_deref(), Some("auto"));
+        let refused = hub.set_agent_visibility("codex", true).await.unwrap_err();
+        assert!(
+            refused
+                .to_string()
+                .contains("only the owner may change agents"),
+            "the gateway's own words: {refused}"
+        );
+        assert_eq!(
+            writes.lock().unwrap().len(),
+            1,
+            "asked once, not another way"
+        );
+        server.abort();
+
+        // An older gateway: the change is unavailable and never sent.
+        let (hub, writes, server) = agent_settings_gateway(false).await;
+        assert!(!hub.agent_settings().await.unwrap().can_set_visibility);
+        assert!(matches!(
+            hub.set_agent_visibility("codex", true).await,
+            Err(HubError::Agent(AgentError::Unsupported(_)))
+        ));
+        assert!(writes.lock().unwrap().is_empty());
+        server.abort();
     }
 
     #[tokio::test]

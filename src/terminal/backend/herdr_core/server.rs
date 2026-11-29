@@ -200,95 +200,212 @@ pub fn session_socket(configured: &str) -> anyhow::Result<PathBuf> {
         return Ok(default);
     }
     static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let chosen = retired_socket_choice(Path::new(&legacy), default, &MOVED, held_by_own_server);
+    let chosen =
+        retired_socket_choice(
+            Path::new(&legacy),
+            default,
+            &MOVED,
+            |socket| match binary_root() {
+                Ok(root) => retired_state(socket, &root),
+                Err(_) => Retired::Unknown,
+            },
+        );
     if let Some(note) = note {
         if chosen == Path::new(&legacy) {
             if fs::read_to_string(&note).ok().as_deref().map(str::trim) != Some(legacy.as_str()) {
                 let _ = fs::write(&note, &legacy);
             }
-        } else {
+        } else if MOVED.load(std::sync::atomic::Ordering::Acquire) {
             let _ = fs::remove_file(&note);
         }
     }
     Ok(chosen)
 }
 
+/// What a retired `socket_path` holds, as far as can be told now.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum Retired {
+    /// A server of this gateway's own copy, reached through a private
+    /// directory, reported live terminals there.
+    Held,
+    /// Certainly nothing to stay for: an unusable or non-private path,
+    /// nothing listening, another user's or another copy's server, or this
+    /// gateway's own server with no live terminal.
+    Gone,
+    /// Could not be told right now (a failed or garbled answer).
+    Unknown,
+}
+
 /// Where the terminals are while a retired `socket_path` is still in a
-/// config: `legacy` as long as `held` says a server of this gateway's own
-/// copy has live terminals there (asked at most every 15 s), else
-/// `default`, for good once moved (`moved`). Logged once each way.
+/// config: `legacy` only while `state` says [`Retired::Held`] (asked at most
+/// every 15 s). [`Retired::Gone`] moves to `default` for good (`moved`);
+/// [`Retired::Unknown`] uses `default` for now and asks again later, so a
+/// passing failure never strands live terminals and never keeps an
+/// unidentified socket. Logged once each way.
 pub(crate) fn retired_socket_choice(
     legacy: &Path,
     default: PathBuf,
     moved: &std::sync::atomic::AtomicBool,
-    held: impl Fn(&Path) -> bool,
+    state: impl Fn(&Path) -> Retired,
 ) -> PathBuf {
-    use std::sync::atomic::Ordering;
-    use std::sync::Mutex;
-    static CHECKED: Mutex<Option<(PathBuf, Instant, bool)>> = Mutex::new(None);
-    static KEPT_LOGGED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+    use std::sync::atomic::{AtomicBool, Ordering};
+    static CHECKED: Mutex<Option<(PathBuf, Instant, Retired)>> = Mutex::new(None);
+    static KEPT_LOGGED: AtomicBool = AtomicBool::new(false);
+    static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
     if moved.load(Ordering::Acquire) {
         return default;
     }
     let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    let still = match checked.as_ref() {
-        Some((path, at, still)) if path == legacy && at.elapsed() < Duration::from_secs(15) => {
-            *still
+    let found = match checked.as_ref() {
+        Some((path, at, found)) if path == legacy && at.elapsed() < Duration::from_secs(15) => {
+            *found
         }
         _ => {
-            let still = held(legacy);
-            *checked = Some((legacy.to_path_buf(), Instant::now(), still));
-            still
+            let found = state(legacy);
+            *checked = Some((legacy.to_path_buf(), Instant::now(), found));
+            found
         }
     };
-    if still {
-        if !KEPT_LOGGED.swap(true, Ordering::AcqRel) {
-            tracing::warn!(
-                "the built-in terminal stays on {} while its terminals there are open; it moves \
-                 to {} once they are closed (socket_path is no longer a setting)",
-                legacy.display(),
-                default.display()
-            );
+    match found {
+        Retired::Held => {
+            if !KEPT_LOGGED.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "the built-in terminal stays on {} while its terminals there are open; it \
+                     moves to {} once they are closed (socket_path is no longer a setting)",
+                    legacy.display(),
+                    default.display()
+                );
+            }
+            legacy.to_path_buf()
         }
-        return legacy.to_path_buf();
+        Retired::Unknown => {
+            if !UNKNOWN_LOGGED.swap(true, Ordering::AcqRel) {
+                tracing::warn!(
+                    "could not tell whether this gateway's terminal server on {} still holds \
+                     terminals; using {} meanwhile and asking again",
+                    legacy.display(),
+                    default.display()
+                );
+            }
+            default
+        }
+        Retired::Gone => {
+            if !moved.swap(true, Ordering::AcqRel) {
+                tracing::info!(
+                    "the built-in terminal uses {}; the socket_path {} in the config is \
+                     ignored and dropped when the config is next written",
+                    default.display(),
+                    legacy.display()
+                );
+            }
+            default
+        }
     }
-    if !moved.swap(true, Ordering::AcqRel) {
-        tracing::info!(
-            "the built-in terminal uses {}; the socket_path {} in the config is ignored and \
-             dropped when the config is next written",
-            default.display(),
-            legacy.display()
-        );
-    }
-    default
 }
 
-/// Whether a server running from this gateway's own copy may hold live
-/// terminals on `socket`. Nothing listening, or another copy's server (left
-/// alone as ever), is no reason to stay; a server of its own that does not
-/// answer clearly is, since moving away from it would leave its terminals
-/// unseen.
-fn held_by_own_server(socket: &Path) -> bool {
-    match probe(socket) {
-        Ok(None) => return false,
-        Ok(Some(_)) => {}
-        Err(_) => return true,
+/// What the retired socket `socket` holds: [`Retired::Held`] only when its
+/// directory passes the private-directory checks, the kernel says the
+/// listening process is this user's and runs from this gateway's own copy
+/// under `root`, and that server lists a live terminal.
+pub(crate) fn retired_state(socket: &Path, root: &Path) -> Retired {
+    if checked_socket(&socket.to_string_lossy()).is_err() {
+        return Retired::Gone;
     }
-    let Ok(root) = binary_root() else {
-        return true;
-    };
-    match ensure_own(socket, &root) {
-        Ok(()) => {}
-        Err(error) if error.downcast_ref::<ForeignServer>().is_some() => return false,
-        Err(_) => return true,
+    match listener_ownership(socket, root) {
+        Ok(Some(true)) => {}
+        Ok(Some(false)) | Ok(None) => return Retired::Gone,
+        Err(_) => return Retired::Unknown,
+    }
+    match probe(socket) {
+        Ok(Some(_)) => {}
+        _ => return Retired::Unknown,
     }
     match request(socket, "terminal.list", json!({ "all": false })) {
         Ok(Some(reply)) => match reply["result"]["terminals"].as_array() {
-            Some(terminals) => terminals.iter().any(|t| t["state"] == "live"),
-            None => true,
+            Some(terminals) if terminals.iter().any(|t| t["state"] == "live") => Retired::Held,
+            Some(_) => Retired::Gone,
+            None => Retired::Unknown,
         },
-        _ => true,
+        _ => Retired::Unknown,
     }
+}
+
+/// Whether the process listening on `socket` is this gateway's own copy:
+/// `None` when nothing listens, `Some(false)` for another user's process or
+/// another executable. Taken from the kernel's peer credentials, never from
+/// anything the server says about itself.
+fn listener_ownership(socket: &Path, root: &Path) -> anyhow::Result<Option<bool>> {
+    let Ok(stream) = UnixStream::connect(socket) else {
+        return Ok(None);
+    };
+    let (pid, uid) = peer_credentials(&stream)?;
+    // SAFETY: geteuid has no preconditions.
+    if uid != unsafe { libc::geteuid() } {
+        return Ok(Some(false));
+    }
+    #[cfg(test)]
+    if pid == std::process::id() {
+        // A test's in-process stand-in for herdr-core.
+        return Ok(Some(true));
+    }
+    let exe = process_executable(pid)
+        .with_context(|| format!("cannot tell which executable runs pid {pid}"))?;
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    Ok(Some(exe.starts_with(&root)))
+}
+
+/// The pid and uid of the process at the other end of `stream`, from the
+/// kernel: `SO_PEERCRED` on Linux, `LOCAL_PEERPID` and `getpeereid` on macOS.
+#[cfg(any(target_os = "linux", target_os = "android"))]
+fn peer_credentials(stream: &UnixStream) -> anyhow::Result<(u32, u32)> {
+    use std::os::fd::AsRawFd as _;
+    let mut cred = libc::ucred {
+        pid: 0,
+        uid: 0,
+        gid: 0,
+    };
+    let mut len = std::mem::size_of::<libc::ucred>() as libc::socklen_t;
+    // SAFETY: a valid socket and an out-buffer of the advertised size.
+    let rc = unsafe {
+        libc::getsockopt(
+            stream.as_raw_fd(),
+            libc::SOL_SOCKET,
+            libc::SO_PEERCRED,
+            (&mut cred as *mut libc::ucred).cast(),
+            &mut len,
+        )
+    };
+    anyhow::ensure!(rc == 0 && cred.pid > 0, "no peer credentials");
+    Ok((cred.pid as u32, cred.uid))
+}
+
+#[cfg(target_os = "macos")]
+fn peer_credentials(stream: &UnixStream) -> anyhow::Result<(u32, u32)> {
+    use std::os::fd::AsRawFd as _;
+    let fd = stream.as_raw_fd();
+    let mut pid: libc::pid_t = 0;
+    let mut len = std::mem::size_of::<libc::pid_t>() as libc::socklen_t;
+    // SAFETY: a valid socket and an out-buffer of the advertised size.
+    let rc = unsafe {
+        libc::getsockopt(
+            fd,
+            libc::SOL_LOCAL,
+            libc::LOCAL_PEERPID,
+            (&mut pid as *mut libc::pid_t).cast(),
+            &mut len,
+        )
+    };
+    anyhow::ensure!(rc == 0 && pid > 0, "no peer pid");
+    let (mut uid, mut gid): (libc::uid_t, libc::gid_t) = (0, 0);
+    // SAFETY: a valid socket and two out-parameters.
+    let rc = unsafe { libc::getpeereid(fd, &mut uid, &mut gid) };
+    anyhow::ensure!(rc == 0, "no peer uid");
+    Ok((pid as u32, uid))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "android", target_os = "macos")))]
+fn peer_credentials(_stream: &UnixStream) -> anyhow::Result<(u32, u32)> {
+    anyhow::bail!("peer credentials are not available on this platform")
 }
 
 /// `configured` as a socket whose directory is private.
@@ -537,12 +654,22 @@ impl std::error::Error for ForeignServer {}
 /// environment and state location across every restart and upgrade, so the
 /// gateway leaves it, and its terminals, alone.
 fn ensure_own(socket: &Path, root: &Path) -> anyhow::Result<()> {
-    let status = request(socket, "server.status", json!({}))?
+    // Who listens, from the kernel: not a pid the server reports itself.
+    let stream = UnixStream::connect(socket)
         .with_context(|| format!("herdr-core on {} went away", socket.display()))?;
-    let pid = status["result"]["pid"]
-        .as_u64()
-        .and_then(|pid| u32::try_from(pid).ok())
-        .with_context(|| format!("herdr-core on {} did not report its pid", socket.display()))?;
+    let (pid, uid) = peer_credentials(&stream)
+        .with_context(|| format!("cannot tell who runs herdr-core on {}", socket.display()))?;
+    drop(stream);
+    // SAFETY: geteuid has no preconditions.
+    let euid = unsafe { libc::geteuid() };
+    if uid != euid {
+        return Err(ForeignServer(format!(
+            "the herdr-core server on {} runs as uid {uid}, not this user; it and its \
+             terminals are left running",
+            socket.display()
+        ))
+        .into());
+    }
     #[cfg(test)]
     if pid == std::process::id() {
         // A test's in-process stand-in for herdr-core.
@@ -682,28 +809,122 @@ fn run(cmd: &mut Command, timeout: Duration) -> anyhow::Result<()> {
 mod tests {
     use super::*;
 
-    /// A retired socket is followed only while this gateway's own server
-    /// holds live terminals there; once it does not, the default socket is
-    /// used for good, even if the old one fills again.
+    /// A retired socket is followed only while it is positively held; a
+    /// passing failure uses the default socket without giving the old one
+    /// up, and once it is certainly empty the default is used for good.
     #[test]
     fn a_retired_socket_is_kept_only_while_it_holds_terminals() {
         let moved = std::sync::atomic::AtomicBool::new(false);
         let default = PathBuf::from("/private/default/hc.sock");
-        let held = Path::new("/old/held.sock");
+        let choose = |path: &str, found: Retired| {
+            retired_socket_choice(Path::new(path), default.clone(), &moved, |_| found)
+        };
         assert_eq!(
-            retired_socket_choice(held, default.clone(), &moved, |_| true),
-            held
+            choose("/old/held.sock", Retired::Held),
+            Path::new("/old/held.sock")
         );
-        let empty = Path::new("/old/empty.sock");
+        assert_eq!(choose("/old/unsure.sock", Retired::Unknown), default);
         assert_eq!(
-            retired_socket_choice(empty, default.clone(), &moved, |_| false),
-            default
+            choose("/old/held-again.sock", Retired::Held),
+            Path::new("/old/held-again.sock"),
+            "an unknown answer did not give it up"
         );
-        let again = Path::new("/old/again.sock");
+        assert_eq!(choose("/old/empty.sock", Retired::Gone), default);
         assert_eq!(
-            retired_socket_choice(again, default.clone(), &moved, |_| true),
-            default
+            choose("/old/refilled.sock", Retired::Held),
+            default,
+            "moved for good"
         );
+    }
+
+    /// An in-process stand-in for a terminal server on `socket` (its peer
+    /// pid is this process's, which tests count as the gateway's own):
+    /// answers `hello`, and `terminal.list` with `terminals`, or garbage.
+    fn stand_in(socket: &Path, terminals: Value, garbage: bool) {
+        let listener = std::os::unix::net::UnixListener::bind(socket).unwrap();
+        std::thread::spawn(move || {
+            for stream in listener.incoming() {
+                let Ok(mut stream) = stream else { return };
+                let mut line = String::new();
+                if BufReader::new(stream.try_clone().unwrap())
+                    .read_line(&mut line)
+                    .is_err()
+                {
+                    continue;
+                }
+                let request: Value = serde_json::from_str(&line).unwrap_or_default();
+                let reply = if garbage {
+                    "not json".to_owned()
+                } else if request["method"] == "terminal.list" {
+                    json!({"jsonrpc": "2.0", "id": 1, "result": {"terminals": terminals}})
+                        .to_string()
+                } else {
+                    json!({"jsonrpc": "2.0", "id": 1,
+                           "result": {"version": "0.1.22", "generation": PROTOCOL_GENERATION}})
+                    .to_string()
+                };
+                let _ = stream.write_all(format!("{reply}\n").as_bytes());
+            }
+        });
+    }
+
+    /// What a retired socket holds, through the real checks: the directory's
+    /// privacy, the kernel's view of who listens, and what the server lists.
+    #[test]
+    fn a_retired_socket_is_held_only_by_this_gateways_own_server_with_terminals() {
+        let root = scratch();
+        let binaries = root.path().join("bin");
+        fs::create_dir_all(&binaries).unwrap();
+        let place = |name: &str| {
+            let dir = root.path().join(name);
+            fs::create_dir(&dir).unwrap();
+            fs::set_permissions(&dir, fs::Permissions::from_mode(0o700)).unwrap();
+            dir.join("hc.sock")
+        };
+        let live = json!([{"id": "t1", "state": "live"}]);
+
+        let held = place("held");
+        stand_in(&held, live.clone(), false);
+        assert_eq!(retired_state(&held, &binaries), Retired::Held);
+
+        // The same server behind a symlinked directory is never used.
+        let link = root.path().join("link");
+        std::os::unix::fs::symlink(held.parent().unwrap(), &link).unwrap();
+        assert_eq!(
+            retired_state(&link.join("hc.sock"), &binaries),
+            Retired::Gone
+        );
+
+        let empty = place("empty");
+        stand_in(&empty, json!([{"id": "t2", "state": "exited"}]), false);
+        assert_eq!(retired_state(&empty, &binaries), Retired::Gone);
+
+        let garbled = place("garbled");
+        stand_in(&garbled, live.clone(), true);
+        assert_eq!(retired_state(&garbled, &binaries), Retired::Unknown);
+
+        assert_eq!(retired_state(&place("nothing"), &binaries), Retired::Gone);
+
+        // Another executable listening there (python, not this gateway's
+        // copy under `binaries`) is not adopted, whatever it would answer.
+        let foreign = place("foreign");
+        let mut python = Command::new("python3")
+            .args([
+                "-c",
+                "import socket,sys,time\ns=socket.socket(socket.AF_UNIX)\ns.bind(sys.argv[1])\ns.listen()\nprint('up',flush=True)\ntime.sleep(60)",
+            ])
+            .arg(&foreign)
+            .stdout(Stdio::piped())
+            .spawn()
+            .unwrap();
+        let mut up = String::new();
+        BufReader::new(python.stdout.take().unwrap())
+            .read_line(&mut up)
+            .unwrap();
+        assert_eq!(up.trim(), "up");
+        assert_eq!(retired_state(&foreign, &binaries), Retired::Gone);
+        let _ = python.kill();
+        let _ = python.wait();
     }
 
     /// Under `/tmp` itself: socket paths built in it must stay short.

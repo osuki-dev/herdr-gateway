@@ -594,10 +594,19 @@ copy: no `PATH` lookup, no runtime download. The server runs as
 else `<state>/herdr-core/run/hc.sock`, always: a session's `socket_path` is
 no longer a setting. One an older config carries is read and dropped on the
 next config write (`SessionConfig::socket_path` is never serialized); the
-gateway follows it only while a server of its own copy there still holds
-live terminals (`server::retired_socket_choice`, re-checked every 15 s and
-remembered in `<state>/herdr-core/retired-socket` across config writes),
-then moves to the default socket for good, logging each once. The old
+gateway follows it only while it is positively held
+(`server::retired_state`): its directory passes the private-directory
+checks, the kernel's peer credentials of the listener (`SO_PEERCRED` on
+Linux, `LOCAL_PEERPID` and `getpeereid` on macOS) name this user and an
+executable under `<state>/herdr-core/`, and the server lists a live
+terminal. Certainly not held (non-private path, nothing listening, another
+user or executable, no live terminal) moves to the default socket for good;
+an answer that cannot be read uses the default for now and asks again in
+15 s (`retired_socket_choice`), so neither a passing failure strands
+terminals nor an unidentified socket is used. The path is remembered in
+`<state>/herdr-core/retired-socket` across config writes; each outcome is
+logged once. `ensure_own` (the foreign-server refusal) identifies the
+server the same way, from peer credentials, never from a pid it reports. The old
 server is left running; nothing is killed. A debug build takes the socket
 from `MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET` (subprocess tests). A socket
 directory that is a symlink, not this user's, or too long fails closed. Gateway-private and

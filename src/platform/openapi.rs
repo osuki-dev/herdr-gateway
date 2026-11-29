@@ -94,7 +94,7 @@ pub fn openapi_spec() -> Value {
         "info": {
             "title": "Terminal Gateway API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Token-protected mobile API for controlling local terminal workspaces through a configured tmux or Herdr backend. Human-readable text is localized: send X-Muqun-Locale (or Accept-Language) with one of `en`, `zh-TW`, `zh-CN`, `ja`, `ko`, `de`, `fr`, `es`, `pt`, `ru`, `vi`, `th`. Error `code` values, decision names and other wire vocabulary are the same bytes in every locale."
+            "description": "Token-protected mobile API for controlling local terminal workspaces through the gateway's built-in terminal service (herdr-core) and its agent sessions. Human-readable text is localized: send X-Muqun-Locale (or Accept-Language) with one of `en`, `zh-TW`, `zh-CN`, `ja`, `ko`, `de`, `fr`, `es`, `pt`, `ru`, `vi`, `th`. Error `code` values, decision names and other wire vocabulary are the same bytes in every locale."
         },
         "components": {
             "schemas": {
@@ -128,7 +128,7 @@ pub fn openapi_spec() -> Value {
             "/api/capabilities": {
                 "get": {
                     "summary": "Gateway Terminal and Agents dual-plane capability discovery",
-                    "description": "Probes host multiplexers (tmux, herdr, conpty) and agents (OpenCode, DeepSeek). Returns dynamic capability matrix so mobile clients can render or hide tabs, reasoning effort selectors, and model pickers without App Store releases. Supports unauthenticated capability probing and sealed authenticated responses.",
+                    "description": "Reports the built-in terminal service and the agent adapters (OpenCode, DeepSeek, Codex, Claude Code and the other ACP agents). Returns dynamic capability matrix so mobile clients can render or hide tabs, reasoning effort selectors, and model pickers without App Store releases. Supports unauthenticated capability probing and sealed authenticated responses.",
                     "security": [],
                     "responses": capabilities_discovery_responses()
                 }
@@ -136,7 +136,7 @@ pub fn openapi_spec() -> Value {
             "/api/discovery": {
                 "get": {
                     "summary": "Gateway multi-plane discovery across the Terminal, Agents, and SSH planes",
-                    "description": "Probes host multiplexers (tmux, herdr), agents (OpenCode, DeepSeek), and SSH access surfaces. Returns dynamic multi-plane capability matrix so clients can adapt their UI without hardcoded agent assumptions.",
+                    "description": "Reports the terminal plane (the built-in terminal service), the agent adapters, and SSH access surfaces. Returns dynamic multi-plane capability matrix so clients can adapt their UI without hardcoded agent assumptions.",
                     "security": [],
                     "responses": capabilities_discovery_responses()
                 }
@@ -224,7 +224,7 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/tabs/{tabId}/assets": {
                 "get": {
                     "summary": "List files this tab produced recently, newest first",
-                    "description": "Unified content model, schema version 1.0.0. The response is the versioned envelope: schema_version, capabilities, and data, with the assets under data.assets. Assets are fed by the Herdr worktree events the gateway subscribes to, and by an mtime scan of the tab's roots, which is what a cold start uses. The scan is shallow, budgeted, and skips dot directories, dependency directories, and build output. Scoped to tabId, not to the whole session or workspace: a tmux-backed session spans every project the developer has a window open on, and a tmux-backed workspace (a whole tmux session, commonly one long-running session with a window per project) spans every one of those projects too, so this answers only for the one tab the caller is looking at. A herdr-backed session's tabId is resolved to the workspace it belongs to instead, because herdr's own tabs sit inside one of its workspaces and that workspace must not narrow further.",
+                    "description": "Unified content model, schema version 1.0.0. The response is the versioned envelope: schema_version, capabilities, and data, with the assets under data.assets. Assets are found by an mtime scan of the tab's roots. The scan is shallow, budgeted, and skips dot directories, dependency directories, and build output. Scoped to tabId, not to the whole session or workspace, so it answers only for the one tab the caller is looking at.",
                     "parameters": [
                         path_param("sessionId"),
                         path_param("tabId"),
@@ -249,11 +249,11 @@ pub fn openapi_spec() -> Value {
             "/api/sessions": { "get": simple_endpoint("List configured terminal backend sessions with a current connected flag; unreachable sessions remain configured but should not appear as switch targets") },
             "/api/sessions/{sessionId}/events": {
                 "get": {
-                    "summary": "Stream Herdr lifecycle events as Server-Sent Events",
-                    "description": "Herdr events arrive as SSE `herdr` events. With stream_pane set, every pane_updated frame for that pane that carries data.output also carries data.generation, the gateway instance generation (see /health). The gateway adds its own `asset.created` event, carrying one asset in the content-model envelope, when a Herdr worktree event reveals newly produced files. It obeys the same `types=` allow-list, under the name `asset.created`.",
+                    "summary": "Stream terminal lifecycle events as Server-Sent Events",
+                    "description": "Terminal events arrive as SSE `herdr` events (the event name is kept for older Apps). With stream_pane set, every pane_updated frame for that pane that carries data.output also carries data.generation, the gateway instance generation (see /health). The gateway adds its own `asset.created` event, carrying one asset in the content-model envelope, when it finds newly produced files. It obeys the same `types=` allow-list, under the name `asset.created`.",
                     "parameters": [path_param("sessionId")],
                     "responses": {
-                        "200": { "description": "SSE stream of Herdr event JSON lines, plus gateway asset.created events" },
+                        "200": { "description": "SSE stream of terminal event JSON lines, plus gateway asset.created events" },
                         "401": { "description": "Missing or invalid authorization" },
                         "403": { "description": "Invalid token" }
                     }
@@ -361,7 +361,7 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/panes/{paneId}/zoom": {
                 "post": {
                     "summary": "Acknowledge the legacy app viewport request without changing backend zoom",
-                    "description": "Compatibility no-op. Released app builds call this when mounting a terminal; observing a pane must not mutate tmux or Herdr layout.",
+                    "description": "Compatibility no-op. Released app builds call this when mounting a terminal; observing a pane must not change the terminal layout.",
                     "parameters": [path_param("sessionId"), path_param("paneId")],
                     "requestBody": json_body(json!({
                         "type": "object",
@@ -1276,7 +1276,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 ],
                 "responses": list_responses
             }, "post": {
-                "summary": "Open a delegation from the device: a new agent session with the goal as its first prompt, or, for a terminal agent from the agent catalog (codex, claude, ...), a new pane running it with the goal as its first prompt (on the command line for codex and claude on tmux, else typed in). Requires the task_ledger_create capability and a device token (or, fleet_peers, another computer's gateway token); a terminal agent needs task_ledger_pane",
+                "summary": "Open a delegation from the device: a new agent session with the goal as its first prompt (agents are no longer started in terminal panes: delivery pane or a terminal-only agent is 501 feature_unsupported). Requires the task_ledger_create capability and a device token (or, fleet_peers, another computer's gateway token; such a goal runs only on an agent that gives each session its own credential, else 409 delegation_scope_unsupported)",
                 "requestBody": json_body(json!({
                     "type": "object",
                     "properties": {
@@ -1291,7 +1291,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                         "timeout_s": { "type": "integer", "description": "kind command: how long the create waits for it, 1..=45 (default 30)" },
                         "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" }, "description": "Optional immutable computer IDs, negotiated with agent_computer_context_v1; never computer names" },
                         "attachments": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Files sent with the goal, as POST /api/agent-sessions/{asid}/prompt takes them (uploaded asset references or file paths on this computer), handed to the agent with its first prompt. A session agent on this computer only: with a terminal agent or another computer it is 400 attachments_unsupported" },
-                        "session_id": { "type": "string", "description": "For a terminal agent: the terminal session to start it in, by its config id (a tmux session or Herdr). Default: the first that answers. One this computer has no session for is 400 terminal_unknown" },
+                        "session_id": { "type": "string", "description": "A terminal session config id; not used to place the agent. One this computer has no session for is 400 terminal_unknown" },
                         "label": { "type": "string", "description": "A short title, at most 200 characters" },
                         "client_ref": { "type": "string", "description": "The requester's own reference, 1 to 128 of A-Z, a-z, 0-9, - and _, echoed in the task's view: how another computer whose create got no answer finds the task" },
                         "mentions": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "The computers the user named: linked computers' names (any case) or self; more than 8, or a name that is neither, is 400 invalid_mentions. Kept on the task, never added to the goal" }
@@ -1911,7 +1911,7 @@ fn capabilities_discovery_responses() -> Value {
                             "required": ["supported", "activeBackend", "availableBackends", "features"],
                             "properties": {
                                 "supported": { "type": "boolean", "description": "Whether any terminal multiplexer is available" },
-                                "activeBackend": { "type": ["string", "null"], "description": "Currently active multiplexer backend (tmux, herdr, conpty)" },
+                                "activeBackend": { "type": ["string", "null"], "description": "Currently active terminal backend (herdr-core)" },
                                 "availableBackends": { "type": "array", "items": { "type": "string" } },
                                 "backends": { "type": "array", "items": {
                                     "type": "object",

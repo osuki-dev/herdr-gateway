@@ -611,60 +611,122 @@ ranges (`range: None`).
 
 ### Kept terminals (Desktop/App API)
 
-Capabilities, always together and advertised only while kept terminals work
-(the build carries herdr-core, a herdr-core session is configured, and its
-server is up): `herdr_core_backend_v1`, `persistent_pty_v1`,
-`pty_terminals_v1`. Every route takes a paired device's credentials; the
-local desktop presents the `local-client.json` token on loopback and acts as
-device `local-desktop`. A device sees, reattaches and counts only its own
-kept terminals (label `muqun.owner`), at most 16 live at once. The kept
-terminals of a device whose pairing is revoked are ended within one
-supervisor pass (15 s); the local desktop's never are.
+Capabilities, advertised only while kept terminals work (the build carries
+herdr-core, a herdr-core session is configured, and its server is up):
+`herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` (list and
+create) and `pty_terminals_v2` (`origin`, per-terminal kill/input/output).
+Every route takes a paired device's credentials; a local desktop presents the
+`local-client.json` token on loopback and acts as device `local-desktop`.
+A device sees, reattaches, kills, types into, reads and counts only its own
+kept terminals (label `muqun.owner`), at most 16 live at once; another
+device's id answers exactly like an unknown one. The kept terminals of a
+device whose pairing is revoked are ended within one supervisor pass (15 s);
+`local-desktop`'s never are. Every local client (each Desktop window, its
+task runner) shares `local-desktop` and its one cap of 16, so a creator sets
+`origin` to tell its terminals apart.
+
+`origin`: 1-32 of `a-z 0-9 _ . -`, starting with a letter or digit (e.g.
+`desktop`, `task`), stored as label `muqun.origin`. Default `pty` for the
+WebSocket, `api` for `POST`. `label`: trimmed, at most 128 characters, no
+control characters; shown as the pane label. Terminal ids are local
+herdr-core addresses: `t` then digits and lower-case letters (`t7`, `t1b`);
+anything else is `terminal_not_found`.
+
+`Terminal` object:
+`{"terminal_id":"t7","session_id":"herdr-core","origin":"desktop","label":"build"|null,"cwd":"/home/u/src"|null,"title":"zsh"|null,"cols":200,"rows":120,"created_ms":1795940000000|null}`.
+
+HTTP routes (JSON bodies; errors are the usual
+`{"error":{"code","message"}}`):
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET /api/pty/terminals[?origin=O]` | -- | `200 {"terminals":[Terminal]}`, this device's live kept terminals, only origin `O` when given |
+| `POST /api/pty/terminals` | `{"cwd"?,"label"?,"origin"?,"input"?}` (unknown fields refused) | `201 Terminal` |
+| `DELETE /api/pty/terminals/{id}` | -- | `204`; the program is ended and the finished terminal removed |
+| `POST /api/pty/terminals/{id}/input` | `{"text"}` (unknown fields refused) | `204` |
+| `GET /api/pty/terminals/{id}/output[?lines=N]` | -- | `200 {"terminal_id","text"}` |
+
+- `POST`: `cwd` falls back to the home directory when absent, not a
+  directory or not acceptable; `input` is typed into the new shell once it
+  runs (`"make test\n"`; if typing fails the terminal is ended and the
+  request fails). A new terminal has herdr-core's headless size until a
+  viewer attaches.
+- `input`: `text` is typed as is, as keystrokes (no bracketed paste, no
+  added Enter: `"\r"` is Enter, `"\u0003"` ctrl+c), without resizing the
+  terminal.
+- `output`: the screen plus `N` lines of history above it (default 200, at
+  most 5000), plain text without ANSI.
+- Errors: `400 invalid_origin`, `400 invalid_label`, `404 terminal_not_found`
+  (unknown, finished, another device's, or not an address),
+  `404 herdr_core_not_configured`, `503 herdr_core_unavailable`,
+  `429 too_many_terminals` (POST), `413 text_too_large` (`input`, `text`),
+  `502 backend_error`, `401`/`426` as on every device route.
 
 `GET /api/pty/ws` (WebSocket, protocol 1). The first client frame is
-`{"t":"open","cwd"?,"cols"?,"rows"?,"px_w"?,"px_h"?,"persistent"?,"terminal_id"?,"history"?}`:
+`{"t":"open","cwd"?,"cols"?,"rows"?,"px_w"?,"px_h"?,"persistent"?,"terminal_id"?,"history"?,"origin"?,"label"?}`:
 - `persistent` absent or `false`, no `terminal_id`: the ephemeral PTY,
   unchanged (`opened` is `{"t":"opened","cwd"}`; closing ends the shell).
-- `persistent: true`: a new kept terminal (`muqun.origin=pty`) at
-  `cols`x`rows`; `opened` is
+  `origin`/`label` are ignored.
+- `persistent: true`: a new kept terminal at `cols`x`rows` with `origin`
+  (default `pty`) and `label`; `opened` is
   `{"t":"opened","cwd","terminal_id":"t7","persistent":true}`.
 - `terminal_id`: reattach to one of this device's kept terminals, first
   repainting `history` scrollback lines (default 2000 on reattach and 0 for a
-  new terminal, capped at 10000). Only local addresses (`t` then digits and
-  lower-case letters) are accepted.
+  new terminal, capped at 10000).
 - A refusal is `{"t":"error","code","message"}` then a close, never another
   shell: `persistent_unavailable` (no herdr-core session, or its server is
-  down), `terminal_not_found` (unknown, finished, another device's, or not
-  an address), `too_many_terminals`, `pty_spawn_failed`, `device_revoked`.
+  down), `terminal_not_found`, `too_many_terminals`, `invalid_origin`,
+  `invalid_label`, `pty_spawn_failed`, `device_revoked`.
 
 Client frames after `open`: `input` / `automatic_input` `{"data":base64}`,
 `resize {"cols","rows","px_w"?,"px_h"?}` (pixel sizes reach herdr-core as a
 display fact), `focus {"focused"}`, `ping`, `close {"kill"?}`. `kill: true`
-ends the kept terminal; otherwise it is detached and keeps running. Server
-frames: `output {"data"}`, `exit {"code"}` or `{"signal"}` (also when the
-terminal ends during the attach), `pong`, and `error` with
+ends the kept terminal and removes it; otherwise it is detached and keeps
+running. Server frames: `output {"data"}`, `exit {"code"}` or `{"signal"}`
+(also when the terminal ends during the attach), `pong`, and `error` with
 `herdr_core_disconnected` when herdr-core drops the stream (the terminal may
 still run and can be reattached).
 
-`GET /api/pty/terminals` answers `200 {"terminals":[Terminal]}`: this
-device's live kept terminals. `POST /api/pty/terminals` with
-`{"cwd"?,"label"?,"input"?}` (unknown fields refused; `cwd` falls back to the
-home directory; `label` at most 128 characters without control characters;
-`input` is typed into the new shell, e.g. `"make test\n"`) answers
-`201 Terminal` (`origin: "api"`, headless size). `Terminal` is
-`{"terminal_id","session_id","origin":"pty"|"api","label","cwd","title","cols","rows","created_ms"}`;
-`label`, `cwd`, `title` and `created_ms` may be null. Errors:
-`404 herdr_core_not_configured`, `503 herdr_core_unavailable`,
-`429 too_many_terminals`, `400 invalid_label`, `413 text_too_large`,
-`502 backend_error`, and the usual `401`/`426`.
+The pane routes (`/api/sessions/{session_id}/panes/{id}/...` with the
+listing's `session_id` and `id` = `terminal_id`) also reach herdr-core
+terminals, kept or not, but are not owner-checked, as on every backend.
+Older Apps never send `persistent` and keep getting ephemeral PTYs. To older
+Apps a herdr-core session looks like any other: its backend `kind` (session
+metadata, discovery, `activeBackend`, SSE `data.backend`) is the new string
+`herdr-core`; pane `agent` is always null and `foreground_command` is the
+real program (`bash`), so nothing names `herdr-core` as an agent.
 
-Everything else uses the existing pane routes with the listing's
-`session_id` and `pane_id` = `terminal_id`: `POST .../panes/{id}/send-text`
-(`{"text","mode":"keys"|"paste"}`), `POST .../panes/{id}/send-keys`,
-`GET .../panes/{id}/output`, `DELETE .../panes/{id}` (kills and removes),
-and `GET .../panes` (every herdr-core terminal, kept or not). Those are not
-owner-checked, as on every backend. Older Apps never send `persistent` and
-keep getting ephemeral PTYs.
+### herdr-core processes and cgroups
+
+Measured on Linux with systemd (0.1.22, isolated socket and state): herdr-core
+places its own processes in transient user units, never in the caller's
+cgroup, whether started from inside the gateway's service (`INVOCATION_ID`
+set) or from a plain shell, and also after `update --from`:
+
+| Process | Unit (`/proc/<pid>/cgroup` under `app.slice/`) |
+|---|---|
+| core (`herdr-core serve`) | `hc-serve-<hash>.service` |
+| holder (`herdr-core hold`) | `hc-hold-<hash>.service` |
+| a terminal's shell | the same `hc-hold-<hash>.service` as its holder |
+| core after `update --from` | a new `hc-serve-<hash>.service` |
+
+So gateway restarts and its `KillMode` do not reach terminals, and the
+gateway needs no `systemd-run` wrapper of its own.
+
+`update --from` restarts the core with the *invoking* process's environment
+(`HOME`, `XDG_STATE_HOME`, and what herdr-core's login-shell capture adds),
+and the state directory follows `XDG_STATE_HOME`: a core restarted from a
+different environment opens a different state and loses sight of the running
+terminals (they keep running in their holder). That is why the gateway
+adopts only a server running from its own copy (`server::ensure_own`: the
+server's `/proc/<pid>/exe`, or `proc_pidpath` on macOS, must be under
+`<state>/herdr-core/`), which it always started and upgrades with its own
+environment. Any other server on the socket -- e.g. a `PATH`-installed
+`herdr-core` started with another `XDG_STATE_HOME` -- is refused with an
+error naming it and left running; it has to be stopped once, the way it was
+started (`HC_SESSION=muqun HC_SOCKET=<socket> XDG_STATE_HOME=<its state>
+herdr-core server stop`, which ends the programs in its terminals), after
+which the supervisor starts the gateway's own.
 
 ## Verification
 

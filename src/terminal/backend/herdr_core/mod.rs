@@ -69,6 +69,8 @@ pub const LABEL_OWNER: &str = "muqun.owner";
 /// (`POST /api/pty/terminals`).
 pub const LABEL_ORIGIN: &str = "muqun.origin";
 
+/// How long typed input waits for herdr-core to close the connection it was sent on.
+const INPUT_SETTLE: Duration = Duration::from_secs(2);
 const REQUEST_TIMEOUT: Duration = Duration::from_secs(15);
 /// herdr-core sends `heartbeat` every 15 s on an event subscription.
 const EVENT_SILENCE_LIMIT: Duration = Duration::from_secs(45);
@@ -486,7 +488,16 @@ impl HerdrCoreBackend {
         .await?;
         let unavailable = |_| BackendError::Unavailable;
         attach.send(wire::DATA, bytes).await.map_err(unavailable)?;
-        attach.detach().await.map_err(unavailable)
+        attach.detach().await.map_err(unavailable)?;
+        // Leave only once herdr-core has closed its end: that is the proof it
+        // read the typed bytes. Dropping the connection straight after the
+        // detach can lose them (a terminal that was just opened never saw
+        // `exit`), and a viewer cannot tell that from the outside.
+        let _ = tokio::time::timeout(INPUT_SETTLE, async {
+            while attach.frames.recv().await.is_some() {}
+        })
+        .await;
+        Ok(())
     }
 
     #[cfg(not(unix))]

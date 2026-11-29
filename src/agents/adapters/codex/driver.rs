@@ -687,6 +687,49 @@ impl CodexDriver {
         if let Some(usage) = self.usage.lock().await.get(&info.asid.0) {
             usage.apply(info);
         }
+        // What the threads its agent spawned spent is part of its total.
+        let Some(home) = self.client.codex_home().map(std::path::Path::to_owned) else {
+            return;
+        };
+        let id = info.asid.0.clone();
+        let check = (home.clone(), id.clone());
+        let parent = tokio::task::spawn_blocking(move || {
+            super::child_usage::may_have_children(&check.0, &check.1)
+        });
+        if !parent.await.unwrap_or(false) {
+            return;
+        }
+        let live: HashMap<String, TokensUsage> = self
+            .usage
+            .lock()
+            .await
+            .iter()
+            .filter_map(|(id, usage)| Some((id.clone(), usage.total()?.clone())))
+            .collect();
+        let spawned = tokio::task::spawn_blocking(move || {
+            super::child_usage::spawned_total(&home, &id, &live)
+        });
+        if let Ok(Some(spawned)) = spawned.await {
+            info.tokens = Some(
+                info.tokens
+                    .clone()
+                    .unwrap_or_default()
+                    .with_subagents(&spawned),
+            );
+        }
+    }
+
+    /// The threads whose agent spawned `id`, nearest first.
+    pub(crate) async fn spawners(&self, id: &str) -> Vec<String> {
+        let (Some(home), id) = (
+            self.client.codex_home().map(std::path::Path::to_owned),
+            id.to_owned(),
+        ) else {
+            return Vec::new();
+        };
+        tokio::task::spawn_blocking(move || super::child_usage::spawners(&home, &id))
+            .await
+            .unwrap_or_default()
     }
 
     pub(crate) async fn observe_async_questions(

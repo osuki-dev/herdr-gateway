@@ -43,6 +43,10 @@ impl Usage {
         }
     }
 
+    pub(crate) fn total(&self) -> Option<&TokensUsage> {
+        self.total.as_ref()
+    }
+
     pub(crate) fn apply(&self, info: &mut AgentSessionInfo) {
         info.tokens.clone_from(&self.total);
         info.context_usage.clone_from(&self.context);

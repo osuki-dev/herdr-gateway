@@ -71,6 +71,14 @@ pub struct TokensUsage {
 }
 
 impl TokensUsage {
+    /// These totals with what the session's subagents spent added, and
+    /// that as the subagents' share.
+    pub fn with_subagents(&self, subagents: &TokensUsage) -> TokensUsage {
+        let mut total = self.moved_on(&TokensUsage::default(), subagents);
+        total.subagents = Some(Box::new(subagents.clone()));
+        total
+    }
+
     /// These totals plus what was spent from `from` to `to`, counter by
     /// counter (a later sample of the same cumulative or per-call figure).
     pub fn moved_on(&self, from: &TokensUsage, to: &TokensUsage) -> TokensUsage {

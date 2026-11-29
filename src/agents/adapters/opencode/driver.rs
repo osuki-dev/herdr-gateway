@@ -726,7 +726,8 @@ impl AgentPort for OpencodeDriver {
                 .client
                 .list_sessions(query.directory.as_deref(), &filter)
                 .await?;
-            let sessions = map_session_list(&raw_sessions)?;
+            let mut sessions = map_session_list(&raw_sessions)?;
+            super::child_usage::roll_up(&mut sessions).await;
             for info in &sessions {
                 self.remember_session_dir(&info.asid.0, info.directory.as_deref());
             }
@@ -758,8 +759,10 @@ impl AgentPort for OpencodeDriver {
                 .client
                 .list_sessions_page(query.directory.as_deref(), &filter)
                 .await?;
+            let mut data = map_session_list(&page.data)?;
+            super::child_usage::roll_up(&mut data).await;
             Ok(SessionPage {
-                data: map_session_list(&page.data)?,
+                data,
                 cursor: page.cursor,
             })
         })
@@ -788,6 +791,7 @@ impl AgentPort for OpencodeDriver {
             let raw = self.client.get_session(session_id).await?;
             let mut info = mapper::map_session(&raw)
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+            super::child_usage::roll_up(std::slice::from_mut(&mut info)).await;
             // A failed session's reason is on its failed message only.
             if info.status == crate::agents::domain::AgentSessionStatus::Failed
                 && info.error.is_none()

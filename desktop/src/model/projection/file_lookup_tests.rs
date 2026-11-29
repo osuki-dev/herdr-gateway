@@ -274,7 +274,7 @@ fn shown(ui: &UiState) -> (Option<&str>, Option<&str>) {
 #[tokio::test]
 async fn a_file_on_this_computer_opens_here_without_asking_any_other() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("notes.md");
+    let file = dir.path().canonicalize().unwrap().join("notes.md");
     std::fs::write(&file, "# here").unwrap();
     let mini = fake_computer("mini-id", true, &[(file.to_str().unwrap(), b"x".to_vec())]).await;
     let (mut ui, core, mut rx) = desktop(&[("mini-id", profile("mini", &mini))], vec![]);
@@ -536,7 +536,7 @@ fn a_real_gateway_hands_over_its_own_file_and_says_when_it_has_none() {
 #[tokio::test]
 async fn in_a_session_on_another_computer_a_file_from_this_one_opens_here() {
     let dir = tempfile::tempdir().unwrap();
-    let file = dir.path().join("made-here.txt");
+    let file = dir.path().canonicalize().unwrap().join("made-here.txt");
     std::fs::write(&file, "here").unwrap();
     let mini = fake_computer("mini-id", true, &[]).await;
     let (mut ui, core, mut rx) = desktop(&[("mini-id", profile("mini", &mini))], vec![]);

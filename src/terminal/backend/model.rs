@@ -299,7 +299,6 @@ pub struct SplitPane {
 #[derive(Debug)]
 pub enum BackendError {
     Unavailable,
-    Unsupported(&'static str),
     InvalidResponse(&'static str),
     InvalidTarget(&'static str),
     Refused {
@@ -315,9 +314,6 @@ impl fmt::Display for BackendError {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
             Self::Unavailable => formatter.write_str("terminal backend is unavailable"),
-            Self::Unsupported(capability) => {
-                write!(formatter, "terminal backend does not support {capability}")
-            }
             Self::InvalidResponse(context) => {
                 write!(formatter, "terminal backend returned an invalid {context}")
             }

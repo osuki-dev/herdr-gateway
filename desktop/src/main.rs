@@ -1,6 +1,5 @@
 //! Muqun Desktop composition root — Rune UI + tokio agents plane.
 
-mod agent_fields;
 mod branding;
 mod config;
 mod diagnostics;
@@ -352,13 +351,18 @@ async fn select_hub(config: &DesktopConfig, inbox: &Inbox) -> (Arc<dyn hub::Sess
         }
         if !waiting {
             tracing::info!("no local gateway; waiting for one");
-            inbox.push(model::inbox::Update::Ui(
-                model::inbox::UiAction::LocalGatewayStatus(
-                    platform::gateway_bootstrap::Status::Missing,
-                ),
-            ));
             waiting = true;
         }
+        // Said on every look: an install or a stop in between changes what
+        // the owner can do, and the gate never displaces a flow in progress.
+        let remedy = tokio::task::spawn_blocking(platform::gateway_bootstrap::remedy)
+            .await
+            .unwrap_or(platform::gateway_bootstrap::Remedy::Instructions);
+        inbox.push(model::inbox::Update::Ui(
+            model::inbox::UiAction::LocalGatewayStatus(
+                platform::gateway_bootstrap::Status::Missing(remedy),
+            ),
+        ));
         tokio::time::sleep(GATEWAY_LOOKUP).await;
     }
 }

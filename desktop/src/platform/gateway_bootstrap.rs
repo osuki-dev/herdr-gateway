@@ -35,9 +35,27 @@ pub enum Status {
     Failed,
     Interrupted,
     /// No Gateway answers on this computer, and Desktop does nothing
-    /// without one: it waits for one to be started or installed.
-    Missing,
+    /// without one: what the owner can do about it.
+    Missing(Remedy),
+    /// "Start" ran and no Gateway answered.
+    StartFailed,
 }
+
+/// What brings a missing Gateway up.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Remedy {
+    /// Not installed, and this package carries the installer.
+    Install,
+    /// Installed but not running: `muqun-gateway start`.
+    Start,
+    /// Not installed and no installer here (a development build): the
+    /// repository's install instructions.
+    Instructions,
+}
+
+/// Where the Gateway's own install instructions are (the crate's
+/// `repository`; its README starts with `curl -fsSL https://muqun.dev/gateway.sh | sh`).
+pub const INSTRUCTIONS_URL: &str = "https://github.com/osuki-dev/muqun-gateway";
 
 impl Status {
     pub fn message(&self) -> &'static str {
@@ -56,11 +74,23 @@ impl Status {
             Self::Interrupted => {
                 "A previous Gateway setup did not finish. It will only run again when you retry."
             }
-            Self::Missing => {
+            Self::Missing(Remedy::Install) => {
+                "Desktop runs your agents and terminals in Muqun Gateway, which is not installed \
+                 on this computer. Install it to continue; Desktop connects as soon as it answers."
+            }
+            Self::Missing(Remedy::Start) => {
+                "Muqun Gateway is installed on this computer but not running. Start it to \
+                 continue; Desktop connects as soon as it answers."
+            }
+            Self::Missing(Remedy::Instructions) => {
                 "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
-                 this computer. Start it with `muqun-gateway service start`, or install it with \
-                 `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it \
+                 this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or \
+                 start an installed one with `muqun-gateway start`. Desktop connects as soon as it \
                  answers."
+            }
+            Self::StartFailed => {
+                "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to \
+                 see why."
             }
         }
     }
@@ -180,6 +210,114 @@ fn begin(context: Arc<Context>, consent: bool) {
             context.inbox.push(Update::Ui(UiAction::LocalGatewayReady));
         }
     });
+}
+
+/// What would bring this computer's Gateway up now (file checks only; call
+/// off the UI thread).
+pub fn remedy() -> Remedy {
+    if installed_gateway().is_some() {
+        Remedy::Start
+    } else if CONTEXT
+        .get()
+        .is_some_and(|context| context.installer.is_some())
+    {
+        Remedy::Install
+    } else {
+        Remedy::Instructions
+    }
+}
+
+/// The installed `muqun-gateway`, where an install puts it.
+fn installed_gateway() -> Option<PathBuf> {
+    let mut paths = search_path();
+    if let Some(bin) =
+        std::env::var_os("MUQUN_GATEWAY_INSTALL_DIR").filter(|value| !value.is_empty())
+    {
+        paths.push(bin.into());
+    }
+    paths
+        .into_iter()
+        .map(|dir| dir.join("muqun-gateway"))
+        .find(|path| path.is_file())
+}
+
+/// Look for the Gateway again, off the UI thread, and say what was found:
+/// `Existing` when it answers (the gate lifts), else what to do.
+pub fn check_again() {
+    std::thread::spawn(|| {
+        let found = tokio::runtime::Builder::new_current_thread()
+            .enable_all()
+            .build()
+            .ok()
+            .is_some_and(|rt| rt.block_on(crate::hub::discover_local_gateway()).is_some());
+        let status = if found {
+            Status::Existing
+        } else {
+            Status::Missing(remedy())
+        };
+        super::dialogs::post(UiAction::LocalGatewayStatus(status));
+    });
+}
+
+/// "Start": run the installed `muqun-gateway start` off the UI thread, then
+/// wait for it to answer.
+pub fn start_installed() {
+    std::thread::spawn(|| {
+        super::dialogs::post(UiAction::LocalGatewayStatus(Status::Starting));
+        let status = match installed_gateway() {
+            Some(gateway) => start_with(&gateway, START_TIMEOUT, || {
+                tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .ok()
+                    .is_some_and(|rt| rt.block_on(crate::hub::discover_local_gateway()).is_some())
+            }),
+            None => Status::Missing(remedy()),
+        };
+        super::dialogs::post(UiAction::LocalGatewayStatus(status));
+    });
+}
+
+const START_TIMEOUT: Duration = Duration::from_secs(60);
+const ANSWER_TIMEOUT: Duration = Duration::from_secs(20);
+
+/// `gateway start`, then `answers` until it does: `Existing`, else
+/// `StartFailed`.
+fn start_with(gateway: &Path, timeout: Duration, answers: impl Fn() -> bool) -> Status {
+    let Ok(mut child) = Command::new(gateway)
+        .arg("start")
+        .stdin(Stdio::null())
+        .stdout(Stdio::null())
+        .stderr(Stdio::null())
+        .spawn()
+    else {
+        return Status::StartFailed;
+    };
+    let started = Instant::now();
+    let exited = loop {
+        match child.try_wait() {
+            Ok(Some(exit)) => break exit.success(),
+            Ok(None) if started.elapsed() < timeout => {
+                std::thread::sleep(Duration::from_millis(100))
+            }
+            _ => {
+                let _ = child.kill();
+                let _ = child.wait();
+                break false;
+            }
+        }
+    };
+    if !exited {
+        return Status::StartFailed;
+    }
+    let asked = Instant::now();
+    while asked.elapsed() < ANSWER_TIMEOUT {
+        if answers() {
+            return Status::Existing;
+        }
+        std::thread::sleep(Duration::from_millis(500));
+    }
+    Status::StartFailed
 }
 
 pub(super) fn search_path() -> Vec<PathBuf> {
@@ -460,6 +598,45 @@ fn run_installer(
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn start_runs_the_installed_gateway_and_continues_only_once_it_answers() {
+        use std::os::unix::fs::PermissionsExt as _;
+        let root = std::env::temp_dir().join(format!("muqun-start-{}", uuid::Uuid::new_v4()));
+        fs::create_dir_all(&root).unwrap();
+        // A stand-in for `muqun-gateway`: never the real one.
+        let gateway = |name: &str, body: &str| {
+            let path = root.join(name);
+            fs::write(&path, format!("#!/bin/sh\n{body}\n")).unwrap();
+            fs::set_permissions(&path, fs::Permissions::from_mode(0o700)).unwrap();
+            path
+        };
+        let ok = gateway("ok", r#"[ "$1" = start ] && echo started > "${0%/*}/ran""#);
+        assert_eq!(start_with(&ok, START_TIMEOUT, || true), Status::Existing);
+        assert!(root.join("ran").exists(), "it was asked to start");
+
+        let refused = gateway("refused", "exit 3");
+        let asked = std::cell::Cell::new(false);
+        let answered = || {
+            asked.set(true);
+            true
+        };
+        assert_eq!(
+            start_with(&refused, START_TIMEOUT, answered),
+            Status::StartFailed
+        );
+        assert!(
+            !asked.get(),
+            "a failed start is not mistaken for a running one"
+        );
+
+        let hung = gateway("hung", "exec sleep 30");
+        assert_eq!(
+            start_with(&hung, Duration::from_millis(300), || true),
+            Status::StartFailed
+        );
+        let _ = fs::remove_dir_all(&root);
+    }
 
     struct Fixture {
         root: PathBuf,

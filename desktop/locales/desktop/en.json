@@ -1475,5 +1475,14 @@
   "Expires in ~{min} minutes.": "Expires in ~{min} minutes.",
   "Muqun Gateway is required": "Muqun Gateway is required",
   "Not installed on this computer": "Not installed on this computer",
-  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers."
+  "Install Muqun Gateway": "Install Muqun Gateway",
+  "Start Muqun Gateway": "Start Muqun Gateway",
+  "Open install instructions": "Open install instructions",
+  "Set up Gateway": "Set up Gateway",
+  "Muqun Gateway did not start": "Muqun Gateway did not start",
+  "Starting Muqun Gateway": "Starting Muqun Gateway",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.",
+  "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.": "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.",
+  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why."
 }

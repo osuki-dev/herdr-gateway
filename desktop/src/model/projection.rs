@@ -18,7 +18,7 @@ use super::compose::{self, ComposeCommand, ComposerUpdate, Deliver, Target};
 use super::inbox::{Inbox, SearchOutcome, UiAction, UiError, Update};
 use super::types::{DiffStat, SESSION_LIST_LIMIT};
 use crate::config::{ConfigEdit, DesktopConfig, SaveTargets, SplitPaths};
-use crate::hub::{DynamicHub, HubError, SessionHub, TaskHubEvent, OPENCODE};
+use crate::hub::{DynamicHub, HubError, SessionHub, TaskHubEvent};
 
 /// How long the typed prefix must stand still before folders are listed.
 const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(150);
@@ -2446,9 +2446,11 @@ impl Core {
                     self.inbox.push(Update::Error(UiError {
                         message: "Muqun Gateway is not running on this computer".into(),
                         detail: Some(
-                            crate::platform::gateway_bootstrap::Status::Missing
-                                .message()
-                                .into(),
+                            crate::platform::gateway_bootstrap::Status::Missing(
+                                crate::platform::gateway_bootstrap::Remedy::Instructions,
+                            )
+                            .message()
+                            .into(),
                         ),
                         unreachable: true,
                     }));
@@ -3090,16 +3092,6 @@ impl Core {
     fn fail(&self, err: HubError) {
         tracing::warn!(%err, "hub call failed");
         let (unreachable, detail) = match &err {
-            HubError::AgentUnavailable { agent, .. } if agent == OPENCODE => {
-                let binary = self
-                    .config
-                    .get()
-                    .agents
-                    .opencode
-                    .binary
-                    .unwrap_or_else(|| "opencode (from PATH)".into());
-                (true, Some(format!("OpenCode binary: {binary}")))
-            }
             HubError::AgentUnavailable { .. } => (true, None),
             _ => (false, None),
         };

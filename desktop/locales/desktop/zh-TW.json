@@ -1475,5 +1475,14 @@
   "Expires in ~{min} minutes.": "約 {min} 分鐘後過期。",
   "Muqun Gateway is required": "需要 Muqun Gateway",
   "Not installed on this computer": "此電腦未安裝",
-  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers.": "Desktop 的智慧體和終端都執行在 Muqun Gateway 中，而此電腦上的 Gateway 沒有執行。請用 `muqun-gateway service start` 啟動，或用 `curl -fsSL https://muqun.dev/gateway.sh | sh` 安裝。Gateway 一回應，Desktop 就會連線。"
+  "Install Muqun Gateway": "安裝 Muqun Gateway",
+  "Start Muqun Gateway": "啟動 Muqun Gateway",
+  "Open install instructions": "開啟安裝說明",
+  "Set up Gateway": "設定 Gateway",
+  "Muqun Gateway did not start": "Muqun Gateway 未能啟動",
+  "Starting Muqun Gateway": "正在啟動 Muqun Gateway",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.": "Desktop 的智慧體和終端都執行在 Muqun Gateway 中，而此電腦尚未安裝 Gateway。安裝後即可繼續；Gateway 一回應，Desktop 就會連線。",
+  "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.": "此電腦已安裝 Muqun Gateway，但它沒有執行。啟動後即可繼續；Gateway 一回應，Desktop 就會連線。",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.": "Desktop 的智慧體和終端都執行在 Muqun Gateway 中，而此電腦上的 Gateway 沒有執行。請用 `curl -fsSL https://muqun.dev/gateway.sh | sh` 安裝，或用 `muqun-gateway start` 啟動已安裝的 Gateway。Gateway 一回應，Desktop 就會連線。",
+  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway 未能啟動。請重試，或在終端執行 `muqun-gateway start` 查看原因。"
 }

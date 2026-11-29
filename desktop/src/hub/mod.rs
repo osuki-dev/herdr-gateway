@@ -307,9 +307,6 @@ pub enum McpHubError {
     Failed(String),
 }
 
-/// The agent a fresh install suggests first.
-pub const OPENCODE: &str = "opencode";
-
 /// Every agent id the gateway knows, in its order of preference
 /// (`AgentRuntime`'s `AGENT_PREFERENCE`).
 pub use muqun_gateway::agents::runtime::AGENT_PREFERENCE;

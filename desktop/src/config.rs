@@ -10,10 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use muqun_gateway::agents::{
-    AntigravityConfig, ClaudeConfig, CodexConfig, CopilotConfig, CursorConfig, DeepseekConfig,
-    FxConfig, OpencodeConfig, PiConfig, QoderConfig, T3Config,
-};
 use serde::{Deserialize, Serialize};
 use sha2::Digest as _;
 
@@ -53,8 +49,6 @@ pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
     \"reduced_motion\": false,
     \"reduced_transparency\": false
   },
-  // Local coding agent binaries, enablement, and timeouts
-  \"agents\": {},
   // Desktop notifications for background sessions
   \"notifications\": {
     \"enabled\": true
@@ -73,7 +67,6 @@ pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
 #[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(default)]
 pub struct DesktopConfig {
-    pub agents: AgentConfigs,
     pub general: General,
     pub appearance: Appearance,
     pub ui: UiPrefs,
@@ -142,8 +135,6 @@ pub struct ComputerProfile {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
-    pub agents: Option<AgentConfigs>,
-    #[serde(skip_serializing_if = "Option::is_none")]
     pub device_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub transport_key: Option<String>,
@@ -152,7 +143,6 @@ pub struct ComputerProfile {
 impl Default for DesktopConfig {
     fn default() -> Self {
         Self {
-            agents: AgentConfigs::default(),
             general: General::default(),
             appearance: Appearance::default(),
             ui: UiPrefs::default(),
@@ -168,30 +158,6 @@ impl Default for DesktopConfig {
 }
 
 impl DesktopConfig {
-    /// Return the agent configs for `computer`.
-    pub fn agents_for(&self, computer: &str) -> &AgentConfigs {
-        if computer == "local" || computer == "self" || computer.is_empty() {
-            &self.agents
-        } else if let Some(p) = self.computers.get(computer) {
-            p.agents.as_ref().unwrap_or(&self.agents)
-        } else {
-            &self.agents
-        }
-    }
-
-    /// Return the mutable agent configs for `computer`, creating the profile if needed.
-    pub fn agents_for_mut(&mut self, computer: &str) -> &mut AgentConfigs {
-        if computer == "local" || computer == "self" || computer.is_empty() {
-            &mut self.agents
-        } else {
-            let profile = self.computers.entry(computer.to_string()).or_default();
-            if profile.agents.is_none() {
-                profile.agents = Some(self.agents.clone());
-            }
-            profile.agents.as_mut().unwrap()
-        }
-    }
-
     /// Return the theme chosen for `computer`, falling back to global appearance.
     pub fn theme_for(&self, computer: &str) -> &str {
         if let Some(p) = self.computers.get(computer) {
@@ -285,23 +251,6 @@ impl Default for Notifications {
     fn default() -> Self {
         Self { enabled: true }
     }
-}
-
-/// Every agent the gateway drives, under the names its `config.json` uses.
-#[derive(Debug, Clone, Default, Serialize, Deserialize)]
-#[serde(default)]
-pub struct AgentConfigs {
-    pub codex: CodexConfig,
-    pub opencode: OpencodeConfig,
-    pub deepseek: DeepseekConfig,
-    pub t3: T3Config,
-    pub fx: FxConfig,
-    pub qoder: QoderConfig,
-    pub copilot: CopilotConfig,
-    pub pi: PiConfig,
-    pub claude: ClaudeConfig,
-    pub antigravity: AntigravityConfig,
-    pub cursor: CursorConfig,
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
@@ -991,10 +940,6 @@ pub enum ConfigEdit {
     FilesInEditor(bool),
     /// Where "New session" starts for an agent with no remembered folder.
     DefaultCwd(Option<PathBuf>),
-    AgentEnabled {
-        agent: String,
-        on: bool,
-    },
     /// What the composer chose for an agent in a folder. `None` clears.
     Remember {
         agent: String,
@@ -1014,13 +959,6 @@ pub enum ConfigEdit {
     Draft {
         key: String,
         text: String,
-    },
-    /// One field of one agent's block, as the owner typed it. An invalid
-    /// value changes nothing (the settings page has already said why).
-    AgentValue {
-        agent: String,
-        field: crate::agent_fields::Field,
-        value: String,
     },
     /// Switch active computer target.
     CurrentComputer(String),
@@ -1150,8 +1088,6 @@ impl ConfigEdit {
             | Self::Voice(_)
             | Self::EditorCommand(_)
             | Self::DefaultCwd(_)
-            | Self::AgentEnabled { .. }
-            | Self::AgentValue { .. }
             | Self::ComputerTheme { .. }
             | Self::ComputerAccent { .. }
             | Self::SetLeader(_)
@@ -1323,23 +1259,6 @@ impl DesktopConfig {
                 p.token = Some(token);
                 p.device_id = device_id;
                 p.transport_key = transport_key;
-            }
-            ConfigEdit::AgentEnabled { agent, on } => {
-                let target = self.current_computer.clone();
-                self.agents_for_mut(&target).set_enabled(&agent, on);
-            }
-            ConfigEdit::AgentValue {
-                agent,
-                field,
-                value,
-            } => {
-                let target = self.current_computer.clone();
-                if let Err(err) = self
-                    .agents_for_mut(&target)
-                    .set_value(&agent, field, &value)
-                {
-                    tracing::debug!(agent, ?field, %err, "an invalid value was not applied");
-                }
             }
             ConfigEdit::SetLeader(leader) => {
                 let trimmed = leader.trim();
@@ -1522,7 +1441,7 @@ pub struct UserGeneral {
     pub terminal_open_mode: TerminalOpenMode,
 }
 
-/// Per-computer user preferences (theme, accent, agent overrides) persisted in
+/// Per-computer user preferences (theme, accent) persisted in
 /// `<config_dir>/config.json` separately from connection tokens.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -1531,13 +1450,11 @@ pub struct ComputerUserPrefs {
     pub theme_id: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub accent: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub agents: Option<AgentConfigs>,
 }
 
 impl ComputerUserPrefs {
     pub fn is_empty(&self) -> bool {
-        self.theme_id.is_none() && self.accent.is_none() && self.agents.is_none()
+        self.theme_id.is_none() && self.accent.is_none()
     }
 }
 
@@ -1545,7 +1462,6 @@ impl ComputerUserPrefs {
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
 pub struct UserConfigFile {
-    pub agents: AgentConfigs,
     pub general: UserGeneral,
     pub appearance: Appearance,
     pub notifications: Notifications,
@@ -1992,7 +1908,6 @@ impl DesktopConfig {
                         token: c.token,
                         theme_id: None,
                         accent: None,
-                        agents: None,
                         device_id: c.device_id,
                         transport_key: c.transport_key,
                     },
@@ -2004,14 +1919,12 @@ impl DesktopConfig {
             let entry = computers.entry(id).or_default();
             entry.theme_id = prefs.theme_id;
             entry.accent = prefs.accent;
-            entry.agents = prefs.agents;
         }
 
         let mut subagent_contexts = ui_state.ui.subagent_contexts;
         sanitize_subagent_contexts(&mut subagent_contexts);
 
         Self {
-            agents: user.agents,
             general: General {
                 default_cwd: user.general.default_cwd,
                 last_cwd: ui_state.last_cwd,
@@ -2064,7 +1977,6 @@ impl DesktopConfig {
             let prefs = ComputerUserPrefs {
                 theme_id: profile.theme_id.clone(),
                 accent: profile.accent.clone(),
-                agents: profile.agents.clone(),
             };
             if !prefs.is_empty() {
                 computer_profiles.insert(id.clone(), prefs);
@@ -2082,7 +1994,6 @@ impl DesktopConfig {
         }
 
         let user = UserConfigFile {
-            agents: self.agents.clone(),
             general: UserGeneral {
                 default_cwd: self.general.default_cwd.clone(),
                 language: self.general.language,
@@ -2138,7 +2049,6 @@ impl DesktopConfig {
     /// Apply a freshly loaded [`UserConfigFile`] onto the unified in-memory
     /// config while preserving all UI state and computer credentials.
     pub fn apply_user_config(&mut self, user: UserConfigFile) {
-        self.agents = user.agents;
         self.general.default_cwd = user.general.default_cwd;
         self.general.language = user.general.language;
         self.general.editor_command = user.general.editor_command;
@@ -2157,13 +2067,11 @@ impl DesktopConfig {
         for profile in self.computers.values_mut() {
             profile.theme_id = None;
             profile.accent = None;
-            profile.agents = None;
         }
         for (id, prefs) in user.computer_profiles {
             let entry = self.computers.entry(id).or_default();
             entry.theme_id = prefs.theme_id;
             entry.accent = prefs.accent;
-            entry.agents = prefs.agents;
         }
         self.computers.retain(|_, p| {
             !p.name.is_empty()
@@ -2173,7 +2081,6 @@ impl DesktopConfig {
                 || p.transport_key.is_some()
                 || p.theme_id.is_some()
                 || p.accent.is_some()
-                || p.agents.is_some()
         });
     }
 
@@ -2224,9 +2131,6 @@ mod tests {
     #[test]
     fn an_empty_object_loads_as_the_defaults() {
         let config: DesktopConfig = serde_json::from_str("{}").unwrap();
-        assert!(config.agents.opencode.enabled && config.agents.opencode.autostart);
-        assert!(config.agents.codex.enabled);
-        assert!(!config.agents.deepseek.enabled, "the gateway's default");
         assert_eq!(config.appearance.scheme, Scheme::System);
         assert_eq!(config.appearance.theme_id, "cover-courier");
         assert!(!config.appearance.reduced_motion && !config.appearance.reduced_transparency);
@@ -2244,12 +2148,6 @@ mod tests {
             r#"{"agents":{"opencode":{"autostart":false}},"general":{"language":"zh-CN"},"window":{"w":900}}"#,
         )
         .unwrap();
-        assert!(config.agents.opencode.enabled);
-        assert!(!config.agents.opencode.autostart);
-        assert!(
-            config.agents.claude.enabled,
-            "an absent agent keeps its default"
-        );
         assert_eq!(config.general.language, Language::ZhCn);
         assert_eq!(config.window.w, 900);
         assert_eq!(config.window.h, 800);
@@ -2381,7 +2279,6 @@ mod tests {
 
     #[test]
     fn edits_change_only_what_they_name() {
-        use crate::agent_fields::Field;
         let mut config = DesktopConfig::default();
         config.apply(ConfigEdit::SidebarWidth(333.0));
         config.apply(ConfigEdit::Project {
@@ -2403,21 +2300,6 @@ mod tests {
         config.apply(ConfigEdit::ReducedTransparency(true));
         config.apply(ConfigEdit::DefaultCwd(Some(PathBuf::from("/srv"))));
         config.apply(ConfigEdit::EditorCommand(Some("  ".into())));
-        config.apply(ConfigEdit::AgentEnabled {
-            agent: "fx".into(),
-            on: false,
-        });
-        config.apply(ConfigEdit::AgentValue {
-            agent: "claude".into(),
-            field: Field::IdleTimeout,
-            value: "90".into(),
-        });
-        // An invalid value is dropped, not stored.
-        config.apply(ConfigEdit::AgentValue {
-            agent: "codex".into(),
-            field: Field::Binary,
-            value: "codex".into(),
-        });
         assert_eq!(config.ui.sidebar_width, 333.0);
         assert!(config.ui.projects["/w/x"].pinned);
         assert!(
@@ -2432,13 +2314,6 @@ mod tests {
         assert!(config.appearance.reduced_transparency);
         assert_eq!(config.general.default_cwd, Some(PathBuf::from("/srv")));
         assert_eq!(config.general.editor_command, None, "blank is unset");
-        assert!(!config.agents.fx.enabled);
-        assert_eq!(config.agents.claude.idle_timeout_secs, 90);
-        assert!(config.agents.codex.binary.is_none());
-        assert!(
-            config.agents.opencode.enabled,
-            "untouched agents keep their defaults"
-        );
     }
 
     #[test]
@@ -2487,7 +2362,7 @@ mod tests {
     }
 
     #[test]
-    fn computer_profiles_isolate_agent_configs_and_theme() {
+    fn computer_profiles_isolate_their_theme() {
         let mut config = DesktopConfig::default();
         assert_eq!(config.current_computer, "local");
         assert_eq!(config.theme_for("local"), "cover-courier");
@@ -2503,18 +2378,6 @@ mod tests {
         assert_eq!(config.theme_for("mini"), "jade-tempest");
         assert_eq!(config.theme_for("local"), "cover-courier"); // local is unchanged!
 
-        // Modify agent setting on "mini"
-        config.apply(ConfigEdit::AgentEnabled {
-            agent: "claude".into(),
-            on: false,
-        });
-
-        assert!(!config.agents_for("mini").claude.enabled);
-        assert!(
-            config.agents_for("local").claude.enabled,
-            "local claude remains enabled!"
-        );
-
         config.apply(ConfigEdit::ComputerAccent {
             computer: "mini".into(),
             accent: "emerald".into(),
@@ -2524,7 +2387,6 @@ mod tests {
         // Switch back to local
         config.apply(ConfigEdit::CurrentComputer("local".into()));
         assert_eq!(config.current_computer, "local");
-        assert!(config.agents_for(&config.current_computer).claude.enabled);
     }
 
     #[test]
@@ -2787,7 +2649,6 @@ mod tests {
                 token: Some("super-secret-bearer".into()),
                 theme_id: Some("jade-tempest".into()),
                 accent: Some("emerald".into()),
-                agents: None,
                 device_id: Some("dev-42".into()),
                 transport_key: Some("key-99".into()),
             },
@@ -2951,7 +2812,6 @@ mod tests {
             ComputerUserPrefs {
                 theme_id: Some("eclipse-archivist".into()),
                 accent: None,
-                agents: None,
             },
         );
 

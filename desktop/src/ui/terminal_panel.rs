@@ -3234,6 +3234,8 @@ fn ended_notice(
     tile_idx: Option<usize>,
 ) -> El {
     use super::copy::tr;
+    let no_gateway =
+        matches!(&ended, Ended::Refused { code, .. } if code == gateway_pty::NO_GATEWAY);
     let what = match ended {
         Ended::Shell(Exit::Code(n)) => tr(language, &format!("Shell exited (code {n})")),
         Ended::Shell(Exit::Signal(n)) => tr(language, &format!("Shell exited (signal {n})")),
@@ -3256,7 +3258,15 @@ fn ended_notice(
                 .min_w(0.0)
                 .grow(1.0),
         )
-        .child(
+        .child(if no_gateway {
+            // Terminals run in Muqun Gateway: install or start it.
+            Button::new(tr_ref(language, "Set up Gateway"))
+                .variant(ButtonVariant::Outline)
+                .control_size(ControlSize::Small)
+                .on_press(|s: &mut UiState| s.offer_gateway_setup())
+                .build(k)
+                .key(format!("terminal-ended-gateway{sfx}"))
+        } else {
             Button::new(tr_ref(language, "Restart"))
                 .variant(ButtonVariant::Outline)
                 .control_size(ControlSize::Small)
@@ -3265,8 +3275,8 @@ fn ended_notice(
                     s.restart_terminal();
                 })
                 .build(k)
-                .key(format!("terminal-ended-restart{sfx}")),
-        )
+                .key(format!("terminal-ended-restart{sfx}"))
+        })
 }
 
 /// Right-click: what a desktop terminal offers there.

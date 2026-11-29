@@ -4,6 +4,15 @@ use std::fs;
 use std::path::{Path, PathBuf};
 
 fn main() {
+    // A build in GitHub Actions (the stable and preview release workflows)
+    // is a release; anything else is a development build, which installs
+    // and updates the preview Gateway (`platform/update.rs`).
+    println!("cargo:rerun-if-env-changed=GITHUB_ACTIONS");
+    let ci = std::env::var("GITHUB_ACTIONS").is_ok_and(|v| v == "true");
+    println!(
+        "cargo:rustc-env=MUQUN_DESKTOP_CI_BUILD={}",
+        if ci { "1" } else { "0" }
+    );
     let out_dir = PathBuf::from(std::env::var("OUT_DIR").unwrap());
     let locales_dir = Path::new("locales");
     rune_i18n::codegen::generate(locales_dir, &out_dir).expect("generate rune-i18n catalogs");

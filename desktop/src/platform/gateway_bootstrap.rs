@@ -125,8 +125,8 @@ fn packaged_installer(executable: &Path) -> Option<PathBuf> {
     .find(|path| path.is_file() && path.with_file_name("install.sh").is_file())
 }
 
-/// A development build installs with the repository's own installers (the
-/// channel is stable unless `MUQUN_GATEWAY_CHANNEL=preview`). Only on the
+/// A development build installs with the repository's own installers, from
+/// the preview channel (`update::preferred_gateway_channel`). Only on the
 /// owner's explicit Install: first launch never installs on its own.
 #[cfg(debug_assertions)]
 fn source_installer() -> Option<PathBuf> {
@@ -591,7 +591,14 @@ fn run_installer(
 ) -> Status {
     use super::installer::{self, Phase};
     let mut command = Command::new("/bin/sh");
-    command.arg(installer).arg("--gateway-only");
+    command
+        .arg(installer)
+        .arg("--gateway-only")
+        // The one decision: development builds install the preview Gateway.
+        .env(
+            "MUQUN_GATEWAY_CHANNEL",
+            super::update::preferred_gateway_channel(),
+        );
     if let Ok(path) = std::env::join_paths(paths) {
         command.env("PATH", path);
     }

@@ -118,11 +118,32 @@ pub fn is_preview_build() -> bool {
     INSTALLED.contains("-preview.")
 }
 
-/// Whether Gateway installs and updates follow the preview channel: a
-/// preview Desktop does, and `MUQUN_GATEWAY_CHANNEL=preview` makes any build
-/// do so (development and testing; a stable build is unchanged without it).
+/// Built by the release workflows (GitHub Actions), not locally.
+const CI_BUILD: bool = matches!(env!("MUQUN_DESKTOP_CI_BUILD").as_bytes(), b"1");
+
+/// Which Gateway channel installs and updates follow: `MUQUN_GATEWAY_CHANNEL`
+/// when set, else preview for a preview Desktop and for a development build
+/// (development and testing never install stable), stable for a release.
+fn gateway_channel(overridden: Option<&str>, preview_build: bool, ci_build: bool) -> &'static str {
+    match overridden {
+        Some("preview") => "preview",
+        Some("stable") => "stable",
+        _ if preview_build || !ci_build => "preview",
+        _ => "stable",
+    }
+}
+
+/// This build's Gateway channel (see [`gateway_channel`]).
+pub fn preferred_gateway_channel() -> &'static str {
+    gateway_channel(
+        std::env::var("MUQUN_GATEWAY_CHANNEL").ok().as_deref(),
+        is_preview_build(),
+        CI_BUILD,
+    )
+}
+
 pub fn prefers_preview_gateway() -> bool {
-    is_preview_build() || std::env::var("MUQUN_GATEWAY_CHANNEL").is_ok_and(|c| c == "preview")
+    preferred_gateway_channel() == "preview"
 }
 
 pub fn installed_package() -> bool {
@@ -855,6 +876,29 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
         .await;
         server.await.unwrap();
         result
+    }
+
+    #[test]
+    fn development_builds_take_the_preview_gateway_and_releases_keep_their_channel() {
+        // (override, preview build, built by CI)
+        assert_eq!(
+            gateway_channel(None, false, true),
+            "stable",
+            "a stable release"
+        );
+        assert_eq!(
+            gateway_channel(None, true, true),
+            "preview",
+            "a preview release"
+        );
+        assert_eq!(
+            gateway_channel(None, false, false),
+            "preview",
+            "a local build"
+        );
+        assert_eq!(gateway_channel(Some("stable"), false, false), "stable");
+        assert_eq!(gateway_channel(Some("preview"), false, true), "preview");
+        assert_eq!(gateway_channel(Some("nightly"), false, true), "stable");
     }
 
     #[tokio::test]

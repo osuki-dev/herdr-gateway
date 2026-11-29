@@ -18,7 +18,7 @@ use crate::agents::adapters::deepseek::stream::{
     DeepseekInteractions, DeepseekStreamEvent, DeepseekStreamListener, EventsFrame,
     PendingApproval, PendingQuestion,
 };
-use crate::agents::adapters::deepseek::{mapper, DeepseekDriver};
+use crate::agents::adapters::deepseek::{child_usage, mapper, DeepseekDriver};
 use crate::agents::adapters::memory_mirror::{MemoryMirror, SessionPatch, ToolPatch};
 use crate::agents::domain::{
     reasoning_item_id, text_item_id, AgentDomainEvent, AgentErrorInfo, AgentPart, AgentSessionId,
@@ -293,6 +293,7 @@ async fn seed_followed_sessions(ctx: &DeepseekEventContext) {
     };
     for summary in summaries.iter().filter(|s| summary_is_live(s)) {
         if let Some(mut info) = mapper::map_session(summary) {
+            child_usage::roll_up(&summaries, std::slice::from_mut(&mut info)).await;
             let asid = info.asid.clone();
             let seq = ctx.mirror.update_session(info.clone()).await;
             ctx.mirror.overlay_read_markers(&mut info).await;
@@ -521,6 +522,8 @@ async fn handle_snapshot(asid: &AgentSessionId, frame: &Value, ctx: &DeepseekEve
     // The snapshot's total already holds every call so far.
     ctx.step_usage.lock().await.remove(&asid.0);
     if let Some(mut info) = mapper::map_snapshot_session(&asid.0, &header, &projections) {
+        // The header lists no children: the shares last read stand for them.
+        child_usage::roll_up(&[], std::slice::from_mut(&mut info)).await;
         let seq = ctx.mirror.update_session(info.clone()).await;
         ctx.mirror.overlay_read_markers(&mut info).await;
         ctx.emit(AgentDomainEvent::SessionUpdated {

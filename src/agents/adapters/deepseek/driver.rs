@@ -329,7 +329,7 @@ impl AgentPort for DeepseekDriver {
     }
 
     fn kind(&self) -> &'static str {
-        "deepseek"
+        super::KIND
     }
 
     fn account_limits(
@@ -417,6 +417,7 @@ impl AgentPort for DeepseekDriver {
             if let Some(limit) = query.limit {
                 sessions.truncate(limit);
             }
+            super::child_usage::roll_up(&raw_sessions, &mut sessions).await;
             Ok(sessions)
         })
     }
@@ -489,10 +490,11 @@ impl AgentPort for DeepseekDriver {
             // authoritative inventory can establish ownership across agents.
             let summaries = self.client.list_sessions(&SessionQuery::default()).await?;
             let mut summary = summaries
-                .into_iter()
+                .iter()
                 .find(|item| {
                     item.get("sessionId").and_then(serde_json::Value::as_str) == Some(session_id)
                 })
+                .cloned()
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
             match self.client.get_projections(session_id).await {
                 Ok(projections) => summary["projections"] = projections,
@@ -501,8 +503,10 @@ impl AgentPort for DeepseekDriver {
                     tracing::debug!(target: "deepseek", "projections failed; using session summary: {e}");
                 }
             }
-            mapper::map_session(&summary)
-                .ok_or_else(|| AgentError::Protocol("session summary is unreadable".to_string()))
+            let mut info = mapper::map_session(&summary)
+                .ok_or_else(|| AgentError::Protocol("session summary is unreadable".to_string()))?;
+            super::child_usage::roll_up(&summaries, std::slice::from_mut(&mut info)).await;
+            Ok(info)
         })
     }
 

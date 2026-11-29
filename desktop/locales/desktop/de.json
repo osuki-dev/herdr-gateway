@@ -1468,5 +1468,19 @@
   "tool call": "Tool-Aufruf",
   "Group tool calls": "Tool-Aufrufe gruppieren",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Tool-Aufrufe zwischen zwei Nachrichten werden zu einer Zeile mit dem neuesten Aufruf zusammengefasst; ein Klick zeigt die ganze Liste.",
-  "Show the first failed call": "Ersten fehlgeschlagenen Aufruf zeigen"
+  "Show the first failed call": "Ersten fehlgeschlagenen Aufruf zeigen",
+  "File not found": "Datei nicht gefunden",
+  "Could not open this file": "Diese Datei konnte nicht geöffnet werden",
+  "Looking on {computers}…": "Suche auf {computers} …",
+  "Open from which computer?": "Von welchem Computer öffnen?",
+  "This file is on more than one computer.": "Diese Datei liegt auf mehr als einem Computer.",
+  "Found on {computers}.": "Auf {computers} gefunden.",
+  "Not found on {computers}.": "Nicht gefunden auf {computers}.",
+  "On {computers}, but too large to open (over 25 MB).": "Auf {computers}, aber zu groß zum Öffnen (über 25 MB).",
+  "{computers} was busy. Try again.": "{computers} war beschäftigt. Versuche es erneut.",
+  "{computers} could not be reached.": "{computers} ist nicht erreichbar.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} kann noch keine Dateien für andere Computer öffnen. Aktualisiere sein Muqun Gateway.",
+  "{computers} refused this desktop. Pair it again.": "{computers} hat diesen Desktop abgelehnt. Koppele ihn erneut.",
+  "{computers} is not paired with this desktop.": "{computers} ist nicht mit diesem Desktop gekoppelt.",
+  "Look on other computers": "Auf anderen Computern suchen"
 }

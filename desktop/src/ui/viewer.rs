@@ -78,69 +78,24 @@ impl UiState {
         let active_comp = self.active_session_computer();
         if Self::is_remote_computer_id(&active_comp) {
             let session_dir = self.current().and_then(|i| i.directory.clone());
-            if let Some(raw_path) = target.remote_path(session_dir.as_deref()) {
-                let name = Path::new(&raw_path)
-                    .file_name()
-                    .map(|n| n.to_string_lossy().into_owned())
-                    .filter(|n| !n.is_empty())
-                    .unwrap_or_else(|| target.display_name());
-                let kind = files::kind_of(Path::new(&name), target.mime());
-                if self.cfg.general.files_in_editor && kind.reads_text() {
-                    if let Some(editor) = crate::platform::editors::resolve_terminal_editor(
-                        self.cfg.general.editor_command.as_deref(),
-                        Some(self.cfg.general.editor),
-                    ) {
-                        self.open_remote_file_in_terminal(&active_comp, &raw_path, &editor);
-                        return;
-                    }
-                }
-                let mut meta = Meta::default();
-                if let FileRef::Asset { asset, .. } = &target {
-                    meta.size = asset.size;
-                }
-                let body = if let Some(asid) = self.selected.clone() {
-                    self.send(crate::model::commands::Command::ReadRemoteFile {
-                        asid: muqun_gateway::agents::AgentSessionId(asid),
-                        path: raw_path.clone(),
-                    });
-                    Body::Loading
-                } else {
-                    Body::Missing
-                };
-                self.viewer = Some(Viewer {
-                    path: None,
-                    remote_path: Some(raw_path),
-                    remote_computer: Some(active_comp),
-                    name,
-                    kind,
-                    meta,
-                    body,
-                    zoom: None,
-                    image_viewport: [0.0; 2],
-                    image_pan_start: None,
-                    source: false,
-                });
-                self.show_file_window();
-                return;
-            }
-            let name = target.display_name();
-            let kind = files::kind_of(Path::new(&name), target.mime());
-            self.viewer = Some(Viewer {
-                path: None,
-                remote_path: None,
-                remote_computer: Some(active_comp),
-                name,
-                kind,
-                meta: Meta::default(),
-                body: Body::Missing,
-                zoom: None,
-                image_viewport: [0.0; 2],
-                image_pan_start: None,
-                source: false,
+            let raw_path = target.remote_path(session_dir.as_deref());
+            let read = raw_path.as_ref().and_then(|path| {
+                let asid = self.selected.clone()?;
+                Some(crate::model::commands::Command::ReadRemoteFile {
+                    asid: muqun_gateway::agents::AgentSessionId(asid),
+                    computer: active_comp.clone(),
+                    path: path.clone(),
+                })
             });
-            self.show_file_window();
+            self.show_remote(&active_comp, raw_path, &target, read);
             return;
         }
+        self.open_file_here(target);
+    }
+
+    /// Show `target` from this computer, whichever computer the session
+    /// runs on.
+    pub(crate) fn open_file_here(&mut self, target: FileRef) {
         let path = target.resolve();
         if let Some(folder) = path.as_deref().filter(|path| path.is_dir()) {
             crate::platform::shell::open_folder(folder);
@@ -176,6 +131,88 @@ impl UiState {
             path,
             remote_path: None,
             remote_computer: None,
+            name,
+            kind,
+            meta,
+            body,
+            zoom: None,
+            image_viewport: [0.0; 2],
+            image_pan_start: None,
+            source: false,
+        });
+        self.show_file_window();
+    }
+
+    /// Show `path` from the linked computer `computer` in the viewer, read
+    /// with this desktop's own pairing for it, whichever computer the
+    /// session runs on.
+    pub fn open_computer_file(&mut self, computer: &str, path: &str) {
+        let target = FileRef::Path(PathBuf::from(path));
+        let read = crate::model::commands::Command::ReadComputerFile {
+            computer: computer.to_string(),
+            path: path.to_string(),
+        };
+        self.show_remote(computer, Some(path.to_string()), &target, Some(read));
+    }
+
+    /// The viewer for a file on another computer: `read` fetches it (its
+    /// answer fills the viewer); without a path there is nothing to show.
+    fn show_remote(
+        &mut self,
+        computer: &str,
+        raw_path: Option<String>,
+        target: &FileRef,
+        read: Option<crate::model::commands::Command>,
+    ) {
+        let Some(raw_path) = raw_path else {
+            let name = target.display_name();
+            let kind = files::kind_of(Path::new(&name), target.mime());
+            self.viewer = Some(Viewer {
+                path: None,
+                remote_path: None,
+                remote_computer: Some(computer.to_string()),
+                name,
+                kind,
+                meta: Meta::default(),
+                body: Body::Missing,
+                zoom: None,
+                image_viewport: [0.0; 2],
+                image_pan_start: None,
+                source: false,
+            });
+            self.show_file_window();
+            return;
+        };
+        let name = Path::new(&raw_path)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+            .unwrap_or_else(|| target.display_name());
+        let kind = files::kind_of(Path::new(&name), target.mime());
+        if self.cfg.general.files_in_editor && kind.reads_text() {
+            if let Some(editor) = crate::platform::editors::resolve_terminal_editor(
+                self.cfg.general.editor_command.as_deref(),
+                Some(self.cfg.general.editor),
+            ) {
+                self.open_remote_file_in_terminal(computer, &raw_path, &editor);
+                return;
+            }
+        }
+        let mut meta = Meta::default();
+        if let FileRef::Asset { asset, .. } = target {
+            meta.size = asset.size;
+        }
+        let body = match read {
+            Some(read) => {
+                self.send(read);
+                Body::Loading
+            }
+            None => Body::Missing,
+        };
+        self.viewer = Some(Viewer {
+            path: None,
+            remote_path: Some(raw_path),
+            remote_computer: Some(computer.to_string()),
             name,
             kind,
             meta,
@@ -354,17 +391,19 @@ impl UiState {
         };
     }
 
-    /// A remote file read (`Command::ReadRemoteFile`) finished.
+    /// A remote file read finished (`Command::ReadRemoteFile` or
+    /// `Command::ReadComputerFile`). Shown only in a viewer waiting for that
+    /// path from that same computer: the same path from another computer is
+    /// another file.
     pub fn remote_file_loaded(
         &mut self,
+        computer: &str,
         path: &str,
         result: Result<crate::hub::RemoteFile, String>,
     ) {
-        let Some(v) = self
-            .viewer
-            .as_mut()
-            .filter(|v| v.remote_path.as_deref() == Some(path))
-        else {
+        let Some(v) = self.viewer.as_mut().filter(|v| {
+            v.remote_path.as_deref() == Some(path) && v.remote_computer.as_deref() == Some(computer)
+        }) else {
             return;
         };
         match result {
@@ -642,13 +681,43 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         .grow(1.0)
         .shrink()
         .gap(2.0)
-        .child(
-            text(v.name.clone())
+        .child({
+            let name = text(v.name.clone())
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate_middle()
-                .help_when_truncated(v.name.clone()),
-        )
+                .help_when_truncated(v.name.clone());
+            // Another computer's file says whose it is, up front.
+            match &v.remote_computer {
+                Some(comp) => row()
+                    .key("viewer-source")
+                    .gap(8.0)
+                    .center_y()
+                    .child(name.shrink())
+                    .child(
+                        row()
+                            .key("viewer-computer")
+                            .gap(5.0)
+                            .px(8.0)
+                            .py(2.0)
+                            .center_y()
+                            .radius(k.radius.sm)
+                            .fill(k.alpha(k.c.icon_accent, 0.14))
+                            .child(
+                                rune::icon(&super::parts::glyphs::COMPUTER, 12.0)
+                                    .color(k.c.icon_accent)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(s.computer_name(comp))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .single_line(),
+                            ),
+                    ),
+                None => name,
+            }
+        })
         .child(
             text(meta_line(v, language))
                 .font(k.ty.small)
@@ -1451,13 +1520,14 @@ mod tests {
         assert!(
             sent.iter().any(|cmd| matches!(
                 cmd,
-                crate::model::commands::Command::ReadRemoteFile { asid, path }
+                crate::model::commands::Command::ReadRemoteFile { asid, path, .. }
                     if asid.0 == "sess-remote" && path == "/Users/mini/work/main.rs"
             )),
             "expected ReadRemoteFile in {sent:?}"
         );
 
         s.remote_file_loaded(
+            "mini",
             "/Users/mini/work/main.rs",
             Ok(crate::hub::RemoteFile {
                 name: "main.rs".into(),

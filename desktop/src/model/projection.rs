@@ -31,6 +31,8 @@ const SAVE_DEBOUNCE: Duration = Duration::from_millis(500);
 /// sidebar forever, while busy RPC adapters (e.g. Codex running subagents)
 /// may legitimately take > 6 s to project titles.
 const LIST_TIMEOUT: Duration = Duration::from_secs(6);
+/// How long one linked computer has to say whether it has a file.
+const FILE_PROBE_TIMEOUT: Duration = Duration::from_secs(5);
 const SESSION_LIST_TIMEOUT: Duration = Duration::from_secs(15);
 const SESSION_LIST_RETRY_DELAYS: [Duration; 3] = [
     Duration::from_secs(2),
@@ -810,13 +812,60 @@ impl Core {
                     result: read.map(Box::new).map_err(|err| err.to_string()),
                 });
             }
-            Command::ReadRemoteFile { asid, path } => {
+            Command::ReadRemoteFile {
+                asid,
+                computer,
+                path,
+            } => {
                 let result = self
                     .hub
                     .read_file(&asid, &path)
                     .await
                     .map_err(|err| err.to_string());
-                self.inbox.push(Update::RemoteFileLoaded { path, result });
+                self.inbox.push(Update::RemoteFileLoaded {
+                    computer,
+                    path,
+                    result,
+                });
+            }
+            Command::LocateFile {
+                attempt,
+                path,
+                computers,
+            } => {
+                // Every computer at once, each within its own short wait: one
+                // that is asleep never holds up the others' answers.
+                for computer in computers {
+                    let hub = self.remote_gateway_for(&computer);
+                    let (inbox, path) = (self.inbox.clone(), path.clone());
+                    tokio::spawn(async move {
+                        let probe = match hub {
+                            Ok(hub) => tokio::time::timeout(
+                                FILE_PROBE_TIMEOUT,
+                                hub.probe_file(&computer, &path),
+                            )
+                            .await
+                            .unwrap_or(crate::hub::FileProbe::Unreachable),
+                            Err(_) => crate::hub::FileProbe::NotPaired,
+                        };
+                        inbox.push(Update::FileProbed {
+                            attempt,
+                            computer,
+                            probe,
+                        });
+                    });
+                }
+            }
+            Command::ReadComputerFile { computer, path } => {
+                let result = match self.remote_gateway_for(&computer) {
+                    Ok(hub) => hub.read_presented_file(&computer, &path).await,
+                    Err(_) => Err(crate::hub::FileProbe::NotPaired),
+                };
+                self.inbox.push(Update::ComputerFileLoaded {
+                    computer,
+                    path,
+                    result,
+                });
             }
             Command::LoadAccountLimits { agent, refresh } => {
                 let limits = match self.hub.account_limits(&agent, refresh).await {
@@ -3607,6 +3656,9 @@ impl Core {
 }
 
 #[cfg(test)]
+mod file_lookup_tests;
+
+#[cfg(test)]
 mod tests {
     use super::*;
     use muqun_gateway::agents::AgentSessionStatus;
@@ -3615,7 +3667,7 @@ mod tests {
         AgentSessionId(s.into())
     }
 
-    fn test_core() -> Arc<Core> {
+    pub(super) fn test_core() -> Arc<Core> {
         let backend = crate::hub::RemoteHub::start(crate::hub::LocalGateway {
             url: "http://127.0.0.1:1".into(),
             token: "test-only".into(),

@@ -63,15 +63,18 @@ fn gateway_executable() -> PathBuf {
     exe
 }
 
+/// The `server_id` a [`TestGateway`] has.
+pub(crate) const SERVER_ID: &str = "desktop-terminal-test";
+
 /// A gateway with one herdr-core session on a scratch socket.
-struct TestGateway {
+pub(crate) struct TestGateway {
     root: PathBuf,
     port: u16,
     child: Option<Child>,
 }
 
 impl TestGateway {
-    fn start() -> Self {
+    pub(crate) fn start() -> Self {
         // Short and under /tmp: the socket path must fit in `sun_path`.
         let root = PathBuf::from(format!(
             "/tmp/mq-dg-{}",
@@ -106,7 +109,7 @@ impl TestGateway {
             .unwrap()
             .port();
         let config = serde_json::json!({
-            "server_id": "desktop-terminal-test", "label": "test",
+            "server_id": SERVER_ID, "label": "test",
             "listen": format!("127.0.0.1:{port}"), "public_url": format!("http://127.0.0.1:{port}"),
             "token_hash": admin_token_hash(),
             "sessions": [{"id": "hc", "label": "Terminal", "backend": "herdr-core"}],
@@ -120,7 +123,7 @@ impl TestGateway {
         )
         .unwrap();
         let pairing = serde_json::json!({"payload": {
-            "kind": "muqun-gateway", "server_id": "desktop-terminal-test", "label": "test",
+            "kind": "muqun-gateway", "server_id": SERVER_ID, "label": "test",
             "url": format!("http://127.0.0.1:{port}"), "token": "unused",
             "transport_key": "AQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQEBAQE"
         }});
@@ -190,7 +193,12 @@ impl TestGateway {
         assert!(gateway.url.ends_with(&self.port.to_string()));
     }
 
-    fn credential(&self) -> Option<LocalGateway> {
+    /// The gateway's own home directory.
+    pub(crate) fn home(&self) -> PathBuf {
+        self.root.join("home")
+    }
+
+    pub(crate) fn credential(&self) -> Option<LocalGateway> {
         read_credential(&self.root.join("state/local-client.json"))
     }
 

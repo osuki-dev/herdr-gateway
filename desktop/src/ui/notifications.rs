@@ -90,6 +90,36 @@ fn action(k: &Kit, label: String, act: impl Fn(&mut UiState) + 'static) -> El {
     )
 }
 
+/// A file reference being looked for on the linked computers: where it is
+/// looked for, the computers to pick from, or why it could not be opened.
+fn file_lookup(k: &Kit, found: super::file_lookup::Summary, language: Language) -> El {
+    let mut item = notice(
+        k,
+        "file-lookup".into(),
+        &found.title,
+        Some(&found.detail),
+        k.c.info.icon,
+        language,
+        |s| s.file_lookup = None,
+    );
+    for (i, (id, name)) in found.choices.into_iter().enumerate() {
+        item = item.child(
+            action(k, name, move |s| s.open_looked_up(&id)).key(format!("file-lookup-pick-{i}")),
+        );
+    }
+    if found.retry {
+        item = item.child(action(k, copy::tr(language, "Retry"), |s| s.retry_lookup()));
+    }
+    if found.widen {
+        item = item.child(action(
+            k,
+            copy::tr(language, "Look on other computers"),
+            |s| s.widen_lookup(),
+        ));
+    }
+    item
+}
+
 pub(super) fn region(s: &UiState, k: &Kit) -> El {
     let mut region = ToastRegion::new();
     let language = s.cfg.general.language;
@@ -112,6 +142,9 @@ pub(super) fn region(s: &UiState, k: &Kit) -> El {
             }));
         }
         region = region.toast(item);
+    }
+    if let Some(found) = s.file_lookup_summary() {
+        region = region.toast(file_lookup(k, found, language));
     }
     for t in &s.toasts {
         let ttl = if t.level == ToastLevel::Error {

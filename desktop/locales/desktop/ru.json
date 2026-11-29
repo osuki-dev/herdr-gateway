@@ -1468,5 +1468,19 @@
   "tool call": "вызов инструмента",
   "Group tool calls": "Группировать вызовы инструментов",
   "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Вызовы инструментов между двумя сообщениями сворачиваются в одну строку с последним вызовом; нажмите, чтобы увидеть весь список.",
-  "Show the first failed call": "Показать первый неудачный вызов"
+  "Show the first failed call": "Показать первый неудачный вызов",
+  "File not found": "Файл не найден",
+  "Could not open this file": "Не удалось открыть этот файл",
+  "Looking on {computers}…": "Поиск на {computers}…",
+  "Open from which computer?": "С какого компьютера открыть?",
+  "This file is on more than one computer.": "Этот файл есть на нескольких компьютерах.",
+  "Found on {computers}.": "Найден на {computers}.",
+  "Not found on {computers}.": "Не найден на {computers}.",
+  "On {computers}, but too large to open (over 25 MB).": "Есть на {computers}, но слишком велик для открытия (больше 25 МБ).",
+  "{computers} was busy. Try again.": "{computers} был занят. Попробуйте ещё раз.",
+  "{computers} could not be reached.": "Не удалось связаться с {computers}.",
+  "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} пока не может открывать файлы для других компьютеров. Обновите его Muqun Gateway.",
+  "{computers} refused this desktop. Pair it again.": "{computers} отклонил этот компьютер. Подключите его заново.",
+  "{computers} is not paired with this desktop.": "{computers} не подключён к этому компьютеру.",
+  "Look on other computers": "Искать на других компьютерах"
 }

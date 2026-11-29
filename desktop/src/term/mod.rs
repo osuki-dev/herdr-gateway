@@ -5,7 +5,7 @@
 pub mod engine;
 pub mod gateway_pty;
 #[cfg(all(test, unix))]
-mod gateway_tests;
+pub(crate) mod gateway_tests;
 pub mod grid;
 pub mod input;
 pub mod kept_tabs;

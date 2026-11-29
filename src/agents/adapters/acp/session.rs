@@ -13,6 +13,7 @@ use super::idle::{IdleSignals, IdleVerdict, Warm};
 use super::mapper::{self, Permission, Projection};
 use super::operations::{self, PromptCapabilities};
 use super::recovery::{self, Checkpoint, NativeSnapshot, TurnEvidence};
+use super::session_models;
 use super::{AcpClient, AcpEvent};
 use crate::agents::adapters::codex::process_tree::ProcessKey;
 use crate::agents::adapters::inbox::{Delivery, Inbox, Queued};
@@ -621,6 +622,8 @@ struct Session {
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
     limits_store: Arc<ObservedLimitsStore>,
+    /// Where the model selected in this session is remembered.
+    store: Option<Arc<crate::platform::store::sqlite::SqliteStore>>,
     prompt_capabilities: PromptCapabilities,
     finished: CancellationToken,
     retirement: Mutex<()>,
@@ -791,9 +794,10 @@ pub struct AcpDriver<P: AcpProvider> {
     launch: StdMutex<Option<AcpLaunch>>,
     /// Sessions whose child is launched with the provider's bypass flag
     /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
-    /// `persist_launch_bypass` is attached so per-session choices survive restarts.
+    /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
-    launch_bypass_store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
+    /// The shared store: launch-bypass flags and selected session models.
+    store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
     /// App-facing asid → current ACP `sessionId` after an empty launch-bypass
     /// rebind. Later `session/load`s must use the native id; the App keeps
     /// the original asid.
@@ -959,7 +963,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             skills_observed: AtomicBool::new(false),
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
-            launch_bypass_store: std::sync::OnceLock::new(),
+            store: std::sync::OnceLock::new(),
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
             terminal: StdMutex::new(None),
@@ -988,12 +992,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.owned.lock().unwrap() = OwnedSessions::load(path);
     }
 
-    /// Load persisted per-session launch-bypass flags from SQLite and remember
-    /// `db` so subsequent toggles survive restarts.
-    pub(crate) async fn persist_launch_bypass(
-        &self,
-        db: Arc<crate::platform::store::sqlite::SqliteStore>,
-    ) {
+    /// Keep per-session choices (selected models, launch-bypass flags) in
+    /// `db` from now on, and load the launch-bypass flags a previous run left.
+    pub(crate) async fn attach_store(&self, db: Arc<crate::platform::store::sqlite::SqliteStore>) {
+        let _ = self.store.set(db.clone());
         if P::LAUNCH_BYPASS.is_none() {
             return;
         }
@@ -1023,11 +1025,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                 "ACP launch-bypass flags could not be loaded: {error:#}"
             ),
         }
-        let _ = self.launch_bypass_store.set(db);
     }
 
     async fn save_launch_bypass(&self, id: &str, enabled: bool) {
-        let Some(db) = self.launch_bypass_store.get() else {
+        let Some(db) = self.store.get() else {
             return;
         };
         let agent = P::KIND;
@@ -2050,6 +2051,13 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.select_config(session, P::EFFORT_CONFIG, effort)
                 .await?;
         }
+        let (asid, selected) = {
+            let state = session.state.lock().await;
+            (state.info.asid.0.clone(), state.info.model.clone())
+        };
+        if let (Some(db), Some(selected)) = (&session.store, selected) {
+            session_models::save(db, P::KIND, &asid, &selected).await;
+        }
         Ok(())
     }
 
@@ -2833,11 +2841,37 @@ impl<P: AcpProvider> AcpDriver<P> {
         let directory = info.directory.clone()
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
-        let session = self.open(&directory, Some(info)).await?;
-        if dormant
+        // The model to come back on: the one this run held the session with,
+        // else the one last selected in it (kept across restarts), else what
+        // its transcript says it last ran with.
+        let held = dormant
             .as_ref()
-            .is_none_or(|entry| entry.info.model.is_none())
-        {
+            .is_some_and(|entry| entry.info.model.is_some());
+        let selected = match self.store.get().filter(|_| !held) {
+            Some(db) => session_models::load(db, P::KIND, id).await,
+            None => None,
+        };
+        let session = self.open(&directory, Some(info)).await?;
+        if let Some(model) = selected {
+            let provider = session
+                .state
+                .lock()
+                .await
+                .info
+                .model
+                .as_ref()
+                .map(|current| current.provider_id.clone());
+            if P::PROVIDER_CONFIG && provider.as_ref() != Some(&model.provider_id) {
+                if let Err(error) = self
+                    .select_config(&session, "provider", &model.provider_id)
+                    .await
+                {
+                    tracing::warn!(session = id, %error, "could not restore the selected provider");
+                }
+            }
+            self.restore_recorded_model(&session, id, &model.model_id, model.variant.as_deref())
+                .await;
+        } else if !held {
             if let Ok(Some((model, effort))) = P::transcript_model(&directory, id).await {
                 self.restore_recorded_model(&session, id, &model, effort.as_deref())
                     .await;
@@ -3223,6 +3257,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             native_capabilities: capabilities,
             commands_observed: self.commands_observed.clone(),
             limits_store: self.limits_store.clone(),
+            store: self.store.get().cloned(),
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
             usage_read: Mutex::new(()),
@@ -3510,7 +3545,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         let old_info = state.info.clone();
         let old_commands = state.catalog.commands.clone();
-        match Self::reduce(&mut state, &params["update"]) {
+        let reduced = Self::reduce(&mut state, &params["update"]);
+        // A switch made inside the agent (Claude Code's `/model` typed as a
+        // prompt) is the session's selection as much as one made here.
+        if let (Ok(_), Some(db), Some(model)) = (&reduced, &session.store, &state.info.model) {
+            if old_info.model.as_ref() != Some(model) {
+                session_models::save(db, P::KIND, &asid.0, model).await;
+            }
+        }
+        match reduced {
             Ok(Some(row)) => {
                 let event = mirror.record_timeline_upsert(&asid, vec![row]).await;
                 Self::emit(mirror, tx, event);
@@ -5695,6 +5738,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.launch_bypass.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
+            if let Some(db) = self.store.get() {
+                session_models::forget(db, P::KIND, id).await;
+            }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
                 self.save_launch_bypass(&native, false).await;
@@ -7092,6 +7138,74 @@ mod inbox_tests {
         assert_eq!(mirrored.status, AgentSessionStatus::Idle);
         assert_eq!(mirrored.mode.as_deref(), Some("plan"));
         driver.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_model_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+    use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
+
+    /// A provider whose transcript names a model other than the one the
+    /// user last selected, as Claude Code's does after a switch with no
+    /// reply since.
+    struct TranscriptProvider;
+    impl AcpProvider for TranscriptProvider {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        fn transcript_model<'a>(
+            _directory: &'a str,
+            _id: &'a str,
+        ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+            Box::pin(async { Ok(Some(("mock-model".into(), Some("low".into())))) })
+        }
+    }
+
+    fn driver(fixture: &Fixture, db: Arc<SqliteStore>) -> Arc<AcpDriver<TranscriptProvider>> {
+        let (tx, _) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let _ = driver.store.set(db);
+        driver
+    }
+
+    /// The model selected in a session comes back after a Gateway restart
+    /// (a new driver, the store file reopened, a new agent process that
+    /// starts on its default) ahead of the transcript's last model.
+    #[tokio::test]
+    async fn the_selected_model_survives_a_restart_ahead_of_the_transcript() {
+        let fixture = Fixture::new().await;
+        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
+        let chosen = ModelRef {
+            provider_id: "mock-provider".into(),
+            model_id: "other-model".into(),
+            variant: Some("high".into()),
+        };
+        let id = {
+            let first = driver(&fixture, open());
+            let id = first.create_session(None, None, None).await.unwrap().asid.0;
+            first.switch_model(&id, &chosen).await.unwrap();
+            first.shutdown().await;
+            id
+        };
+        let second = driver(&fixture, open());
+        second.prepare_selected_session(&id).await.unwrap();
+        assert_eq!(second.get_session(&id).await.unwrap().model, Some(chosen));
+        second.shutdown().await;
     }
 }
 

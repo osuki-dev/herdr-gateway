@@ -613,7 +613,9 @@ struct RanMessage {
 }
 
 /// The model and effort of the transcript's last assistant record, from
-/// its final megabyte; Claude Code records them on every response.
+/// its final megabyte; Claude Code records them on every response. The
+/// records it writes itself for an interrupted turn ("No response
+/// requested.") name the model `<synthetic>`, which no session runs.
 fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<(String, Option<String>)> {
     let mut lines = bytes.split(|byte| *byte == b'\n');
     if skip_first {
@@ -633,7 +635,7 @@ fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<(String, Option<Strin
         let model = ran
             .requested_model
             .or_else(|| ran.message.and_then(|message| message.model))
-            .filter(|model| !model.is_empty() && model.len() <= 128);
+            .filter(|model| !model.is_empty() && model.len() <= 128 && model != "<synthetic>");
         if let Some(model) = model {
             found = Some((model, ran.effort.filter(|effort| effort.len() <= 32)));
         }
@@ -959,6 +961,22 @@ mod tests {
         let cut = &text.as_bytes()[5..];
         assert_eq!(last_model_in(cut, true).unwrap().0, "claude-haiku-5-5");
         assert_eq!(last_model_in(b"{\"type\":\"user\"}\n", false), None);
+    }
+
+    /// An interrupted turn ends on Claude Code's own `<synthetic>` record;
+    /// restoring that left the session on the agent's default model.
+    #[test]
+    fn an_interrupted_turn_s_synthetic_record_is_not_the_model_to_restore() {
+        let lines = [
+            json!({"type":"assistant","message":{"model":"claude-opus-5-5"},"effort":"high"}),
+            json!({"type":"user","message":{"content":"next"}}),
+            json!({"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}),
+        ];
+        let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        assert_eq!(
+            last_model_in(text.as_bytes(), false),
+            Some(("claude-opus-5-5".into(), Some("high".into())))
+        );
     }
 
     #[test]

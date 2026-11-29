@@ -1228,7 +1228,7 @@ async fn launch_bypass_auto_approve_persists_across_driver_restart() {
         );
         drv.set_idle_timeout(Duration::from_secs(10));
         async move {
-            drv.persist_launch_bypass(db).await;
+            drv.attach_store(db).await;
             drv
         }
     };

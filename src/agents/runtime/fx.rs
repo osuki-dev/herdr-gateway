@@ -123,7 +123,7 @@ impl FxState {
             self.config.idle_timeout_secs.max(1),
         ));
         if let Some(db) = runtime.store() {
-            driver.persist_launch_bypass(db).await;
+            driver.attach_store(db).await;
         }
         if let Some(servers) = runtime.acp_muqun_mcp_servers("fx", "FX").await {
             driver.set_mcp_servers(servers);

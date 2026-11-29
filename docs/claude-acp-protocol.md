@@ -90,10 +90,15 @@ set with `session/set_config_option`; `mode` (permission mode), `fast`,
 `ultracode` and `agent` are not exposed (permission modes: below). No model is listed before a session
 has been opened in this Gateway run (no static catalog is guessed).
 
-On `session/load` the session's last model and effort are read from the
-transcript's final assistant record (`requestedModel` or `message.model`,
-`effort`) and set with `session/set_config_option` before any prompt: the exact
-offered value, else its family alias (`claude-haiku-5-5` → `haiku`, logged).
+On `session/load` the session comes back on the model and effort last selected
+in it (through the Gateway, or a `/model` typed into the session, which the
+adapter reports as `config_option_update`), kept per session in the shared
+store's `acp_session_models` across restarts. A session with no such choice
+falls back to the transcript's final assistant record (`requestedModel` or
+`message.model`, `effort`), skipping the `<synthetic>` record Claude Code
+writes for an interrupted turn. Either is set with `session/set_config_option`
+before any prompt: the exact offered value, else its family alias
+(`claude-haiku-5-5` → `haiku`, logged).
 A model that is not offered leaves the adapter's choice, which the session
 catalog shows. Without a read-only catalog, discovery keeps offering the models
 the last live session listed after its process is released; before any session

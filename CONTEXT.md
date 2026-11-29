@@ -679,6 +679,31 @@ started (`HC_SESSION=muqun HC_SOCKET=<socket> XDG_STATE_HOME=<its state>
 herdr-core server stop`, which ends the programs in its terminals), after
 which the supervisor starts the gateway's own.
 
+### Processes that outlive the gateway
+
+Under systemd (`INVOCATION_ID` set and `systemd-run` on `PATH`),
+`platform::scope::detached_unit` runs a command through `systemd-run --user
+--scope --collect --unit=<name>`, outside the gateway unit's cgroup. A scope,
+not a transient service: `systemd-run` execs the command in place, so the
+gateway keeps the same pid, exit status, environment (MCP credentials stay off
+command lines), working directory and log descriptors.
+
+| Process | Scope |
+|---|---|
+| `POST /api/system/restart` / `/update` child | `muqun-gateway-<action>-<pid>-<ms>-<n>.scope` |
+| DeepSeek Harness (`dsh web`) | `muqun-agent-deepseek-<hash of state dir>.scope` |
+| `opencode service start` and the server it leaves | `muqun-agent-opencode-<hash>.scope` |
+| `codex app-server daemon start` and the daemon | `muqun-agent-codex-<hash>.scope` |
+
+The next gateway adopts these servers as before. A launcher whose scope name
+is still active runs under a suffixed name; dsh is not started a second time
+while its scope is active (the gateway waits and logs how to stop it).
+Everything else the gateway or its agents start (ACP adapters, MCP servers,
+agent-started background programs) stays in the gateway unit. Without systemd,
+dsh and the restart/update child run in a new session (`setsid`) as before and
+the OpenCode/Codex launchers are unchanged; macOS is unchanged. The unit is
+still `KillMode=process`; switching it to `control-group` is pending.
+
 ## Verification
 
 Run `cargo fmt --check`, `cargo test --offline`, `cargo clippy --offline --all-targets

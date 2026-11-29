@@ -33,6 +33,10 @@ Terminals opened through the remote PTY can now be kept: a client that sends `pe
 
 When a Gateway upgrade carries a newer herdr-core, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer herdr-core running. Restarting or stopping Gateway never closes terminals.
 
+## Background agent servers (Linux)
+
+On Linux with the user service, DeepSeek Harness, the OpenCode service and the Codex shared daemon, when Gateway starts them, now run on their own (as `muqun-agent-*` scopes under your user's systemd) instead of inside Gateway's service, and the next Gateway uses them again after a restart. In-app restart and update also run on their own, so they can finish checking the new Gateway. No migration or restart step is needed; macOS and Linux without systemd behave as before.
+
 ## Agents, messages and history
 
 - **Multi-agent account limits, balances & reset dates**:

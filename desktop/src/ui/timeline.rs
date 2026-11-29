@@ -294,6 +294,16 @@ impl SessionTimeline {
         summary
     }
 
+    /// Whether a group draws folded: it holds more than one row (a run of
+    /// one draws as that plain row). Counts classes only, no summary.
+    pub fn folds(&self, start: usize, end: usize) -> bool {
+        self.items[start..end]
+            .iter()
+            .filter(|t| activity::class(t) == activity::Class::Activity)
+            .nth(1)
+            .is_some()
+    }
+
     /// Turn grouping on (`flat` false) or off, refolding when it changes.
     pub fn set_flat(&mut self, flat: bool) {
         if self.flat != flat {
@@ -666,7 +676,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                         item_row(&cx, item)
                     }
                     Some(Row::Group(key, start, end)) => {
-                        match parts::group::lone(&cx, key, start, end) {
+                        match parts::group::lone(&cx, start, end) {
                             // One call between two messages: its own plain row.
                             Some(item) => item_row(&cx, item),
                             None => parts::group::view(&cx, key, start, end),
@@ -1725,6 +1735,49 @@ mod tests {
                 Block::Item(3)
             ]
         );
+    }
+
+    #[test]
+    fn the_failure_badge_on_a_folded_group_opens_it_at_the_failed_call() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let (_, scene) = crate::ui::scenes::scenes()
+            .iter()
+            .find(|(name, _)| *name == "tool-groups")
+            .expect("the tool groups scene");
+        scene(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::ui::view,
+            (1280.0, 1000.0),
+            rune::Env::new(true, 1.0),
+        );
+        let mut now = 0.0;
+        let mut settle = |rt: &mut rune::Runtime<UiState>| {
+            for _ in 0..30 {
+                now += 1.0 / 60.0;
+                rt.frame(now);
+            }
+        };
+        settle(&mut rt);
+        assert!(!rt.state.timelines["s1"].is_open("grp-g1-r1", false));
+        assert!(
+            rt.find("in-g1-8").is_none(),
+            "folded: the failed call is out of view"
+        );
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("failed"))
+            .expect("the failure badge")
+            .rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        let tl = &rt.state.timelines["s1"];
+        assert!(tl.is_open("grp-g1-r1", false), "one press opens the group");
+        assert_eq!(tl.selected.as_deref(), Some("g1-8"));
+        assert!(rt.find("in-g1-8").is_some(), "the failed call is in view");
     }
 
     #[test]

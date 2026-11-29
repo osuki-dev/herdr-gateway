@@ -221,8 +221,6 @@ pub struct Summary {
     pub failed: usize,
     /// The last call still running, if any.
     pub running: Option<usize>,
-    /// Rows the group would draw open (calls and thoughts).
-    pub members: usize,
     /// Calls, not thoughts: the count the summary line names.
     pub calls: usize,
     /// The newest row: what the folded line shows.
@@ -337,7 +335,6 @@ pub fn summarize(items: &[TimelineItem]) -> Summary {
         let Some(family) = family(item) else {
             continue;
         };
-        s.members += 1;
         s.latest = Some(i);
         match family {
             Family::Read => s.read += 1,
@@ -525,7 +522,7 @@ mod tests {
             ),
         ];
         let s = summarize(&items);
-        assert_eq!((s.calls, s.members, s.latest), (4, 5, Some(4)));
+        assert_eq!((s.calls, s.latest), (4, Some(4)));
         assert_eq!((s.failed, s.first_failed), (1, Some(2)));
         assert_eq!(s.running, Some(4));
         let permission = |source: Option<&str>| -> PermissionRequest {

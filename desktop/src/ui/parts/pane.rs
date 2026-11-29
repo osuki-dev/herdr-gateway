@@ -62,7 +62,7 @@ fn walkable(tl: &SessionTimeline) -> Vec<(String, usize)> {
             Block::Group { start, end } => {
                 let key = tl.block_key(b).unwrap_or_default().to_string();
                 // A group of one is that call's plain row.
-                let folded = tl.group_stats(&key, start, end).members > 1;
+                let folded = tl.folds(start, end);
                 let open = folded && tl.is_open(&key, false);
                 if folded {
                     out.push((key, b));
@@ -302,7 +302,7 @@ impl UiState {
                 Block::Group { start, end } => {
                     let key = tl.block_key(b)?.to_string();
                     let held = key == sel || tl.items[start..end].iter().any(|i| i.id == sel);
-                    (held && tl.group_stats(&key, start, end).members > 1).then_some(key)
+                    (held && tl.folds(start, end)).then_some(key)
                 }
                 _ => None,
             });

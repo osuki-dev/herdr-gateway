@@ -107,14 +107,14 @@ fn seconds(ms: u64) -> String {
 }
 
 /// The only row of a group holding one, which draws as that plain row.
-pub fn lone<'a>(cx: &Tcx<'a>, key: &str, start: usize, end: usize) -> Option<&'a TimelineItem> {
+pub fn lone<'a>(cx: &Tcx<'a>, start: usize, end: usize) -> Option<&'a TimelineItem> {
     let tl = cx.tl()?;
-    if tl.group_stats(key, start, end).members != 1 {
+    if tl.folds(start, end) {
         return None;
     }
     tl.items[start..end]
         .iter()
-        .find(|i| activity::family(i).is_some())
+        .find(|i| activity::class(i) == activity::Class::Activity)
 }
 
 /// The calls under a hairline rail, as the list draws them.
@@ -284,14 +284,21 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
             );
         }
     }
-    let calls = count(cx, summary.calls, "tool call", "tool calls");
-    line = line.child(
-        text(calls.clone())
-            .key("count")
-            .font(k.ty.small)
-            .color(k.c.text_muted)
-            .single_line(),
-    );
+    // A run of thoughts alone names no count.
+    let calls = if summary.calls > 0 {
+        count(cx, summary.calls, "tool call", "tool calls")
+    } else {
+        String::new()
+    };
+    if !calls.is_empty() {
+        line = line.child(
+            text(calls.clone())
+                .key("count")
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .single_line(),
+        );
+    }
     if summary.running.is_some() {
         line = line.child(super::state_mark(
             cx,
@@ -310,7 +317,12 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
         .interactive(line)
         .cursor(Cursor::Pointer)
         .role("button")
-        .label(format!("{label} · {calls}"))
+        .label(
+            [label, calls]
+                .join(" · ")
+                .trim_end_matches(" · ")
+                .to_string(),
+        )
         .help(phrases(cx, &summary).join(" · "))
         .expanded(open)
         .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| s.toggle_group(&asid, &toggle, tx));

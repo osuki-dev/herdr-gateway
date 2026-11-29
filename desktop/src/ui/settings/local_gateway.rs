@@ -487,9 +487,23 @@ pub(super) fn groups(s: &UiState, k: &Kit) -> Vec<El> {
         ),
     ];
 
+    let has_herdr_core = snap.backends.iter().any(|b| b.kind == "herdr-core");
     let has_tmux = snap.backends.iter().any(|b| b.kind == "tmux");
     let has_herdr = snap.backends.iter().any(|b| b.kind == "herdr");
     let mut backend_actions = hrow().gap(8.0).flex_wrap();
+    if !has_herdr_core {
+        backend_actions = backend_actions.child(
+            button(tr_s("Add Herdr Core"))
+                .disabled(busy)
+                .on_press(|s: &mut UiState| {
+                    s.run_local_gateway_action(GatewayControlAction::AddBackend(
+                        "herdr-core".into(),
+                    ));
+                })
+                .build(k)
+                .key("gw-backend-add-herdr-core"),
+        );
+    }
     if !has_tmux {
         backend_actions = backend_actions.child(
             button(tr_s("Add tmux"))

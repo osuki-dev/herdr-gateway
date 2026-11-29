@@ -60,8 +60,19 @@ pub enum Msg {
     Eof,
     /// The shell ended.
     Exited(Exit),
-    /// The panel closed: hang the shell up and stop.
+    /// The panel closed: detach cleanly (or hang up direct PTY) and stop.
     Shutdown,
+    /// Explicitly terminate the underlying remote terminal before disconnecting.
+    KillRemote,
+}
+
+/// Which local transport backs this [`Session`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum LocalBackend {
+    HerdrCore,
+    LegacyDaemon,
+    DirectPty,
+    RemoteWs,
 }
 
 /// Bytes between the reader and the emulator, for back-pressure.
@@ -101,6 +112,7 @@ pub struct Session {
     pub session_id: Option<String>,
     /// Remote computer ID when backed by `GET /api/pty/ws`, else `None` (local).
     pub remote_computer: Option<String>,
+    backend: LocalBackend,
     /// When the shell started.
     pub started: Instant,
 }
@@ -111,6 +123,7 @@ impl std::fmt::Debug for Session {
             .field("cwd", &self.cwd)
             .field("session_id", &self.session_id)
             .field("remote_computer", &self.remote_computer)
+            .field("backend", &self.backend)
             .field("started", &self.started)
             .finish()
     }
@@ -118,8 +131,8 @@ impl std::fmt::Debug for Session {
 
 impl Session {
     /// Start the owner's shell in `cwd`; `wake` asks the window for a frame.
-    /// Prefers the persistent headless terminal daemon when available on Unix,
-    /// falling back to a direct in-process PTY shell.
+    /// Prefers Gateway's built-in `herdr-core` server when available on Unix,
+    /// falling back to the legacy terminal daemon and finally a direct PTY.
     pub fn start(
         cwd: PathBuf,
         size: Size,
@@ -140,6 +153,11 @@ impl Session {
         #[cfg(unix)]
         {
             if let Ok(session) =
+                Self::start_herdr_core(session_id.clone(), cwd.clone(), size, colors, wake.clone())
+            {
+                return Ok(session);
+            }
+            if let Ok(session) =
                 Self::start_daemon(session_id.clone(), cwd.clone(), size, colors, wake.clone())
             {
                 return Ok(session);
@@ -147,6 +165,293 @@ impl Session {
         }
         Self::start_on(cwd, size, colors, wake, |cwd, ws, on_exit| {
             pty::spawn_shell(cwd, ws, on_exit)
+        })
+    }
+
+    #[cfg(unix)]
+    fn hc_display(colors: Colors, size: Size) -> muqun_gateway::herdr_core::HcDisplay {
+        let hex = |c: super::grid::Rgb| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
+        muqun_gateway::herdr_core::HcDisplay {
+            fg: Some(hex(colors.fg)),
+            bg: Some(hex(colors.bg)),
+            cursor: Some(hex(colors.cursor)),
+            cell: (size.cell_w > 0 && size.cell_h > 0).then_some([size.cell_w, size.cell_h]),
+        }
+    }
+
+    /// Attach to (or create inside) Gateway's built-in `herdr-core` server over
+    /// its framed Unix socket. Terminals survive Desktop and Gateway restarts,
+    /// and `herdr-core` delivers an exact Ghostty-reconstructed first paint on
+    /// reattach without legacy raw-ring-buffer replay heuristics.
+    #[cfg(unix)]
+    fn start_herdr_core(
+        session_id: Option<String>,
+        cwd: PathBuf,
+        size: Size,
+        colors: Colors,
+        wake: rune::Waker,
+    ) -> std::io::Result<Self> {
+        use muqun_gateway::herdr_core::{
+            ensure_server_running_sync, wire, HcCloseReason, HcSyncClient,
+        };
+
+        let socket_path = ensure_server_running_sync(None)?;
+        let client = HcSyncClient::new(Some(socket_path));
+        let display = Self::hc_display(colors, size);
+        let is_reattach = session_id.is_some();
+        let id = match session_id {
+            Some(existing) => existing,
+            None => {
+                client
+                    .run_shell(
+                        Some(&cwd),
+                        size.cols,
+                        size.rows,
+                        None,
+                        Some(display.clone()),
+                    )?
+                    .address
+            }
+        };
+        let history = if is_reattach { 2000 } else { 0 };
+        let attach = client.attach_framed(&id, size.cols, size.rows, history, Some(display))?;
+        let channel = attach.channel;
+        let early_frames = attach.early_frames;
+        let mut reader = attach.reader;
+        let writer = Arc::new(Mutex::new(attach.writer));
+
+        let (tx, rx) = mpsc::channel::<Msg>();
+        let latest = Arc::new(Mutex::new(None));
+        let ended = Arc::new(Mutex::new(None));
+        let in_flight = Arc::new(InFlight::default());
+
+        {
+            let tx = tx.clone();
+            let in_flight = in_flight.clone();
+            let writer_credit = writer.clone();
+            std::thread::Builder::new()
+                .name("muqun-hc-read".into())
+                .spawn(move || {
+                    let mut early = early_frames.into_iter();
+                    loop {
+                        {
+                            let mut n = in_flight.bytes.lock().unwrap();
+                            while *n > MAX_IN_FLIGHT {
+                                n = in_flight.drained.wait(n).unwrap();
+                            }
+                        }
+                        let frame = match early.next() {
+                            Some(f) => Some(f),
+                            None => wire::read_frame_sync(&mut reader).unwrap_or_default(),
+                        };
+                        let Some((ch, kind, payload)) = frame else {
+                            let _ = tx.send(Msg::Eof);
+                            return;
+                        };
+                        if ch != channel {
+                            continue;
+                        }
+                        match kind {
+                            wire::DATA => {
+                                if !payload.is_empty() {
+                                    let len = payload.len();
+                                    *in_flight.bytes.lock().unwrap() += len;
+                                    if tx.send(Msg::Bytes(payload)).is_err() {
+                                        return;
+                                    }
+                                    if let Ok(mut w) = writer_credit.lock() {
+                                        let _ = wire::write_frame_sync(
+                                            &mut *w,
+                                            channel,
+                                            wire::CREDIT,
+                                            &(len as u32).to_le_bytes(),
+                                        );
+                                    }
+                                }
+                            }
+                            wire::CLOSE => {
+                                let exit = serde_json::from_slice::<HcCloseReason>(&payload)
+                                    .ok()
+                                    .map(|r| {
+                                        if let Some(sig) = r.signal {
+                                            Exit::Signal(sig)
+                                        } else {
+                                            Exit::Code(r.exit_code.unwrap_or(0))
+                                        }
+                                    })
+                                    .unwrap_or(Exit::Code(0));
+                                let _ = tx.send(Msg::Exited(exit));
+                                return;
+                            }
+                            _ => {}
+                        }
+                    }
+                })?;
+        }
+
+        {
+            let latest = latest.clone();
+            let ended = ended.clone();
+            let writer_emu = writer.clone();
+            std::thread::Builder::new()
+                .name("muqun-hc-term".into())
+                .spawn(move || {
+                    let _release = Release(in_flight.clone());
+                    let end = |how: Ended| {
+                        *ended.lock().unwrap() = Some(how);
+                        wake();
+                    };
+                    let mut engine = match Engine::new(size, colors) {
+                        Ok(e) => e,
+                        Err(err) => {
+                            tracing::warn!("terminal: could not start the emulator: {err}");
+                            end(Ended::Broken);
+                            return;
+                        }
+                    };
+                    let mut cur_size = size;
+                    let mut last = Instant::now() - FRAME_GAP;
+                    let mut pending = false;
+                    let mut how: Option<Ended> = None;
+                    let mut eof = false;
+                    let mut until = Instant::now();
+
+                    let send_hc = |kind: u8, payload: &[u8]| -> bool {
+                        if let Ok(mut w) = writer_emu.lock() {
+                            wire::write_frame_sync(&mut *w, channel, kind, payload).is_ok()
+                        } else {
+                            false
+                        }
+                    };
+
+                    loop {
+                        if let Some(how) = how.filter(|_| eof || Instant::now() >= until) {
+                            if pending {
+                                if let Ok(Some(frame)) = engine.frame() {
+                                    *latest.lock().unwrap() = Some(frame);
+                                }
+                            }
+                            end(how);
+                            return;
+                        }
+                        let msg = if pending || how.is_some() {
+                            let mut wait =
+                                (last + FRAME_GAP).saturating_duration_since(Instant::now());
+                            if how.is_some() {
+                                wait = until.saturating_duration_since(Instant::now());
+                                if pending {
+                                    wait = wait.min(
+                                        (last + FRAME_GAP)
+                                            .saturating_duration_since(Instant::now()),
+                                    );
+                                }
+                            }
+                            match rx.recv_timeout(wait) {
+                                Ok(m) => Some(m),
+                                Err(RecvTimeoutError::Timeout) => None,
+                                Err(RecvTimeoutError::Disconnected) => return,
+                            }
+                        } else {
+                            match rx.recv() {
+                                Ok(m) => Some(m),
+                                Err(_) => return,
+                            }
+                        };
+                        let mut batch: Vec<Msg> = msg.into_iter().collect();
+                        let started = Instant::now();
+                        while started.elapsed() < FRAME_GAP {
+                            match rx.try_recv() {
+                                Ok(m) => batch.push(m),
+                                Err(mpsc::TryRecvError::Empty) => break,
+                                Err(mpsc::TryRecvError::Disconnected) => return,
+                            }
+                        }
+                        for m in batch {
+                            match m {
+                                Msg::Bytes(b) => {
+                                    engine.feed(&b);
+                                    let mut n = in_flight.bytes.lock().unwrap();
+                                    *n = n.saturating_sub(b.len());
+                                    in_flight.drained.notify_one();
+                                }
+                                Msg::Key(k) => log(engine.key(&k)),
+                                Msg::Text(t) => engine.text(&t),
+                                Msg::Paste(t) => log(engine.paste(&t)),
+                                Msg::Mouse(m) => log(engine.mouse(m)),
+                                Msg::Wheel { lines, x, y, mods } => {
+                                    log(engine.wheel(lines, x, y, mods))
+                                }
+                                Msg::Resize(s) => {
+                                    if engine.size() != s {
+                                        log(engine.resize(s));
+                                        cur_size = s;
+                                        let mut payload = [0u8; 4];
+                                        payload[0..2].copy_from_slice(&s.cols.max(1).to_le_bytes());
+                                        payload[2..4].copy_from_slice(&s.rows.max(1).to_le_bytes());
+                                        let _ = send_hc(wire::RESIZE, &payload);
+                                    }
+                                }
+                                Msg::Colors(c) => {
+                                    log(engine.set_colors(c));
+                                    if let Ok(facts) =
+                                        serde_json::to_vec(&Self::hc_display(c, cur_size))
+                                    {
+                                        let _ = send_hc(wire::FACTS, &facts);
+                                    }
+                                }
+                                Msg::Clear => log(engine.clear()),
+                                Msg::ScrollToRow(row) => engine.scroll_to_row(row),
+                                Msg::ScrollToBottom => engine.scroll_to_bottom(),
+                                Msg::DumpText(resp) => {
+                                    let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
+                                }
+                                Msg::Eof => {
+                                    eof = true;
+                                    if how.is_none() {
+                                        how = Some(Ended::Shell(Exit::Code(0)));
+                                        until = Instant::now() + LAST_WORDS;
+                                    }
+                                }
+                                Msg::Exited(exit) => {
+                                    how = Some(Ended::Shell(exit));
+                                    until = Instant::now() + LAST_WORDS;
+                                }
+                                Msg::Shutdown | Msg::KillRemote => {
+                                    let _ = send_hc(wire::CLOSE, &[]);
+                                    return;
+                                }
+                            }
+                            pending = true;
+                        }
+                        let out = engine.take_output();
+                        if !out.is_empty() && how.is_none() && !send_hc(wire::DATA, &out) {
+                            how = Some(Ended::Broken);
+                        }
+                        if pending && last.elapsed() >= FRAME_GAP {
+                            last = Instant::now();
+                            pending = false;
+                            match engine.frame() {
+                                Ok(Some(frame)) => {
+                                    *latest.lock().unwrap() = Some(frame);
+                                    wake();
+                                }
+                                Ok(None) => {}
+                                Err(err) => tracing::warn!("terminal frame: {err}"),
+                            }
+                        }
+                    }
+                })?;
+        }
+
+        Ok(Self {
+            inner: Arc::new(SessionInner { tx }),
+            latest,
+            ended,
+            cwd,
+            session_id: Some(id),
+            remote_computer: None,
+            backend: LocalBackend::HerdrCore,
+            started: Instant::now(),
         })
     }
 
@@ -508,7 +813,7 @@ impl Session {
                                     how = Some(Ended::Shell(exit));
                                     until = Instant::now() + LAST_WORDS;
                                 }
-                                Msg::Shutdown => return,
+                                Msg::Shutdown | Msg::KillRemote => return,
                             }
                             pending = true;
                         }
@@ -542,6 +847,7 @@ impl Session {
             cwd,
             session_id: Some(id),
             remote_computer: None,
+            backend: LocalBackend::LegacyDaemon,
             started: Instant::now(),
         })
     }
@@ -559,7 +865,7 @@ impl Session {
         enum RemoteOut {
             Input(Vec<u8>),
             Resize(Size),
-            Close,
+            Close { kill: bool },
         }
 
         let (tx, rx) = mpsc::channel::<Msg>();
@@ -694,6 +1000,7 @@ impl Session {
                             "rows": ws.rows,
                             "px_w": ws.px_w,
                             "px_h": ws.px_h,
+                            "persistent": true,
                         })
                         .to_string();
                         let open_wire = match codec.as_mut() {
@@ -734,8 +1041,8 @@ impl Session {
                                             })
                                             .to_string()
                                         }
-                                        RemoteOut::Close => {
-                                            let plain = r#"{"t":"close"}"#.to_string();
+                                        RemoteOut::Close { kill } => {
+                                            let plain = json!({"t": "close", "kill": kill}).to_string();
                                             let wire = match codec.as_mut() {
                                                 Some(c) => c.seal(&plain).unwrap_or(plain),
                                                 None => plain,
@@ -930,7 +1237,11 @@ impl Session {
                                     until = Instant::now() + LAST_WORDS;
                                 }
                                 Msg::Shutdown => {
-                                    let _ = ws_out_tx.send(RemoteOut::Close);
+                                    let _ = ws_out_tx.send(RemoteOut::Close { kill: false });
+                                    return;
+                                }
+                                Msg::KillRemote => {
+                                    let _ = ws_out_tx.send(RemoteOut::Close { kill: true });
                                     return;
                                 }
                             }
@@ -966,6 +1277,7 @@ impl Session {
             cwd,
             session_id: None,
             remote_computer: Some(computer),
+            backend: LocalBackend::RemoteWs,
             started: Instant::now(),
         })
     }
@@ -1134,7 +1446,7 @@ impl Session {
                                     how = Some(Ended::Shell(exit));
                                     until = Instant::now() + LAST_WORDS;
                                 }
-                                Msg::Shutdown => return,
+                                Msg::Shutdown | Msg::KillRemote => return,
                             }
                             pending = true;
                         }
@@ -1164,6 +1476,7 @@ impl Session {
             cwd,
             session_id: None,
             remote_computer: None,
+            backend: LocalBackend::DirectPty,
             started: Instant::now(),
         })
     }
@@ -1189,16 +1502,29 @@ impl Session {
         rx.recv_timeout(Duration::from_millis(200)).ok()
     }
 
-    /// Explicitly closes the local daemon session if backed by one.
+    /// Explicitly terminates the backing persistent terminal (`herdr-core`,
+    /// remote `/api/pty/ws`, or legacy daemon) when the user closes the tab.
     pub fn close_remote(&self) {
-        if self.remote_computer.is_some() {
-            self.send(Msg::Shutdown);
-            return;
-        }
-        #[cfg(unix)]
-        if let Some(id) = &self.session_id {
-            let client = super::daemon::SyncDaemonClient::new(None);
-            let _ = client.close_session(id);
+        match self.backend {
+            LocalBackend::RemoteWs => {
+                self.send(Msg::KillRemote);
+            }
+            LocalBackend::HerdrCore =>
+            {
+                #[cfg(unix)]
+                if let Some(id) = &self.session_id {
+                    let _ = muqun_gateway::herdr_core::HcSyncClient::new(None).kill_terminal(id);
+                }
+            }
+            LocalBackend::LegacyDaemon =>
+            {
+                #[cfg(unix)]
+                if let Some(id) = &self.session_id {
+                    let client = super::daemon::SyncDaemonClient::new(None);
+                    let _ = client.close_session(id);
+                }
+            }
+            LocalBackend::DirectPty => {}
         }
     }
 
@@ -1557,6 +1883,90 @@ mod tests {
         assert!(
             report.contains("\x1b[48;34;110;"),
             "expected Mode 2048 in-band resize report after wrapped reattach, got: {report:?}"
+        );
+    }
+
+    #[test]
+    #[ignore = "requires MUQUN_HERDR_CORE_SOCKET pointing at a live herdr-core server"]
+    fn desktop_session_herdr_core_persists_across_detach_and_kills_on_close() {
+        use super::super::grid::Rgb;
+        let colors = Colors {
+            fg: Rgb(230, 230, 230),
+            bg: Rgb(20, 20, 20),
+            cursor: Rgb(255, 100, 0),
+            selection: Rgb(60, 80, 120),
+            ansi: [Rgb(128, 128, 128); 16],
+        };
+        let size = Size {
+            cols: 90,
+            rows: 26,
+            cell_w: 8,
+            cell_h: 17,
+        };
+
+        // 1. Open Desktop Session backed by real herdr-core
+        let session1 =
+            Session::start_herdr_core(None, PathBuf::from("/tmp"), size, colors, Arc::new(|| {}))
+                .expect("start_herdr_core should create and attach");
+        let term_id = session1.session_id.clone().expect("herdr-core address");
+        assert_eq!(session1.backend, LocalBackend::HerdrCore);
+
+        session1.send(Msg::Text("printf 'DESK_HC_PERSIST_OK\\n'\n".into()));
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session1
+                .dump_plain_text()
+                .is_some_and(|t| t.contains("DESK_HC_PERSIST_OK"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(session1
+            .dump_plain_text()
+            .unwrap_or_default()
+            .contains("DESK_HC_PERSIST_OK"));
+
+        // 2. Simulate Desktop restart: drop session1 (sends wire::CLOSE detach, NOT kill)
+        drop(session1);
+        std::thread::sleep(Duration::from_millis(150));
+
+        // 3. Reattach to the SAME term_id and verify Ghostty VT screen/history survived
+        let session2 = Session::start_herdr_core(
+            Some(term_id.clone()),
+            PathBuf::from("/tmp"),
+            size,
+            colors,
+            Arc::new(|| {}),
+        )
+        .expect("reattach to herdr-core terminal should succeed");
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session2
+                .dump_plain_text()
+                .is_some_and(|t| t.contains("DESK_HC_PERSIST_OK"))
+            {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(30));
+        }
+        assert!(
+            session2
+                .dump_plain_text()
+                .unwrap_or_default()
+                .contains("DESK_HC_PERSIST_OK"),
+            "reattached Desktop session should immediately render persisted output"
+        );
+
+        // 4. Explicit tab close kills the herdr-core terminal
+        session2.close_remote();
+        drop(session2);
+        let live = muqun_gateway::herdr_core::HcSyncClient::new(None)
+            .list_live_terminals()
+            .unwrap();
+        assert!(
+            !live.iter().any(|t| t.address == term_id),
+            "close_remote must terminate herdr-core terminal {term_id}"
         );
     }
 }

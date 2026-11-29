@@ -1415,6 +1415,13 @@ impl SessionHub for LocalHub {
             }
             if let Some(pane_id) = existing.pane_id.clone() {
                 let _ = tokio::task::spawn_blocking(move || {
+                    #[cfg(unix)]
+                    if muqun_gateway::herdr_core::HcSyncClient::new(None)
+                        .kill_terminal(&pane_id)
+                        .is_ok()
+                    {
+                        return;
+                    }
                     let _ =
                         crate::term::daemon::SyncDaemonClient::new(None).close_session(&pane_id);
                 })
@@ -1555,6 +1562,24 @@ impl LocalHub {
             return;
         }
 
+        let hc_live_ids: Option<std::collections::HashSet<String>> =
+            tokio::task::spawn_blocking(|| {
+                #[cfg(unix)]
+                {
+                    muqun_gateway::herdr_core::HcSyncClient::new(None)
+                        .list_live_terminals()
+                        .ok()
+                        .map(|list| list.into_iter().map(|t| t.address).collect())
+                }
+                #[cfg(not(unix))]
+                {
+                    None
+                }
+            })
+            .await
+            .ok()
+            .flatten();
+
         let daemon_sessions = tokio::task::spawn_blocking(|| {
             crate::term::daemon::SyncDaemonClient::new(None)
                 .list_sessions()
@@ -1587,6 +1612,21 @@ impl LocalHub {
                     .flatten();
                 if let Some(ref text) = scrollback {
                     if self.tasks.reconcile_terminal_output(&task.id, text) {
+                        continue;
+                    }
+                }
+                if let Some(ref live_ids) = hc_live_ids {
+                    if !live_ids.contains(pane_id)
+                        && daemon_sessions
+                            .as_ref()
+                            .is_none_or(|list| !list.iter().any(|s| s.id == *pane_id && s.alive))
+                    {
+                        self.tasks.transition_state(
+                            &task.id,
+                            "done",
+                            Some("Terminal session finished".into()),
+                            Some(0),
+                        );
                         continue;
                     }
                 }
@@ -2166,6 +2206,20 @@ fn build_cli_agent_script(
 }
 
 fn create_daemon_session(task_id: &str, cwd: &Path) -> Option<String> {
+    #[cfg(unix)]
+    {
+        if let Ok(sock) = muqun_gateway::herdr_core::ensure_server_running_sync(None) {
+            if let Ok(term) = muqun_gateway::herdr_core::HcSyncClient::new(Some(sock)).run_shell(
+                Some(cwd),
+                100,
+                30,
+                Some(task_id),
+                None,
+            ) {
+                return Some(term.address);
+            }
+        }
+    }
     let client = crate::term::daemon::SyncDaemonClient::new(None);
     client
         .create_session(Some(task_id.to_owned()), Some(cwd.to_path_buf()), 100, 30)
@@ -2177,6 +2231,13 @@ fn create_daemon_session(task_id: &str, cwd: &Path) -> Option<String> {
 }
 
 fn send_daemon_input(pane_id: &str, data: &[u8]) -> std::io::Result<()> {
+    #[cfg(unix)]
+    if muqun_gateway::herdr_core::HcSyncClient::new(None)
+        .send_input_raw(pane_id, data)
+        .is_ok()
+    {
+        return Ok(());
+    }
     let b64 = base64::engine::general_purpose::STANDARD.encode(data);
     let req = crate::term::daemon::Request::Input {
         id: pane_id.to_owned(),
@@ -2187,6 +2248,11 @@ fn send_daemon_input(pane_id: &str, data: &[u8]) -> std::io::Result<()> {
 }
 
 fn read_daemon_scrollback(pane_id: &str) -> Option<String> {
+    #[cfg(unix)]
+    if let Ok(text) = muqun_gateway::herdr_core::HcSyncClient::new(None).read_terminal(pane_id, 500)
+    {
+        return Some(text);
+    }
     let req = crate::term::daemon::Request::Attach {
         id: pane_id.to_owned(),
         raw: false,

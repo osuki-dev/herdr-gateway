@@ -1630,26 +1630,72 @@ impl UiState {
             && self.term.tabs.is_empty()
             && self.term.waker.is_some()
         {
+            let waker = self.term.waker.clone().unwrap();
+            let fallback_size = self.term.size.unwrap_or(Size {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            });
+            let colors = self.term.want.get().unwrap_or_else(|| {
+                colors(
+                    &Kit::neutral(self.dark),
+                    if self.dark {
+                        ColorScheme::Dark
+                    } else {
+                        ColorScheme::Light
+                    },
+                )
+            });
+
+            // 1. Prefer live terminals from Gateway's built-in `herdr-core` server.
+            if let Ok(hc_terms) =
+                muqun_gateway::herdr_core::HcSyncClient::new(None).list_live_terminals()
+            {
+                if !hc_terms.is_empty() {
+                    for term in hc_terms {
+                        let cwd = term.effective_cwd().unwrap_or_else(|| self.terminal_cwd());
+                        let size = Size {
+                            cols: term.cols.max(2),
+                            rows: term.rows.max(2),
+                            cell_w: fallback_size.cell_w,
+                            cell_h: fallback_size.cell_h,
+                        };
+                        if let Ok(session) = Session::start_with_id(
+                            Some(term.address.clone()),
+                            cwd.clone(),
+                            size,
+                            colors,
+                            waker.clone(),
+                        ) {
+                            let id = self.term.next_tab_id;
+                            self.term.next_tab_id += 1;
+                            self.term.tab_sizes.insert(id, size);
+                            self.term.tabs.push(TermTab {
+                                id,
+                                session: Some(session),
+                                frame: None,
+                                cwd,
+                                title: term.display_label(),
+                                pending_command: None,
+                            });
+                        }
+                    }
+                    if !self.term.tabs.is_empty() {
+                        self.term.active_tab = 0;
+                        self.term.session = self.term.tabs[0].session.clone();
+                        self.term.size = None;
+                        self.term.sent = Some(colors);
+                        self.term.error = None;
+                        return;
+                    }
+                }
+            }
+
+            // 2. Legacy fallback: restore sessions from `muqun-desktop --term-daemon` if running.
             if let Ok(sessions) = crate::term::daemon::SyncDaemonClient::new(None).list_sessions() {
                 let alive: Vec<_> = sessions.into_iter().filter(|s| s.alive).collect();
                 if !alive.is_empty() {
-                    let waker = self.term.waker.clone().unwrap();
-                    let fallback_size = self.term.size.unwrap_or(Size {
-                        cols: 80,
-                        rows: 24,
-                        cell_w: 8,
-                        cell_h: 17,
-                    });
-                    let colors = self.term.want.get().unwrap_or_else(|| {
-                        colors(
-                            &Kit::neutral(self.dark),
-                            if self.dark {
-                                ColorScheme::Dark
-                            } else {
-                                ColorScheme::Light
-                            },
-                        )
-                    });
                     for s_info in alive {
                         // Replay daemon scrollback at the session's recorded dimensions
                         // (not a hardcoded 80x24 fallback) so wide TUI statuslines do not

@@ -230,32 +230,41 @@ fn check_length(socket: &Path) -> anyhow::Result<()> {
     Ok(())
 }
 
-/// Ask the server on `socket` who it is. `Ok(None)`: nothing is listening.
-pub fn probe(socket: &Path) -> anyhow::Result<Option<Running>> {
+/// One JSON-RPC request on a connection of its own. `Ok(None)`: nothing is
+/// listening on `socket`.
+fn request(socket: &Path, method: &str, params: Value) -> anyhow::Result<Option<Value>> {
     let Ok(mut stream) = UnixStream::connect(socket) else {
         return Ok(None);
     };
     stream.set_read_timeout(Some(PROBE_TIMEOUT))?;
     stream.set_write_timeout(Some(PROBE_TIMEOUT))?;
-    let request = json!({
-        "jsonrpc": "2.0",
-        "id": 1,
-        "method": "hello",
-        "params": { "generation": PROTOCOL_GENERATION, "framed": false },
-    });
+    let request = json!({ "jsonrpc": "2.0", "id": 1, "method": method, "params": params });
     let mut line = serde_json::to_vec(&request)?;
     line.push(b'\n');
     stream.write_all(&line)?;
     let mut reply = String::new();
     BufReader::new(stream)
         .read_line(&mut reply)
-        .with_context(|| format!("herdr-core on {} did not answer hello", socket.display()))?;
-    let reply: Value = serde_json::from_str(reply.trim()).with_context(|| {
+        .with_context(|| format!("herdr-core on {} did not answer {method}", socket.display()))?;
+    let reply = serde_json::from_str(reply.trim()).with_context(|| {
         format!(
-            "herdr-core on {} answered hello with garbage",
+            "herdr-core on {} answered {method} with garbage",
             socket.display()
         )
     })?;
+    Ok(Some(reply))
+}
+
+/// Ask the server on `socket` who it is. `Ok(None)`: nothing is listening.
+pub fn probe(socket: &Path) -> anyhow::Result<Option<Running>> {
+    let Some(reply) = request(
+        socket,
+        "hello",
+        json!({ "generation": PROTOCOL_GENERATION, "framed": false }),
+    )?
+    else {
+        return Ok(None);
+    };
     if let Some(error) = reply.get("error") {
         let kind = error["data"]["kind"].as_str().unwrap_or_default();
         let message = error["message"].as_str().unwrap_or("hello refused");
@@ -329,6 +338,7 @@ pub(crate) fn ensure_with(
         "{}",
         generation_mismatch(socket, &format!("it speaks {}", running.generation))
     );
+    ensure_own(socket, root)?;
     match compare_versions(&running.version, VERSION) {
         std::cmp::Ordering::Less => {
             let binary = materialise(root)?;
@@ -378,6 +388,68 @@ fn wait_ready(socket: &Path) -> anyhow::Result<Running> {
         );
         std::thread::sleep(Duration::from_millis(50));
     }
+}
+
+/// Refuse a server that does not run from this gateway's own copy (any version
+/// under `root`): one started from another `herdr-core` keeps that launcher's
+/// environment and state location across every restart and upgrade, so the
+/// gateway leaves it, and its terminals, alone.
+fn ensure_own(socket: &Path, root: &Path) -> anyhow::Result<()> {
+    let status = request(socket, "server.status", json!({}))?
+        .with_context(|| format!("herdr-core on {} went away", socket.display()))?;
+    let pid = status["result"]["pid"]
+        .as_u64()
+        .and_then(|pid| u32::try_from(pid).ok())
+        .with_context(|| format!("herdr-core on {} did not report its pid", socket.display()))?;
+    #[cfg(test)]
+    if pid == std::process::id() {
+        // A test's in-process stand-in for herdr-core.
+        return Ok(());
+    }
+    let exe = process_executable(pid).with_context(|| {
+        format!(
+            "cannot tell which executable runs herdr-core pid {pid} on {}",
+            socket.display()
+        )
+    })?;
+    let root = fs::canonicalize(root).unwrap_or_else(|_| root.to_path_buf());
+    anyhow::ensure!(
+        exe.starts_with(&root),
+        "the herdr-core server on {socket} runs {exe}, not this gateway's own copy under {root}; \
+         it and its terminals are left running. Stop it once the way it was started (same \
+         HC_SESSION, HC_SOCKET={socket} and XDG_STATE_HOME: `herdr-core server stop`, which ends \
+         the programs in its terminals) and the gateway starts its own",
+        socket = socket.display(),
+        exe = exe.display(),
+        root = root.display(),
+    );
+    Ok(())
+}
+
+#[cfg(target_os = "linux")]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    let exe = fs::read_link(format!("/proc/{pid}/exe")).ok()?;
+    // A copy replaced on disk while it runs reads as "<path> (deleted)".
+    let text = exe.to_string_lossy();
+    Some(PathBuf::from(
+        text.strip_suffix(" (deleted)").unwrap_or(&text),
+    ))
+}
+
+#[cfg(target_os = "macos")]
+fn process_executable(pid: u32) -> Option<PathBuf> {
+    let mut buffer = [0_u8; 4096];
+    // SAFETY: a writable buffer of the advertised capacity.
+    let size =
+        unsafe { libc::proc_pidpath(pid as i32, buffer.as_mut_ptr().cast(), buffer.len() as u32) };
+    let size = usize::try_from(size).ok().filter(|size| *size > 0)?;
+    let path = PathBuf::from(std::str::from_utf8(&buffer[..size]).ok()?);
+    Some(fs::canonicalize(&path).unwrap_or(path))
+}
+
+#[cfg(not(any(target_os = "linux", target_os = "macos")))]
+fn process_executable(_pid: u32) -> Option<PathBuf> {
+    None
 }
 
 /// Numeric `X.Y.Z` comparison; anything unparsable sorts lowest.

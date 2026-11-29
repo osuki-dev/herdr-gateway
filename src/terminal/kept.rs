@@ -16,9 +16,9 @@ use std::sync::Mutex;
 use std::time::Duration;
 
 use axum::{
-    extract::State,
+    extract::{Path as AxumPath, Query, State},
     http::{HeaderMap, StatusCode},
-    routing::get,
+    routing::{delete, get, post},
     Json, Router,
 };
 use serde::Deserialize;
@@ -39,18 +39,47 @@ const MAX_LABEL_CHARS: usize = 128;
 const HEALTHY_INTERVAL: Duration = Duration::from_secs(15);
 const MAX_RETRY: Duration = Duration::from_secs(60);
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum Origin {
-    Pty,
-    Api,
+/// The origin of a kept terminal made without one: `/api/pty/ws` or
+/// `POST /api/pty/terminals`.
+pub(crate) const ORIGIN_PTY: &str = "pty";
+pub(crate) const ORIGIN_API: &str = "api";
+/// Default and most lines `GET .../output` reads above the screen.
+const DEFAULT_OUTPUT_LINES: usize = 200;
+const MAX_OUTPUT_LINES: usize = 5_000;
+
+/// A creator's `origin` (`desktop`, `task`, ...), else `default`: 1-32 of
+/// `a-z 0-9 _ . -`, starting with a letter or digit. Every local desktop
+/// window shares the device id `local-desktop`; the origin is what tells
+/// their terminals apart.
+pub(crate) fn origin_or(requested: Option<&str>, default: &str) -> Result<String, KeptError> {
+    match requested {
+        None => Ok(default.to_owned()),
+        Some(origin)
+            if (1..=32).contains(&origin.len())
+                && origin.starts_with(|c: char| c.is_ascii_lowercase() || c.is_ascii_digit())
+                && origin.bytes().all(|b| {
+                    b.is_ascii_lowercase() || b.is_ascii_digit() || matches!(b, b'_' | b'.' | b'-')
+                }) =>
+        {
+            Ok(origin.to_owned())
+        }
+        Some(_) => Err(KeptError::Invalid(
+            "invalid_origin",
+            "origin must be 1-32 of a-z 0-9 _ . - starting with a letter or digit",
+        )),
+    }
 }
 
-impl Origin {
-    fn as_str(self) -> &'static str {
-        match self {
-            Self::Pty => "pty",
-            Self::Api => "api",
+/// A trimmed, non-empty label of at most 128 characters without controls.
+pub(crate) fn label_checked(label: Option<&str>) -> Result<Option<&str>, KeptError> {
+    match label.map(str::trim).filter(|l| !l.is_empty()) {
+        Some(l) if l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control) => {
+            Err(KeptError::Invalid(
+                "invalid_label",
+                "label must be at most 128 characters without control characters",
+            ))
         }
+        label => Ok(label),
     }
 }
 
@@ -60,6 +89,7 @@ pub(crate) enum KeptError {
     Unavailable(String),
     TooMany,
     NotFound,
+    Invalid(&'static str, &'static str),
     Backend(BackendError),
 }
 
@@ -70,6 +100,7 @@ impl KeptError {
             Self::Unavailable(_) => "herdr_core_unavailable",
             Self::TooMany => "too_many_terminals",
             Self::NotFound => "terminal_not_found",
+            Self::Invalid(code, _) => code,
             Self::Backend(_) => "backend_error",
         }
     }
@@ -82,6 +113,7 @@ impl KeptError {
                 format!("this device already keeps {MAX_KEPT_PER_DEVICE} terminals")
             }
             Self::NotFound => "no such terminal of this device".to_owned(),
+            Self::Invalid(_, message) => (*message).to_owned(),
             Self::Backend(_) => "herdr-core request failed".to_owned(),
         }
     }
@@ -91,6 +123,7 @@ impl KeptError {
             Self::NotConfigured | Self::NotFound => StatusCode::NOT_FOUND,
             Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
+            Self::Invalid(..) => StatusCode::BAD_REQUEST,
             Self::Backend(_) => StatusCode::BAD_GATEWAY,
         }
     }
@@ -254,7 +287,7 @@ pub(crate) struct NewKept<'a> {
 pub(crate) async fn create(
     backend: &HerdrCoreBackend,
     device_id: &str,
-    origin: Origin,
+    origin: &str,
     new: NewKept<'_>,
 ) -> Result<HcTerminal, KeptError> {
     let _serial = CREATE.lock().await;
@@ -262,7 +295,7 @@ pub(crate) async fn create(
     if backend.list_live_terminals(labels.clone()).await?.len() >= MAX_KEPT_PER_DEVICE {
         return Err(KeptError::TooMany);
     }
-    labels.insert(LABEL_ORIGIN.to_owned(), origin.as_str().to_owned());
+    labels.insert(LABEL_ORIGIN.to_owned(), origin.to_owned());
     if let Some(label) = new.label {
         labels.insert(LABEL_PANE_TITLE.to_owned(), label.to_owned());
     }
@@ -300,7 +333,11 @@ pub(crate) async fn owned(
 // --- HTTP ----------------------------------------------------------------------
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    router.route(PATH, get(list).post(create_route))
+    router
+        .route(PATH, get(list).post(create_route))
+        .route("/api/pty/terminals/{terminal_id}", delete(kill_route))
+        .route("/api/pty/terminals/{terminal_id}/input", post(input_route))
+        .route("/api/pty/terminals/{terminal_id}/output", get(output_route))
 }
 
 fn view(term: &HcTerminal, session_id: &str) -> Value {
@@ -317,11 +354,25 @@ fn view(term: &HcTerminal, session_id: &str) -> Value {
     })
 }
 
-async fn list(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+#[derive(Debug, Deserialize)]
+struct ListQuery {
+    origin: Option<String>,
+}
+
+async fn list(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Query(query): Query<ListQuery>,
+) -> ApiResult<Json<Value>> {
     let device_id = require_device(&state, &headers)?;
+    let mut labels = BTreeMap::from([(LABEL_OWNER.to_owned(), device_id)]);
+    if let Some(origin) = query.origin.as_deref() {
+        let origin = origin_or(Some(origin), ORIGIN_API).map_err(KeptError::into_api)?;
+        labels.insert(LABEL_ORIGIN.to_owned(), origin);
+    }
     let (backend, session_id) = backend(&state.config).await.map_err(KeptError::into_api)?;
     let mine = backend
-        .list_live_terminals(BTreeMap::from([(LABEL_OWNER.to_owned(), device_id)]))
+        .list_live_terminals(labels)
         .await
         .map_err(|error| KeptError::from(error).into_api())?;
     Ok(Json(json!({
@@ -336,6 +387,8 @@ struct CreateBody {
     cwd: Option<String>,
     #[serde(default)]
     label: Option<String>,
+    #[serde(default)]
+    origin: Option<String>,
     /// Typed into the new shell once it runs, e.g. `"make test\n"`.
     #[serde(default)]
     input: Option<String>,
@@ -347,19 +400,8 @@ async fn create_route(
     Json(body): Json<CreateBody>,
 ) -> ApiResult<(StatusCode, Json<Value>)> {
     let device_id = require_device(&state, &headers)?;
-    let label = body
-        .label
-        .as_deref()
-        .map(str::trim)
-        .filter(|l| !l.is_empty());
-    if label.is_some_and(|l| l.chars().count() > MAX_LABEL_CHARS || l.chars().any(char::is_control))
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_label",
-            "label must be at most 128 characters without control characters",
-        ));
-    }
+    let label = label_checked(body.label.as_deref()).map_err(KeptError::into_api)?;
+    let origin = origin_or(body.origin.as_deref(), ORIGIN_API).map_err(KeptError::into_api)?;
     if let Some(input) = body.input.as_deref() {
         crate::validate_text(input)?;
     }
@@ -368,7 +410,7 @@ async fn create_route(
     let term = create(
         &backend,
         &device_id,
-        Origin::Api,
+        &origin,
         NewKept {
             cwd: &cwd,
             size: None,
@@ -385,6 +427,86 @@ async fn create_route(
         }
     }
     Ok((StatusCode::CREATED, Json(view(&term, &session_id))))
+}
+
+/// One of the caller's kept terminals, for the per-terminal routes.
+async fn owned_route(
+    state: &AppState,
+    headers: &HeaderMap,
+    terminal_id: &str,
+) -> ApiResult<(HerdrCoreBackend, HcTerminal)> {
+    let device_id = require_device(state, headers)?;
+    let (backend, _) = backend(&state.config).await.map_err(KeptError::into_api)?;
+    let term = owned(&backend, &device_id, terminal_id)
+        .await
+        .map_err(KeptError::into_api)?;
+    Ok((backend, term))
+}
+
+async fn kill_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(terminal_id): AxumPath<String>,
+) -> ApiResult<StatusCode> {
+    let (backend, term) = owned_route(&state, &headers, &terminal_id).await?;
+    backend
+        .kill_and_remove(&term.address)
+        .await
+        .map_err(|error| KeptError::from(error).into_api())?;
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+#[serde(deny_unknown_fields)]
+struct InputBody {
+    /// Typed as is: `"\r"` is Enter, `"\u0003"` is ctrl+c.
+    text: String,
+}
+
+async fn input_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(terminal_id): AxumPath<String>,
+    Json(body): Json<InputBody>,
+) -> ApiResult<StatusCode> {
+    crate::validate_text(&body.text)?;
+    let (backend, term) = owned_route(&state, &headers, &terminal_id).await?;
+    if !body.text.is_empty() {
+        backend
+            .send_input(&term.address, body.text.as_bytes())
+            .await
+            .map_err(|error| KeptError::from(error).into_api())?;
+    }
+    Ok(StatusCode::NO_CONTENT)
+}
+
+#[derive(Debug, Deserialize)]
+struct OutputQuery {
+    lines: Option<usize>,
+}
+
+async fn output_route(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    AxumPath(terminal_id): AxumPath<String>,
+    Query(query): Query<OutputQuery>,
+) -> ApiResult<Json<Value>> {
+    let (backend, term) = owned_route(&state, &headers, &terminal_id).await?;
+    let lines = query
+        .lines
+        .unwrap_or(DEFAULT_OUTPUT_LINES)
+        .min(MAX_OUTPUT_LINES);
+    let read = backend
+        .call(
+            "terminal.read",
+            json!({ "terminal": term.address, "lines": lines }),
+        )
+        .await
+        .map_err(|error| KeptError::from(error).into_api())?;
+    Ok(Json(json!({
+        "terminal_id": term.address,
+        "text": read.get("text").and_then(Value::as_str).unwrap_or_default(),
+    })))
 }
 
 #[cfg(all(test, herdr_core_embedded))]
@@ -472,14 +594,14 @@ mod tests {
             label: None,
             display: None,
         };
-        let paired = create(&backend, "dev-a", Origin::Api, new()).await.unwrap();
-        let revoked = create(&backend, "dev-gone", Origin::Pty, new())
+        let paired = create(&backend, "dev-a", ORIGIN_API, new()).await.unwrap();
+        let revoked = create(&backend, "dev-gone", ORIGIN_PTY, new())
             .await
             .unwrap();
         let desktop = create(
             &backend,
             crate::platform::local_client::DEVICE_ID,
-            Origin::Pty,
+            ORIGIN_PTY,
             new(),
         )
         .await
@@ -495,5 +617,164 @@ mod tests {
         assert!(live.contains(&paired.address));
         assert!(live.contains(&desktop.address));
         assert!(!live.contains(&revoked.address));
+    }
+
+    #[tokio::test]
+    async fn one_terminal_is_killed_typed_into_and_read_by_its_owner_only() {
+        let core = TestCore::start();
+        let state = state_on(
+            &core,
+            vec![device("dev-a", "token-a"), device("dev-b", "token-b")],
+        );
+        let base = serve(mount(Router::new()).with_state(state)).await;
+        let client = reqwest::Client::new();
+        let made: Value = client
+            .post(format!("{base}{PATH}"))
+            .bearer_auth("token-a")
+            .json(&json!({"origin": "desktop", "label": "build"}))
+            .send()
+            .await
+            .unwrap()
+            .json()
+            .await
+            .unwrap();
+        assert_eq!(made["origin"], "desktop");
+        let id = made["terminal_id"].as_str().unwrap().to_owned();
+        let one = format!("{base}{PATH}/{id}");
+
+        // Another device: every per-terminal route answers not found.
+        let theirs = [
+            client
+                .delete(&one)
+                .bearer_auth("token-b")
+                .send()
+                .await
+                .unwrap(),
+            client
+                .post(format!("{one}/input"))
+                .bearer_auth("token-b")
+                .json(&json!({"text": "echo NOPE\r"}))
+                .send()
+                .await
+                .unwrap(),
+            client
+                .get(format!("{one}/output"))
+                .bearer_auth("token-b")
+                .send()
+                .await
+                .unwrap(),
+        ];
+        for response in theirs {
+            assert_eq!(response.status(), 404);
+        }
+
+        let typed = client
+            .post(format!("{one}/input"))
+            .bearer_auth("token-a")
+            .json(&json!({"text": "echo OWN_$((6*7))\r"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(typed.status(), 204);
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        loop {
+            let read: Value = client
+                .get(format!("{one}/output?lines=50"))
+                .bearer_auth("token-a")
+                .send()
+                .await
+                .unwrap()
+                .json()
+                .await
+                .unwrap();
+            let text = read["text"].as_str().unwrap();
+            assert!(!text.contains("NOPE"), "another device typed: {text}");
+            if text.contains("OWN_42") {
+                break;
+            }
+            assert!(tokio::time::Instant::now() < deadline, "no output: {text}");
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+
+        assert_eq!(
+            client
+                .delete(&one)
+                .bearer_auth("token-a")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            204
+        );
+        let backend = HerdrCoreBackend::new(Some(core.socket().to_path_buf()));
+        let all = backend
+            .call("terminal.list", json!({"all": true}))
+            .await
+            .unwrap();
+        assert!(
+            all["terminals"].as_array().unwrap().is_empty() && all["hidden_finished"] == 0,
+            "the finished terminal was left behind: {all}"
+        );
+        assert_eq!(
+            client
+                .delete(&one)
+                .bearer_auth("token-a")
+                .send()
+                .await
+                .unwrap()
+                .status(),
+            404
+        );
+    }
+
+    #[tokio::test]
+    async fn the_listing_filters_by_origin() {
+        let core = TestCore::start();
+        let state = state_on(&core, vec![device("dev-a", "token-a")]);
+        let base = serve(mount(Router::new()).with_state(state)).await;
+        let client = reqwest::Client::new();
+        for origin in [Some("desktop"), Some("task"), None] {
+            let body = origin.map_or_else(|| json!({}), |o| json!({"origin": o}));
+            let made = client
+                .post(format!("{base}{PATH}"))
+                .bearer_auth("token-a")
+                .json(&body)
+                .send()
+                .await
+                .unwrap();
+            assert_eq!(made.status(), 201);
+        }
+        let listed = |query: &'static str| {
+            let client = client.clone();
+            let url = format!("{base}{PATH}{query}");
+            async move {
+                let list: Value = client
+                    .get(url)
+                    .bearer_auth("token-a")
+                    .send()
+                    .await
+                    .unwrap()
+                    .json()
+                    .await
+                    .unwrap();
+                list["terminals"]
+                    .as_array()
+                    .unwrap()
+                    .iter()
+                    .map(|t| t["origin"].as_str().unwrap().to_owned())
+                    .collect::<Vec<_>>()
+            }
+        };
+        assert_eq!(listed("?origin=desktop").await, ["desktop"]);
+        assert_eq!(listed("?origin=api").await, ["api"]);
+        assert_eq!(listed("").await.len(), 3);
+        let bad = client
+            .post(format!("{base}{PATH}"))
+            .bearer_auth("token-a")
+            .json(&json!({"origin": "Desk Top"}))
+            .send()
+            .await
+            .unwrap();
+        assert_eq!(bad.status(), 400);
     }
 }

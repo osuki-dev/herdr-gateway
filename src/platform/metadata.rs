@@ -283,10 +283,14 @@ pub(crate) const HISTORY_CHECKPOINT_CAPABILITY: &str = "pane_captured_history_sq
 /// /api/pty/terminals`. Advertised only while they work: this build carries
 /// herdr-core, the configuration has a herdr-core session, and its server is
 /// up.
-pub(crate) const HERDR_CORE_CAPABILITIES: [&str; 3] = [
+/// `pty_terminals_v2` adds creator-set `origin` (also `?origin=` on the
+/// listing and on the WebSocket `open`), and `DELETE`, `.../input` and
+/// `.../output` on one kept terminal.
+pub(crate) const HERDR_CORE_CAPABILITIES: [&str; 4] = [
     "herdr_core_backend_v1",
     "persistent_pty_v1",
     "pty_terminals_v1",
+    "pty_terminals_v2",
 ];
 
 /// Whether [`HERDR_CORE_CAPABILITIES`] hold right now.

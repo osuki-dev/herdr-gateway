@@ -170,6 +170,11 @@ enum ClientMsg {
         /// Scrollback lines to replay on attach (main screen).
         #[serde(default)]
         history: Option<usize>,
+        /// A new kept terminal's `origin` (`kept::origin_or`) and label.
+        #[serde(default)]
+        origin: Option<String>,
+        #[serde(default)]
+        label: Option<String>,
     },
     Input {
         data: String,
@@ -204,6 +209,8 @@ struct OpenRequest {
     terminal_id: Option<String>,
     persistent: bool,
     history: Option<usize>,
+    origin: Option<String>,
+    label: Option<String>,
 }
 
 fn default_cols() -> u16 {
@@ -389,6 +396,8 @@ async fn run_pty_connection(
                 terminal_id,
                 persistent,
                 history,
+                origin,
+                label,
             }) => {
                 break OpenRequest {
                     cwd: resolve_cwd(cwd.as_deref()),
@@ -398,6 +407,8 @@ async fn run_pty_connection(
                         .filter(|s| !s.is_empty()),
                     persistent: persistent == Some(true),
                     history,
+                    origin,
+                    label,
                 }
             }
             Ok(ClientMsg::Ping) => {
@@ -489,7 +500,7 @@ async fn run_kept_pty(
     open_req: &OpenRequest,
 ) {
     use crate::backend::herdr_core::{wire, AttachOptions, HcAttach, HcCloseReason, HcDisplay};
-    use crate::terminal::kept::{self, KeptError, NewKept, Origin};
+    use crate::terminal::kept::{self, KeptError, NewKept};
 
     if !still_paired(state, device_id) {
         refuse(
@@ -521,21 +532,28 @@ async fn run_kept_pty(
                 return;
             }
         },
-        None => match kept::create(
-            &backend,
-            device_id,
-            Origin::Pty,
-            NewKept {
-                cwd: &open_req.cwd,
-                size: Some((size.cols, size.rows)),
-                label: None,
-                display: display.clone(),
-            },
-        )
+        None => match async {
+            let origin = kept::origin_or(open_req.origin.as_deref(), kept::ORIGIN_PTY)?;
+            let label = kept::label_checked(open_req.label.as_deref())?;
+            kept::create(
+                &backend,
+                device_id,
+                &origin,
+                NewKept {
+                    cwd: &open_req.cwd,
+                    size: Some((size.cols, size.rows)),
+                    label,
+                    display: display.clone(),
+                },
+            )
+            .await
+        }
         .await
         {
             Ok(terminal) => (terminal, false),
-            Err(error @ (KeptError::TooMany | KeptError::Unavailable(_))) => {
+            Err(
+                error @ (KeptError::TooMany | KeptError::Unavailable(_) | KeptError::Invalid(..)),
+            ) => {
                 refuse(socket, codec, error.code(), &error.message()).await;
                 return;
             }
@@ -1729,6 +1747,11 @@ mod kept_tests {
                     let terminal =
                         json!({"address": "t1", "state": "live", "cols": 80, "rows": 24});
                     match req["method"].as_str().unwrap_or("") {
+                        "server.status" => {
+                            // Run "from the gateway's own copy": this process.
+                            let status = json!({"pid": std::process::id()});
+                            let _ = w.write_all(reply(status).as_bytes()).await;
+                        }
                         "terminal.list" => {
                             let _ = w
                                 .write_all(reply(json!({"terminals": []})).as_bytes())

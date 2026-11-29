@@ -182,4 +182,17 @@ mod real_core {
         assert!(after.is_live(), "the upgrade ended {pane:?}");
         assert_eq!(after.pid, before.pid, "the shell was replaced");
     }
+
+    #[tokio::test]
+    async fn a_server_not_run_from_the_gateways_copy_is_left_alone() {
+        let elsewhere = tempfile::Builder::new()
+            .prefix("mq-hcx-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let foreign = server::materialise(elsewhere.path()).unwrap();
+        let core = TestCore::start_with(Some(&foreign), true);
+        let refused = core.ensure().unwrap_err().to_string();
+        assert!(refused.contains("not this gateway's own copy"), "{refused}");
+        assert!(backend(&core).hello().await.is_ok(), "it was left running");
+    }
 }

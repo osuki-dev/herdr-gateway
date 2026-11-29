@@ -18,6 +18,12 @@ impl TestCore {
     /// With `older`, that executable's server is started instead of the
     /// embedded one (as an install from before a gateway upgrade would have).
     pub(crate) fn start_from(older: Option<&Path>) -> Self {
+        Self::start_with(older, false)
+    }
+
+    /// `foreign`: start `older` from where it is, as a herdr-core this gateway
+    /// did not install.
+    pub(crate) fn start_with(older: Option<&Path>, foreign: bool) -> Self {
         // Short and under /tmp: a Unix socket path must fit in `sun_path`.
         let dir = PathBuf::from(format!(
             "/tmp/mq-hc-{}",
@@ -37,8 +43,19 @@ impl TestCore {
                 core.ensure()
                     .expect("the embedded herdr-core starts on a scratch socket");
             }
-            Some(binary) => {
-                let status = std::process::Command::new(binary)
+            Some(older) => {
+                // Where an earlier gateway would have written its copy.
+                let binary = if foreign {
+                    older.to_path_buf()
+                } else {
+                    let binary = super::server::binary_root()
+                        .unwrap()
+                        .join("0.0.0-older/herdr-core");
+                    std::fs::create_dir_all(binary.parent().unwrap()).unwrap();
+                    std::fs::copy(older, &binary).unwrap();
+                    binary
+                };
+                let status = std::process::Command::new(&binary)
                     .args(["--json", "server", "start"])
                     .env("HC_SESSION", super::server::SESSION)
                     .env("HC_SOCKET", &core.socket)
@@ -57,7 +74,7 @@ impl TestCore {
     pub(crate) fn ensure(&self) -> anyhow::Result<super::server::Running> {
         super::server::ensure_with(
             &self.socket,
-            &self.dir.join("bin"),
+            &super::server::binary_root().unwrap(),
             &[
                 ("XDG_STATE_HOME", self.dir.join("state").as_path()),
                 ("XDG_CONFIG_HOME", self.dir.join("config").as_path()),

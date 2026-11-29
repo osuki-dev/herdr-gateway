@@ -5,28 +5,27 @@
 //! do not include it. A fork of a conversation is also a session, but it
 //! carries `fork_session_id` and is an independent line of work: it is never
 //! counted. Read from OpenCode's own store read-only (`session_v2`), so the
-//! rollup survives a Gateway restart; a child OpenCode deleted is no longer
-//! counted. A store this Gateway cannot open (OpenCode on another computer)
-//! leaves totals as OpenCode reports them.
+//! rollup survives a Gateway restart; a child OpenCode deleted keeps the
+//! share last read for it (`agents::child_usage`). A store this Gateway
+//! cannot open (OpenCode on another computer) leaves totals as OpenCode
+//! reports them.
 
-use std::collections::HashMap;
-
+use crate::agents::child_usage::{self, Live};
 use crate::agents::domain::{AgentSessionInfo, TokensUsage};
+
+/// The agent whose sessions' children are retained.
+const KIND: &str = "opencode";
 
 /// Subagent levels followed below a session.
 const MAX_DEPTH: i64 = 8;
 /// Sessions a single read looks at.
 const MAX_ROOTS: usize = 256;
 
-/// Each of `ids`' subagents' combined totals, transitively, for those that
-/// have any. Blocking.
-fn descendants_in(
-    db: &rusqlite::Connection,
-    ids: &[&str],
-) -> rusqlite::Result<HashMap<String, TokensUsage>> {
+/// Each of `ids`' subagents, transitively, with what each spent. Blocking.
+fn descendants_in(db: &rusqlite::Connection, ids: &[&str]) -> rusqlite::Result<Live> {
     let ids = &ids[..ids.len().min(MAX_ROOTS)];
     if ids.is_empty() {
-        return Ok(HashMap::new());
+        return Ok(Live::new());
     }
     let roots = vec!["?"; ids.len()].join(",");
     let sql = format!(
@@ -38,28 +37,33 @@ fn descendants_in(
              JOIN spawned ON s.parent_id = spawned.id
              WHERE s.fork_session_id IS NULL AND spawned.depth < {MAX_DEPTH}
          )
-         SELECT spawned.root, sum(s.tokens_input), sum(s.tokens_output),
-                sum(s.tokens_reasoning), sum(s.tokens_cache_read), sum(s.tokens_cache_write)
+         SELECT spawned.root, s.id, s.tokens_input, s.tokens_output,
+                s.tokens_reasoning, s.tokens_cache_read, s.tokens_cache_write
          FROM (SELECT DISTINCT root, id FROM spawned) spawned
-         JOIN session_v2 s ON s.id = spawned.id
-         GROUP BY spawned.root"
+         JOIN session_v2 s ON s.id = spawned.id"
     );
     let mut select = db.prepare(&sql)?;
     let rows = select.query_map(rusqlite::params_from_iter(ids), |row| {
         let n = |i| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
         Ok((
             row.get::<_, String>(0)?,
+            row.get::<_, String>(1)?,
             TokensUsage {
-                input: n(1)?,
-                output: n(2)?,
-                reasoning: Some(n(3)?),
-                cache_read: Some(n(4)?),
-                cache_write: Some(n(5)?),
+                input: n(2)?,
+                output: n(3)?,
+                reasoning: Some(n(4)?),
+                cache_read: Some(n(5)?),
+                cache_write: Some(n(6)?),
                 subagents: None,
             },
         ))
     })?;
-    rows.collect()
+    let mut live = Live::new();
+    for row in rows {
+        let (root, child, spent) = row?;
+        live.entry(root).or_default().push((child, spent));
+    }
+    Ok(live)
 }
 
 /// The sessions whose agent spawned `id`, nearest first (a fork ends the
@@ -100,12 +104,14 @@ async fn blocking<T: Send + 'static>(
 /// Add each session's subagents to the totals OpenCode reported for it.
 pub(crate) async fn roll_up(sessions: &mut [AgentSessionInfo]) {
     let ids: Vec<String> = sessions.iter().map(|info| info.asid.0.clone()).collect();
-    let Some(children) =
-        blocking(move |db| descendants_in(db, &ids.iter().map(String::as_str).collect::<Vec<_>>()))
-            .await
-    else {
-        return;
-    };
+    let read = ids.clone();
+    // Unreadable now: the children counted before still count.
+    let live = blocking(move |db| {
+        descendants_in(db, &read.iter().map(String::as_str).collect::<Vec<_>>())
+    })
+    .await
+    .unwrap_or_default();
+    let children = child_usage::totals(KIND, ids, live).await;
     for info in sessions {
         if let Some(children) = children.get(&info.asid.0) {
             let own = info.tokens.clone().unwrap_or_default();
@@ -117,21 +123,15 @@ pub(crate) async fn roll_up(sessions: &mut [AgentSessionInfo]) {
 /// When `id` spent: its own subagents' totals, and the sessions above it
 /// that spawned it with theirs (each own total as OpenCode stores it), so
 /// their rolled totals can be published too.
-pub(crate) async fn after_spend(
-    id: &str,
-) -> Option<(Option<TokensUsage>, Vec<(String, TokensUsage)>)> {
-    let id = id.to_owned();
-    blocking(move |db| {
-        let spawners = spawners_in(db, &id)?;
-        let mut roots: Vec<&str> = spawners.iter().map(String::as_str).collect();
-        roots.push(&id);
-        let mut children = descendants_in(db, &roots)?;
-        let mut above = Vec::new();
-        for spawner in &spawners {
+pub(crate) async fn after_spend(id: &str) -> (Option<TokensUsage>, Vec<(String, TokensUsage)>) {
+    let read = id.to_owned();
+    let Some((spawners, live)) = blocking(move |db| {
+        let mut spawners = Vec::new();
+        for spawner in spawners_in(db, &read)? {
             let own = db.query_row(
                 "SELECT tokens_input, tokens_output, tokens_reasoning, tokens_cache_read,
                         tokens_cache_write FROM session_v2 WHERE id = ?1",
-                [spawner],
+                [&spawner],
                 |row| {
                     let n = |i| row.get::<_, i64>(i).map(|v| v.max(0) as u64);
                     Ok(TokensUsage {
@@ -144,13 +144,28 @@ pub(crate) async fn after_spend(
                     })
                 },
             )?;
-            if let Some(below) = children.get(spawner) {
-                above.push((spawner.clone(), own.with_subagents(below)));
-            }
+            spawners.push((spawner, own));
         }
-        Ok((children.remove(&id), above))
+        let mut roots: Vec<&str> = spawners.iter().map(|(id, _)| id.as_str()).collect();
+        roots.push(&read);
+        let live = descendants_in(db, &roots)?;
+        Ok((spawners, live))
     })
     .await
+    else {
+        return (None, Vec::new());
+    };
+    let mut roots: Vec<String> = spawners.iter().map(|(id, _)| id.clone()).collect();
+    roots.push(id.to_owned());
+    let mut children = child_usage::totals(KIND, roots, live).await;
+    let above = spawners
+        .into_iter()
+        .filter_map(|(spawner, own)| {
+            let below = children.get(&spawner)?;
+            Some((spawner, own.with_subagents(below)))
+        })
+        .collect();
+    (children.remove(id), above)
 }
 
 #[cfg(test)]
@@ -177,10 +192,16 @@ mod tests {
         db
     }
 
-    #[test]
-    fn a_session_counts_its_subagents_once_each_and_never_a_fork() {
+    #[tokio::test]
+    async fn a_session_counts_its_subagents_once_each_never_a_fork_and_keeps_deleted_ones() {
         let db = store();
-        let children = descendants_in(&db, &["root", "task", "fork"]).unwrap();
+        let retained = child_usage::test_store();
+        let ids = ["root", "task", "fork"];
+        let settle = |live| {
+            let parents = ids.iter().map(|id| id.to_string()).collect();
+            child_usage::settle(&retained, KIND, parents, live)
+        };
+        let children = settle(descendants_in(&db, &ids).unwrap()).await.unwrap();
         let root = &children["root"];
         assert_eq!(
             (root.input, root.output, root.cache_read),
@@ -200,5 +221,15 @@ mod tests {
         // fork's spend reaches none.
         assert_eq!(spawners_in(&db, "nested").unwrap(), ["task", "root"]);
         assert!(spawners_in(&db, "fork").unwrap().is_empty());
+        // OpenCode deleting the subagent (and the one below it) leaves the
+        // root's total as it was.
+        db.execute_batch("DELETE FROM session_v2 WHERE id IN ('task', 'nested')")
+            .unwrap();
+        let children = settle(descendants_in(&db, &ids).unwrap()).await.unwrap();
+        assert_eq!((children["root"].input, children["root"].output), (24, 3));
+        assert!(!children.contains_key("fork"));
+        // A deleted root takes its children's shares with it.
+        child_usage::forget(&retained, KIND, "root").await;
+        assert!(!settle(Live::new()).await.unwrap().contains_key("root"));
     }
 }

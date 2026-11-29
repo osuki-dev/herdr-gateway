@@ -1255,6 +1255,9 @@ impl AgentManager {
                 )
                 .await;
                 ctx.mirror.remove_session(&asid).await;
+                // What it spent stays counted above it; what its own
+                // children spent goes with it.
+                crate::agents::child_usage::forget_parent("opencode", &asid.0).await;
             }
             "session.model.selected" | "session.model.changed" => {
                 let Some(asid) = session_id.map(str::to_string).map(AgentSessionId) else {
@@ -1857,7 +1860,7 @@ impl AgentManager {
         }
         // Subagents' spend is part of the sessions that spawned them.
         use crate::agents::adapters::opencode::child_usage;
-        let (children, above) = child_usage::after_spend(&asid.0).await.unwrap_or_default();
+        let (children, above) = child_usage::after_spend(&asid.0).await;
         let tokens = match (tokens, children) {
             (Some(own), Some(children)) => Some(own.with_subagents(&children)),
             (tokens, _) => tokens,

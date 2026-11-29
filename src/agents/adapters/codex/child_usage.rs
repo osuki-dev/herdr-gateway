@@ -5,7 +5,9 @@
 //! `total_token_usage` does not include them. A user fork or resume is a
 //! thread of its own with no spawn edge, so it is never counted. A child's
 //! total is its live usage when this Gateway follows it, else the last
-//! `token_count` in its rollout, so the rollup survives a restart.
+//! `token_count` in its rollout, so the rollup survives a restart; a child
+//! whose thread or rollout is gone keeps the share last read for it
+//! (`agents::child_usage`).
 
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
@@ -163,34 +165,30 @@ pub(crate) fn may_have_children(home: &Path, id: &str) -> bool {
     parents.as_ref().is_some_and(|(_, _, set)| set.contains(id))
 }
 
-/// The combined totals of the threads `id`'s agent spawned, transitively,
-/// each once; `live` answers for a thread this Gateway follows. `None`
-/// when it spawned none. Blocking.
-pub(crate) fn spawned_total(
+/// The threads `id`'s agent spawned, transitively, each once with what it
+/// spent; `live` answers for a thread this Gateway follows. A thread with
+/// neither a live total nor a readable rollout is left out. Blocking.
+pub(crate) fn spawned(
     home: &Path,
     id: &str,
     live: &HashMap<String, TokensUsage>,
-) -> Option<TokensUsage> {
+) -> Vec<(String, TokensUsage)> {
     if !may_have_children(home, id) {
-        return None;
+        return Vec::new();
     }
-    let children = spawned_in(&open(home)?, id).ok()?;
-    let mut total: Option<TokensUsage> = None;
-    for (child, rollout) in children {
-        let Some(spent) = live
-            .get(&child)
-            .cloned()
-            .or_else(|| rollout_total(&rollout))
-        else {
-            continue;
-        };
-        total = Some(
-            total
-                .unwrap_or_default()
-                .moved_on(&TokensUsage::default(), &spent),
-        );
-    }
-    total
+    let Some(children) = open(home).and_then(|db| spawned_in(&db, id).ok()) else {
+        return Vec::new();
+    };
+    children
+        .into_iter()
+        .filter_map(|(child, rollout)| {
+            let spent = live
+                .get(&child)
+                .cloned()
+                .or_else(|| rollout_total(&rollout))?;
+            Some((child, spent))
+        })
+        .collect()
 }
 
 /// The threads whose agent spawned `id`, nearest first. Blocking.
@@ -206,8 +204,8 @@ mod tests {
 
     /// A thread that spawned a worker, which spawned its own, and a user
     /// fork of the thread (no spawn edge), each with its rollout.
-    #[test]
-    fn a_thread_counts_what_its_agents_spawned_once_each_never_a_fork() {
+    #[tokio::test]
+    async fn a_thread_counts_what_its_agents_spawned_once_each_never_a_fork() {
         let home =
             std::env::temp_dir().join(format!("muqun-codex-children-{}", uuid::Uuid::new_v4()));
         std::fs::create_dir_all(&home).unwrap();
@@ -243,7 +241,17 @@ mod tests {
             .unwrap();
         }
         drop(db);
-        let spent = spawned_total(&home, "root", &HashMap::new()).unwrap();
+        let retained = crate::agents::child_usage::test_store();
+        let total = |id: &str, live: &HashMap<String, TokensUsage>| {
+            let children = HashMap::from([(id.to_owned(), spawned(&home, id, live))]);
+            crate::agents::child_usage::settle(
+                &retained,
+                super::super::KIND,
+                vec![id.into()],
+                children,
+            )
+        };
+        let spent = total("root", &HashMap::new()).await.unwrap()["root"].clone();
         assert_eq!((spent.input, spent.output), (23, 20));
         // A followed thread's live total stands for its rollout's.
         let live = HashMap::from([(
@@ -253,8 +261,15 @@ mod tests {
                 ..TokensUsage::default()
             },
         )]);
-        assert_eq!(spawned_total(&home, "root", &live).unwrap().input, 29);
-        assert!(spawned_total(&home, "fork", &HashMap::new()).is_none());
+        assert_eq!(total("root", &live).await.unwrap()["root"].input, 29);
+        // A worker whose rollout is gone keeps its share.
+        std::fs::remove_file(home.join("worker.jsonl")).unwrap();
+        assert_eq!(total("root", &live).await.unwrap()["root"].input, 29);
+        // A thread that spent more since replaces its share, never adds to it.
+        rollout("nested", 30);
+        let spent = total("root", &HashMap::new()).await.unwrap()["root"].clone();
+        assert_eq!((spent.input, spent.output), (50, 20));
+        assert!(total("fork", &HashMap::new()).await.unwrap().is_empty());
         assert_eq!(spawners(&home, "nested"), ["worker", "root"]);
         std::fs::remove_dir_all(home).unwrap();
     }

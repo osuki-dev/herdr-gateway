@@ -2417,8 +2417,25 @@ async fn launch_service(
         }
     }
     // `serve --service` bypasses saved service env; the CLI owns that setup.
+    command.args(["service", "start"]);
+    // Under systemd the launcher -- and the `opencode serve --service` it
+    // leaves behind -- run in their own scope, so the server outlives a gateway
+    // restart (the unit is `KillMode=control-group`) and the next gateway
+    // adopts it. Elsewhere the command is unchanged.
+    let placement = crate::platform::scope::Placement::detect();
+    if placement.is_scope() {
+        let unit = crate::platform::scope::launcher_unit(
+            &crate::platform::scope::agent_unit("opencode"),
+            &placement,
+        )
+        .await;
+        command = tokio::process::Command::from(crate::platform::scope::detached_unit(
+            command.as_std(),
+            &unit,
+            &placement,
+        ));
+    }
     command
-        .args(["service", "start"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())

@@ -820,10 +820,16 @@ mirror of it under the caller's task, `binding: {kind: "peer", peer_id,
 peer_server_id, remote_task_id, peer_name}`.
 
 - The receiving computer refuses an agent goal with
-  `delegation_scope_unsupported`: no session adapter binds a credential to a
-  task another computer sent, and the terminal pane that used to take Claude
-  Code and Codex goals from linked computers is gone with pane agents.
-  Commands (`exec.run(machine)`) still run there.
+  `delegation_scope_unsupported`. Every session adapter gives its sessions
+  one shared, runtime-bound MCP credential (OpenCode's service, the Codex
+  daemon, DeepSeek, Pi, and the ACP drivers' driver-wide `mcpServers`), and
+  forwarding through such a credential is not tied to a task, so the session
+  started for another computer's goal could hand work on to a third computer
+  (or to a local task that does). The pane that used to take these goals with
+  a pane-bound credential is gone with pane agents. Lifting this needs a
+  task-bound token per delegated session (ACP `session/new` `mcpServers`
+  per session); the wire between gateways does not change. Commands
+  (`exec.run(machine)`) still run there.
 - A computer not heard from in the last 2 minutes is checked first; if it
   still does not answer, `machine_unreachable` and nothing is created.
 - One hop only: an agent working on a task another computer handed here

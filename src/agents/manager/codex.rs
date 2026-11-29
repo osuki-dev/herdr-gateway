@@ -853,32 +853,35 @@ impl AgentManager {
         events: CodexEvents,
         tx: broadcast::Sender<AgentDomainEvent>,
     ) -> Self {
-        Self::connect_codex_observed(client, events, tx, None)
+        Self::connect_codex_recoverable(client, events, tx, false, None)
     }
 
+    /// [`Self::connect_codex`], watching each session's runtime and rollout
+    /// for changes.
+    #[cfg(test)]
     pub(crate) fn connect_codex_observed(
         client: Arc<CodexClient>,
         events: CodexEvents,
         tx: broadcast::Sender<AgentDomainEvent>,
-        observer: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
     ) -> Self {
-        Self::connect_codex_recoverable(client, events, tx, observer, None)
+        Self::connect_codex_recoverable(client, events, tx, true, None)
     }
 
     pub(crate) fn connect_codex_recoverable(
         client: Arc<CodexClient>,
         mut events: CodexEvents,
         tx: broadcast::Sender<AgentDomainEvent>,
-        observer: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
+        observed: bool,
         native_sessions: Option<
             Arc<crate::agents::adapters::codex::native_sessions::NativeSessions>,
         >,
     ) -> Self {
         client.enable_event_barriers();
         let endpoint = client.endpoint();
-        let observed = observer.is_some();
         let mut driver = CodexDriver::new(client.clone());
-        driver.observe_terminals(observer);
+        if observed {
+            driver.observe_runtime();
+        }
         driver.restore_native_sessions(native_sessions);
         let (inbox_tx, mut inbox_rx) = mpsc::unbounded_channel();
         driver.observe_inbox(inbox_tx);
@@ -1509,157 +1512,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn persisted_observation_emits_metadata_before_redacted_rows_and_fences_rotation() {
-        use std::io::Write;
-        let home = std::env::temp_dir().join(format!("muqun-persisted-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(home.join("sessions")).unwrap();
-        let home = home.canonicalize().unwrap();
-        let path = home.join("sessions/fixture.jsonl");
-        let id = "00000000-0000-4000-8000-000000000001";
-        std::fs::write(
-            &path,
-            format!("{}\n", json!({"type":"session_meta","payload":{"id":id}})),
-        )
-        .unwrap();
-        let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-        herdr.set_agents(json!([{"pane_id":"w1:p1","terminal_id":"fixture-terminal","agent":"codex","agent_status":"working","shell_pid":42,"agent_session":{"kind":"id","agent":"codex","value":id}}]));
-        let selected = path.clone();
-        let mut fixture = Fixture::new_in_home(move |request| match request["method"].as_str().unwrap() {
-            "thread/read" => {
-                let mut thread = golden()["thread"].clone();
-                thread["id"] = json!(id);
-                thread["status"] = json!({"type":"notLoaded"});
-                thread["path"] = json!(selected);
-                thread["historyMode"] = json!("paginated");
-                json!({"thread":thread})
-            }
-            "thread/items/list" if request["params"]["turnId"] == "turn" => json!({"data":[{"turnId":"turn","startedAtMs":10,"item":{"id":"command","type":"commandExecution","command":"[REDACTED]","status":"inProgress","aggregatedOutput":"safe"}}],"nextCursor":null}),
-            "thread/items/list" => json!({"data":[],"nextCursor":null}),
-            _ => panic!("persisted observation must not send controls"),
-        }, &home).await;
-        fixture.ready().await;
-        let (tx, mut events) = broadcast::channel(64);
-        let manager = AgentManager::connect_codex_observed(
-            fixture.client.clone(),
-            fixture.events.take().unwrap(),
-            tx,
-            Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[
-                herdr.session(),
-            ])),
-        );
-        let asid = AgentSessionId(id.into());
-        manager.sessions().get_snapshot(&asid).await.unwrap();
-        let append = json!({"type":"event_msg","payload":{"type":"item_completed","thread_id":id,"turn_id":"turn","item":{"id":"command","type":"CommandExecution","command":["private raw command"]}}});
-        writeln!(
-            std::fs::OpenOptions::new()
-                .append(true)
-                .open(&path)
-                .unwrap(),
-            "{append}"
-        )
-        .unwrap();
-        tokio::time::timeout(Duration::from_secs(5),async {
-            let mut observed_metadata = false;
-            loop {
-                match events.recv().await.unwrap() {
-                    AgentDomainEvent::SessionUpdated { info, .. } if info.runtime.as_ref().and_then(|r|r.transcript) == Some(TranscriptSource::Persisted) => observed_metadata = true,
-                    AgentDomainEvent::TimelineUpsert { items, .. } => {
-                        assert!(observed_metadata);
-                        assert_eq!(items.len(),1);
-                        assert!(matches!(&items[0].part,AgentPart::Tool(tool) if tool.input["command"] == "[REDACTED]" && tool.status == ToolCallStatus::Running));
-                        break;
-                    }
-                    _ => {}
-                }
-            }
-        }).await.unwrap();
-        let replacement = path.with_extension("replacement");
-        std::fs::copy(&path, &replacement).unwrap();
-        std::fs::rename(replacement, &path).unwrap();
-        tokio::time::timeout(Duration::from_secs(5), async {
-            loop {
-                if let AgentDomainEvent::Resync { reason, .. } = events.recv().await.unwrap() {
-                    assert_eq!(reason, "codex_persisted_observation_refresh_required");
-                    break;
-                }
-            }
-        })
-        .await
-        .unwrap();
-        let snapshot = manager.sessions().get_snapshot(&asid).await.unwrap();
-        assert_eq!(
-            snapshot.info.runtime.unwrap().transcript,
-            Some(TranscriptSource::Snapshot)
-        );
-        assert_eq!(snapshot.timeline.len(), 1);
-        assert!(snapshot.permissions.is_empty() && snapshot.forms.is_empty());
-        fixture.client.stop();
-        std::fs::remove_file(path).unwrap();
-        std::fs::remove_dir(home.join("sessions")).unwrap();
-        std::fs::remove_dir(home).unwrap();
-    }
-
-    #[tokio::test]
-    async fn terminal_observation_updates_metadata_without_refetching_or_fabricating_forms() {
-        let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-        let id = "00000000-0000-4000-8000-000000000001";
-        let row = |status: &str| json!([{"pane_id":"w1:p1","terminal_id":"fixture-terminal","agent":"codex","agent_status":status,"shell_pid":42,"agent_session":{"kind":"id","agent":"codex","value":id}}]);
-        herdr.set_agents(row("working"));
-        let mut fixture = Fixture::new(move |request| match request["method"].as_str().unwrap() {
-            "thread/read" => {
-                let mut thread = golden()["thread"].clone();
-                thread["id"] = json!(id);
-                thread["status"] = json!({"type":"notLoaded"});
-                json!({"thread":thread})
-            }
-            "thread/items/list" => json!({"data":[],"nextCursor":null,"backwardsCursor":null}),
-            _ => panic!("observation must not control the provider"),
-        })
-        .await;
-        fixture.ready().await;
-        let (tx, mut events) = broadcast::channel(64);
-        let manager = AgentManager::connect_codex_observed(
-            fixture.client.clone(),
-            fixture.events.take().unwrap(),
-            tx,
-            Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[
-                herdr.session(),
-            ])),
-        );
-        let asid = AgentSessionId(id.into());
-        let first = manager.sessions().get_snapshot(&asid).await.unwrap();
-        assert_eq!(first.info.status, AgentSessionStatus::Busy);
-        while fixture.requests.try_recv().is_ok() {}
-        herdr.set_agents(row("blocked"));
-        let updated = tokio::time::timeout(Duration::from_secs(4), async {
-            loop {
-                if let AgentDomainEvent::SessionUpdated { info, .. } = events.recv().await.unwrap()
-                {
-                    if info.runtime.as_ref().and_then(|r| r.status)
-                        == Some(TerminalRuntimeStatus::Blocked)
-                    {
-                        break info;
-                    }
-                }
-            }
-        })
-        .await
-        .unwrap();
-        assert_eq!(updated.status, AgentSessionStatus::Unknown);
-        let current = manager.sessions().get_snapshot(&asid).await.unwrap();
-        assert!(current.permissions.is_empty());
-        assert!(current.forms.is_empty());
-        assert_eq!(current.timeline, first.timeline);
-        assert!(fixture.requests.try_recv().is_err());
-        assert!(herdr
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .all(|r| r["method"] == "agent.list"));
-    }
-
-    #[tokio::test]
     async fn native_thread_unload_clears_runtime_ownership_without_deleting_history() {
         for method in ["thread/closed", "thread/status/changed"] {
             let mut fixture = Fixture::new(|r| match r["method"].as_str().unwrap() {
@@ -1673,7 +1525,6 @@ mod tests {
                 fixture.client.clone(),
                 fixture.events.take().unwrap(),
                 tx,
-                Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[])),
             );
             let info = manager
                 .sessions()
@@ -1714,16 +1565,12 @@ mod tests {
         let mut fixture = Fixture::new(|_| json!({"thread":golden()["thread"]})).await;
         fixture.ready().await;
         let mut driver = CodexDriver::new(fixture.client.clone());
-        let observer = crate::agents::terminal_runtime::TerminalRuntime::new(&[]);
-        driver.observe_terminals(Some(observer.clone()));
+        driver.observe_runtime();
         let mut info = driver.create_session(None, None, None).await.unwrap();
         let asid = info.asid.clone();
         // Model a retained historical view before its queued resume snapshot is
         // discarded by a newer metadata revision. The real driver already owns it.
-        observer
-            .observe(&asid.0, false, false)
-            .await
-            .apply(&mut info);
+        crate::agents::adapters::codex::local_runtime(false).apply(&mut info);
         let mirror = Arc::new(MemoryMirror::for_agent("codex"));
         mirror.update_session(info).await;
         let (tx, mut events) = broadcast::channel(16);

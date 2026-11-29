@@ -63,8 +63,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Pushes about a native agent session carry `asid` and `agent_id` (never
     // the asid in `session_id`): `agent.completed` when its turn ends (after
     // 30 s of idle, at most one per 2 min per session; not for a child session
-    // or a sub-task), plus `approval` and `question`. A pane that mirrors a
-    // session pushes nothing of its own.
+    // or a sub-task), plus `approval` and `question`.
     "native_agent_push",
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
@@ -79,7 +78,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_message_generation_v1",
     "agent_session_runtime_v1",
     "codex_shared_daemon_v1",
-    "codex_shared_task_start_v1",
     "agent_session_refresh_v1",
     "agent_session_resume_v1",
     "agent_session_delete_scoped",
@@ -96,7 +94,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_history_window_options_v1",
     "agent_computer_context_v1",
     "agent_discovery",
-    "agent_spawn",
     "agent_timeline",
     // Older timeline pages; adapter support is separately declared per agent.
     "agent_timeline_earlier_v1",
@@ -128,8 +125,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "one_time_pairing_codes",
     "pane_context",
     "pane_approvals",
-    // Optional native ordinary-question attention; never inferred from status or text here.
-    "terminal_pending_user_input",
     "pane_composer",
     "pane_file_search",
     "pane_interrupt",
@@ -141,10 +136,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "codex_transcript_images_v1",
     "pane_parts_native",
     "pane_shortcuts",
-    // `skills` and `file_mentions` on the shortcuts answer, and
-    // `POST /api/sessions/{id}/agents/{target}/skill`: the skills the pane's
-    // agent runs, named by the client and typed by the gateway.
-    "pane_skills",
     // The same three Changes routes on a terminal pane, in its cwd.
     "pane_vcs_files",
     "configurable_agent_profiles",
@@ -159,9 +150,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // so a client can prewarm a whole session in one call. Announced so the
     // app can ask rather than probe for a 404 and guess at the shape.
     "session_snapshot",
-    "tasks",
     "terminal_backends",
-    "multiple_terminal_backends",
     "terminal_session_liveness",
     "terminal_input",
     // `planes.terminal.backends[].keyboard` in `/api/discovery`: the key
@@ -183,24 +172,17 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // the task tree: `parent_task_id`, `origin`, `label`, `requested_by` and
     // `children` on every task view and `GET /api/tasks?root=<id>`.
     "task_ledger_create",
-    // `POST /api/tasks` and `tasks.delegate` take a terminal agent kind
-    // (`codex`, `claude`, ...) as `agent_id`: the task is bound to the pane
-    // the agent was started in (`binding.kind == "pane"` with `agent_id`)
-    // and the create answer (state `dispatching`) carries `pane_id` instead
-    // of `asid`. Such a
-    // task is `done` only on its MUQUN_TASK_DONE marker; an idle agent is
-    // `idle_unconfirmed`.
-    "task_ledger_pane",
-    // `POST /api/tasks` takes `delivery: "session" | "pane"`, routed as said
-    // or `400 invalid_request` when that agent cannot do it; each discovery
-    // entry says what it can as `ledgerDelivery`, each terminal catalog entry
-    // as `ledger_delivery`. Absent, the agent kind decides as before.
+    // `POST /api/tasks` takes `delivery: "session"`, refused with `400
+    // invalid_request` when that agent has no session adapter attached
+    // (`"pane"` is `501 feature_unsupported`: agents are no longer started in
+    // terminal panes); each discovery entry says what it can as
+    // `ledgerDelivery`.
     "task_ledger_delivery",
-    // A delegation (session or terminal agent) is `done` only on an explicit
+    // A delegation is `done` only on an explicit
     // signal: the agent's `tasks.complete` MCP call, its MUQUN_TASK_DONE
     // marker line, or the device's `POST /api/tasks/{id}/complete` (for an
     // `idle_unconfirmed` or `waiting` task it opened). A session agent whose
-    // turn ends without one is `idle_unconfirmed`, as a terminal agent is.
+    // turn ends without one is `idle_unconfirmed`.
     "task_ledger_complete",
     // `DELETE /api/tasks/{id}` (an app device): an ended task -- done,
     // failed, cancelled or idle_unconfirmed -- goes with its history, and
@@ -825,6 +807,7 @@ impl SessionLivenessCache {
 
 #[cfg(test)]
 mod tests {
+    use crate::backend::{BackendError, Pane};
     use crate::*;
 
     #[test]
@@ -1393,11 +1376,6 @@ mod tests {
         }
         assert_eq!(without.len(), API_CAPABILITIES.len());
         assert_eq!(with.len(), API_CAPABILITIES.len() + 1);
-
-        // Spawning is not collaboration. It runs on tmux -- `start_agent` there
-        // types the command and waits for the pane to show the agent -- so it
-        // stays in the static list and a tmux-only gateway still offers it.
-        assert!(without.contains(&"agent_spawn"));
     }
 
     #[test]

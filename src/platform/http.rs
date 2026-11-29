@@ -9,8 +9,7 @@ use super::i18n::{self, Locale};
 use crate::{
     authority, hash_token, identify_device, now_unix_ms, write_devices, ApiResult, AppState,
     Config, DeviceKind, DeviceRecord, PushTokenRecord, SessionConfig, TransportEncryptionMode,
-    CONTENT_SCHEMA_VERSION, DEVICE_LAST_SEEN_FLUSH_MS, MAX_AGENT_ARGS, MAX_AGENT_ARG_CHARS,
-    MAX_SEND_TEXT_BYTES, TRANSPORT_PROOF_HEADER,
+    CONTENT_SCHEMA_VERSION, DEVICE_LAST_SEEN_FLUSH_MS, MAX_SEND_TEXT_BYTES, TRANSPORT_PROOF_HEADER,
 };
 
 /// The versioned envelope every content-model response carries.
@@ -368,48 +367,6 @@ pub(crate) fn validate_text(text: &str) -> ApiResult<()> {
             StatusCode::PAYLOAD_TOO_LARGE,
             "text_too_large",
             "text must be at most 65536 bytes",
-        ));
-    }
-    Ok(())
-}
-
-/// The one client-supplied field that becomes the argv of a process on the
-/// host.
-///
-/// It is not an escalation and the bound is not pretending otherwise: a caller
-/// who can reach this endpoint holds a device token, and a device token can
-/// already type into the pane the agent is about to run in. Nor is it a shell
-/// -- Herdr starts an agent by argv and never through one, so nothing in here
-/// is parsed by anything but the agent's own option parser.
-///
-/// It is bounded because every other string a client sends this gateway is,
-/// and "the argument list of a program on your machine" is the wrong field to
-/// be the exception. Control characters go with it, for the same reason a
-/// device name cannot carry them: an argument list is echoed back in the task's
-/// step log, and a newline in one forges a line.
-pub(crate) fn validate_agent_args(args: &[String]) -> ApiResult<()> {
-    if args.len() > MAX_AGENT_ARGS {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "too_many_agent_args",
-            "agent_args must contain at most 32 entries",
-        ));
-    }
-    if args
-        .iter()
-        .any(|arg| arg.chars().count() > MAX_AGENT_ARG_CHARS)
-    {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "agent_arg_too_long",
-            "each agent_args entry must be at most 512 characters",
-        ));
-    }
-    if args.iter().any(|arg| arg.chars().any(char::is_control)) {
-        return Err(api_error(
-            StatusCode::BAD_REQUEST,
-            "invalid_agent_args",
-            "agent_args entries must not contain control characters",
         ));
     }
     Ok(())
@@ -817,38 +774,6 @@ mod tests {
         let too_large = "x".repeat(MAX_SEND_TEXT_BYTES + 1);
         let err = validate_text(&too_large).unwrap_err();
         assert_eq!(err.0, StatusCode::PAYLOAD_TOO_LARGE);
-    }
-
-    /// The only field on this API that becomes argv for a process on the host.
-    /// A device token can already type into the pane, so this is a bound and
-    /// not a fence -- but it is the same bound every other client string is
-    /// under, and an argument list is not the field to leave unbounded.
-    #[test]
-    fn agent_args_are_bounded_like_every_other_client_string() {
-        assert!(validate_agent_args(&[]).is_ok());
-        assert!(validate_agent_args(&["--model".into(), "opus".into()]).is_ok());
-
-        let too_many = vec![String::from("-v"); MAX_AGENT_ARGS + 1];
-        assert_eq!(
-            validate_agent_args(&too_many).unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
-
-        let too_long = vec!["x".repeat(MAX_AGENT_ARG_CHARS + 1)];
-        assert_eq!(
-            validate_agent_args(&too_long).unwrap_err().0,
-            StatusCode::BAD_REQUEST
-        );
-
-        // A newline in an argument forges a line of the step log it is echoed
-        // into, which is the same reason a device name cannot carry one.
-        assert_eq!(
-            validate_agent_args(&["--flag\nvalue".into()])
-                .unwrap_err()
-                .0,
-            StatusCode::BAD_REQUEST
-        );
-        assert!(validate_agent_args(&["--flag\u{0}".into()]).is_err());
     }
 
     /// A device that was never paired is not paired now either -- the recheck

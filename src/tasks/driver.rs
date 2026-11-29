@@ -24,9 +24,10 @@
 //!   session has run one since (running, or idle since): a row's own time
 //!   is no evidence, as a loaded ACP session replays its history stamped now.
 //!
-//! - A terminal agent's delegation (bound to a pane, with `agent_id`) gets
-//!   its pane follower started if none runs (after a restart, say), which
-//!   settles it from the pane -- see `pane_agent`.
+//! - A terminal agent's delegation (bound to a pane, recorded by a gateway
+//!   that drove pane agents) fails with [`PANE_AGENTS_REMOVED`]: nothing
+//!   follows a pane agent any more. Its agent, if still running, is left
+//!   alone in its terminal.
 //!
 //! - A task bound to nothing (the gateway stopped between recording it and
 //!   dispatching it) fails ("never dispatched") once it is
@@ -52,11 +53,11 @@ use std::time::Duration;
 use super::domain::one_line;
 use super::domain::{now_ms, Task, TaskBinding, TaskChange, TaskFilter, TaskKind, TaskState};
 use super::run_command::{self, NEVER_DISPATCHED};
+use super::same_pane;
 use super::service::{
     finished_since, is_running, session_failure, sourced, summary_timeline, turn_end,
     turn_timeline, OPEN_STATES, SUMMARY_CHARS,
 };
-use super::{pane_agent, same_pane};
 use crate::agents::domain::{AgentPart, AgentSessionStatus, TimelineRole, ToolCallStatus};
 use crate::agents::manager::AgentManager;
 use crate::agents::ports::agent::AgentError;
@@ -64,6 +65,10 @@ use crate::backend::Pane;
 use crate::{terminal_backend, AppState};
 
 const INTERVAL: Duration = Duration::from_secs(60);
+/// Why an open delegation to a pane agent fails: this gateway no longer
+/// drives agents in terminal panes.
+pub(crate) const PANE_AGENTS_REMOVED: &str =
+    "this gateway no longer follows agents in terminal panes; the agent, if still running, is left in its terminal";
 /// How long a task may stay bound to nothing before it is given up on;
 /// dispatching takes seconds.
 const NEVER_DISPATCHED_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -253,7 +258,7 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
                             usize::from(state.tasks.reopen_session(state, &task, &items).await);
                     }
                 }
-                TaskBinding::Pane { .. } => pane_agent::follow(state, &task),
+                TaskBinding::Pane { .. } => {}
                 TaskBinding::Peer { .. } => {
                     moved += usize::from(crate::fleet::mirror::converge(state, &task).await);
                 }
@@ -268,11 +273,8 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
                 shell_pid,
                 ..
             } => match pane_alive(state, &mut panes, session_id, pane_id, *shell_pid).await {
-                // A terminal agent's delegation: its follower moves it, and
-                // fails it ("the pane closed") when its pane is gone.
                 _ if task.kind == TaskKind::Delegation => {
-                    pane_agent::follow(state, &task);
-                    false
+                    fail(state, &task, PANE_AGENTS_REMOVED).await
                 }
                 Some(false) => fail(state, &task, "pane closed").await,
                 Some(true) => {
@@ -576,6 +578,36 @@ mod tests {
             asid: asid.into(),
         };
         task(binding, TaskKind::Delegation)
+    }
+
+    /// A delegation an older gateway started in a pane (stored with its
+    /// terminal agent) is not followed any more: the next pass fails it with
+    /// the reason, once, and the task list still reads it.
+    #[tokio::test]
+    async fn an_open_pane_agent_delegation_from_an_older_gateway_fails_with_its_reason() {
+        let state = test_state("admin", Vec::new());
+        let binding = TaskBinding::Pane {
+            session_id: "default".into(),
+            pane_id: "%3".into(),
+            tab_id: Some("@1".into()),
+            shell_pid: Some(4242),
+            agent_id: Some("claude".into()),
+            agent_job: None,
+            model: Some("opus".into()),
+            variant: None,
+            agent_session_id: None,
+        };
+        let id = working(&state, task(binding, TaskKind::Delegation)).await;
+
+        assert_eq!(reconcile(&state).await, 1);
+        let failed = state_of(&state, &id).await;
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.summary.as_deref(), Some(PANE_AGENTS_REMOVED));
+        assert_eq!(reconcile(&state).await, 0, "settled once");
+        let listed = state.tasks.open_tasks(TaskFilter::default()).await.unwrap();
+        assert!(listed
+            .iter()
+            .any(|task| task.id == id && task.state == TaskState::Failed));
     }
 
     #[tokio::test]

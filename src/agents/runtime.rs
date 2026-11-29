@@ -389,7 +389,9 @@ pub struct AgentRuntime {
     /// wired but its token could not be issued or the adopted service points
     /// elsewhere. Discovery shows it; `None` when nothing is known missing.
     opencode_mcp_missing: RwLock<Option<String>>,
-    terminal_runtime: std::sync::OnceLock<Arc<super::terminal_runtime::TerminalRuntime>>,
+    /// Set once the server observes its sessions: Codex managers then watch
+    /// each session's runtime and rollout for changes.
+    observing: std::sync::OnceLock<()>,
     native_codex_sessions:
         std::sync::OnceLock<Arc<super::adapters::codex::native_sessions::NativeSessions>>,
 }
@@ -691,7 +693,7 @@ impl AgentRuntime {
             supervising: AtomicBool::new(false),
             first_pass: watch::Sender::new(false),
             mcp: std::sync::OnceLock::new(),
-            terminal_runtime: std::sync::OnceLock::new(),
+            observing: std::sync::OnceLock::new(),
             native_codex_sessions: std::sync::OnceLock::new(),
             route_store: std::sync::OnceLock::new(),
             opencode_mcp_missing: RwLock::new(None),
@@ -762,11 +764,10 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn observe_terminal_sessions(&self, sessions: &[crate::SessionConfig]) {
-        let _ = self
-            .terminal_runtime
-            .set(super::terminal_runtime::TerminalRuntime::new(sessions));
-        let _ = self.claude.terminals.set(sessions.to_vec());
+    /// Have the Codex managers installed from now on watch each session's
+    /// runtime and rollout for changes.
+    pub(crate) fn observe_sessions(&self) {
+        let _ = self.observing.set(());
     }
 
     pub(crate) fn restore_native_codex_sessions(

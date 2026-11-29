@@ -145,24 +145,22 @@ async fn listing_starts_nothing_and_sessions_get_launch_mcp_and_model() {
         .count();
     assert_eq!(prompts, 1);
 
-    // Hand-over: the same session is now resumed in a terminal pane. The
-    // Gateway's idle child is released and input goes into that pane; no
-    // second agent process receives the prompt.
-    let bridge = Arc::new(FakeTerminal::default());
-    driver.set_terminal_bridge(bridge.clone());
-    driver
-        .send_prompt(&info.asid.0, "Reply with exactly PONG", &[], None)
-        .await
-        .unwrap();
-    assert_eq!(
-        bridge.sent.lock().unwrap().as_slice(),
-        [("pane-1".to_owned(), "Reply with exactly PONG".to_owned())]
-    );
+    // Hand-over: the same session is now resumed in a terminal. The
+    // Gateway's idle child is released and no second agent process receives
+    // a prompt: input belongs to that terminal.
+    let terminal =
+        |result: Result<(), AgentError>| matches!(result, Err(AgentError::TerminalInteraction(_)));
+    driver.set_terminal_bridge(Arc::new(FakeTerminal));
+    assert!(terminal(
+        driver
+            .send_prompt(&info.asid.0, "Reply with exactly PONG", &[], None)
+            .await
+    ));
     assert!(!driver.has_live_stream());
     let runtime = driver.session_runtime(&info.asid.0).await.unwrap().unwrap();
     assert_eq!(
         runtime.interaction,
-        crate::agents::domain::RuntimeInteraction::Terminal
+        crate::agents::domain::RuntimeInteraction::Unavailable
     );
     let prompts = lines(&directory.join("methods.log"))
         .into_iter()
@@ -171,57 +169,30 @@ async fn listing_starts_nothing_and_sessions_get_launch_mcp_and_model() {
     assert_eq!(prompts, 1);
 
     // Every read of a terminal-held session answers from its transcript;
-    // only what needs the conversation itself goes to the terminal (409),
-    // and without a pane so do prompts and Stop.
+    // what needs the conversation itself goes to the terminal (409).
     let id = info.asid.0.as_str();
-    for pane in [true, false] {
-        bridge.pane.store(pane, std::sync::atomic::Ordering::SeqCst);
-        driver.prepare_observed_session(id).await.unwrap();
-        driver.prepare_selected_session(id).await.unwrap();
-        driver.get_timeline(id, 100).await.unwrap();
-        driver.load_earlier_timeline(id, 50).await.unwrap();
-        assert!(driver.get_pending_permissions(id).await.unwrap().is_empty());
-        // Its mode belongs to the terminal: none is offered to switch.
-        assert!(driver
-            .get_catalog_for_session(Some(id), Some(&cwd))
-            .await
-            .unwrap()
-            .modes
-            .is_empty());
-        let terminal = |result: Result<(), AgentError>| {
-            matches!(result, Err(AgentError::TerminalInteraction(_)))
-        };
-        assert!(terminal(driver.switch_model(id, &model).await));
-        assert!(terminal(driver.delete_session(id).await));
-        assert!(terminal(driver.fork_session(id, None).await.map(|_| ())));
-        assert_eq!(terminal(driver.interrupt(id).await), !pane);
-        assert_eq!(
-            terminal(
-                driver
-                    .send_prompt(id, "Reply with exactly PONG", &[], None)
-                    .await
-            ),
-            !pane
-        );
-    }
+    driver.prepare_observed_session(id).await.unwrap();
+    driver.prepare_selected_session(id).await.unwrap();
+    driver.get_timeline(id, 100).await.unwrap();
+    driver.load_earlier_timeline(id, 50).await.unwrap();
+    assert!(driver.get_pending_permissions(id).await.unwrap().is_empty());
+    // Its mode belongs to the terminal: none is offered to switch.
+    assert!(driver
+        .get_catalog_for_session(Some(id), Some(&cwd))
+        .await
+        .unwrap()
+        .modes
+        .is_empty());
+    assert!(terminal(driver.switch_model(id, &model).await));
+    assert!(terminal(driver.delete_session(id).await));
+    assert!(terminal(driver.fork_session(id, None).await.map(|_| ())));
+    assert!(terminal(driver.interrupt(id).await));
     assert!(!driver.has_live_stream());
     driver.shutdown().await;
     let _ = std::fs::remove_dir_all(&directory);
 }
 
-struct FakeTerminal {
-    sent: std::sync::Mutex<Vec<(String, String)>>,
-    pane: std::sync::atomic::AtomicBool,
-}
-
-impl Default for FakeTerminal {
-    fn default() -> Self {
-        Self {
-            sent: Default::default(),
-            pane: std::sync::atomic::AtomicBool::new(true),
-        }
-    }
-}
+struct FakeTerminal;
 
 impl crate::agents::adapters::acp::session::TerminalBridge for FakeTerminal {
     fn live<'a>(
@@ -240,33 +211,11 @@ impl crate::agents::adapters::acp::session::TerminalBridge for FakeTerminal {
             Ok(ids
                 .iter()
                 .map(|id| {
-                    let pane = self
-                        .pane
-                        .load(std::sync::atomic::Ordering::SeqCst)
-                        .then(|| ("terminal".to_owned(), "pane-1".to_owned()));
-                    let live =
-                        crate::agents::runtime::claude::terminal_runtime(&process, pane, None);
+                    let live = crate::agents::runtime::claude::terminal_runtime(&process);
                     (id.clone(), live)
                 })
                 .collect())
         })
-    }
-    fn send<'a>(
-        &'a self,
-        route: &'a crate::agents::adapters::acp::session::TerminalRoute,
-        text: &'a str,
-    ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
-        self.sent
-            .lock()
-            .unwrap()
-            .push((route.pane.clone(), text.to_owned()));
-        Box::pin(async { Ok(()) })
-    }
-    fn interrupt<'a>(
-        &'a self,
-        _route: &'a crate::agents::adapters::acp::session::TerminalRoute,
-    ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
     }
 }
 

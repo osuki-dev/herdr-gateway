@@ -180,7 +180,7 @@ impl CodexState {
                                 client,
                                 events,
                                 runtime.events_tx.clone(),
-                                runtime.terminal_runtime.get().cloned(),
+                                runtime.observing.get().is_some(),
                                 runtime.native_codex_sessions.get().cloned(),
                             ),
                             AgentOrigin::Adopted,
@@ -749,7 +749,7 @@ pub(crate) mod tests {
                     client,
                     events,
                     runtime.events_tx.clone(),
-                    runtime.terminal_runtime.get().cloned(),
+                    runtime.observing.get().is_some(),
                     runtime.native_codex_sessions.get().cloned(),
                 ),
                 AgentOrigin::Spawned,
@@ -904,36 +904,6 @@ pub(crate) mod tests {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_goal_without_a_delivery_runs_natively_once_the_adapter_is_attached() {
-        let mut state = crate::test_support::test_state("synthetic-admin", vec![]);
-        for kind in ["codex", "claude", "opencode"] {
-            state.config.agent_commands.insert(kind.into(), "sh".into());
-        }
-        // No adapter: Codex and Claude Code start in a pane; a session-only
-        // native agent does not, even with a terminal command configured.
-        for kind in ["codex", "claude"] {
-            assert!(
-                crate::tasks::service::runs_in_pane(&state, kind).await,
-                "{kind}"
-            );
-        }
-        assert!(!crate::tasks::service::runs_in_pane(&state, "opencode").await);
-        // With its adapter attached each runs as a native session.
-        for kind in ["codex", "claude", "opencode"] {
-            let adapter = crate::test_support::FakeAgent::new(kind);
-            state.agent_runtime.attach_for_test(adapter.manager()).await;
-            assert!(
-                !crate::tasks::service::runs_in_pane(&state, kind).await,
-                "{kind}"
-            );
-        }
-        // Other native agents never go to a pane.
-        for service in ["deepseek", "t3", "fx", "qoder", "pi"] {
-            assert!(!crate::tasks::service::runs_in_pane(&state, service).await);
-        }
     }
 
     #[cfg(target_os = "linux")]

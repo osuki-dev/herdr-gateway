@@ -92,13 +92,6 @@ pub(crate) struct Config {
     /// starting. Omitted when empty.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub(crate) agent_visibility: BTreeMap<String, String>,
-    /// Agent kind -> the arguments every agent the gateway launches for that
-    /// kind starts with, in place of the built-in defaults (bypass-permission
-    /// flags for `codex` and `claude`; see `agents::tasks::agent_launch_args`).
-    /// A non-empty list replaces the defaults; an empty list turns them off
-    /// for that kind. Omitted when empty.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
-    pub(crate) agent_launch_args: BTreeMap<String, Vec<String>>,
     /// Let a paired phone put a session into its agent's own bypass mode
     /// (`POST /api/agent-sessions/{asid}/auto-approve` with `enabled: true`),
     /// after which that agent asks the owner nothing. On by default; the
@@ -106,21 +99,6 @@ pub(crate) struct Config {
     /// auto-approve off is always allowed. Omitted when true.
     #[serde(default = "default_true", skip_serializing_if = "is_true")]
     pub(crate) allow_remote_auto_approve: bool,
-    /// Variables every agent the gateway launches starts with -- typically a
-    /// proxy (`HTTPS_PROXY`, ...) that the owner's interactive shell sets but
-    /// the gateway's own environment lacks. Values are never logged.
-    #[serde(default, skip_serializing_if = "AgentEnv::is_empty")]
-    pub(crate) agent_env: AgentEnv,
-    /// Mark the directory an agent is launched in as trusted, so it does not
-    /// stop at "Do you trust the files in this folder?" with nobody at the
-    /// terminal: in Claude Code's own config
-    /// (`projects["<dir>"].hasTrustDialogAccepted` in `~/.claude.json`), and
-    /// with Codex's `-c projects=…` for that run. On by default -- the
-    /// owner's choice, for agents launched from their phone -- and only ever
-    /// for directories inside their home; `false` does neither. Omitted from
-    /// a written config while on.
-    #[serde(default = "default_true", skip_serializing_if = "is_true")]
-    pub(crate) agent_trust_folders: bool,
     /// Put the agent's own question, and the answers it is offering, into an
     /// approval or question push.
     ///
@@ -475,52 +453,6 @@ fn default_true() -> bool {
     true
 }
 
-/// `agent_env`: a map whose `Debug` names the variables but never shows a
-/// value, so a logged config cannot leak a proxy credential.
-#[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(transparent)]
-pub(crate) struct AgentEnv(pub(crate) BTreeMap<String, String>);
-
-impl AgentEnv {
-    pub(crate) fn is_empty(&self) -> bool {
-        self.0.is_empty()
-    }
-
-    /// The variables whose names a shell and `env` accept
-    /// (`[A-Za-z_][A-Za-z0-9_]*`); anything else is dropped with a warning
-    /// that names the key only.
-    pub(crate) fn usable(&self) -> BTreeMap<String, String> {
-        self.0
-            .iter()
-            .filter(|(key, _)| {
-                let ok = is_env_name(key);
-                if !ok {
-                    tracing::warn!("agent_env: ignoring {key:?}, not a valid variable name");
-                }
-                ok
-            })
-            .map(|(key, value)| (key.clone(), value.clone()))
-            .collect()
-    }
-}
-
-impl std::fmt::Debug for AgentEnv {
-    fn fmt(&self, formatter: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        formatter
-            .debug_set()
-            .entries(self.0.keys().map(|key| format!("{key}=<redacted>")))
-            .finish()
-    }
-}
-
-fn is_env_name(key: &str) -> bool {
-    let mut chars = key.chars();
-    chars
-        .next()
-        .is_some_and(|first| first == '_' || first.is_ascii_alphabetic())
-        && chars.all(|c| c == '_' || c.is_ascii_alphanumeric())
-}
-
 impl Config {
     pub(crate) fn port(&self) -> u16 {
         self.listen
@@ -634,12 +566,6 @@ pub(crate) const PAIRING_RATE_LIMIT_WINDOW_MS: u128 = 10 * 60 * 1000;
 pub(crate) const MAX_PAIRING_REQUESTS_PER_WINDOW: usize = 12;
 
 pub(crate) const MAX_SEND_KEYS: usize = 32;
-
-/// The argv a task may add to the agent's own command line. Generous enough for
-/// any flag list a person types, bounded because everything a client sends is.
-pub(crate) const MAX_AGENT_ARGS: usize = 32;
-
-pub(crate) const MAX_AGENT_ARG_CHARS: usize = 512;
 
 pub(crate) const MAX_WORKSPACE_LABEL_CHARS: usize = 120;
 
@@ -980,31 +906,5 @@ mod tests {
             config.agent_commands.get("claude").map(String::as_str),
             Some("claude-canary")
         );
-    }
-
-    #[test]
-    fn agent_launch_args_and_agent_env_load_and_never_show_a_value() {
-        let config: Config = serde_json::from_value(json!({
-            "server_id": "s1",
-            "label": "mac",
-            "listen": "127.0.0.1:23847",
-            "public_url": "https://example.ts.net",
-            "token_hash": "abc",
-            "sessions": [],
-            "agent_launch_args": { "codex": [], "claude": ["--model", "opus"] },
-            "agent_env": {
-                "HTTPS_PROXY": "http://user:pw-q7xz@proxy:7890",
-                "bad-name": "x",
-                "1X": "y"
-            }
-        }))
-        .unwrap();
-        assert_eq!(config.agent_launch_args["codex"], Vec::<String>::new());
-        assert_eq!(config.agent_launch_args["claude"], ["--model", "opus"]);
-        assert!(config.agent_trust_folders, "on unless switched off");
-        assert!(!format!("{config:?}").contains("pw-q7xz"));
-        assert!(format!("{config:?}").contains("HTTPS_PROXY"));
-        let usable = config.agent_env.usable();
-        assert_eq!(usable.keys().collect::<Vec<_>>(), ["HTTPS_PROXY"]);
     }
 }

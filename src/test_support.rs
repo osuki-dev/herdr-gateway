@@ -19,7 +19,6 @@ pub(crate) use std::process::Command as ProcessCommand;
 pub(crate) use std::time::{Duration, Instant, SystemTime};
 pub(crate) use tower_http::compression::predicate::{DefaultPredicate, SizeAbove};
 
-use crate::agents::session_routes::SpawnBody;
 use crate::authority::PairingCodeError;
 use crate::*;
 use axum::http::HeaderValue;
@@ -44,10 +43,7 @@ pub(crate) fn test_config(token: &str) -> Config {
         }],
         agent_commands: BTreeMap::new(),
         agent_visibility: BTreeMap::new(),
-        agent_launch_args: BTreeMap::new(),
         allow_remote_auto_approve: true,
-        agent_env: Default::default(),
-        agent_trust_folders: true,
         rich_agent_pushes: false,
         opencode: agents::OpencodeConfig::default(),
         deepseek: agents::DeepseekConfig::default(),
@@ -632,15 +628,6 @@ pub(crate) async fn read_output_range(state: &AppState, start: u32, end: u32) ->
     pane_read_text(&response.0).unwrap_or_default()
 }
 
-pub(crate) fn spawn_body(agent: &str, cwd: Option<&str>) -> SpawnBody {
-    SpawnBody {
-        agent: agent.to_owned(),
-        cwd: cwd.map(str::to_owned),
-        tab_id: None,
-        prompt: None,
-    }
-}
-
 pub(crate) fn status_event(pane_id: &str, agent: &str, status: &str) -> Value {
     json!({
         "event": "pane.agent_status_changed",
@@ -1076,16 +1063,18 @@ mod tests {
         let alias = root.join("alias");
         std::fs::create_dir(&long).unwrap();
         std::os::unix::fs::symlink(&long, &alias).unwrap();
-        let outputs: Vec<_> = [
-            "test_support::tests::socket_fixtures_bind_and_clean_up_with_a_long_tmpdir",
-            "tasks::service::tests::terminal_start_retries_only_before_a_typed_goal_can_be_delivered",
-        ].into_iter().map(|test| {
-            ProcessCommand::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env(CHILD, "1")
-                .env("TMPDIR", &alias)
-                .output().unwrap()
-        }).collect();
+        let outputs: Vec<_> =
+            ["test_support::tests::socket_fixtures_bind_and_clean_up_with_a_long_tmpdir"]
+                .into_iter()
+                .map(|test| {
+                    ProcessCommand::new(std::env::current_exe().unwrap())
+                        .args(["--exact", test, "--nocapture"])
+                        .env(CHILD, "1")
+                        .env("TMPDIR", &alias)
+                        .output()
+                        .unwrap()
+                })
+                .collect();
         std::fs::remove_dir_all(root).unwrap();
         for output in outputs {
             assert!(

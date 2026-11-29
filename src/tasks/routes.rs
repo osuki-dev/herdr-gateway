@@ -129,36 +129,14 @@ async fn list(
 }
 
 /// `GET /api/tasks/defaults`: what a task the device opens without `cwd`
-/// runs in (see [`TaskService::default_cwd`]); `null` when unknown. With
-/// `agent_id` naming an agent that runs in a terminal pane (and optionally
-/// `model`, `variant`), also the `model` and `variant` such a task would
-/// run: the ones named where its launch can pass them, else the agent's
-/// own (Codex's config), else `default`.
+/// runs in (see [`TaskService::default_cwd`]); `null` when unknown.
 ///
 /// [`TaskService::default_cwd`]: super::service::TaskService::default_cwd
-async fn defaults(
-    State(state): State<AppState>,
-    headers: HeaderMap,
-    Query(query): Query<HashMap<String, String>>,
-) -> ApiResult<Json<Value>> {
+async fn defaults(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
     let by = principal(require_device(&state, &headers)?);
-    let mut answer = json!({ "default_cwd": state.tasks.default_cwd(&by).await });
-    if let Some(kind) = query.get("agent_id") {
-        if super::service::runs_in_pane(&state, kind).await {
-            let (_, model, variant) = super::pane_agent::launch_model(
-                &state,
-                kind,
-                query.get("model").map(String::as_str),
-                query.get("variant").map(String::as_str),
-            )
-            .await
-            .map_err(|_| invalid_request())?;
-            let model = model.unwrap_or_else(|| "default".to_owned());
-            answer["model"] = json!(model);
-            answer["variant"] = json!(variant);
-        }
-    }
-    Ok(Json(answer))
+    Ok(Json(
+        json!({ "default_cwd": state.tasks.default_cwd(&by).await }),
+    ))
 }
 
 #[derive(Debug, Deserialize)]
@@ -360,8 +338,8 @@ impl CreateBody {
 }
 
 /// The deliveries `POST /api/tasks` can perform for agent `kind`:
-/// `Session` when a session adapter of that kind is attached, `Pane` when
-/// it is a known terminal agent. What `ledgerDelivery` on a discovery entry
+/// `Session` when a session adapter of that kind is attached (agents are no
+/// longer started in terminal panes). What `ledgerDelivery` on a discovery entry
 /// and `ledger_delivery` on the terminal catalog say.
 pub(crate) async fn ledger_deliveries(
     state: &AppState,
@@ -370,9 +348,6 @@ pub(crate) async fn ledger_deliveries(
     let mut deliveries = Vec::new();
     if !kind.is_empty() && state.agent_runtime.manager_for_agent(kind).await.is_some() {
         deliveries.push(crate::tasks::service::Delivery::Session);
-    }
-    if !kind.is_empty() && crate::tasks::pane_agent::is_terminal_agent(state, kind) {
-        deliveries.push(crate::tasks::service::Delivery::Pane);
     }
     deliveries
 }
@@ -479,8 +454,12 @@ async fn create(
     }
     let request = body.request(previous_cwd.as_deref(), &state.peers.names())?;
     // A delivery the device named needs an agent that can do it: a session
-    // adapter attached for `session`, a known terminal agent for `pane`
-    // (`ledger_deliveries`). Refused before anything is made.
+    // adapter attached for `session` (`ledger_deliveries`). A pane is no
+    // delivery any agent can take now: refused as unsupported. Refused
+    // before anything is made.
+    if request.delivery == Some(Delivery::Pane) {
+        return Err(crate::agents::session_routes::pane_agents_gone());
+    }
     if let Some(delivery) = request.delivery {
         let kind = request.agent_id.as_deref().unwrap_or_default();
         if !ledger_deliveries(&state, kind).await.contains(&delivery) {
@@ -612,6 +591,7 @@ fn create_failed(error: TaskError) -> (StatusCode, Json<Value>) {
             "agent_unavailable",
             "That agent is not available",
         ),
+        TaskError::PaneAgentsUnsupported(_) => crate::agents::session_routes::pane_agents_gone(),
         TaskError::InvalidAttachment(_) => refused(
             "invalid_attachment",
             "An attachment is not a file uploaded to this computer",
@@ -1149,10 +1129,9 @@ mod tests {
     }
 
     /// `delivery: "session"` opens a task on the named agent's session
-    /// adapter, bound to an agent session and answered with its `asid`,
-    /// where the same body without it starts a pane for an agent that is
-    /// also a terminal agent; a delivery the agent cannot perform is refused
-    /// before anything is made, and the discovery entry says which it can.
+    /// adapter, bound to an agent session and answered with its `asid`; a
+    /// delivery the agent cannot perform is refused before anything is made,
+    /// and the discovery entry says which it can.
     #[tokio::test]
     async fn a_named_delivery_is_routed_as_said_or_refused() {
         let state = state();
@@ -1176,22 +1155,13 @@ mod tests {
             json!({ "kind": "agent_session", "agent_id": "codex", "asid": "codex_new" })
         );
         assert_eq!(*prompts.lock().unwrap(), vec!["g".to_string()]);
-        assert_eq!(
-            ledger_delivery_names(&state, "codex").await,
-            ["session", "pane"],
-            "both, now that a session adapter of that kind is attached"
-        );
-        // An agent with no terminal launcher cannot be asked for a pane, one
-        // with no session adapter not for a session; a word that is neither
-        // is a bad request.
+        assert_eq!(ledger_delivery_names(&state, "codex").await, ["session"]);
+        // An agent with no session adapter cannot be asked for a session; a
+        // word that is no delivery is a bad request.
         assert!(ledger_delivery_names(&state, "ghost-agent")
             .await
             .is_empty());
-        for (agent_id, delivery) in [
-            ("ghost-agent", "pane"),
-            ("ghost-agent", "session"),
-            ("codex", "carrier-pigeon"),
-        ] {
+        for (agent_id, delivery) in [("ghost-agent", "session"), ("codex", "carrier-pigeon")] {
             let (status, refusal) = send(
                 &state,
                 "POST",
@@ -1202,6 +1172,66 @@ mod tests {
             .await;
             assert_eq!(status, StatusCode::BAD_REQUEST, "{agent_id}: {refusal}");
             assert_eq!(refusal["error"]["code"], "invalid_request");
+        }
+    }
+
+    /// Agents are no longer started in terminal panes: a pane delivery, and
+    /// a terminal-only agent (one in the catalog or `agent_commands` that no
+    /// session adapter serves), answer the typed `501 feature_unsupported`
+    /// at once and record nothing; the pane-agent session routes answer the
+    /// same. A session agent that is merely not attached stays
+    /// `agent_unavailable`.
+    #[tokio::test]
+    async fn pane_agent_requests_are_refused_as_unsupported_and_record_nothing() {
+        let mut state = state();
+        state
+            .config
+            .agent_commands
+            .insert("my-agent".into(), "my-agent-cli".into());
+        let dir = std::env::temp_dir().canonicalize().unwrap();
+        for body in [
+            json!({ "goal": "g", "cwd": dir, "agent_id": "claude", "delivery": "pane" }),
+            json!({ "goal": "g", "cwd": dir, "agent_id": "amp" }),
+            json!({ "goal": "g", "cwd": dir, "agent_id": "my-agent" }),
+        ] {
+            let (status, refusal) =
+                send(&state, "POST", "/api/tasks", Some(body.clone()), true).await;
+            assert_eq!(status, StatusCode::NOT_IMPLEMENTED, "{body}: {refusal}");
+            assert_eq!(refusal["error"]["code"], "feature_unsupported", "{body}");
+        }
+        let body = json!({ "goal": "g", "cwd": dir, "agent_id": "claude" });
+        let (status, refusal) = send(&state, "POST", "/api/tasks", Some(body), true).await;
+        assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{refusal}");
+        assert_eq!(refusal["error"]["code"], "agent_unavailable");
+        let (_, listed) = call(&state, "GET", "/api/tasks").await;
+        assert_eq!(listed["tasks"], json!([]));
+
+        let routes = crate::agents::session_routes::mount(Router::new()).with_state(state.clone());
+        for (method, path) in [
+            ("POST", "/api/sessions/default/spawn"),
+            ("POST", "/api/sessions/default/tasks"),
+            ("POST", "/api/sessions/default/agents/w1:p1/send"),
+        ] {
+            let mut request = Request::builder().method(method).uri(path);
+            for (name, value) in bearer_headers("device") {
+                request = request.header(name.unwrap(), value);
+            }
+            let response = routes
+                .clone()
+                .oneshot(
+                    request
+                        .header("content-type", "application/json")
+                        .body(Body::from(r#"{"agent":"claude","text":"hi"}"#))
+                        .unwrap(),
+                )
+                .await
+                .unwrap();
+            assert_eq!(response.status(), StatusCode::NOT_IMPLEMENTED, "{path}");
+            let bytes = axum::body::to_bytes(response.into_body(), 1 << 20)
+                .await
+                .unwrap();
+            let body: Value = serde_json::from_slice(&bytes).unwrap();
+            assert_eq!(body["error"]["code"], "feature_unsupported", "{path}");
         }
     }
 
@@ -1387,285 +1417,6 @@ mod tests {
                 .get_for_test(&TaskId(view["task_id"].as_str().unwrap().into()))
                 .await;
             assert_eq!(task.cwd.as_deref(), expected.to_str(), "{name}");
-        }
-    }
-
-    #[test]
-    fn a_terminal_task_fixture_does_not_capture_an_unrelated_host_process() {
-        use std::os::unix::fs::PermissionsExt;
-
-        let dir = crate::test_support::asset_test_dir("unrelated-process");
-        let ps = dir.join("ps");
-        // The old fixture PID really exists, but has no launched child. The
-        // capture window must not be entered for this unrelated host process.
-        std::fs::write(&ps, "#!/bin/sh\nprintf '%s\\n' '4242 1 4242 4242 ?? 00:10 Tue Oct 13 00:00:00 2026'\nprintf '%s\\n' \"$*\" >> \"$MUQUN_TEST_PS_CALLS\"\n").unwrap();
-        std::fs::set_permissions(&ps, std::fs::Permissions::from_mode(0o700)).unwrap();
-        let calls = dir.join("calls");
-        let path = std::env::join_paths(std::iter::once(dir.clone()).chain(std::env::split_paths(
-            &std::env::var_os("PATH").unwrap_or_default(),
-        )))
-        .unwrap();
-        let output = std::process::Command::new(std::env::current_exe().unwrap())
-            .args([
-                "--exact",
-                "tasks::routes::tests::a_terminal_agent_opens_in_a_pane_bound_to_its_task",
-                "--nocapture",
-            ])
-            .env("PATH", path)
-            .env("MUQUN_TEST_PS_CALLS", &calls)
-            .output()
-            .unwrap();
-        let trace = std::fs::read_to_string(calls).unwrap();
-        std::fs::remove_dir_all(dir).unwrap();
-        assert!(
-            output.status.success(),
-            "{}{}",
-            String::from_utf8_lossy(&output.stdout),
-            String::from_utf8_lossy(&output.stderr)
-        );
-        assert!(String::from_utf8_lossy(&output.stdout).contains("1 passed"));
-        assert!(
-            trace
-                .lines()
-                .filter(|line| *line == "-A -o pid=,ppid=,pgid=,tpgid=,tty=,etime=,lstart=")
-                .count()
-                >= 2,
-            "the real before/after job capture must read the synthetic table: {trace}"
-        );
-    }
-
-    #[tokio::test]
-    async fn a_terminal_agent_opens_in_a_pane_bound_to_its_task() {
-        let herdr = crate::FakeHerdr::start(vec!["$ "], None);
-        // A fake pane has no OS shell. A small fixed PID can name an unrelated
-        // host process and trigger the real launched-job capture's 10 s wait.
-        let shell_pid = u32::MAX;
-        herdr.set_panes(json!([
-            { "pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t9", "shell_pid": shell_pid }
-        ]));
-        let mut state = state();
-        state.config.sessions[0].socket_path = herdr.session().socket_path;
-        // The catalog's `codex`, run as a program that is on every PATH.
-        state
-            .config
-            .agent_commands
-            .insert("codex".into(), "sh".into());
-        let dir = std::env::temp_dir().canonicalize().unwrap();
-        let body = json!({ "goal": "fix the build", "cwd": dir, "agent_id": "codex",
-                           "model": "gpt-6-sol", "variant": "low", "label": "build" });
-        // Subscribe before dispatch, so even a fast launch cannot lose its update.
-        let mut updates = state.task_events.subscribe();
-        let (status, task) = send(&state, "POST", "/api/tasks", Some(body), true).await;
-        assert_eq!(status, StatusCode::OK, "{task}");
-        // Answered once the pane exists; the agent starts in the background.
-        assert_eq!(task["pane_id"], "w1:p9");
-        assert!(task.get("asid").is_none(), "{task}");
-        assert_eq!(task["state"], "dispatching");
-        assert_eq!(task["origin"], "device");
-        assert_eq!(
-            task["binding"],
-            json!({ "kind": "pane", "session_id": "default", "pane_id": "w1:p9",
-                    "tab_id": "w1:t9", "shell_pid": shell_pid, "agent_id": "codex",
-                    "model": "gpt-6-sol", "variant": "low" })
-        );
-        assert_eq!(
-            (&task["model"], &task["variant"]),
-            (&json!("gpt-6-sol"), &json!("low"))
-        );
-        let id = TaskId(task["task_id"].as_str().unwrap().into());
-        tokio::time::timeout(std::time::Duration::from_secs(4), async {
-            loop {
-                let crate::tasks::events::TaskDomainEvent::Updated { task, .. } =
-                    updates.recv().await.unwrap()
-                else {
-                    continue;
-                };
-                if task.task_id == id.0
-                    && !matches!(task.state, TaskState::Queued | TaskState::Dispatching)
-                {
-                    assert_eq!(task.state, TaskState::Working);
-                    break;
-                }
-            }
-        })
-        .await
-        .expect("the synthetic pane's launch must finish without host job capture");
-        assert_eq!(
-            state.tasks.get_for_test(&id).await.state,
-            TaskState::Working
-        );
-        // In the asked directory, named for the task, started the spawn
-        // route's way: bypass flags, then the goal as its prompt.
-        let calls = herdr.calls.lock().unwrap().clone();
-        let tab = calls.iter().find(|c| c["method"] == "tab.create").unwrap();
-        assert_eq!(tab["params"]["cwd"], json!(dir));
-        assert!(calls
-            .iter()
-            .any(|c| c["method"] == "tab.rename" && c["params"]["label"] == "build"));
-        let start = calls.iter().find(|c| c["method"] == "agent.start").unwrap();
-        assert_eq!(start["params"]["kind"], "codex");
-        assert_eq!(
-            start["params"]["args"][0],
-            crate::agents::tasks::CODEX_BYPASS_FLAG
-        );
-        // The model and effort asked for, for this run only, before the goal.
-        let args: Vec<&str> = start["params"]["args"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .filter_map(Value::as_str)
-            .collect();
-        let at = args
-            .iter()
-            .position(|arg| *arg == "model=\"gpt-6-sol\"")
-            .unwrap();
-        assert_eq!(
-            &args[at - 1..at + 3],
-            [
-                "-c",
-                "model=\"gpt-6-sol\"",
-                "-c",
-                "model_reasoning_effort=\"low\""
-            ]
-        );
-        let prompts: Vec<_> = calls
-            .iter()
-            .filter(|c| c["method"] == "agent.prompt")
-            .collect();
-        assert_eq!(prompts.len(), 1, "the goal must be delivered exactly once");
-        let prompt = prompts[0];
-        // The goal alone: how to finish is the MCP server's to say.
-        assert_eq!(prompt["params"]["text"], "fix the build");
-        assert_eq!(task["goal"], "fix the build");
-
-        // The terminal session the request names, not the first that
-        // answers; one this computer does not have is refused.
-        let mut other = state.config.sessions[0].clone();
-        other.id = "hd".into();
-        state.config.sessions.push(other);
-        // Files cannot go to a terminal agent. Refusals make nothing.
-        for (name, extra, status, answer) in [
-            (
-                "session hd",
-                json!({ "session_id": "hd" }),
-                StatusCode::OK,
-                json!("hd"),
-            ),
-            (
-                "session nope",
-                json!({ "session_id": "nope" }),
-                StatusCode::BAD_REQUEST,
-                json!("terminal_unknown"),
-            ),
-            (
-                "attachments",
-                json!({ "attachments": ["/tmp/x.png"] }),
-                StatusCode::BAD_REQUEST,
-                json!("attachments_unsupported"),
-            ),
-        ] {
-            let (_, before) = call(&state, "GET", "/api/tasks").await;
-            let mut body = json!({ "goal": "g", "cwd": dir, "agent_id": "codex" });
-            body.as_object_mut()
-                .unwrap()
-                .extend(extra.as_object().unwrap().clone());
-            let (status_got, view) = send(&state, "POST", "/api/tasks", Some(body), true).await;
-            assert_eq!(status_got, status, "{name}: {view}");
-            let (_, after) = call(&state, "GET", "/api/tasks").await;
-            let made = after["tasks"].as_array().unwrap().len()
-                - before["tasks"].as_array().unwrap().len();
-            if status == StatusCode::OK {
-                assert_eq!(view["binding"]["session_id"], answer, "{name}: {view}");
-                assert_eq!(made, 1, "{name}");
-            } else {
-                assert_eq!(view["error"]["code"], answer, "{name}: {view}");
-                assert_eq!(made, 0, "{name}");
-            }
-        }
-
-        // What such a task would run, before it is made: the named model and
-        // effort where the launch passes them; no plain word is refused.
-        for (query, status, model) in [
-            (
-                "agent_id=codex&model=gpt-6-sol&variant=low",
-                StatusCode::OK,
-                json!("gpt-6-sol"),
-            ),
-            (
-                "agent_id=codex&model=-x",
-                StatusCode::BAD_REQUEST,
-                Value::Null,
-            ),
-        ] {
-            let (got, defaults) = send(
-                &state,
-                "GET",
-                &format!("/api/tasks/defaults?{query}"),
-                None,
-                true,
-            )
-            .await;
-            assert_eq!(got, status, "{query}: {defaults}");
-            if status == StatusCode::OK {
-                assert_eq!(
-                    (&defaults["model"], &defaults["variant"]),
-                    (&model, &json!("low")),
-                    "{query}"
-                );
-            }
-        }
-
-        // Neither an unknown agent nor an unattached session agent (OpenCode
-        // is in the terminal catalog too) is started in a pane.
-        for agent_id in ["no-such-agent", "opencode"] {
-            let body = json!({ "goal": "x", "agent_id": agent_id });
-            let (status, body) = send(&state, "POST", "/api/tasks", Some(body), true).await;
-            assert_eq!(status, StatusCode::SERVICE_UNAVAILABLE, "{agent_id}");
-            assert_eq!(body["error"]["code"], "agent_unavailable");
-        }
-    }
-
-    #[tokio::test]
-    async fn a_cancelled_terminal_task_never_starts_an_agent_or_sends_its_goal() {
-        // No earlier successful task shares this backend: its background
-        // launch must not be counted as the cancelled task starting.
-        let herdr = crate::FakeHerdr::start(vec!["$ "], None);
-        herdr.set_panes(json!([
-            { "pane_id": "w1:p9", "workspace_id": "w1", "tab_id": "w1:t9", "shell_pid": 4242 }
-        ]));
-        let mut state = state();
-        state.config.sessions[0].socket_path = herdr.session().socket_path;
-        state
-            .config
-            .agent_commands
-            .insert("codex".into(), "sh".into());
-        let session = state.config.sessions[0].clone();
-        let placed =
-            crate::agents::session_routes::place_agent(&state, &session, "codex", None, None)
-                .await
-                .unwrap();
-        let cancelled = insert(&state, "late", Some(TaskState::Cancelled)).await;
-        let cancelled = state.tasks.get_for_test(&TaskId(cancelled)).await;
-        crate::tasks::service::start_terminal_agent(
-            state.clone(),
-            session,
-            "codex".into(),
-            placed,
-            crate::tasks::service::TerminalStart {
-                cwd: None,
-                goal: "late".into(),
-                model_args: Vec::new(),
-            },
-            cancelled,
-        )
-        .await;
-        let calls = herdr.calls.lock().unwrap();
-        for method in ["agent.start", "agent.prompt"] {
-            assert_eq!(
-                calls.iter().filter(|call| call["method"] == method).count(),
-                0,
-                "a cancelled task must not send {method}"
-            );
         }
     }
 

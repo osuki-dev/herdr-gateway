@@ -273,7 +273,7 @@ async fn finished_parent(
     call: &Call<'_>,
 ) -> Option<TaskId> {
     let (TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id }) = binding else {
-        return finished_pane_parent(state, binding).await;
+        return None;
     };
     let candidates = state
         .tasks
@@ -295,40 +295,6 @@ async fn finished_parent(
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
     manager.sessions().get_session(asid).await.ok()?;
     Some(task.id)
-}
-
-/// A terminal agent can make its first tool call before the pane observer
-/// sees the new turn. Keep that command under the same still-live assignment,
-/// including its peer-origin one-hop restriction, without treating the tool
-/// call itself as evidence that the assignment reopened.
-async fn finished_pane_parent(state: &AppState, binding: &TokenBinding) -> Option<TaskId> {
-    let TokenBinding::Pane {
-        session_id,
-        pane_id,
-    } = binding
-    else {
-        return None;
-    };
-    let tasks = state
-        .tasks
-        .open_tasks(TaskFilter {
-            pane: Some((session_id.clone(), pane_id.clone())),
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .ok()?;
-    let task = tasks.first()?;
-    if task.kind != TaskKind::Delegation
-        || !matches!(
-            task.state,
-            crate::tasks::domain::TaskState::Done | crate::tasks::domain::TaskState::Failed
-        )
-        || !crate::tasks::pane_agent::same_live_job(task).await
-    {
-        return None;
-    }
-    Some(task.id.clone())
 }
 
 /// The open delegation `session` works on, for `tasks.complete` (`call`):

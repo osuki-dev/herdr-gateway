@@ -835,28 +835,7 @@ pub struct PaneSkills {
     pub skills: Vec<PaneSkill>,
 }
 
-/// The longest `args` a skill line carries, in bytes.
-pub const MAX_SKILL_ARGS_BYTES: usize = 4_096;
-
-impl PaneSkills {
-    /// Whether this agent takes a skill typed into its prompt at all.
-    pub fn deliverable(&self) -> bool {
-        self.prefix.is_some()
-    }
-
-    /// The line that runs `name` in this agent's prompt (`/name args` for
-    /// Claude Code and Qoder, `$name args` for Codex), or `None` when the
-    /// agent takes no typed skill or `name` is not one of its listed skills.
-    /// `args` must already be a single line (`skill_args_ok`).
-    pub fn line(&self, name: &str, args: Option<&str>) -> Option<String> {
-        let prefix = self.prefix?;
-        let skill = self.skills.iter().find(|skill| skill.name == name)?;
-        Some(match args.map(str::trim).filter(|args| !args.is_empty()) {
-            Some(args) => format!("{prefix}{} {args}", skill.name),
-            None => format!("{prefix}{}", skill.name),
-        })
-    }
-}
+impl PaneSkills {}
 
 /// A skill name the gateway will type: one plain token,
 /// `^[A-Za-z0-9][A-Za-z0-9._:-]*$`, at most 128 bytes.
@@ -865,12 +844,6 @@ pub fn skill_token(value: &str) -> bool {
     value.len() <= 128
         && chars.next().is_some_and(|c| c.is_ascii_alphanumeric())
         && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '_' | ':' | '-'))
-}
-
-/// Skill arguments the gateway will type after the name: one line, no control
-/// characters, at most `MAX_SKILL_ARGS_BYTES`.
-pub fn skill_args_ok(value: &str) -> bool {
-    value.len() <= MAX_SKILL_ARGS_BYTES && !value.chars().any(char::is_control)
 }
 
 /// Whether `@` file mentions mean anything to this pane's agent: the composer
@@ -1663,7 +1636,7 @@ mod tests {
     /// The client names a skill; the gateway builds the agent's own line, and
     /// only for a listed skill of an agent that takes one typed.
     #[test]
-    fn only_agents_that_run_a_typed_skill_get_a_list_and_a_line() {
+    fn only_agents_that_run_a_typed_skill_get_a_list() {
         let home = workspace("skills-prefix");
         let repo = home.join("repo");
         std::fs::create_dir_all(repo.join(".git")).unwrap();
@@ -1671,31 +1644,18 @@ mod tests {
             skill(&repo, &format!("{dir}/skills"), "probe", "---\n---\n");
             skill(&repo, &format!("{dir}/skills"), "_hidden", "---\n---\n");
         }
-        for (agent, line) in [
-            ("Claude Code", Some("/probe fix the build")),
-            ("codex", Some("$probe fix the build")),
-            ("qoder", Some("/probe fix the build")),
-            ("opencode", None),
-            ("aider", None),
+        for (agent, listed) in [
+            ("Claude Code", true),
+            ("codex", true),
+            ("qoder", true),
+            ("opencode", false),
+            ("aider", false),
         ] {
             let found = pane(agent, &repo, &home);
-            assert_eq!(found.deliverable(), line.is_some(), "{agent}");
-            assert_eq!(found.skills.is_empty(), line.is_none(), "{agent}");
+            assert_eq!(!found.skills.is_empty(), listed, "{agent}");
             // A name the gateway would not type is never offered.
             assert!(found.skills.iter().all(|s| s.name != "_hidden"), "{agent}");
-            assert_eq!(
-                found.line("probe", Some("  fix the build ")).as_deref(),
-                line,
-                "{agent}"
-            );
-            assert_eq!(found.line("unlisted", None), None, "{agent}");
         }
-        assert_eq!(
-            pane("codex", &repo, &home)
-                .line("probe", Some(" "))
-                .as_deref(),
-            Some("$probe")
-        );
         assert_eq!(
             pane_skills_in(None, Some(&repo), Some(&home), |_| None),
             PaneSkills::default()
@@ -1704,7 +1664,7 @@ mod tests {
     }
 
     #[test]
-    fn skill_names_and_args_the_gateway_types_are_one_plain_line() {
+    fn skill_names_the_gateway_lists_are_one_plain_token() {
         for ok in ["commit", "ship-it", "a1", "pkg:task", "v1.2_x"] {
             assert!(skill_token(ok), "{ok}");
         }
@@ -1712,12 +1672,6 @@ mod tests {
         for bad in ["", "-x", "_x", ".x", "a b", "a/b", "a\nb", "ä", &long] {
             assert!(!skill_token(bad), "{bad:?}");
         }
-        assert!(skill_args_ok("fix the build, then push"));
-        assert!(skill_args_ok(""));
-        for bad in ["a\nb", "a\rb", "a\tb", "\u{1b}[2J"] {
-            assert!(!skill_args_ok(bad), "{bad:?}");
-        }
-        assert!(!skill_args_ok(&"a".repeat(MAX_SKILL_ARGS_BYTES + 1)));
     }
 
     #[test]

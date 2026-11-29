@@ -146,7 +146,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         Some(state_directory.clone()),
     );
 
-    agent_runtime.observe_terminal_sessions(&config.sessions);
+    agent_runtime.observe_sessions();
 
     let scrollback = Arc::new(Mutex::new(scrollback::ScrollbackStore::new(
         config.history.capture,
@@ -236,14 +236,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             crate::mcp::local_url(&state.config.listen),
         );
     }
-    tracing::info!(
-        "agents started from a phone or an MCP caller launch with: {}",
-        crate::agents::tasks::launch_defaults(
-            &state.config.agent_launch_args,
-            state.config.agent_trust_folders
-        )
-        .join(" | ")
-    );
     spawn_agent_notification_watchers(state.clone());
     spawn_agent_permission_watchers(state.clone());
     spawn_approval_watchers(state.clone());
@@ -258,7 +250,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     crate::tasks::driver::spawn_instruction_cleanup(state.clone());
     crate::tasks::notices::spawn(state.clone());
     crate::search::indexer::spawn(state.clone());
-    crate::tasks::pane_agent::warm_claude_probe(&state);
 
     let app = Router::new();
     let app = platform::routes::mount(app);

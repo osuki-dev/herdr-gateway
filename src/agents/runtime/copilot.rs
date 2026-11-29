@@ -105,7 +105,6 @@ impl CopilotState {
             Some(version),
             runtime.events_tx.clone(),
         );
-        driver.observe_terminals(runtime.terminal_runtime.get().cloned());
         if let Some(servers) = runtime
             .acp_muqun_mcp_servers("copilot", "GitHub Copilot CLI")
             .await

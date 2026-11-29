@@ -45,6 +45,8 @@ pub struct GatewayControlSnapshot {
     pub port: u16,
     pub transport_encryption: bool,
     pub allow_remote_auto_approve: bool,
+    /// Always false: folder trust applied only to agents started in
+    /// terminal panes, which this Gateway no longer starts.
     pub agent_trust_folders: bool,
     pub rich_agent_pushes: bool,
     pub backends: Vec<GatewayBackendInfo>,
@@ -216,7 +218,7 @@ pub(crate) fn load_snapshot_at(
         port,
         transport_encryption: config.transport_encryption == TransportEncryptionMode::Required,
         allow_remote_auto_approve: config.allow_remote_auto_approve,
-        agent_trust_folders: config.agent_trust_folders,
+        agent_trust_folders: false,
         rich_agent_pushes: config.rich_agent_pushes,
         backends,
         config_path: config_path.display().to_string(),
@@ -298,17 +300,12 @@ fn apply_config_edit_at(
                 true,
             )
         }
-        GatewayControlAction::SetAgentTrustFolders(enabled) => {
-            config.agent_trust_folders = *enabled;
-            (
-                if *enabled {
-                    "Automatic folder trust enabled".to_string()
-                } else {
-                    "Automatic folder trust disabled".to_string()
-                },
-                true,
-            )
-        }
+        // Folder trust applied only to agents started in terminal panes,
+        // which this gateway no longer starts; the setting is gone.
+        GatewayControlAction::SetAgentTrustFolders(_) => anyhow::bail!(
+            "Folder trust applied only to agents started in terminal panes, which this \
+             Gateway no longer starts"
+        ),
         GatewayControlAction::SetRichAgentPushes(enabled) => {
             config.rich_agent_pushes = *enabled;
             (
@@ -534,7 +531,6 @@ mod tests {
             &GatewayControlAction::SetAllowRemoteAutoApprove(false),
         )
         .unwrap();
-        apply_config_edit_at(&cfg_dir, &GatewayControlAction::SetAgentTrustFolders(false)).unwrap();
         apply_config_edit_at(&cfg_dir, &GatewayControlAction::SetRichAgentPushes(true)).unwrap();
 
         // Backend default, autostart, remove
@@ -571,7 +567,7 @@ mod tests {
         assert_eq!(updated.public_url, "http://100.64.0.10:24000");
         assert!(!updated.transport_encryption);
         assert!(!updated.allow_remote_auto_approve);
-        assert!(!updated.agent_trust_folders);
+
         assert!(updated.rich_agent_pushes);
         assert_eq!(updated.backends.len(), 1);
         assert_eq!(updated.backends[0].id, "herdr");

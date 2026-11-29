@@ -286,30 +286,19 @@ pub trait AcpProvider: Send + Sync + 'static {
 
 /// A session that another process on this computer (a terminal) has open.
 /// The driver never starts a second agent process for it: history is read
-/// from the native store and input goes into that terminal.
+/// from the native store, and input belongs to that terminal, not here.
 #[derive(Clone, Debug)]
 pub struct TerminalLive {
     pub runtime: SessionRuntime,
-    /// Where typed input goes; `None` when no terminal pane holds the process.
-    pub route: Option<TerminalRoute>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TerminalRoute {
-    /// The Gateway terminal session (tmux/Herdr) and pane.
-    pub session: String,
-    pub pane: String,
-}
-
-/// Correlates sessions with terminal processes and reaches their panes.
+/// Finds the sessions another process on this computer holds open.
 pub trait TerminalBridge: Send + Sync {
     fn live<'a>(&'a self, ids: &'a [String]) -> AgentFuture<'a, HashMap<String, TerminalLive>>;
     /// Conversations the terminals hold, listed or not.
     fn held(&self) -> AgentFuture<'_, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn send<'a>(&'a self, route: &'a TerminalRoute, text: &'a str) -> AgentFuture<'a, ()>;
-    fn interrupt<'a>(&'a self, route: &'a TerminalRoute) -> AgentFuture<'a, ()>;
 }
 
 type TerminalHistory = (Option<std::time::SystemTime>, Vec<TimelineItem>);
@@ -1301,18 +1290,6 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.terminal.lock().unwrap() = Some(bridge);
     }
 
-    /// Link sessions to the Herdr panes whose agent reports them.
-    pub(crate) fn observe_terminals(
-        &self,
-        observer: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
-    ) {
-        if let Some(observer) = observer {
-            self.set_terminal_bridge(Arc::new(
-                crate::agents::terminal_runtime::TerminalLink::new(observer, P::KIND),
-            ));
-        }
-    }
-
     fn terminal_bridge(&self) -> Option<Arc<dyn TerminalBridge>> {
         self.terminal.lock().unwrap().clone()
     }
@@ -1472,52 +1449,6 @@ impl<P: AcpProvider> AcpDriver<P> {
         self.mirror
             .refresh_prepared_snapshot(snapshot, revision.0, revision.1, None)
             .await?;
-        Ok(())
-    }
-
-    /// Input for a terminal-held session goes into that terminal: the user
-    /// there sees it typed. Without a known pane it cannot be delivered.
-    async fn send_to_terminal(
-        &self,
-        id: &str,
-        live: TerminalLive,
-        text: &str,
-        attachments: &[String],
-    ) -> Result<(), AgentError> {
-        let Some(route) = live.route else {
-            return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
-        };
-        if !attachments.is_empty() {
-            return Err(AgentError::Unsupported(
-                "attachments for a conversation open in a terminal".into(),
-            ));
-        }
-        let bridge = self
-            .terminal_bridge()
-            .ok_or_else(|| AgentError::NotAvailable("No terminal bridge".into()))?;
-        bridge.send(&route, text).await?;
-        // Acknowledge the reader's send as native prompts are; the next
-        // transcript refresh replaces this row with the terminal's own.
-        let native = format!("terminal-submission:{}", uuid::Uuid::new_v4());
-        let row = TimelineItem {
-            id: native.clone(),
-            message_id: native,
-            role: TimelineRole::User,
-            part: AgentPart::Text { text: text.into() },
-            seq: 0,
-            updated_ms: mapper::now_ms(),
-            ordinal: 0,
-            attachments: None,
-            image_assets: None,
-            generation: None,
-            origin: None,
-        };
-        let event = self
-            .mirror
-            .record_timeline_upsert(&AgentSessionId::from(id), vec![row])
-            .await;
-        Self::emit(&self.mirror, &self.tx, event);
-        self.follow_terminal(id.to_owned());
         Ok(())
     }
 
@@ -5244,7 +5175,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {
-                return self.send_to_terminal(id, live, text, attachments).await;
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
             }
             self.submit_prompt(id, text, attachments, delivery, false)
                 .await
@@ -5253,10 +5184,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn interrupt<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {
-                let (Some(route), Some(bridge)) = (live.route, self.terminal_bridge()) else {
-                    return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
-                };
-                return bridge.interrupt(&route).await;
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
             }
             let session = self
                 .retained(id)

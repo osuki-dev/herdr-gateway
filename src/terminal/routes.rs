@@ -1752,9 +1752,8 @@ pub(crate) fn observe_agent_notification(
 
 /// Send a push a terminal pane raised, unless something else already says it.
 ///
-/// A delegated task's native session ([`crate::tasks::TaskService::pane_mirror`])
-/// asks its approvals, questions and turn ends itself, and so does the
-/// approval watcher for a pane showing a permission menu: one event, one push.
+/// The approval watcher for a pane showing a permission menu asks for it
+/// itself: one event, one push.
 ///
 /// A pane whose agent is a conversation the gateway holds (the runtime's
 /// terminal link) is the conversation, not "a terminal": a session driven
@@ -1797,10 +1796,6 @@ async fn pane_push_route(
     let Some(pane_id) = notice.data.get("pane_id").and_then(Value::as_str) else {
         return PanePushRoute::Terminal;
     };
-    if let Some(asid) = state.tasks.pane_mirror(&session.id, pane_id).await {
-        tracing::debug!(pane = pane_id, asid, "pane push left to its agent session");
-        return PanePushRoute::Covered;
-    }
     // Saying the agent wants something, without saying it is a menu, is what
     // the menu's `approval.pending` already said.
     if matches!(

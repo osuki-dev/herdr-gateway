@@ -65,12 +65,11 @@ pub(crate) use terminal::{
 
 use authority::{hash_token, identify_device, DeviceKind, DeviceRecord, PendingPairing};
 use backend::{
-    BackendError, CreateTab as BackendCreateTab, CreateWorkspace as BackendCreateWorkspace,
-    OutputFormat as BackendOutputFormat, OutputSource as BackendOutputSource, Pane, PaneEnvVia,
+    CreateTab as BackendCreateTab, CreateWorkspace as BackendCreateWorkspace,
+    OutputFormat as BackendOutputFormat, OutputSource as BackendOutputSource,
     PaneId as BackendPaneId, ReadPane as BackendReadPane, SendTextMode as BackendSendTextMode,
-    SplitDirection as BackendSplitDirection, SplitPane as BackendSplitPane,
-    StartAgent as BackendStartAgent, TabId as BackendTabId, WorkspaceId as BackendWorkspaceId,
-    WorktreeRequest as BackendWorktreeRequest,
+    SplitDirection as BackendSplitDirection, SplitPane as BackendSplitPane, TabId as BackendTabId,
+    WorkspaceId as BackendWorkspaceId,
 };
 
 #[derive(Clone)]

@@ -375,48 +375,25 @@ pub fn openapi_spec() -> Value {
             "/api/keymaps": { "get": session_endpoint("Agent keymap coverage") },
             "/api/agents/catalog": {
                 "get": {
-                    "summary": "Agent kinds a task can be started with, and whether each one is installed",
-                    "description": "Herdr resolves an agent kind to its canonical executable itself, so this is a picker feed rather than a launch table: `available` is a PATH probe for that executable on this host, and false is a hint, not a veto. Not session-scoped, because which binaries are installed is a property of the machine. `command` is remapped by `agent_commands` in the gateway's config.json for a host whose binary is named something else.",
+                    "summary": "Terminal agent kinds a task can be started with: none",
+                    "description": "This gateway no longer starts agents in terminal panes, so `agents` is always empty; the route stays so older Apps read an empty picker instead of an error. Agents run as agent sessions (see /api/discovery).",
                     "responses": agents_catalog_responses()
                 }
             },
             "/api/sessions/{sessionId}/tasks": {
                 "post": {
-                    "summary": "Start a new task: a checkout, a workspace, an agent, and the first prompt",
-                    "description": "With `branch_name`, the task gets its own git worktree; without it, the task runs in the repo as it stands. `repo_path` must be, or be inside, a workspace this session already has open -- anything else is 403, and a symlink out of one resolves to the outside path and fails there too. `branch_name` is held to letters, digits, dot, underscore, dash and slash, with `..`, a leading dash, and dot-leading segments refused, so it can only ever be a ref and never an argument. The agent is started, then the gateway waits for it to become interactive before the prompt is sent. Asking twice for the same branch reuses the existing checkout rather than making a second one. Nobody is at the terminal to answer an approval prompt, so `codex` starts with `--dangerously-bypass-approvals-and-sandbox` plus a `-c projects=...` override that trusts the task directory, and `claude` with `--dangerously-skip-permissions`; `agent_launch_args` in config.json replaces these per kind (an empty list turns them off), and `agent_args` follow them. `agent_env` in config.json is set in the new pane's environment (values are never logged).",
+                    "summary": "Removed: start an agent task in a terminal pane",
+                    "description": "Always 501 feature_unsupported (after device authentication): this gateway no longer starts agents in terminal panes. Use POST /api/tasks, which delegates to an agent session.",
                     "parameters": [path_param("sessionId")],
-                    "requestBody": json_body(json!({
-                        "type": "object",
-                        "required": ["repo_path", "agent"],
-                        "properties": {
-                            "repo_path": { "type": "string", "description": "Absolute path, or one starting ~ or ~/ for the gateway user's home (~user is not expanded), inside a workspace this session has open" },
-                            "branch_name": { "type": "string", "description": "Branch for a dedicated worktree; omit to work in the repo as it stands" },
-                            "agent": { "type": "string", "description": "Agent kind from GET /api/agents/catalog" },
-                            "prompt": { "type": "string", "description": "Sent once the agent is interactive" },
-                            "workspace_label": { "type": "string" },
-                            "agent_args": { "type": "array", "items": { "type": "string" }, "description": "Appended after the launch defaults (see agent_launch_args)" },
-                            "startup_timeout_ms": { "type": "integer", "description": "How long to wait for the agent to become interactive, 3001 to 300000, default 30000" }
-                        }
-                    })),
-                    "responses": task_responses()
+                    "responses": pane_agents_removed_responses()
                 }
             },
             "/api/sessions/{sessionId}/spawn": {
                 "post": {
-                    "summary": "Start an agent in a new pane, without describing a repository",
-                    "description": "The light half of task dispatch: run this agent, here. The agent must be one this gateway offers -- a Herdr kind or a profile in agents.json -- and cwd, when given, must be a directory this session already works in, exactly the fence repo_path is under; anything else is 403. With tab_id the pane is split off whatever that tab has focused, so a second agent lands beside the first; without it the agent gets a tab of its own. GET recent-cwds answers with the directories cwd will accept. The reply names the pane and says whether the agent came up and whether the prompt landed; a 207 means the pane exists and something after it did not, which is not the same as nothing having happened. The agent starts with the same launch defaults and `agent_env` as task dispatch.",
+                    "summary": "Removed: start an agent in a new pane",
+                    "description": "Always 501 feature_unsupported (after device authentication), as is POST .../agents/spawn. Any agent CLI can still be run by hand in a terminal.",
                     "parameters": [path_param("sessionId")],
-                    "requestBody": json_body(json!({
-                        "type": "object",
-                        "required": ["agent"],
-                        "properties": {
-                            "agent": { "type": "string", "description": "Agent kind from GET /api/agents/catalog, or a profile named in agents.json" },
-                            "cwd": { "type": "string", "description": "Absolute path, or one starting ~ or ~/ for the gateway user's home (~user is not expanded), inside a workspace this session has open; omit to take the backend's default" },
-                            "tab_id": { "type": "string", "description": "Split this tab's focused pane instead of opening a new tab" },
-                            "prompt": { "type": "string", "description": "Sent once the agent is interactive" }
-                        }
-                    })),
-                    "responses": task_responses()
+                    "responses": pane_agents_removed_responses()
                 }
             },
             "/api/sessions/{sessionId}/recent-cwds": {
@@ -438,22 +415,18 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/panes/{paneId}/shortcuts": {
                 "get": {
                     "summary": "Key row, slash commands, skills and file mentions for a pane",
-                    "description": "`version` is the keymap table version (8). `keys` is the key row, one physical key per entry; `keyActions` holds multi-key sequences and text actions (e.g. Claude Code's newline, `sequence:newline` = [\"\\\\\", \"enter\"]), which older apps ignore. `keyboard.extended` is pane state, not table state, so it does not move `version` but is part of the body and therefore of the ETag: whether a modifier chord outside the classic set reaches this pane right now. On tmux it is true when the server's extended-keys is always, or on and the program in the pane has asked for extended keys (its key mode is not VT10x); on herdr it is always true. A client combines it with the backend's discovery `keyboard.extended` before drawing a chord. Absent when the backend cannot tell. `skills` (announced as pane_skills) lists the skills the pane's agent runs, apart from the slash commands in `commands`: `[{name, description, source}]`, `source` is `user` (the gateway user's own skill directories for that agent) or `workspace` (the agent's skill directories in the pane's cwd and each parent up to its checkout root), sorted by name, at most 500, one entry per name (the side the agent prefers wins a name both define), `description` empty when the skill has none. A client runs one with `POST .../agents/{target}/skill`; how the agent's prompt takes a skill is the gateway's job and is not on the wire. Only agents the gateway can deliver a skill to list any (Claude Code, Codex, Qoder); OpenCode, an unknown agent or a plain shell answers `skills: []`. An unreadable skill directory is skipped, never an error. `file_mentions` (pane_skills) is whether `@` file mentions mean anything to the pane's agent, the same value as its composer descriptor's; false for a plain shell or an unknown program.",
+                    "description": "`version` is the keymap table version (8). `keys` is the key row, one physical key per entry; `keyActions` holds multi-key sequences and text actions (e.g. Claude Code's newline, `sequence:newline` = [\"\\\\\", \"enter\"]), which older apps ignore. `keyboard.extended` is pane state, not table state, so it does not move `version` but is part of the body and therefore of the ETag: whether a modifier chord outside the classic set reaches this pane right now. On tmux it is true when the server's extended-keys is always, or on and the program in the pane has asked for extended keys (its key mode is not VT10x); on herdr it is always true. A client combines it with the backend's discovery `keyboard.extended` before drawing a chord. Absent when the backend cannot tell. `skills` lists the skills the pane's agent runs, apart from the slash commands in `commands`: `[{name, description, source}]`, `source` is `user` (the gateway user's own skill directories for that agent) or `workspace` (the agent's skill directories in the pane's cwd and each parent up to its checkout root), sorted by name, at most 500, one entry per name (the side the agent prefers wins a name both define), `description` empty when the skill has none. The gateway no longer types a skill for the client (`POST .../agents/{target}/skill` is 501). Only Claude Code, Codex and Qoder list any (Claude Code, Codex, Qoder); OpenCode, an unknown agent or a plain shell answers `skills: []`. An unreadable skill directory is skipped, never an error. `file_mentions` is whether `@` file mentions mean anything to the pane's agent, the same value as its composer descriptor's; false for a plain shell or an unknown program.",
                     "parameters": [path_param("sessionId"), path_param("paneId")],
                     "responses": ok_response()
                 }
             },
-            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents") },
-            "/api/sessions/{sessionId}/agents/{target}": { "get": resource_endpoint("Get an agent", "target") },
-            "/api/sessions/{sessionId}/agents/{target}/focus": { "post": resource_endpoint("Focus an agent", "target") },
-            "/api/sessions/{sessionId}/agents/{target}/send": {
-                "post": {
-                    "summary": "Send and submit text to an agent",
-                    "parameters": [path_param("sessionId"), path_param("target")],
-                    "requestBody": json_body(object_schema(&[("text", "string")], &["text"])),
-                    "responses": ok_response()
-                }
-            },
+            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents: empty, since herdr-core terminals run no gateway-driven agents") },
+            "/api/sessions/{sessionId}/agents/{target}": { "get": {
+                "summary": "Removed: read a pane agent",
+                "description": "Always 501 feature_unsupported, as are POST .../focus, .../send and .../skill.",
+                "parameters": [path_param("sessionId"), path_param("target")],
+                "responses": pane_agents_removed_responses()
+            } },
             "/api/sessions/{sessionId}/panes/{paneId}/output": {
                 "get": {
                     "summary": "Read pane output",
@@ -943,13 +916,6 @@ pub fn openapi_spec() -> Value {
         }))
     }});
     spec["paths"]["/api/sessions/{sessionId}/panes/{paneId}/lazygit"] = lazygit_endpoints();
-    spec["paths"]["/api/sessions/{sessionId}/agents/{target}/skill"] = json!({ "post": {
-        "summary": "Run one of a pane agent's skills",
-        "description": "Announced as pane_skills. `skill` must be one of the names the pane's shortcuts answer lists in `skills` right now: one token matching ^[A-Za-z0-9][A-Za-z0-9._:-]*$, at most 128 bytes. `args`, optional, is one line of at most 4096 bytes without control characters. The gateway types the line the agent's own prompt runs a skill with and submits it exactly as `.../send` submits text, once; an ambiguous delivery is reported, never retried. Answers as `.../send` does. Refusals: 400 `invalid_skill` or `invalid_args`; 409 `skills_unsupported` for an agent the gateway delivers no skill to (OpenCode, unknown agents, plain shells); 404 `skill_not_found` for a name the list does not carry; a target that is not a live agent or delivery errors as `.../send`.",
-        "parameters": [path_param("sessionId"), path_param("target")],
-        "requestBody": json_body(object_schema(&[("skill", "string"), ("args", "string")], &["skill"])),
-        "responses": ok_response()
-    }});
     spec["paths"]["/api/agent-sessions/{asid}/audio-asset"] = audio_asset_endpoint();
     spec["paths"]["/api/agent-sessions/page"] = session_page_endpoint();
     for path in [
@@ -1870,61 +1836,11 @@ fn audio_asset_endpoint() -> Value {
     })
 }
 
-fn task_steps_schema() -> Value {
+fn pane_agents_removed_responses() -> Value {
     json!({
-        "type": "array",
-        "description": "What happened, in order: worktree, workspace, agent, prompt, and rollback if one was needed. Present on success and on a partial run alike, so a client never has to guess how far a request got.",
-        "items": {
-            "type": "object",
-            "required": ["step", "status"],
-            "properties": {
-                "step": { "type": "string", "enum": ["worktree", "workspace", "agent", "prompt", "rollback"] },
-                "status": { "type": "string", "enum": ["ok", "skipped", "failed", "rolled_back"] },
-                "detail": { "type": "object" },
-                "reason": { "type": "string" },
-                "error": object_schema(&[("code", "string"), ("message", "string")], &["code", "message"])
-            }
-        }
+        "501": { "description": "feature_unsupported: agents are no longer started or driven in terminal panes" },
+        "401": { "description": "Missing or invalid device token" }
     })
-}
-
-fn task_result_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["workspace_id", "pane_id", "agent", "agent_started", "prompt_submitted", "steps"],
-        "properties": {
-            "workspace_id": { "type": "string" },
-            "pane_id": { "type": "string", "description": "Where the agent runs; also the target for the agent endpoints" },
-            "worktree_path": { "type": ["string", "null"], "description": "Absent when no branch_name was given" },
-            "branch": { "type": ["string", "null"] },
-            "agent": { "type": "string" },
-            "reused_worktree": { "type": "boolean", "description": "True when the branch already had a checkout, which is what makes a retry safe" },
-            "agent_started": { "type": "boolean" },
-            "agent_instance_id": { "type": ["string", "null"], "description": "Opaque identity of the ready agent conversation. Never correlate assignment history by pane id alone." },
-            "prompt_submitted": { "type": "boolean" },
-            "steps": task_steps_schema()
-        }
-    })
-}
-
-fn task_responses() -> Value {
-    let mut responses = ok_response();
-    responses["200"] = json!({
-        "description": "Every step succeeded",
-        "content": { "application/json": { "schema": task_result_schema() } }
-    });
-    responses["207"] = json!({
-        "description": "Somewhere to work was created, but a later step failed -- the agent did not come up, or the prompt did not land. The body is the same shape as a 200; the failed step names what went wrong. Nothing is rolled back here: the checkout and pane are usable.",
-        "content": { "application/json": { "schema": task_result_schema() } }
-    });
-    responses["400"] = json!({
-        "description": "Unknown agent kind, malformed branch name, repo_path that is not a git checkout, or Herdr refusing the request. Nothing was created; a worktree this request made and could not attach a workspace to is removed again."
-    });
-    responses["403"] =
-        json!({ "description": "repo_path is not inside a workspace this session has open" });
-    responses["404"] = json!({ "description": "Unknown session" });
-    responses["502"] = json!({ "description": "Herdr is unavailable, or answered without the fields its schema promises" });
-    responses
 }
 
 fn agents_catalog_responses() -> Value {

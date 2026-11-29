@@ -149,10 +149,7 @@ pub(crate) fn setup(
             autostart_backends: Vec::new(),
             agent_commands: BTreeMap::new(),
             agent_visibility: BTreeMap::new(),
-            agent_launch_args: BTreeMap::new(),
             allow_remote_auto_approve: true,
-            agent_env: Default::default(),
-            agent_trust_folders: true,
             rich_agent_pushes: false,
             opencode: agents::OpencodeConfig::default(),
             deepseek: agents::DeepseekConfig::default(),
@@ -587,19 +584,6 @@ pub(crate) fn import_herdr_plugin(
                 .agent_commands
                 .entry(kind.clone())
                 .or_insert_with(|| command.clone());
-        }
-        for (kind, args) in &target.config.agent_launch_args {
-            merged
-                .agent_launch_args
-                .entry(kind.clone())
-                .or_insert_with(|| args.clone());
-        }
-        for (key, value) in &target.config.agent_env.0 {
-            merged
-                .agent_env
-                .0
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
         }
         merged.rich_agent_pushes |= target.config.rich_agent_pushes;
         for session in &target.config.sessions {

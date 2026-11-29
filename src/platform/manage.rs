@@ -436,11 +436,9 @@ pub(crate) fn manage() -> anyhow::Result<()> {
                             Some(changed) => message = changed,
                             None => message = String::from("History checkpoints unchanged."),
                         },
-                        Setting::AgentBypass => message = toggle_agent_bypass()?,
-                        Setting::AgentTrust => message = toggle_agent_trust()?,
                         Setting::Mcp => message = toggle_mcp()?,
                         Setting::McpInject => message = toggle_mcp_inject()?,
-                        Setting::StoreEncryption | Setting::AgentEnv | Setting::McpLoopback => {
+                        Setting::StoreEncryption | Setting::McpLoopback => {
                             message = setting.read_only().unwrap_or(IDLE_STATUS).to_owned();
                         }
                     }
@@ -1158,16 +1156,13 @@ enum Setting {
     Updates,
     HistoryStorage,
     StoreEncryption,
-    AgentBypass,
-    AgentTrust,
-    AgentEnv,
     Mcp,
     McpInject,
     McpLoopback,
 }
 
 impl Setting {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 10] = [
         Self::Autostart,
         Self::Address,
         Self::DetectAddress,
@@ -1175,9 +1170,6 @@ impl Setting {
         Self::Updates,
         Self::HistoryStorage,
         Self::StoreEncryption,
-        Self::AgentBypass,
-        Self::AgentTrust,
-        Self::AgentEnv,
         Self::Mcp,
         Self::McpInject,
         Self::McpLoopback,
@@ -1191,9 +1183,6 @@ impl Setting {
             | Self::TransportEncryption
             | Self::Updates => "GATEWAY",
             Self::HistoryStorage | Self::StoreEncryption => "STORAGE",
-            Self::AgentBypass | Self::AgentTrust | Self::AgentEnv => {
-                "AGENTS STARTED FROM THE PHONE"
-            }
             Self::Mcp | Self::McpInject | Self::McpLoopback => "ASSISTANT ACCESS",
         }
     }
@@ -1207,9 +1196,6 @@ impl Setting {
             Self::Updates => "Updates",
             Self::HistoryStorage => "History checkpoints",
             Self::StoreEncryption => "Store encryption",
-            Self::AgentBypass => "Skip the agent's own approval prompts",
-            Self::AgentTrust => "Trust the task folder automatically",
-            Self::AgentEnv => "Environment passed to agents",
             Self::Mcp => "MCP server",
             Self::McpInject => "Give started agents the muqun tools",
             Self::McpLoopback => "Loopback only",
@@ -1228,9 +1214,6 @@ impl Setting {
             Self::Updates => "Enter checks for a stable release. Installing always asks first.",
             Self::HistoryStorage => "Keeps agent panes' scrollback across restarts.",
             Self::StoreEncryption => "How tokens and history are encrypted at rest.",
-            Self::AgentBypass => "Starts agents with bypass flags; tasks never stall.",
-            Self::AgentTrust => "Pre-accepts the folder trust dialog for the task.",
-            Self::AgentEnv => "Variables every agent the gateway starts receives.",
             Self::Mcp => "Lets agents on this computer use the muqun tools (tasks, fleet).",
             Self::McpInject => "Started agents get the tools; agent configs untouched.",
             Self::McpLoopback => "The MCP endpoint answers this computer only.",
@@ -1247,9 +1230,6 @@ impl Setting {
             Self::Updates => "Enter checks; installing asks.",
             Self::HistoryStorage => "Keeps scrollback across restarts.",
             Self::StoreEncryption => "How secrets are encrypted at rest.",
-            Self::AgentBypass => "Agents never stall on a prompt.",
-            Self::AgentTrust => "Pre-accepts the folder trust dialog.",
-            Self::AgentEnv => "Variables agents receive.",
             Self::Mcp => "Agents here use the muqun tools.",
             Self::McpInject => "Started agents get the tools at launch.",
             Self::McpLoopback => "Answers this computer only.",
@@ -1259,9 +1239,6 @@ impl Setting {
     /// The label where the full one would hide the value.
     fn short_label(self) -> &'static str {
         match self {
-            Self::AgentBypass => "Skip approval prompts",
-            Self::AgentTrust => "Trust task folder",
-            Self::AgentEnv => "Agent environment",
             Self::McpInject => "Tools for started agents",
             other => other.label(),
         }
@@ -1275,9 +1252,6 @@ impl Setting {
             Self::TransportEncryption => Some("config.json › transport_encryption"),
             Self::HistoryStorage => Some("config.json › history.storage"),
             Self::StoreEncryption => Some("config.json › store.encryption"),
-            Self::AgentBypass => Some("config.json › agent_launch_args"),
-            Self::AgentTrust => Some("config.json › agent_trust_folders"),
-            Self::AgentEnv => Some("config.json › agent_env"),
             Self::Mcp => Some("config.json › mcp.enabled"),
             Self::McpInject => Some("config.json › mcp.inject_into_agents"),
             Self::DetectAddress | Self::Updates | Self::McpLoopback => None,
@@ -1293,8 +1267,6 @@ impl Setting {
                 | Self::DetectAddress
                 | Self::TransportEncryption
                 | Self::HistoryStorage
-                | Self::AgentBypass
-                | Self::AgentTrust
                 | Self::Mcp
                 | Self::McpInject
         )
@@ -1306,35 +1278,10 @@ impl Setting {
             Self::StoreEncryption => Some(
                 "Store encryption is chosen when the store is created; it is not changed here.",
             ),
-            Self::AgentEnv => Some("Edit agent_env in config.json; values are never shown here."),
             Self::McpLoopback => Some("The MCP endpoint always answers this computer only."),
             _ => None,
         }
     }
-}
-
-/// Whether each built-in kind starts with its bypass flags: "On" with the
-/// defaults (or an override that keeps the flag), "Off" with an empty
-/// override, "custom" with any other.
-fn bypass_states(
-    overrides: &std::collections::BTreeMap<String, Vec<String>>,
-) -> [(&'static str, &'static str); 2] {
-    ["codex", "claude"].map(|kind| {
-        let state = match overrides.get(kind) {
-            None => "On",
-            Some(args) if args.is_empty() => "Off",
-            Some(args)
-                if args.iter().any(|arg| {
-                    arg == crate::agents::tasks::CODEX_BYPASS_FLAG
-                        || arg == crate::agents::tasks::CLAUDE_BYPASS_FLAG
-                }) =>
-            {
-                "On"
-            }
-            Some(_) => "custom",
-        };
-        (kind, state)
-    })
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -1366,18 +1313,6 @@ fn setting_value(setting: Setting, config: &crate::Config, autostart: &str) -> S
             crate::StoreEncryption::File => String::from("key in store.key · read-only"),
             crate::StoreEncryption::Off => String::from("off · read-only"),
         },
-        Setting::AgentBypass => bypass_states(&config.agent_launch_args)
-            .map(|(kind, state)| format!("{kind} {state}"))
-            .join(" · "),
-        Setting::AgentTrust => on_off(config.agent_trust_folders).to_owned(),
-        Setting::AgentEnv => {
-            let keys: Vec<&str> = config.agent_env.0.keys().map(String::as_str).collect();
-            if keys.is_empty() {
-                String::from("none")
-            } else {
-                format!("{} · values hidden", keys.join(", "))
-            }
-        }
         Setting::Mcp => on_off(config.mcp.enabled).to_owned(),
         Setting::McpInject if !config.mcp.enabled => {
             format!("{} · MCP server off", on_off(config.mcp.inject_into_agents))
@@ -1613,63 +1548,6 @@ fn toggle_agent_enabled(row: &AgentRow) -> anyhow::Result<String> {
         "{}: turned {}; press r to restart Gateway and apply.",
         row.display_name(),
         on_off(!enabled)
-    ))
-}
-
-/// Enter on "Skip the agent's own approval prompts": off by an empty
-/// override for both kinds; on by removing those overrides, after a
-/// confirmation, since it lets the agents act without asking. Custom launch
-/// arguments are left for config.json.
-fn toggle_agent_bypass() -> anyhow::Result<String> {
-    let config = load_config(None)?;
-    let states = bypass_states(&config.agent_launch_args);
-    if states.iter().any(|(_, state)| *state == "custom") {
-        return Ok(String::from(
-            "Custom launch arguments are set; edit agent_launch_args in config.json.",
-        ));
-    }
-    if states.iter().all(|(_, state)| *state == "On") {
-        write_launch_args(Some(Vec::new()))?;
-        return Ok(String::from(
-            "Approval prompts on; press r to restart Gateway and apply. A task may then wait for you.",
-        ));
-    }
-    if !confirm_action(
-        "Skip the agents' own approval prompts?",
-        &[
-            String::from("Codex and Claude Code started from the phone run without asking."),
-            String::from("Only for agents the gateway starts; your own terminals are unchanged."),
-        ],
-        "skip prompts",
-    )? {
-        return Ok(String::from("Approval prompts unchanged."));
-    }
-    write_launch_args(None)?;
-    Ok(String::from(
-        "Approval prompts skipped; press r to restart Gateway and apply.",
-    ))
-}
-
-/// `agent_launch_args` for codex and claude set to `args` (`None` removes
-/// them), in one replacement that keeps every other key, and the order of
-/// the kinds, as written.
-fn write_launch_args(args: Option<Vec<String>>) -> anyhow::Result<()> {
-    let value = args.map(Value::from);
-    let codex: &[&str] = &["agent_launch_args", "codex"];
-    let claude: &[&str] = &["agent_launch_args", "claude"];
-    set_config_keys(
-        &config_dir()?.join(CONFIG_FILE),
-        &[(codex, value.clone()), (claude, value)],
-    )?;
-    Ok(())
-}
-
-fn toggle_agent_trust() -> anyhow::Result<String> {
-    let trust = !load_config(None)?.agent_trust_folders;
-    write_config_key(&["agent_trust_folders"], Some(Value::Bool(trust)))?;
-    Ok(format!(
-        "Trust the task folder automatically: {}; press r to restart Gateway and apply.",
-        on_off(trust)
     ))
 }
 
@@ -3863,26 +3741,6 @@ mod tests {
                 "off · read-only",
             ),
             (
-                Setting::AgentBypass,
-                serde_json::json!({}),
-                "codex On · claude On",
-            ),
-            (
-                Setting::AgentBypass,
-                serde_json::json!({ "agent_launch_args": { "codex": [], "claude": ["--model", "x"] } }),
-                "codex Off · claude custom",
-            ),
-            (
-                Setting::AgentTrust,
-                serde_json::json!({ "agent_trust_folders": false }),
-                "Off",
-            ),
-            (
-                Setting::AgentEnv,
-                serde_json::json!({ "agent_env": { "HTTPS_PROXY": "http://secret" } }),
-                "HTTPS_PROXY · values hidden",
-            ),
-            (
                 Setting::Mcp,
                 serde_json::json!({ "mcp": { "enabled": false } }),
                 "Off",
@@ -4516,7 +4374,7 @@ mod tests {
             for i in 0..20 {
                 super::set_config_key(
                     &file_b,
-                    &["agent_trust_folders"],
+                    &["rich_agent_pushes"],
                     Some(serde_json::Value::Bool(i % 2 == 0)),
                 )
                 .unwrap();
@@ -4527,7 +4385,7 @@ mod tests {
 
         let final_cfg: Config = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
         assert_eq!(final_cfg.label, "srv-19");
-        assert!(!final_cfg.agent_trust_folders);
+        assert!(!final_cfg.rich_agent_pushes);
         std::fs::remove_dir_all(&dir).ok();
     }
 }

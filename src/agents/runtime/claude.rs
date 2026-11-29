@@ -262,8 +262,6 @@ pub(super) struct ClaudeState {
     stopped: std::sync::atomic::AtomicBool,
     start: tokio::sync::Mutex<()>,
     driver: std::sync::OnceLock<std::sync::Arc<crate::agents::adapters::claude::ClaudeDriver>>,
-    /// The terminal sessions (tmux/Herdr) whose panes may hold a Claude Code.
-    pub(super) terminals: std::sync::OnceLock<Vec<crate::SessionConfig>>,
 }
 
 impl ClaudeState {
@@ -274,7 +272,6 @@ impl ClaudeState {
             stopped: std::sync::atomic::AtomicBool::new(false),
             start: tokio::sync::Mutex::new(()),
             driver: std::sync::OnceLock::new(),
-            terminals: std::sync::OnceLock::new(),
         }
     }
 
@@ -319,9 +316,7 @@ impl ClaudeState {
                 tracing::warn!(%error, "Claude Code session ownership lasts for this run")
             }
         }
-        driver.set_terminal_bridge(std::sync::Arc::new(Terminals {
-            sessions: self.terminals.get().cloned().unwrap_or_default(),
-        }));
+        driver.set_terminal_bridge(std::sync::Arc::new(Terminals));
         driver.set_idle_timeout(std::time::Duration::from_secs(
             self.config.idle_timeout_secs.max(1),
         ));
@@ -440,146 +435,30 @@ async fn claude_version(claude: &std::path::Path) -> Option<String> {
 }
 
 /// Claude Code running in a terminal, found through its own session registry
-/// (`<config>/sessions/<pid>.json`, see `native_sessions::live_sessions`),
-/// and the tmux/Herdr pane whose shell is that process's ancestor.
-struct Terminals {
-    sessions: Vec<crate::SessionConfig>,
-}
+/// (`<config>/sessions/<pid>.json`, see `native_sessions::live_sessions`).
+/// Such a conversation is shown and never doubled: this driver starts no
+/// second agent for it and types nothing into the terminal.
+struct Terminals;
 
-/// A pane shell pid that is an ancestor of `pid`, when exactly one is.
-pub(crate) fn pane_for(
-    pid: u32,
-    panes: &[(String, String, u32)],
-    descends: impl Fn(u32, u32) -> bool,
-) -> Option<(String, String)> {
-    let mut found = panes
-        .iter()
-        .filter(|(_, _, shell)| descends(pid, *shell))
-        .map(|(session, pane, _)| (session.clone(), pane.clone()));
-    match (found.next(), found.next()) {
-        (Some(only), None) => Some(only),
-        _ => None,
-    }
-}
-
-/// The runtime a terminal-held session is shown with. `identity` is the
-/// backend's own `instance_id` for the agent in that pane -- the string
-/// `GET /api/sessions/{id}/agents` answers with, and what a client compares
-/// the runtime's against before opening the terminal. When the backend names
-/// none (tmux; Herdr before Claude's hooks report a session) the process's own
-/// identity stays, which a client accepts against the list's null.
+/// The runtime a terminal-held session is shown with.
 pub(crate) fn terminal_runtime(
     process: &crate::agents::adapters::claude::native_sessions::LiveProcess,
-    pane: Option<(String, String)>,
-    identity: Option<String>,
 ) -> crate::agents::adapters::acp::session::TerminalLive {
-    use crate::agents::adapters::acp::session::{TerminalLive, TerminalRoute};
     use crate::agents::domain::*;
     let status = match process.busy {
         Some(true) => TerminalRuntimeStatus::Working,
         Some(false) => TerminalRuntimeStatus::Idle,
         None => TerminalRuntimeStatus::Unknown,
     };
-    match pane {
-        Some((session, pane)) => TerminalLive {
-            runtime: SessionRuntime {
-                transcript: Some(TranscriptSource::Persisted),
-                source: RuntimeSource::Terminal,
-                interaction: RuntimeInteraction::Terminal,
-                status: Some(status),
-                terminal: Some(RuntimeTerminal {
-                    session_id: session.clone(),
-                    pane_id: pane.clone(),
-                    instance_id: identity
-                        .unwrap_or_else(|| format!("claude:{}:{}", process.pid, process.start)),
-                }),
-                reason: None,
-            },
-            route: Some(TerminalRoute { session, pane }),
+    crate::agents::adapters::acp::session::TerminalLive {
+        runtime: SessionRuntime {
+            transcript: Some(TranscriptSource::Persisted),
+            source: RuntimeSource::Unobserved,
+            interaction: RuntimeInteraction::Unavailable,
+            status: Some(status),
+            terminal: None,
+            reason: Some(RuntimeReason::TerminalUnavailable),
         },
-        // Running outside tmux/Herdr: shown, never typed into, never doubled.
-        None => TerminalLive {
-            runtime: SessionRuntime {
-                transcript: Some(TranscriptSource::Persisted),
-                source: RuntimeSource::Unobserved,
-                interaction: RuntimeInteraction::Unavailable,
-                status: Some(status),
-                terminal: None,
-                reason: Some(RuntimeReason::TerminalUnavailable),
-            },
-            route: None,
-        },
-    }
-}
-
-/// The backend's identity for the one agent it lists in `pane`, picked out
-/// the way a client does: by pane id, and only when it is alone there.
-fn pane_identity(agents: &[crate::backend::Agent], pane: &str) -> Option<String> {
-    let mut found = agents.iter().filter(|agent| agent.pane_id.as_str() == pane);
-    match (found.next(), found.next()) {
-        (Some(only), None) => only.instance_id.clone().filter(|id| !id.is_empty()),
-        _ => None,
-    }
-}
-
-/// Where each live Claude process is, read from the configured backends.
-async fn locate(
-    sessions: &[crate::SessionConfig],
-    wanted: Vec<(
-        String,
-        crate::agents::adapters::claude::native_sessions::LiveProcess,
-    )>,
-    descends: fn(u32, u32) -> bool,
-) -> std::collections::HashMap<String, crate::agents::adapters::acp::session::TerminalLive> {
-    let timeout = std::time::Duration::from_secs(2);
-    let mut panes = Vec::new();
-    let mut agents = std::collections::HashMap::new();
-    for session in sessions {
-        let backend = crate::terminal_backend(session);
-        let (listed, listed_agents) = tokio::join!(
-            tokio::time::timeout(timeout, backend.list_panes()),
-            tokio::time::timeout(timeout, backend.list_agents()),
-        );
-        if let Ok(Ok(listed)) = listed {
-            panes.extend(listed.into_iter().filter_map(|pane| {
-                Some((
-                    session.id.clone(),
-                    pane.id.as_str().to_owned(),
-                    pane.shell_pid?,
-                ))
-            }));
-        }
-        if let Ok(Ok(listed)) = listed_agents {
-            agents.insert(session.id.clone(), listed);
-        }
-    }
-    let panes = std::sync::Arc::new(panes);
-    let mut live = std::collections::HashMap::new();
-    for (id, process) in wanted {
-        let panes = panes.clone();
-        let pid = process.pid;
-        let pane = tokio::task::spawn_blocking(move || pane_for(pid, &panes, descends))
-            .await
-            .ok()
-            .flatten();
-        let identity = pane.as_ref().and_then(|(session, pane)| {
-            pane_identity(agents.get(session).map_or(&[], Vec::as_slice), pane)
-        });
-        live.insert(id, terminal_runtime(&process, pane, identity));
-    }
-    live
-}
-
-impl Terminals {
-    fn session(
-        &self,
-        id: &str,
-    ) -> Result<&crate::SessionConfig, crate::agents::ports::agent::AgentError> {
-        self.sessions.iter().find(|s| s.id == id).ok_or_else(|| {
-            crate::agents::ports::agent::AgentError::NotAvailable(
-                "The terminal holding this conversation is no longer configured".into(),
-            )
-        })
     }
 }
 
@@ -597,65 +476,13 @@ impl crate::agents::adapters::acp::session::TerminalBridge for Terminals {
             )
             .await
             .unwrap_or_default();
-            let wanted: Vec<_> = ids
+            Ok(ids
                 .iter()
                 .filter_map(|id| {
-                    registry
-                        .get(id)
-                        .map(|process| (id.clone(), process.clone()))
+                    let process = registry.get(id)?;
+                    Some((id.clone(), terminal_runtime(process)))
                 })
-                .collect();
-            if wanted.is_empty() {
-                return Ok(Default::default());
-            }
-            Ok(locate(
-                &self.sessions,
-                wanted,
-                crate::terminal::backend::descends_from,
-            )
-            .await)
-        })
-    }
-
-    fn send<'a>(
-        &'a self,
-        route: &'a crate::agents::adapters::acp::session::TerminalRoute,
-        text: &'a str,
-    ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async move {
-            let session = self.session(&route.session)?;
-            crate::agents::session_routes::submit_agent_prompt(session, &route.pane, text)
-                .await
-                .map_err(|error| {
-                    tracing::warn!(?error, "typing into the Claude Code terminal failed");
-                    crate::agents::ports::agent::AgentError::NotAvailable(
-                        "Could not type into the terminal holding this conversation".into(),
-                    )
-                })?;
-            crate::agents::session_routes::schedule_submit_keypress(
-                session.clone(),
-                route.pane.clone(),
-            );
-            tracing::info!(pane = %route.pane, "Claude Code prompt typed into its terminal");
-            Ok(())
-        })
-    }
-
-    fn interrupt<'a>(
-        &'a self,
-        route: &'a crate::agents::adapters::acp::session::TerminalRoute,
-    ) -> crate::agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async move {
-            let session = self.session(&route.session)?;
-            crate::terminal_backend(session)
-                .send_keys(
-                    &crate::terminal::backend::PaneId::new(route.pane.clone()),
-                    &["Escape".to_owned()],
-                )
-                .await
-                .map_err(|error| {
-                    crate::agents::ports::agent::AgentError::NotAvailable(error.to_string())
-                })
+                .collect())
         })
     }
 }
@@ -684,11 +511,6 @@ pub(super) fn features() -> AgentFeatures {
     ] {
         found.extra.insert(key.into(), serde_json::json!(true));
     }
-    // Prompts and Stop for a conversation open in a terminal pane are typed
-    // into that pane (`TerminalBridge`); Apps that know this may send them.
-    found
-        .extra
-        .insert("terminalInput".into(), serde_json::json!(true));
     found
 }
 
@@ -840,97 +662,6 @@ mod tests {
         );
         assert_eq!(Missing::Claude.status(), AgentAvailability::NotInstalled);
         assert!(Missing::Claude.reason().contains("claude"));
-    }
-
-    #[test]
-    fn a_terminal_process_maps_to_exactly_one_pane_or_is_read_only() {
-        use crate::agents::adapters::claude::native_sessions::LiveProcess;
-        use crate::agents::domain::{RuntimeInteraction, RuntimeReason, TerminalRuntimeStatus};
-        // claude 300 runs under shell 30 (pane a); shell 40 holds nothing of it.
-        let tree = |pid: u32, ancestor: u32| pid == ancestor || (pid == 300 && ancestor == 30);
-        let pane = |session: &str, pane: &str, shell| (session.to_owned(), pane.to_owned(), shell);
-        for (panes, expected) in [
-            (
-                vec![pane("s", "a", 30), pane("s", "b", 40)],
-                Some(("s", "a")),
-            ),
-            (vec![pane("s", "b", 40)], None),
-            // Two panes claiming one process: never guess.
-            (vec![pane("s", "a", 30), pane("t", "a", 30)], None),
-        ] {
-            let found = pane_for(300, &panes, tree);
-            assert_eq!(found, expected.map(|(s, p)| (s.to_owned(), p.to_owned())));
-        }
-        let process = LiveProcess {
-            pid: 300,
-            start: "9".into(),
-            busy: Some(true),
-        };
-        let typed = terminal_runtime(&process, Some(("s".into(), "a".into())), None);
-        assert_eq!(typed.runtime.interaction, RuntimeInteraction::Terminal);
-        assert_eq!(typed.runtime.status, Some(TerminalRuntimeStatus::Working));
-        assert_eq!(typed.runtime.terminal.unwrap().instance_id, "claude:300:9");
-        assert_eq!(typed.route.unwrap().pane, "a");
-        let shown = terminal_runtime(&process, None, None);
-        assert_eq!(shown.runtime.interaction, RuntimeInteraction::Unavailable);
-        assert_eq!(
-            shown.runtime.reason,
-            Some(RuntimeReason::TerminalUnavailable)
-        );
-        assert!(shown.route.is_none());
-    }
-
-    #[tokio::test]
-    async fn a_terminal_runtime_names_its_pane_as_the_agent_list_does() {
-        use crate::agents::adapters::claude::native_sessions::LiveProcess;
-        use serde_json::json;
-        let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-        let session = herdr.session();
-        let pane = |id: &str, shell: u32| json!({"pane_id": id, "workspace_id": "w1", "tab_id": "w1:t1", "shell_pid": shell});
-        herdr.set_panes(json!([pane("w1:p1", 30), pane("w1:p2", 40)]));
-        // Claude started by hand in w1:p1; its hooks report the conversation.
-        let claude = |terminal: &str, conversation: &str| {
-            json!({"pane_id": "w1:p1", "terminal_id": terminal, "agent": "claude",
-                   "agent_status": "idle", "agent_session": {"value": conversation}})
-        };
-        let other = json!({"pane_id": "w1:p2", "terminal_id": "term_b", "agent": "codex",
-                           "agent_session": {"value": "other"}});
-        let process = LiveProcess {
-            pid: 300,
-            start: "9".into(),
-            busy: Some(false),
-        };
-        let runtime_identity = || async {
-            let live = locate(
-                std::slice::from_ref(&session),
-                vec![("c".into(), process.clone())],
-                |pid, ancestor| pid == ancestor || (pid == 300 && ancestor == 30),
-            )
-            .await;
-            live["c"].runtime.terminal.clone().unwrap().instance_id
-        };
-        let listed_identity = || async {
-            let list = crate::terminal::routes::backend_agent_list(&session)
-                .await
-                .unwrap();
-            list["result"]["agents"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .find(|agent| agent["pane_id"] == "w1:p1")
-                .unwrap()["instance_id"]
-                .clone()
-        };
-
-        herdr.set_agents(json!([claude("term_a", "first"), other.clone()]));
-        let first = runtime_identity().await;
-        assert_eq!(json!(first), listed_identity().await);
-
-        // Another agent in the same pane is another identity: the runtime the
-        // client holds no longer matches, and a fresh one names the new agent.
-        herdr.set_agents(json!([claude("term_c", "second"), other]));
-        assert_ne!(json!(first), listed_identity().await);
-        assert_eq!(json!(runtime_identity().await), listed_identity().await);
     }
 
     #[test]

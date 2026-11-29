@@ -4886,6 +4886,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                         while let Ok(event) = events.try_recv() { if !Self::event(&session, &mirror, &tx, event).await { break; } }
                         if !session.connected.load(Ordering::Acquire) { break; }
                         Self::finish_usage(&session, &mirror, &tx, result.as_ref().ok()).await;
+                        if let Some(db) = &session.store {
+                            let asid = session.state.lock().await.info.asid.0.clone();
+                            session_models::touch(db, P::KIND, &asid).await;
+                        }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
                         if normal_end {
                             P::observe_turn_end(&session.limits_store);
@@ -7274,41 +7278,6 @@ mod session_model_tests {
         }
     }
 
-    /// Select `chosen` in a new session, then load it again as after a
-    /// restart (a new driver, the store file reopened, a new agent process
-    /// that starts on its default) and say which model it came back on.
-    async fn restored_after_restart(
-        fixture: &Fixture,
-        chosen: &ModelRef,
-        reply_after_choice: Option<(&str, &str)>,
-    ) -> Option<ModelRef> {
-        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
-        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
-        let first = driver(fixture, open());
-        let id = first.create_session(None, None, None).await.unwrap().asid.0;
-        first.switch_model(&id, chosen).await.unwrap();
-        first.shutdown().await;
-        *TRANSCRIPT.lock().unwrap() = Some(match reply_after_choice {
-            // A reply after the choice, on a model switched to in a terminal.
-            Some((model, effort)) => TranscriptModel {
-                model: model.into(),
-                effort: Some(effort.into()),
-                at_ms: Some(crate::tasks::domain::now_ms() + 60_000),
-            },
-            // The last reply, before the choice.
-            None => TranscriptModel {
-                model: "mock-model".into(),
-                effort: Some("low".into()),
-                at_ms: Some(1),
-            },
-        });
-        let second = driver(fixture, open());
-        second.prepare_selected_session(&id).await.unwrap();
-        let model = second.get_session(&id).await.unwrap().model;
-        second.shutdown().await;
-        model
-    }
-
     fn driver(fixture: &Fixture, db: Arc<SqliteStore>) -> Arc<AcpDriver<TranscriptProvider>> {
         let (tx, _) = broadcast::channel(256);
         let driver = AcpDriver::<TranscriptProvider>::new(
@@ -7326,16 +7295,82 @@ mod session_model_tests {
         driver
     }
 
+    /// The transcript's last reply, relative to the stored choice.
+    enum Reply<'a> {
+        /// Before the choice, on the agent's default.
+        BeforeChoice,
+        /// After it, in a turn the Gateway ran, recorded under another
+        /// spelling of the model (an id where the choice was an alias).
+        InGatewayTurn(&'a str),
+        /// After it, on a model switched to in a terminal.
+        InTerminal(&'a str, &'a str),
+    }
+
+    /// Select `chosen` in a new session, then load it again as after a
+    /// restart (a new driver, the store file reopened, a new agent process
+    /// that starts on its default) and say which model it came back on.
+    async fn restored_after_restart(
+        fixture: &Fixture,
+        chosen: &ModelRef,
+        reply: Reply<'_>,
+    ) -> Option<ModelRef> {
+        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
+        let first = driver(fixture, open());
+        let id = first.create_session(None, None, None).await.unwrap().asid.0;
+        first.switch_model(&id, chosen).await.unwrap();
+        let recorded = |model: &str, effort: Option<&str>, at_ms| TranscriptModel {
+            model: model.into(),
+            effort: effort.map(Into::into),
+            at_ms: Some(at_ms),
+        };
+        *TRANSCRIPT.lock().unwrap() = Some(match reply {
+            Reply::BeforeChoice => recorded("mock-model", Some("low"), 1),
+            Reply::InGatewayTurn(model) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let at = crate::tasks::domain::now_ms();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                first.send_prompt(&id, "hello", &[], None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while first.get_session(&id).await.unwrap().status != AgentSessionStatus::Idle {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorded(model, None, at)
+            }
+            Reply::InTerminal(model, effort) => {
+                recorded(model, Some(effort), crate::tasks::domain::now_ms() + 60_000)
+            }
+        });
+        first.shutdown().await;
+        let second = driver(fixture, open());
+        second.prepare_selected_session(&id).await.unwrap();
+        let model = second.get_session(&id).await.unwrap().model;
+        second.shutdown().await;
+        model
+    }
+
     /// The model selected in a session comes back after a Gateway restart
     /// ahead of the transcript's last reply, which ran before the choice.
     #[tokio::test]
     async fn the_selected_model_survives_a_restart_ahead_of_the_transcript() {
         let fixture = Fixture::new().await;
         let chosen = model("other-model", "high");
-        assert_eq!(
-            restored_after_restart(&fixture, &chosen, None).await,
-            Some(chosen)
-        );
+        let restored = restored_after_restart(&fixture, &chosen, Reply::BeforeChoice).await;
+        assert_eq!(restored, Some(chosen));
+    }
+
+    /// A reply the Gateway's own turn produced on the choice is no switch:
+    /// the stored choice still comes back, not the reply's spelling of it.
+    #[tokio::test]
+    async fn a_gateway_turn_after_the_choice_keeps_the_choice() {
+        let fixture = Fixture::new().await;
+        let chosen = model("other-model", "high");
+        let restored =
+            restored_after_restart(&fixture, &chosen, Reply::InGatewayTurn("mock-model")).await;
+        assert_eq!(restored, Some(chosen));
     }
 
     /// A reply after the stored choice ran on another model (switched where
@@ -7346,7 +7381,7 @@ mod session_model_tests {
         let restored = restored_after_restart(
             &fixture,
             &model("mock-model", "low"),
-            Some(("other-model", "high")),
+            Reply::InTerminal("other-model", "high"),
         )
         .await;
         assert_eq!(restored, Some(model("other-model", "high")));

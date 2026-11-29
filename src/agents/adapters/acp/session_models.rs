@@ -90,6 +90,25 @@ pub(crate) async fn load(
     })
 }
 
+/// A turn the Gateway held ended on the stored choice: its reply is no
+/// sign of a switch made elsewhere, so the choice is as new as the reply.
+pub(crate) async fn touch(db: &SqliteStore, agent: &'static str, asid: &str) {
+    let asid = asid.to_owned();
+    let now = crate::tasks::domain::now_ms() as i64;
+    let written = db
+        .call(move |db| {
+            db.execute(
+                "UPDATE acp_session_models SET updated_ms = ?3 WHERE agent_id = ?1 AND asid = ?2",
+                rusqlite::params![agent, asid, now],
+            )?;
+            Ok(())
+        })
+        .await;
+    if let Err(error) = written {
+        tracing::warn!(agent, "ACP session model not refreshed: {error:#}");
+    }
+}
+
 pub(crate) async fn forget(db: &SqliteStore, agent: &'static str, asid: &str) {
     let asid = asid.to_owned();
     let deleted = db

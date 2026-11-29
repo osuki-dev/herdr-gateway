@@ -81,8 +81,9 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   - `backend/herdr_core/`: the built-in herdr-core backend, terminals only
     (`mod.rs`), the gateway-owned server (`server.rs`: embedded executable,
     private socket, start, generation check, upgrade), the framed attach with
-    its reader task (`attach.rs`, `wire.rs`), and the blocking client Desktop
-    still links (`sync.rs`, transitional). See "herdr-core" below.
+    its reader task (`attach.rs`, `wire.rs`). Desktop never talks to it: its
+    terminals use `/api/pty/ws` and `/api/pty/terminals*`. See "herdr-core"
+    below.
   - `kept.rs`: kept terminals -- owner labels, the per-device cap, the
     revoked-device sweep, the herdr-core supervisor, and
     `GET`/`POST /api/pty/terminals`. `pty_ws.rs`: `/api/pty/ws`.

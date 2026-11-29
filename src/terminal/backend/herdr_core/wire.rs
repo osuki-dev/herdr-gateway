@@ -1,7 +1,7 @@
 //! herdr-core's framed mode: `[channel u32 LE][kind u8][len u32 LE][payload]`
 //! after `hello { framed: true }`.
 
-use std::io::{self, Read, Write};
+use std::io;
 
 use tokio::io::{AsyncRead, AsyncReadExt};
 
@@ -61,37 +61,4 @@ pub async fn read_frame_async(r: &mut (impl AsyncRead + Unpin)) -> io::Result<Op
     let mut payload = vec![0u8; len];
     r.read_exact(&mut payload).await?;
     Ok(Some((channel, kind, payload)))
-}
-
-pub fn read_frame_sync(r: &mut impl Read) -> io::Result<Option<Frame>> {
-    let mut header = [0u8; HEADER];
-    let mut filled = 0;
-    while filled < HEADER {
-        match r.read(&mut header[filled..]) {
-            Ok(0) if filled == 0 => return Ok(None),
-            Ok(0) => {
-                return Err(io::Error::new(
-                    io::ErrorKind::UnexpectedEof,
-                    "truncated herdr-core frame header",
-                ))
-            }
-            Ok(n) => filled += n,
-            Err(e) if e.kind() == io::ErrorKind::Interrupted => continue,
-            Err(e) => return Err(e),
-        }
-    }
-    let (channel, kind, len) = decode_header(&header)?;
-    let mut payload = vec![0u8; len];
-    r.read_exact(&mut payload)?;
-    Ok(Some((channel, kind, payload)))
-}
-
-pub fn write_frame_sync(
-    w: &mut impl Write,
-    channel: u32,
-    kind: u8,
-    payload: &[u8],
-) -> io::Result<()> {
-    w.write_all(&encode(channel, kind, payload))?;
-    w.flush()
 }

@@ -20,8 +20,6 @@
 mod attach;
 #[cfg(unix)]
 pub mod server;
-#[cfg(unix)]
-mod sync;
 pub mod wire;
 
 #[cfg(not(unix))]
@@ -36,8 +34,6 @@ pub mod server {
 
 #[cfg(unix)]
 pub use attach::{AttachOptions, HcAttach};
-#[cfg(unix)]
-pub use sync::{ensure_server_running_sync, HcSyncAttach, HcSyncClient};
 
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
@@ -231,8 +227,6 @@ fn default_rows() -> u16 {
 #[derive(Debug, Clone, Default, Deserialize)]
 pub struct HcCloseReason {
     #[serde(default)]
-    pub reason: Option<String>,
-    #[serde(default)]
     pub exit_code: Option<i32>,
     #[serde(default)]
     pub signal: Option<i32>,
@@ -254,7 +248,6 @@ pub struct HcCoreInfo {
 #[derive(Debug, Clone, Deserialize)]
 struct HcAttachResult {
     channel: u32,
-    terminal: HcTerminal,
     #[serde(default)]
     automatic_input: bool,
 }

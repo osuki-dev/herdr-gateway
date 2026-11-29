@@ -16,7 +16,7 @@ use tokio::net::UnixStream;
 use tokio::sync::mpsc;
 
 use super::wire::{self, Frame};
-use super::{map_error, next_id, HcAttachResult, HcDisplay, HcTerminal, PROTOCOL_GENERATION};
+use super::{map_error, next_id, HcAttachResult, HcDisplay, PROTOCOL_GENERATION};
 use crate::backend::BackendError;
 
 /// Connect, `hello`, and `terminal.attach` together must finish within this.
@@ -38,7 +38,6 @@ pub struct AttachOptions {
 
 pub struct HcAttach {
     pub channel: u32,
-    pub terminal: HcTerminal,
     pub automatic_input: bool,
     /// Every frame after the attach reply, in order; `Err` once, then closed,
     /// when the connection fails; closed without one at end of stream.
@@ -168,7 +167,6 @@ impl HcAttach {
         });
         Ok(Self {
             channel: result.channel,
-            terminal: result.terminal,
             automatic_input: result.automatic_input,
             frames,
             writer,

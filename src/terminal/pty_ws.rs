@@ -162,8 +162,9 @@ enum ClientMsg {
         /// Optional existing `herdr-core` terminal id (e.g. `"t1"`) to reattach to.
         #[serde(default)]
         terminal_id: Option<String>,
-        /// Request persistent `herdr-core` backing (survives WS disconnect).
-        /// Defaults to `true` when `herdr-core` is available on the host.
+        /// `true` asks for a kept herdr-core terminal that outlives this
+        /// connection. Absent or `false`: the ephemeral PTY this route has
+        /// always opened, ended when the connection closes.
         #[serde(default)]
         persistent: Option<bool>,
         /// Scrollback lines to replay on attach (main screen).
@@ -201,7 +202,7 @@ struct OpenRequest {
     cwd: PathBuf,
     size: WinSize,
     terminal_id: Option<String>,
-    persistent: Option<bool>,
+    persistent: bool,
     history: Option<usize>,
 }
 
@@ -213,7 +214,7 @@ fn default_rows() -> u16 {
     24
 }
 
-fn resolve_cwd(requested: Option<&str>) -> PathBuf {
+pub(crate) fn resolve_cwd(requested: Option<&str>) -> PathBuf {
     let fallback = || dirs::home_dir().unwrap_or_else(|| PathBuf::from("/"));
     let Some(raw) = requested.map(str::trim).filter(|s| !s.is_empty()) else {
         return fallback();
@@ -308,15 +309,24 @@ async fn send_frame(
         .map_err(|_| ())
 }
 
+/// Send a close and finish the closing handshake: read (and drop) what the
+/// client still sends until its close arrives, for at most 2 s. Dropping the
+/// socket with unread input in its buffer resets the connection, and a reset
+/// can cost the client the last frames it was sent (an `exit`).
 async fn close_socket(socket: &mut WebSocket) {
-    let _ = tokio::time::timeout(
-        Duration::from_secs(2),
-        socket.send(Message::Close(Some(CloseFrame {
-            code: close_code::NORMAL,
-            reason: "".into(),
-        }))),
-    )
-    .await;
+    let deadline = tokio::time::Instant::now() + Duration::from_secs(2);
+    let close = socket.send(Message::Close(Some(CloseFrame {
+        code: close_code::NORMAL,
+        reason: "".into(),
+    })));
+    if !matches!(tokio::time::timeout_at(deadline, close).await, Ok(Ok(()))) {
+        return;
+    }
+    while let Ok(Some(Ok(message))) = tokio::time::timeout_at(deadline, socket.recv()).await {
+        if matches!(message, Message::Close(_)) {
+            break;
+        }
+    }
 }
 
 async fn run_pty_connection(
@@ -386,7 +396,7 @@ async fn run_pty_connection(
                     terminal_id: terminal_id
                         .map(|s| s.trim().to_owned())
                         .filter(|s| !s.is_empty()),
-                    persistent,
+                    persistent: persistent == Some(true),
                     history,
                 }
             }
@@ -418,25 +428,11 @@ async fn run_pty_connection(
 
     #[cfg(unix)]
     {
-        if let Some(hc_socket) = resolve_pty_herdr_core_socket(&state, &open_req).await {
-            if run_herdr_core_pty(
-                &state,
-                &mut socket,
-                &mut codec,
-                &device_id,
-                &hc_socket,
-                &open_req,
-            )
-            .await
-            {
-                return;
-            }
-            // If an explicit `terminal_id` reattach failed, report the error rather
-            // than silently spawning an unrelated shell.
-            if open_req.terminal_id.is_some() {
-                close_socket(&mut socket).await;
-                return;
-            }
+        // Only an explicit request reaches herdr-core; everything else is the
+        // ephemeral PTY this route has always opened.
+        if open_req.persistent || open_req.terminal_id.is_some() {
+            run_kept_pty(&state, &mut socket, &mut codec, &device_id, &open_req).await;
+            return;
         }
         run_unix_pty(
             state,
@@ -464,210 +460,160 @@ async fn run_pty_connection(
 }
 
 #[cfg(unix)]
-async fn resolve_pty_herdr_core_socket(
-    state: &AppState,
-    open_req: &OpenRequest,
-) -> Option<PathBuf> {
-    if open_req.persistent == Some(false) {
-        return None;
-    }
-    let configured = state
-        .config
-        .sessions
-        .iter()
-        .find(|s| s.backend == crate::backend::BackendKind::HerdrCore)
-        .map(|s| {
-            if s.socket_path.is_empty() {
-                crate::backend::herdr_core::default_socket_path()
-            } else {
-                PathBuf::from(&s.socket_path)
-            }
-        });
-
-    if let Some(sock) = configured {
-        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
-            return Some(sock);
-        }
-        if let Ok(ready) =
-            crate::backend::herdr_core::ensure_server_running(Some(&sock), !cfg!(test)).await
-        {
-            return Some(ready);
-        }
-        return None;
-    }
-
-    // In tests without an explicit HerdrCore session, stay on direct openpty
-    // unless the caller explicitly requested persistent mode.
-    if cfg!(test) && open_req.persistent != Some(true) && open_req.terminal_id.is_none() {
-        return None;
-    }
-
-    let default_sock = crate::backend::herdr_core::default_socket_path();
-    if tokio::net::UnixStream::connect(&default_sock).await.is_ok() {
-        return Some(default_sock);
-    }
-    if open_req.persistent == Some(true) || open_req.terminal_id.is_some() {
-        if let Ok(ready) =
-            crate::backend::herdr_core::ensure_server_running(Some(&default_sock), !cfg!(test))
-                .await
-        {
-            return Some(ready);
-        }
-    }
-    None
+async fn refuse(socket: &mut WebSocket, codec: &mut FrameCodec, code: &str, message: &str) {
+    let _ = send_frame(
+        socket,
+        codec,
+        &json!({"t": "error", "code": code, "message": message}).to_string(),
+    )
+    .await;
+    close_socket(socket).await;
 }
 
-/// Bridge `/api/pty/ws` to a persistent `herdr-core` terminal over its framed
-/// Unix socket. Returns `true` if the session ran (or reported a terminal-level
-/// error to the client); returns `false` only if `herdr-core` could not open a
-/// fresh shell so the caller can fall back to direct `openpty`.
 #[cfg(unix)]
-async fn run_herdr_core_pty(
+fn output_frame(payload: &[u8]) -> String {
+    let encoded = base64::engine::general_purpose::STANDARD.encode(payload);
+    json!({"t": "output", "data": encoded}).to_string()
+}
+
+/// `/api/pty/ws` on a kept herdr-core terminal: a new one (`persistent: true`)
+/// or one of this device's own (`terminal_id`). Either fails with an `error`
+/// frame and a close when it cannot be had -- never by opening some other
+/// shell. Closing detaches; `close` with `kill: true` ends the terminal.
+#[cfg(unix)]
+async fn run_kept_pty(
     state: &AppState,
     socket: &mut WebSocket,
     codec: &mut FrameCodec,
     device_id: &str,
-    hc_socket: &std::path::Path,
     open_req: &OpenRequest,
-) -> bool {
-    use crate::backend::herdr_core::{
-        wire, HcCloseReason, HcDisplay, HcFramedAttach, HerdrCoreBackend,
-    };
-    use tokio::io::AsyncWriteExt as _;
+) {
+    use crate::backend::herdr_core::{wire, AttachOptions, HcAttach, HcCloseReason, HcDisplay};
+    use crate::terminal::kept::{self, KeptError, NewKept, Origin};
 
     if !still_paired(state, device_id) {
-        let _ = send_frame(
+        refuse(
             socket,
             codec,
-            &json!({"t": "error", "code": "device_revoked", "message": "device is no longer paired"})
-                .to_string(),
+            "device_revoked",
+            "device is no longer paired",
         )
         .await;
-        close_socket(socket).await;
-        return true;
+        return;
     }
-
-    let backend = HerdrCoreBackend::new(hc_socket);
-    let (terminal_id, effective_cwd, is_reattach) = match &open_req.terminal_id {
-        Some(existing) => (existing.clone(), open_req.cwd.clone(), true),
-        None => {
-            let created = match backend
-                .run_terminal(
-                    Vec::new(),
-                    Some(&open_req.cwd),
-                    Some(open_req.size.cols),
-                    Some(open_req.size.rows),
-                    None,
-                    std::collections::BTreeMap::new(),
-                )
-                .await
-            {
-                Ok(term) => term,
-                Err(err) => {
-                    tracing::warn!(
-                        "pty_ws: herdr-core terminal.run failed, falling back to openpty: {err}"
-                    );
-                    return false;
-                }
-            };
-            let cwd = created
-                .effective_cwd()
-                .unwrap_or_else(|| open_req.cwd.clone());
-            (created.address, cwd, false)
+    let (backend, _) = match kept::backend(&state.config).await {
+        Ok(found) => found,
+        Err(error) => {
+            refuse(socket, codec, "persistent_unavailable", &error.message()).await;
+            return;
         }
     };
-
-    let cell = if open_req.size.px_w > 0 && open_req.size.px_h > 0 {
-        let cw = (u32::from(open_req.size.px_w) / u32::from(open_req.size.cols.max(1))).max(1);
-        let ch = (u32::from(open_req.size.px_h) / u32::from(open_req.size.rows.max(1))).max(1);
-        Some([cw, ch])
-    } else {
-        None
-    };
-    let display = cell.map(|cell| HcDisplay {
+    let size = open_req.size;
+    let display = cell_size(size).map(|cell| HcDisplay {
         cell: Some(cell),
         ..HcDisplay::default()
     });
+    let (terminal, reattach) = match &open_req.terminal_id {
+        Some(id) => match kept::owned(&backend, device_id, id).await {
+            Ok(terminal) => (terminal, true),
+            Err(error) => {
+                refuse(socket, codec, error.code(), &error.message()).await;
+                return;
+            }
+        },
+        None => match kept::create(
+            &backend,
+            device_id,
+            Origin::Pty,
+            NewKept {
+                cwd: &open_req.cwd,
+                size: Some((size.cols, size.rows)),
+                label: None,
+                display: display.clone(),
+            },
+        )
+        .await
+        {
+            Ok(terminal) => (terminal, false),
+            Err(error @ (KeptError::TooMany | KeptError::Unavailable(_))) => {
+                refuse(socket, codec, error.code(), &error.message()).await;
+                return;
+            }
+            Err(error) => {
+                refuse(socket, codec, "pty_spawn_failed", &error.message()).await;
+                return;
+            }
+        },
+    };
     let history = open_req
         .history
-        .unwrap_or(if is_reattach { 2000 } else { 0 });
-
-    let attach = match HcFramedAttach::connect(
+        .map(|lines| lines.min(kept::MAX_ATTACH_HISTORY))
+        .unwrap_or(if reattach { 2000 } else { 0 });
+    let Some(hc_socket) = backend.socket() else {
+        refuse(
+            socket,
+            codec,
+            "persistent_unavailable",
+            "herdr-core is unavailable",
+        )
+        .await;
+        return;
+    };
+    let mut attach = match HcAttach::connect(
         hc_socket,
-        &terminal_id,
-        open_req.size.cols,
-        open_req.size.rows,
-        history,
-        display,
+        &terminal.address,
+        AttachOptions {
+            cols: size.cols,
+            rows: size.rows,
+            history,
+            display,
+            resumed: false,
+        },
     )
     .await
     {
         Ok(attach) => attach,
-        Err(err) => {
-            if is_reattach {
-                let _ = send_frame(
-                    socket,
-                    codec,
-                    &json!({"t": "error", "code": "terminal_not_found", "message": err.to_string()})
-                        .to_string(),
-                )
-                .await;
-                return false;
+        Err(error) => {
+            tracing::warn!(
+                "pty_ws: herdr-core attach to {} failed: {error}",
+                terminal.address
+            );
+            if !reattach {
+                let _ = backend.kill_and_remove(&terminal.address).await;
             }
-            tracing::warn!("pty_ws: herdr-core terminal.attach failed: {err}");
-            let _ = backend
-                .call("terminal.kill", json!({ "terminal": terminal_id }))
-                .await;
-            return false;
+            let error = KeptError::from(error);
+            refuse(socket, codec, error.code(), &error.message()).await;
+            return;
         }
     };
 
+    let cwd = terminal
+        .effective_cwd()
+        .unwrap_or_else(|| open_req.cwd.clone());
     let opened = json!({
         "t": "opened",
-        "cwd": effective_cwd.to_string_lossy(),
-        "terminal_id": terminal_id,
+        "cwd": cwd.to_string_lossy(),
+        "terminal_id": terminal.address,
         "persistent": true,
     })
     .to_string();
     if send_frame(socket, codec, &opened).await.is_err() {
-        return true;
+        let _ = attach.detach().await;
+        return;
     }
 
-    let crate::backend::herdr_core::HcFramedParts {
-        channel,
-        automatic_input,
-        mut early_frames,
-        reader: mut hc_reader,
-        writer: mut hc_writer,
-        ..
-    } = attach.into_split();
-
+    let channel = attach.channel;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     heartbeat.tick().await;
-
     let mut recheck = tokio::time::interval(STREAM_DEVICE_RECHECK_INTERVAL);
     recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
     recheck.tick().await;
-
     let mut missed_pongs: u8 = 0;
     let mut kill_on_close = false;
+    let mut ended = false;
 
     loop {
-        if let Some((ch, kind, payload)) = early_frames.pop_front() {
-            if ch == channel && kind == wire::DATA && !payload.is_empty() {
-                let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
-                let frame = json!({"t": "output", "data": encoded}).to_string();
-                if send_frame(socket, codec, &frame).await.is_err() {
-                    break;
-                }
-                let credit =
-                    wire::encode(channel, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
-                let _ = hc_writer.write_all(&credit).await;
-                continue;
-            }
-        }
-
         tokio::select! {
             _ = heartbeat.tick() => {
                 if missed_pongs >= 2 {
@@ -693,43 +639,48 @@ async fn run_herdr_core_pty(
                     break;
                 }
             }
-            hc_frame = wire::read_frame_async(&mut hc_reader) => {
-                match hc_frame {
-                    Ok(Some((ch, wire::DATA, payload))) if ch == channel => {
-                        if !payload.is_empty() {
-                            let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
-                            let frame = json!({"t": "output", "data": encoded}).to_string();
-                            if send_frame(socket, codec, &frame).await.is_err() {
-                                break;
-                            }
-                            let credit = wire::encode(
-                                channel,
-                                wire::CREDIT,
-                                &(payload.len() as u32).to_le_bytes(),
-                            );
-                            if hc_writer.write_all(&credit).await.is_err() {
-                                break;
-                            }
-                        }
+            frame = attach.frames.recv() => match frame {
+                Some(Ok((ch, wire::DATA, payload))) if ch == channel => {
+                    if payload.is_empty() {
+                        continue;
                     }
-                    Ok(Some((ch, wire::CLOSE, payload))) if ch == channel => {
-                        let exit = serde_json::from_slice::<HcCloseReason>(&payload)
-                            .ok()
-                            .map(|r| {
-                                if let Some(sig) = r.signal {
-                                    PtyExit::Signal(sig)
-                                } else {
-                                    PtyExit::Code(r.exit_code.unwrap_or(0))
-                                }
-                            })
-                            .unwrap_or(PtyExit::Code(0));
-                        let _ = send_exit_frame(socket, codec, exit).await;
+                    if send_frame(socket, codec, &output_frame(&payload)).await.is_err() {
                         break;
                     }
-                    Ok(Some(_)) => {}
-                    Ok(None) | Err(_) => break,
+                    let consumed = u32::try_from(payload.len()).unwrap_or(u32::MAX);
+                    if attach.send(wire::CREDIT, &consumed.to_le_bytes()).await.is_err() {
+                        break;
+                    }
                 }
-            }
+                Some(Ok((ch, wire::CLOSE, payload))) if ch == channel => {
+                    // The terminal ended (also when it ends during the attach
+                    // itself: those frames arrive here in order).
+                    ended = true;
+                    let exit = serde_json::from_slice::<HcCloseReason>(&payload)
+                        .ok()
+                        .map(|reason| match reason.signal {
+                            Some(signal) => PtyExit::Signal(signal),
+                            None => PtyExit::Code(reason.exit_code.unwrap_or(0)),
+                        })
+                        .unwrap_or(PtyExit::Code(0));
+                    let _ = send_exit_frame(socket, codec, exit).await;
+                    break;
+                }
+                Some(Ok(_)) => {}
+                Some(Err(_)) | None => {
+                    // herdr-core went away; the terminal may well still be
+                    // running and can be reattached once it is back.
+                    ended = true;
+                    let _ = send_frame(
+                        socket,
+                        codec,
+                        &json!({"t": "error", "code": "herdr_core_disconnected", "message": "herdr-core closed the stream"})
+                            .to_string(),
+                    )
+                    .await;
+                    break;
+                }
+            },
             incoming = socket.recv() => {
                 let Some(Ok(msg)) = incoming else {
                     break;
@@ -750,54 +701,56 @@ async fn run_herdr_core_pty(
                                 break;
                             }
                         };
-                        match serde_json::from_str::<ClientMsg>(&opened) {
-                            Ok(ClientMsg::Input { data }) => {
-                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                                    if !bytes.is_empty() {
-                                        let frame = wire::encode(channel, wire::DATA, &bytes);
-                                        if hc_writer.write_all(&frame).await.is_err() {
-                                            break;
-                                        }
-                                    }
+                        let sent = match serde_json::from_str::<ClientMsg>(&opened) {
+                            Ok(ClientMsg::Input { data }) => match decode_input(&data) {
+                                Some(bytes) => attach.send(wire::DATA, &bytes).await,
+                                None => Ok(()),
+                            },
+                            Ok(ClientMsg::AutomaticInput { data }) => match decode_input(&data) {
+                                Some(bytes) => {
+                                    let kind = if attach.automatic_input {
+                                        wire::AUTOMATIC_INPUT
+                                    } else {
+                                        wire::DATA
+                                    };
+                                    attach.send(kind, &bytes).await
                                 }
-                            }
-                            Ok(ClientMsg::AutomaticInput { data }) => {
-                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                                    if !bytes.is_empty() {
-                                        let kind = if automatic_input { wire::AUTOMATIC_INPUT } else { wire::DATA };
-                                        let frame = wire::encode(channel, kind, &bytes);
-                                        if hc_writer.write_all(&frame).await.is_err() {
-                                            break;
-                                        }
-                                    }
-                                }
-                            }
+                                None => Ok(()),
+                            },
                             Ok(ClientMsg::Resize { cols, rows, px_w, px_h }) => {
                                 let size = WinSize::clamped(cols, rows, px_w, px_h);
-                                let mut payload = [0u8; 4];
-                                payload[0..2].copy_from_slice(&size.cols.to_le_bytes());
-                                payload[2..4].copy_from_slice(&size.rows.to_le_bytes());
-                                let frame = wire::encode(channel, wire::RESIZE, &payload);
-                                if hc_writer.write_all(&frame).await.is_err() {
-                                    break;
+                                match attach.send_resize(size.cols, size.rows).await {
+                                    // herdr-core's RESIZE carries cells only; the
+                                    // cell size in pixels travels as a display fact.
+                                    Ok(()) => match cell_size(size) {
+                                        Some(cell) => {
+                                            let facts = HcDisplay { cell: Some(cell), ..HcDisplay::default() };
+                                            attach
+                                                .send(wire::FACTS, &serde_json::to_vec(&facts).unwrap_or_default())
+                                                .await
+                                        }
+                                        None => Ok(()),
+                                    },
+                                    Err(error) => Err(error),
                                 }
                             }
                             Ok(ClientMsg::Focus { focused }) => {
-                                let frame = wire::encode(channel, wire::FOCUS, &[u8::from(focused)]);
-                                if hc_writer.write_all(&frame).await.is_err() {
-                                    break;
-                                }
+                                attach.send(wire::FOCUS, &[u8::from(focused)]).await
                             }
                             Ok(ClientMsg::Ping) => {
                                 if send_frame(socket, codec, r#"{"t":"pong"}"#).await.is_err() {
                                     break;
                                 }
+                                Ok(())
                             }
                             Ok(ClientMsg::Close { kill }) => {
                                 kill_on_close = kill;
                                 break;
                             }
-                            Ok(ClientMsg::Open { .. }) | Err(_) => {}
+                            Ok(ClientMsg::Open { .. }) | Err(_) => Ok(()),
+                        };
+                        if sent.is_err() {
+                            break;
                         }
                     }
                     Message::Ping(p) => {
@@ -808,24 +761,44 @@ async fn run_herdr_core_pty(
                             break;
                         }
                     }
-                    Message::Pong(_) => {}
+                    Message::Pong(_) | Message::Binary(_) => {}
                     Message::Close(_) => break,
-                    Message::Binary(_) => {}
                 }
             }
         }
     }
 
-    let _ = hc_writer
-        .write_all(&wire::encode(channel, wire::CLOSE, &[]))
-        .await;
+    if !ended {
+        let _ = attach.detach().await;
+    }
     if kill_on_close {
-        let _ = backend
-            .call("terminal.kill", json!({ "terminal": terminal_id }))
-            .await;
+        if let Err(error) = backend.kill_and_remove(&terminal.address).await {
+            tracing::warn!(
+                "pty_ws: could not end kept terminal {}: {error}",
+                terminal.address
+            );
+        }
     }
     close_socket(socket).await;
-    true
+}
+
+#[cfg(unix)]
+fn decode_input(data: &str) -> Option<Vec<u8>> {
+    base64::engine::general_purpose::STANDARD
+        .decode(data)
+        .ok()
+        .filter(|bytes| !bytes.is_empty())
+}
+
+/// The cell size in pixels, when the client reported its pixel size.
+#[cfg(unix)]
+fn cell_size(size: WinSize) -> Option<[u32; 2]> {
+    (size.px_w > 0 && size.px_h > 0).then(|| {
+        [
+            (u32::from(size.px_w) / u32::from(size.cols.max(1))).max(1),
+            (u32::from(size.px_h) / u32::from(size.rows.max(1))).max(1),
+        ]
+    })
 }
 
 #[cfg(unix)]
@@ -1621,27 +1594,124 @@ mod tests {
         );
         assert_eq!(saw_exit, Some(0));
     }
+}
+
+#[cfg(all(test, unix))]
+mod kept_tests {
+    use super::*;
+    use crate::test_support::{serve, test_state};
+    use futures::stream::{SplitSink, SplitStream};
+    use futures::{SinkExt as _, StreamExt as _};
+    use tokio_tungstenite::tungstenite::client::IntoClientRequest as _;
+    use tokio_tungstenite::tungstenite::Message as WsMsg;
+
+    type Ws = tokio_tungstenite::WebSocketStream<
+        tokio_tungstenite::MaybeTlsStream<tokio::net::TcpStream>,
+    >;
+    type Tx = SplitSink<Ws, WsMsg>;
+    type Rx = SplitStream<Ws>;
+
+    fn device(id: &str, token: &str) -> crate::DeviceRecord {
+        crate::DeviceRecord {
+            id: id.into(),
+            name: "Desktop".into(),
+            token_hash: crate::hash_token(token),
+            paired_unix_ms: 1,
+            last_seen_unix_ms: 1,
+            install_id: None,
+            server_id: None,
+            transport_key: None,
+            kind: crate::connectivity::authority::DeviceKind::App,
+        }
+    }
+
+    /// A gateway whose configuration has a herdr-core session on `socket`,
+    /// with devices `dev-a` (`token-a`) and `dev-b` (`token-b`).
+    async fn gateway(socket: Option<&std::path::Path>) -> String {
+        let mut state = test_state(
+            "admin",
+            vec![device("dev-a", "token-a"), device("dev-b", "token-b")],
+        );
+        state.config.sessions = socket
+            .map(|socket| crate::SessionConfig {
+                id: "herdr-core".into(),
+                label: "Herdr Core".into(),
+                socket_path: socket.to_string_lossy().into_owned(),
+                backend: crate::backend::BackendKind::HerdrCore,
+            })
+            .into_iter()
+            .collect();
+        serve(mount(Router::new()).with_state(state)).await
+    }
+
+    async fn connect(base: &str, token: &str) -> (Tx, Rx) {
+        let mut req = format!("{}{}", base.replace("http://", "ws://"), PTY_WS_PATH)
+            .into_client_request()
+            .unwrap();
+        req.headers_mut()
+            .insert("authorization", format!("Bearer {token}").parse().unwrap());
+        let (ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+        let (tx, mut rx) = ws.split();
+        assert_eq!(next(&mut rx).await.unwrap()["t"], "hello");
+        (tx, rx)
+    }
+
+    async fn next(rx: &mut Rx) -> Option<serde_json::Value> {
+        loop {
+            match tokio::time::timeout(Duration::from_secs(15), rx.next()).await {
+                Ok(Some(Ok(WsMsg::Text(text)))) => return serde_json::from_str(&text).ok(),
+                Ok(Some(Ok(WsMsg::Ping(_) | WsMsg::Pong(_)))) => {}
+                _ => return None,
+            }
+        }
+    }
+
+    async fn send(tx: &mut Tx, frame: serde_json::Value) {
+        tx.send(WsMsg::text(frame.to_string())).await.unwrap();
+    }
+
+    async fn type_in(tx: &mut Tx, text: &str) {
+        let data = base64::engine::general_purpose::STANDARD.encode(text.as_bytes());
+        send(tx, json!({"t": "input", "data": data})).await;
+    }
+
+    /// Output until `marker` appears, or the exit frame / end of stream.
+    async fn output_until(rx: &mut Rx, marker: &str) -> (String, Option<serde_json::Value>) {
+        let mut output = String::new();
+        while let Some(frame) = next(rx).await {
+            match frame["t"].as_str() {
+                Some("output") => {
+                    let raw = base64::engine::general_purpose::STANDARD
+                        .decode(frame["data"].as_str().unwrap())
+                        .unwrap();
+                    output.push_str(&String::from_utf8_lossy(&raw));
+                    if output.contains(marker) {
+                        return (output, None);
+                    }
+                }
+                Some("exit") | Some("error") => return (output, Some(frame)),
+                _ => {}
+            }
+        }
+        (output, None)
+    }
 
     #[tokio::test]
-    async fn pty_ws_bridges_persistent_herdr_core_terminal_and_kills_on_request() {
+    async fn large_output_interleaved_with_input_arrives_intact() {
         use crate::backend::herdr_core::wire;
-        use std::sync::atomic::{AtomicBool, Ordering};
         use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-        use tokio::net::UnixListener;
-
-        let dir = std::env::temp_dir().join(format!("muqun-pty-hc-{}", uuid::Uuid::new_v4()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let sock = dir.join("hc.sock");
-        let listener = UnixListener::bind(&sock).unwrap();
-        let killed = Arc::new(AtomicBool::new(false));
-        let killed_srv = killed.clone();
-
-        let mock_hc = tokio::spawn(async move {
-            for _ in 0..4 {
-                let Ok((stream, _)) = listener.accept().await else {
-                    break;
-                };
-                let killed_srv = killed_srv.clone();
+        const FRAMES: usize = 24;
+        const FRAME_BYTES: usize = 128 * 1024;
+        let dir = tempfile::Builder::new()
+            .prefix("mq-w3-")
+            .tempdir_in("/tmp")
+            .unwrap();
+        let sock = dir.path().join("hc.sock");
+        let listener = tokio::net::UnixListener::bind(&sock).unwrap();
+        // A herdr-core stand-in that streams frames far larger than a socket
+        // buffer, so a frame read is always mid-way when input arrives.
+        tokio::spawn(async move {
+            while let Ok((stream, _)) = listener.accept().await {
                 tokio::spawn(async move {
                     let (r, mut w) = stream.into_split();
                     let mut reader = BufReader::new(r);
@@ -1650,88 +1720,68 @@ mod tests {
                         return;
                     }
                     let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
-                    let id = req["id"].clone();
+                    let reply = |result: serde_json::Value| {
+                        format!(
+                            "{}\n",
+                            json!({"jsonrpc": "2.0", "id": req["id"], "result": result})
+                        )
+                    };
+                    let terminal =
+                        json!({"address": "t1", "state": "live", "cols": 80, "rows": 24});
                     match req["method"].as_str().unwrap_or("") {
-                        "terminal.run" => {
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "terminal": {
-                                        "address": "t9",
-                                        "state": "live",
-                                        "cwd": "/tmp",
-                                        "cols": 80,
-                                        "rows": 24
-                                    }
-                                }
-                            });
-                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                        "terminal.list" => {
+                            let _ = w
+                                .write_all(reply(json!({"terminals": []})).as_bytes())
+                                .await;
                         }
-                        "terminal.kill" => {
-                            if req["params"]["terminal"] == "t9" {
-                                killed_srv.store(true, Ordering::SeqCst);
-                            }
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": { "address": "t9", "state": "finished" }
-                            });
-                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                        "terminal.run" => {
+                            let _ = w.write_all(reply(terminal).as_bytes()).await;
+                        }
+                        "hello" if req["params"]["framed"] == false => {
+                            let hello = json!({"generation": 1, "version": crate::backend::herdr_core::server::VERSION, "framed": false});
+                            let _ = w.write_all(reply(hello).as_bytes()).await;
                         }
                         "hello" => {
-                            let reply = json!({
-                                "jsonrpc": "2.0",
-                                "id": id,
-                                "result": {
-                                    "generation": 1,
-                                    "version": "0.1.22",
-                                    "framed": true,
-                                    "features": ["framed", "attach", "automatic_input"]
-                                }
-                            });
-                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
-                            if let Ok(Some((0, wire::DATA, payload))) =
+                            let _ = w
+                                .write_all(
+                                    reply(json!({"generation": 1, "version": "x", "framed": true}))
+                                        .as_bytes(),
+                                )
+                                .await;
+                            let Ok(Some((0, wire::DATA, payload))) =
                                 wire::read_frame_async(&mut reader).await
-                            {
-                                let areq: serde_json::Value =
-                                    serde_json::from_slice(&payload).unwrap();
-                                let areply = json!({
-                                    "jsonrpc": "2.0",
-                                    "id": areq["id"],
-                                    "result": {
-                                        "channel": 2,
-                                        "automatic_input": true,
-                                        "terminal": {
-                                            "address": "t9",
-                                            "state": "live",
-                                            "cwd": "/tmp",
-                                            "cols": 80,
-                                            "rows": 24
-                                        }
-                                    }
-                                });
-                                let _ = w
-                                    .write_all(&wire::encode(
-                                        0,
-                                        wire::DATA,
-                                        areply.to_string().as_bytes(),
-                                    ))
-                                    .await;
-                                let _ = w
-                                    .write_all(&wire::encode(2, wire::DATA, b"HC_FIRST_PAINT "))
-                                    .await;
-                                while let Ok(Some((ch, kind, data))) =
-                                    wire::read_frame_async(&mut reader).await
+                            else {
+                                return;
+                            };
+                            let attach: serde_json::Value =
+                                serde_json::from_slice(&payload).unwrap();
+                            let result = json!({"jsonrpc": "2.0", "id": attach["id"], "result": {"channel": 1, "terminal": terminal}});
+                            let _ = w
+                                .write_all(&wire::encode(
+                                    0,
+                                    wire::DATA,
+                                    result.to_string().as_bytes(),
+                                ))
+                                .await;
+                            tokio::spawn(async move {
+                                while let Ok(Some(_)) = wire::read_frame_async(&mut reader).await {}
+                            });
+                            for k in 0..FRAMES {
+                                let payload = vec![b'a' + (k % 26) as u8; FRAME_BYTES];
+                                if w.write_all(&wire::encode(1, wire::DATA, &payload))
+                                    .await
+                                    .is_err()
                                 {
-                                    if ch == 2 && kind == wire::DATA {
-                                        let _ =
-                                            w.write_all(&wire::encode(2, wire::DATA, &data)).await;
-                                    } else if ch == 2 && kind == wire::CLOSE {
-                                        break;
-                                    }
+                                    return;
                                 }
                             }
+                            let _ = w
+                                .write_all(&wire::encode(
+                                    1,
+                                    wire::CLOSE,
+                                    br#"{"reason":"exited","exit_code":7}"#,
+                                ))
+                                .await;
                         }
                         _ => {}
                     }
@@ -1739,74 +1789,168 @@ mod tests {
             }
         });
 
-        let mut state = test_state("admin", vec![device("pty-hc-token")]);
-        state.config.sessions = vec![crate::SessionConfig {
-            id: "herdr-core".into(),
-            label: "Herdr Core".into(),
-            socket_path: sock.to_string_lossy().into_owned(),
-            backend: crate::backend::BackendKind::HerdrCore,
-        }];
-        let app = mount(Router::new()).with_state(state.clone());
-        let base = serve(app).await;
-        let ws_url = format!("{}{}", base.replace("http://", "ws://"), PTY_WS_PATH);
-
-        let mut req = ws_url.into_client_request().unwrap();
-        req.headers_mut()
-            .insert("authorization", "Bearer pty-hc-token".parse().unwrap());
-        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
-
-        let _hello: serde_json::Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        ws.send(ClientMsgWs::text(
-            json!({"t": "open", "cwd": "/tmp", "cols": 80, "rows": 24, "persistent": true})
-                .to_string(),
-        ))
-        .await
-        .unwrap();
-
-        let opened: serde_json::Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        assert_eq!(opened["t"], "opened");
-        assert_eq!(opened["terminal_id"], "t9");
-        assert_eq!(opened["persistent"], true);
-
-        let first_out: serde_json::Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let decoded = base64::engine::general_purpose::STANDARD
-            .decode(first_out["data"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(decoded, b"HC_FIRST_PAINT ");
-
-        ws.send(ClientMsgWs::text(
-            json!({
-                "t": "input",
-                "data": base64::engine::general_purpose::STANDARD.encode(b"PING"),
-            })
-            .to_string(),
-        ))
-        .await
-        .unwrap();
-        let echo: serde_json::Value =
-            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
-        let echo_bytes = base64::engine::general_purpose::STANDARD
-            .decode(echo["data"].as_str().unwrap())
-            .unwrap();
-        assert_eq!(echo_bytes, b"PING");
-
-        ws.send(ClientMsgWs::text(r#"{"t":"close","kill":true}"#))
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
-        while !killed.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
-            tokio::time::sleep(Duration::from_millis(20)).await;
+        let base = gateway(Some(&sock)).await;
+        let (mut tx, mut rx) = connect(&base, "token-a").await;
+        send(
+            &mut tx,
+            json!({"t": "open", "cols": 80, "rows": 24, "persistent": true}),
+        )
+        .await;
+        let typing = tokio::spawn(async move {
+            let data = base64::engine::general_purpose::STANDARD.encode(b"x");
+            let input = json!({"t": "input", "data": data}).to_string();
+            while tx.send(WsMsg::text(input.clone())).await.is_ok() {
+                tokio::time::sleep(Duration::from_micros(200)).await;
+            }
+        });
+        let mut output = Vec::new();
+        let mut exit = None;
+        while let Some(frame) = next(&mut rx).await {
+            match frame["t"].as_str() {
+                Some("output") => output.extend(
+                    base64::engine::general_purpose::STANDARD
+                        .decode(frame["data"].as_str().unwrap())
+                        .unwrap(),
+                ),
+                Some("exit") => {
+                    exit = frame["code"].as_i64();
+                    break;
+                }
+                _ => {}
+            }
         }
-        assert!(
-            killed.load(Ordering::SeqCst),
-            "close with kill=true must call terminal.kill"
+        typing.abort();
+        let expected: Vec<u8> = (0..FRAMES)
+            .flat_map(|k| vec![b'a' + (k % 26) as u8; FRAME_BYTES])
+            .collect();
+        assert_eq!(
+            output.len(),
+            expected.len(),
+            "output lost or desynchronised"
         );
+        assert!(output == expected, "output corrupted");
+        assert_eq!(exit, Some(7));
+    }
 
-        mock_hc.abort();
-        let _ = std::fs::remove_dir_all(&dir);
+    #[tokio::test]
+    async fn persistence_without_a_herdr_core_session_is_refused_not_faked() {
+        let base = gateway(None).await;
+        for open in [
+            json!({"t": "open", "persistent": true}),
+            json!({"t": "open", "terminal_id": "t1"}),
+        ] {
+            let (mut tx, mut rx) = connect(&base, "token-a").await;
+            send(&mut tx, open).await;
+            let refused = next(&mut rx).await.unwrap();
+            assert_eq!(refused["t"], "error");
+            assert_eq!(refused["code"], "persistent_unavailable");
+            assert!(next(&mut rx).await.is_none(), "no shell after a refusal");
+        }
+    }
+
+    #[cfg(herdr_core_embedded)]
+    mod real_core {
+        use super::*;
+        use crate::backend::herdr_core::test_core::TestCore;
+        use crate::backend::herdr_core::HerdrCoreBackend;
+
+        async fn live(core: &TestCore) -> Vec<crate::backend::herdr_core::HcTerminal> {
+            HerdrCoreBackend::new(Some(core.socket().to_path_buf()))
+                .list_live_terminals(Default::default())
+                .await
+                .unwrap()
+        }
+
+        #[tokio::test]
+        async fn an_open_without_persistent_stays_ephemeral() {
+            let core = TestCore::start();
+            let base = gateway(Some(core.socket())).await;
+            let (mut tx, mut rx) = connect(&base, "token-a").await;
+            send(
+                &mut tx,
+                json!({"t": "open", "cwd": "/tmp", "cols": 80, "rows": 24}),
+            )
+            .await;
+            let opened = next(&mut rx).await.unwrap();
+            assert_eq!(opened["t"], "opened");
+            assert!(opened.get("terminal_id").is_none() && opened.get("persistent").is_none());
+            assert!(live(&core).await.is_empty(), "not a herdr-core terminal");
+            type_in(&mut tx, "exit 0\n").await;
+            let (_, end) = output_until(&mut rx, "\u{0}").await;
+            assert_eq!(end.unwrap()["t"], "exit");
+        }
+
+        #[tokio::test]
+        async fn a_kept_terminal_outlives_its_connection_for_its_owner_only() {
+            let core = TestCore::start();
+            let base = gateway(Some(core.socket())).await;
+            let (mut tx, mut rx) = connect(&base, "token-a").await;
+            send(
+                &mut tx,
+                json!({"t": "open", "cwd": "/tmp", "cols": 80, "rows": 24, "persistent": true}),
+            )
+            .await;
+            let opened = next(&mut rx).await.unwrap();
+            assert_eq!(opened["persistent"], true);
+            let id = opened["terminal_id"].as_str().unwrap().to_owned();
+            type_in(&mut tx, "echo KEPT_$((40+2))\r").await;
+            assert!(output_until(&mut rx, "KEPT_42").await.0.contains("KEPT_42"));
+            send(&mut tx, json!({"t": "close"})).await;
+            while next(&mut rx).await.is_some() {}
+            assert!(live(&core)
+                .await
+                .iter()
+                .any(|t| t.address == id && t.owner() == Some("dev-a")));
+
+            // Another device cannot reach it, nor can a name or remote address.
+            for (token, target) in [
+                ("token-b", id.as_str()),
+                ("token-a", "rohan/t1"),
+                ("token-a", "t999"),
+            ] {
+                let (mut tx, mut rx) = connect(&base, token).await;
+                send(&mut tx, json!({"t": "open", "terminal_id": target})).await;
+                let refused = next(&mut rx).await.unwrap();
+                assert_eq!(refused["code"], "terminal_not_found", "{token} {target}");
+                assert!(next(&mut rx).await.is_none(), "no shell after a refusal");
+            }
+
+            // Its owner reattaches, sees what it left, and ends it.
+            let (mut tx, mut rx) = connect(&base, "token-a").await;
+            send(
+                &mut tx,
+                json!({"t": "open", "terminal_id": id, "cols": 80, "rows": 24, "history": 50}),
+            )
+            .await;
+            assert_eq!(next(&mut rx).await.unwrap()["terminal_id"], id.as_str());
+            assert!(output_until(&mut rx, "KEPT_42").await.0.contains("KEPT_42"));
+            send(&mut tx, json!({"t": "close", "kill": true})).await;
+            while next(&mut rx).await.is_some() {}
+            let deadline = tokio::time::Instant::now() + Duration::from_secs(5);
+            while live(&core).await.iter().any(|t| t.address == id) {
+                assert!(
+                    tokio::time::Instant::now() < deadline,
+                    "kill left {id} running"
+                );
+                tokio::time::sleep(Duration::from_millis(50)).await;
+            }
+        }
+
+        #[tokio::test]
+        async fn a_kept_terminal_that_exits_reports_its_code() {
+            let core = TestCore::start();
+            let base = gateway(Some(core.socket())).await;
+            let (mut tx, mut rx) = connect(&base, "token-a").await;
+            send(&mut tx, json!({"t": "open", "persistent": true})).await;
+            assert_eq!(next(&mut rx).await.unwrap()["t"], "opened");
+            type_in(&mut tx, "exit 3\r").await;
+            let (_, end) = output_until(&mut rx, "\u{0}").await;
+            let end = end.expect("an exit frame");
+            assert_eq!(
+                (end["t"].as_str(), end["code"].as_i64()),
+                (Some("exit"), Some(3))
+            );
+        }
     }
 }
 

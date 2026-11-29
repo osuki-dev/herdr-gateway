@@ -34,26 +34,22 @@ pub const VERSION_PROBE_MAX_BYTES: u64 = 1024;
 
 /// External runtime kind managed or probed by Muqun.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, serde::Serialize, serde::Deserialize)]
-#[serde(rename_all = "kebab-case")]
+#[serde(rename_all = "lowercase")]
 pub enum RuntimeKind {
     /// JavaScript/TypeScript runtime for the plugin host (`bun`).
     Bun,
-    /// Built-in headless terminal server (`herdr-core` / `hc`).
-    HerdrCore,
-    /// Legacy Herdr terminal multiplexer runtime (`herdr`).
+    /// Terminal multiplexer runtime (`herdr` or `herdr-core`).
     Herdr,
 }
 
 impl RuntimeKind {
     /// All supported external runtime kinds.
-    pub const ALL: [RuntimeKind; 3] =
-        [RuntimeKind::Bun, RuntimeKind::HerdrCore, RuntimeKind::Herdr];
+    pub const ALL: [RuntimeKind; 2] = [RuntimeKind::Bun, RuntimeKind::Herdr];
 
     /// Stable lowercase identifier used in directory paths and serialization.
     pub fn id(self) -> &'static str {
         match self {
             Self::Bun => "bun",
-            Self::HerdrCore => "herdr-core",
             Self::Herdr => "herdr",
         }
     }
@@ -62,7 +58,6 @@ impl RuntimeKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Bun => "Bun",
-            Self::HerdrCore => "Herdr Core",
             Self::Herdr => "Herdr",
         }
     }
@@ -71,8 +66,7 @@ impl RuntimeKind {
     pub fn binary_names(self) -> &'static [&'static str] {
         match self {
             Self::Bun => &["bun"],
-            Self::HerdrCore => &["herdr-core", "hc"],
-            Self::Herdr => &["herdr"],
+            Self::Herdr => &["herdr", "herdr-core"],
         }
     }
 
@@ -80,7 +74,6 @@ impl RuntimeKind {
     pub fn primary_binary_name(self) -> &'static str {
         match self {
             Self::Bun => "bun",
-            Self::HerdrCore => "herdr-core",
             Self::Herdr => "herdr",
         }
     }
@@ -89,7 +82,6 @@ impl RuntimeKind {
     pub fn release_url_env_var(self) -> &'static str {
         match self {
             Self::Bun => "MUQUN_BUN_RELEASE_URL",
-            Self::HerdrCore => "MUQUN_HERDR_CORE_RELEASE_URL",
             Self::Herdr => "MUQUN_HERDR_RELEASE_URL",
         }
     }
@@ -110,10 +102,6 @@ impl RuntimeKind {
                 Ok(format!(
                     "https://github.com/oven-sh/bun/releases/latest/download/{asset}"
                 ))
-            }
-            Self::HerdrCore => {
-                let _ = herdr_core_target_key()?;
-                Ok("https://releases.herdr.dev/core/latest.json".to_owned())
             }
             Self::Herdr => {
                 let target = match (std::env::consts::OS, std::env::consts::ARCH) {
@@ -160,33 +148,10 @@ impl FromStr for RuntimeKind {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bun" => Ok(Self::Bun),
-            "herdr-core" | "hc" => Ok(Self::HerdrCore),
-            "herdr" => Ok(Self::Herdr),
+            "herdr" | "herdr-core" => Ok(Self::Herdr),
             other => anyhow::bail!("unknown runtime kind `{other}`"),
         }
     }
-}
-
-fn herdr_core_target_key() -> Result<&'static str> {
-    match (std::env::consts::OS, std::env::consts::ARCH) {
-        ("macos", "aarch64") => Ok("macos-aarch64"),
-        ("macos", "x86_64") => Ok("macos-x86_64"),
-        ("linux", "x86_64") => Ok("linux-x86_64"),
-        ("linux", "aarch64") => Ok("linux-aarch64"),
-        ("windows", "x86_64") => Ok("windows-x86_64"),
-        (os, arch) => anyhow::bail!("no official Herdr Core release for {os}/{arch}"),
-    }
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct HerdrCoreManifest {
-    targets: std::collections::BTreeMap<String, HerdrCoreManifestTarget>,
-}
-
-#[derive(Debug, serde::Deserialize)]
-struct HerdrCoreManifestTarget {
-    url: String,
-    sha256: String,
 }
 
 /// Where a resolved runtime executable was found.
@@ -422,41 +387,16 @@ impl RuntimeManager {
         custom_url: Option<&str>,
         expected_sha256: Option<&str>,
     ) -> Result<RuntimeStatus> {
-        let initial_url = kind.resolve_release_url(custom_url)?;
+        let url = kind.resolve_release_url(custom_url)?;
         let has_override = custom_url.is_some()
             || std::env::var(kind.release_url_env_var())
                 .ok()
                 .is_some_and(|v| !v.trim().is_empty());
-
-        let (payload, resolved_sha256) = if kind == RuntimeKind::HerdrCore
-            && initial_url
-                .split(['?', '#'])
-                .next()
-                .unwrap_or(&initial_url)
-                .ends_with(".json")
-        {
-            let manifest_bytes = fetch_release_payload(&initial_url, has_override).await?;
-            let manifest: HerdrCoreManifest = serde_json::from_slice(&manifest_bytes)
-                .with_context(|| format!("invalid Herdr Core manifest from {initial_url}"))?;
-            let target_key = herdr_core_target_key()?;
-            let target = manifest.targets.get(target_key).with_context(|| {
-                format!("Herdr Core manifest has no build for target `{target_key}`")
-            })?;
-            let archive = fetch_release_payload(&target.url, has_override).await?;
-            let sha = expected_sha256
-                .map(str::trim)
-                .filter(|s| !s.is_empty())
-                .map(str::to_owned)
-                .unwrap_or_else(|| target.sha256.clone());
-            (archive, Some(sha))
-        } else {
-            let payload = fetch_release_payload(&initial_url, has_override).await?;
-            (payload, expected_sha256.map(str::to_owned))
-        };
-
+        let payload = fetch_release_payload(&url, has_override).await?;
         let manager = self.clone();
+        let expected_sha256 = expected_sha256.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            manager.stage_and_activate(kind, &payload, resolved_sha256.as_deref())
+            manager.stage_and_activate(kind, &payload, expected_sha256.as_deref())
         })
         .await
         .context("runtime installation worker failed")?
@@ -504,10 +444,10 @@ impl RuntimeManager {
         set_executable_permissions(&staged_binary)?;
         verify_staged_binary_header(&staged_binary)?;
 
-        // For Herdr Core, also expose the `hc` alias beside `herdr-core`.
+        // For Herdr, ensure both `herdr` and `herdr-core` resolve in the staged directory.
         #[cfg(unix)]
-        if kind == RuntimeKind::HerdrCore {
-            let alias = staging_dir.join("hc");
+        if kind == RuntimeKind::Herdr {
+            let alias = staging_dir.join("herdr-core");
             if !alias.exists() {
                 let _ = std::os::unix::fs::symlink(kind.primary_binary_name(), &alias);
             }
@@ -556,16 +496,6 @@ impl RuntimeManager {
             }
         };
 
-        // Bundled sibling binary next to `muqun-gateway` / `muqun-desktop` takes precedence
-        // over generic PATH lookups when not running with isolated search dirs.
-        if kind == RuntimeKind::HerdrCore {
-            if let Ok(exe) = std::env::current_exe() {
-                if let Some(dir) = exe.parent() {
-                    push_unique(dir.to_path_buf());
-                }
-            }
-        }
-
         if let Some(path_os) = std::env::var_os("PATH") {
             for entry in std::env::split_paths(&path_os) {
                 push_unique(entry);
@@ -586,7 +516,7 @@ impl RuntimeManager {
                     push_unique(home.join(".local").join("bin"));
                     push_unique(home.join(".cargo").join("bin"));
                 }
-                RuntimeKind::HerdrCore | RuntimeKind::Herdr => {
+                RuntimeKind::Herdr => {
                     push_unique(home.join(".cargo").join("bin"));
                     push_unique(home.join(".local").join("bin"));
                     push_unique(home.join(".local").join("share").join("mise").join("shims"));
@@ -768,7 +698,7 @@ fn run_version_probe(binary_path: &Path, timeout: Duration) -> Result<String> {
 pub fn parse_version_output(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut cleaned = line;
-    for prefix in ["bun ", "herdr-core ", "herdr ", "hc "] {
+    for prefix in ["bun ", "herdr-core ", "herdr "] {
         if cleaned.len() > prefix.len() && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix) {
             cleaned = cleaned[prefix.len()..].trim();
             break;
@@ -1350,7 +1280,7 @@ mod tests {
     }
 
     #[test]
-    fn herdr_core_discovery_recognizes_herdr_core_and_hc_separately_from_legacy_herdr() {
+    fn herdr_discovery_recognizes_both_herdr_and_herdr_core() {
         let temp = TempDir::new("herdr-names");
         let state_dir = temp.path().join("state");
         let system_dir = temp.path().join("system-bin");
@@ -1358,27 +1288,21 @@ mod tests {
 
         let manager = RuntimeManager::with_search_dirs(&state_dir, vec![system_dir.clone()]);
 
-        // Legacy `herdr` alone satisfies RuntimeKind::Herdr, not RuntimeKind::HerdrCore.
-        let herdr = system_dir.join("herdr");
-        write_mock_executable(&herdr, "echo 'herdr 0.9.5'");
-        assert!(manager.probe(RuntimeKind::Herdr, None).available);
-        assert!(!manager.probe(RuntimeKind::HerdrCore, None).available);
-
-        // `hc` satisfies RuntimeKind::HerdrCore.
-        let hc = system_dir.join("hc");
-        write_mock_executable(&hc, "echo 'hc 0.1.21'");
-        let status = manager.probe(RuntimeKind::HerdrCore, None);
-        assert!(status.available);
-        assert_eq!(status.source, Some(RuntimeSource::System(hc)));
-        assert_eq!(status.version.as_deref(), Some("0.1.21"));
-
-        // When `herdr-core` is also present, it takes precedence over `hc`.
+        // Only `herdr-core` on system PATH -> discovered as Herdr.
         let herdr_core = system_dir.join("herdr-core");
-        write_mock_executable(&herdr_core, "echo 'herdr-core 0.1.22'");
-        let status = manager.probe(RuntimeKind::HerdrCore, None);
+        write_mock_executable(&herdr_core, "echo 'herdr-core 0.9.5'");
+        let status = manager.probe(RuntimeKind::Herdr, None);
         assert!(status.available);
         assert_eq!(status.source, Some(RuntimeSource::System(herdr_core)));
-        assert_eq!(status.version.as_deref(), Some("0.1.22"));
+        assert_eq!(status.version.as_deref(), Some("0.9.5"));
+
+        // When `herdr` is also present, `herdr` takes precedence over `herdr-core`.
+        let herdr = system_dir.join("herdr");
+        write_mock_executable(&herdr, "echo 'herdr 0.10.0'");
+        let status = manager.probe(RuntimeKind::Herdr, None);
+        assert!(status.available);
+        assert_eq!(status.source, Some(RuntimeSource::System(herdr)));
+        assert_eq!(status.version.as_deref(), Some("0.10.0"));
     }
 
     #[test]
@@ -1577,64 +1501,10 @@ mod tests {
         assert!(status.available);
         assert_eq!(status.version.as_deref(), Some("0.15.0"));
         assert!(manager.managed_binary_path(RuntimeKind::Herdr).is_file());
-    }
-
-    #[tokio::test]
-    async fn install_managed_herdr_core_from_manifest_json_verifies_sha256() {
-        let temp = TempDir::new("herdr-core-manifest");
-        let state_dir = temp.path().join("state");
-        let empty_sys = temp.path().join("empty-sys");
-        fs::create_dir_all(&empty_sys).unwrap();
-
-        let archive_src = temp.path().join("archive-src");
-        fs::create_dir_all(&archive_src).unwrap();
-        let src_bin = archive_src.join("herdr-core");
-        write_mock_executable(&src_bin, "echo 'herdr-core 0.1.22'");
-
-        let tar_gz_path = temp.path().join("herdr-core.tar.gz");
-        let tar_ok = Command::new("tar")
-            .arg("-czf")
-            .arg(&tar_gz_path)
-            .arg("-C")
-            .arg(&archive_src)
-            .arg("herdr-core")
-            .status()
-            .is_ok_and(|s| s.success());
-        if !tar_ok {
-            return;
-        }
-
-        let archive_bytes = fs::read(&tar_gz_path).unwrap();
-        let sha = crate::hex(Sha256::digest(&archive_bytes).as_slice());
-        let target_key = herdr_core_target_key().unwrap();
-        let manifest_path = temp.path().join("latest.json");
-        let manifest = serde_json::json!({
-            "version": "0.1.22",
-            "generation": 1,
-            "targets": {
-                target_key: {
-                    "url": format!("file://{}", tar_gz_path.display()),
-                    "sha256": sha,
-                }
-            }
-        });
-        fs::write(&manifest_path, serde_json::to_vec(&manifest).unwrap()).unwrap();
-
-        let manager = RuntimeManager::with_search_dirs(&state_dir, vec![empty_sys]);
-        let manifest_url = format!("file://{}", manifest_path.display());
-        let status = manager
-            .install_managed(RuntimeKind::HerdrCore, Some(&manifest_url), None)
-            .await
-            .expect("manifest-driven herdr-core install should succeed");
-        assert!(status.available);
-        assert_eq!(status.version.as_deref(), Some("0.1.22"));
-        assert!(manager
-            .managed_binary_path(RuntimeKind::HerdrCore)
-            .is_file());
         #[cfg(unix)]
         assert!(manager
-            .managed_current_dir(RuntimeKind::HerdrCore)
-            .join("hc")
+            .managed_current_dir(RuntimeKind::Herdr)
+            .join("herdr-core")
             .exists());
     }
 }

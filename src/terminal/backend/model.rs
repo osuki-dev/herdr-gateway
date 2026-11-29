@@ -518,6 +518,13 @@ pub trait TerminalBackend: Send + Sync {
         Box::pin(async { Ok(true) })
     }
     fn start_agent<'a>(&'a self, request: &'a StartAgent) -> BackendFuture<'a, StartedAgent>;
+    /// Whether agents can be started in this backend's panes at all. A backend
+    /// that answers false refuses `start_agent`/`prompt_agent` with
+    /// [`BackendError::Unsupported`]; asking first lets a caller refuse before
+    /// it makes a pane the agent would never run in.
+    fn runs_agents(&self) -> bool {
+        true
+    }
     /// Whether `start_agent` may be handed the agent's first prompt among
     /// its arguments. False -- the default -- for a backend whose start waits
     /// for the agent to sit idle at its input (Herdr's readiness wait), which

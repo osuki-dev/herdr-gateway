@@ -231,13 +231,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Desktop/App devices (Unix hosts only).
     #[cfg(unix)]
     "remote_pty_v1",
-    // Built-in `herdr-core` terminal backend managed directly by Gateway.
-    #[cfg(unix)]
-    "herdr_core_backend_v1",
-    // `GET /api/pty/ws` supports persistent attachable `herdr-core` terminals
-    // (`terminal_id`, `persistent`, `history`, and detach vs kill).
-    #[cfg(unix)]
-    "persistent_pty_v1",
     // `GET/POST /api/system/update`, `POST /api/system/restart`, and
     // `GET /api/fleet/settings`: remote Gateway update, restart, and fleet
     // settings readback.
@@ -284,6 +277,30 @@ pub(crate) const MCP_SERVER_CAPABILITY: &str = "mcp_server";
 /// there is nothing to recover and an App must not offer it, and on a platform
 /// that can verify process identity, without which nothing is ever recovered.
 pub(crate) const HISTORY_CHECKPOINT_CAPABILITY: &str = "pane_captured_history_sqlite_checkpoint";
+/// Kept herdr-core terminals (CONTEXT.md, "Kept terminals"): the
+/// gateway-owned herdr-core backend, `/api/pty/ws` with `persistent` /
+/// `terminal_id` / `history` / `close.kill`, and `GET`/`POST
+/// /api/pty/terminals`. Advertised only while they work: this build carries
+/// herdr-core, the configuration has a herdr-core session, and its server is
+/// up.
+pub(crate) const HERDR_CORE_CAPABILITIES: [&str; 3] = [
+    "herdr_core_backend_v1",
+    "persistent_pty_v1",
+    "pty_terminals_v1",
+];
+
+/// Whether [`HERDR_CORE_CAPABILITIES`] hold right now.
+pub(crate) fn herdr_core_ready(config: &crate::Config) -> bool {
+    #[cfg(unix)]
+    {
+        crate::terminal::kept::ready(config)
+    }
+    #[cfg(not(unix))]
+    {
+        let _ = config;
+        false
+    }
+}
 
 /// The first Herdr that puts an opaque agent instance id on the wire.
 ///
@@ -326,8 +343,12 @@ pub(crate) fn gateway_capabilities(
     collaboration_somewhere: bool,
     mcp_enabled: bool,
     history_checkpoints: bool,
+    herdr_core_ready: bool,
 ) -> Vec<&'static str> {
     let mut capabilities: Vec<&'static str> = API_CAPABILITIES.to_vec();
+    if herdr_core_ready {
+        capabilities.extend(HERDR_CORE_CAPABILITIES);
+    }
     if mcp_enabled {
         capabilities.push(MCP_SERVER_CAPABILITY);
     }
@@ -427,6 +448,7 @@ pub(crate) async fn gateway_metadata(
             // listener could not be bound).
             state.config.mcp.enabled && crate::mcp::serves_agents(&state.config.listen),
             state.config.history.checkpoints(),
+            herdr_core_ready(&state.config),
         ),
         "planes": planes,
         "serverId": state.config.server_id,
@@ -1305,11 +1327,13 @@ mod tests {
             cfg!(any(target_os = "linux", target_os = "macos"))
         );
         assert_eq!(
-            gateway_capabilities(false, false, true).contains(&HISTORY_CHECKPOINT_CAPABILITY),
+            gateway_capabilities(false, false, true, false)
+                .contains(&HISTORY_CHECKPOINT_CAPABILITY),
             supported,
             "sqlite storage announces checkpoints only where identity is verifiable"
         );
-        assert!(!gateway_capabilities(false, false, false).contains(&HISTORY_CHECKPOINT_CAPABILITY));
+        assert!(!gateway_capabilities(false, false, false, false)
+            .contains(&HISTORY_CHECKPOINT_CAPABILITY));
         for (storage, capture, announced) in [
             (crate::platform::config::HistoryStorage::Memory, true, false),
             (
@@ -1347,8 +1371,8 @@ mod tests {
     /// "somewhere on this machine", and it must not disturb anything else.
     #[test]
     fn the_gateway_wide_list_adds_collaboration_and_changes_nothing_else() {
-        let without = gateway_capabilities(false, false, false);
-        let with = gateway_capabilities(true, false, false);
+        let without = gateway_capabilities(false, false, false, false);
+        let with = gateway_capabilities(true, false, false, false);
 
         assert!(!without.contains(&AGENT_COLLABORATION_CAPABILITY));
         assert!(with.contains(&AGENT_COLLABORATION_CAPABILITY));

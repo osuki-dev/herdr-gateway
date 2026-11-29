@@ -39,10 +39,9 @@ use crate::{
 /// whenever there is an existing install to keep doing it: the same rule a
 /// bare `herdr plugin action invoke *.setup` (no CLI flags available to it)
 /// relies on to stay a no-op on every Herdr-plugin update. Only a genuinely
-/// fresh install -- nothing configured yet -- falls back to a hard default,
-/// and tmux is the honest one: it is the primary backend everywhere else
-/// (the app, the website, the store listing), and it needs nothing beyond
-/// tmux itself.
+/// fresh install -- nothing configured yet -- falls back to a hard default:
+/// the herdr-core this build carries, which needs nothing installed beside
+/// the gateway, or tmux on a build without it.
 pub(crate) fn resolve_setup_backend(
     explicit: Option<BackendKind>,
     existing: Option<&Config>,
@@ -51,7 +50,11 @@ pub(crate) fn resolve_setup_backend(
         existing
             .and_then(|config| config.sessions.first())
             .map(|session| session.backend)
-            .unwrap_or(BackendKind::HerdrCore)
+            .unwrap_or(if crate::backend::herdr_core::server::EMBEDDED {
+                BackendKind::HerdrCore
+            } else {
+                BackendKind::Tmux
+            })
     })
 }
 
@@ -196,10 +199,7 @@ pub(crate) fn setup(
             ),
         )?;
     } else {
-        let session_id = upsert_backend_session(&mut config, backend, None, None, socket_path)?;
-        if backend == BackendKind::HerdrCore && !config.autostart_backends.contains(&session_id) {
-            config.autostart_backends.push(session_id);
-        }
+        upsert_backend_session(&mut config, backend, None, None, socket_path)?;
     }
 
     let path = config_dir.join(CONFIG_FILE);
@@ -344,9 +344,6 @@ pub(crate) fn upsert_backend_session(
         socket_path: socket_path.unwrap_or_else(|| default_backend_socket(backend)),
         backend,
     });
-    if backend == BackendKind::HerdrCore && !config.autostart_backends.contains(&id) {
-        config.autostart_backends.push(id.clone());
-    }
     // Appended, and nothing already in the list is moved.
     //
     // This used to re-sort every entry tmux-first on each add, which was
@@ -1207,15 +1204,6 @@ mod tests {
         assert_eq!(config.sessions[0].id, "tmux");
         assert_eq!(config.sessions[1].id, "default");
         assert!(make_backend_default(&mut config, "missing").is_err());
-    }
-
-    #[test]
-    fn a_fresh_install_with_no_backend_named_defaults_to_herdr_core() {
-        assert_eq!(
-            resolve_setup_backend(None, None),
-            BackendKind::HerdrCore,
-            "nothing configured yet, and nothing asked for -- built-in herdr-core is default"
-        );
     }
 
     #[test]

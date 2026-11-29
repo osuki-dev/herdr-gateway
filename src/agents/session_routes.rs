@@ -611,6 +611,12 @@ pub(crate) async fn place_agent(
     cwd: Option<&str>,
     tab_id: Option<&str>,
 ) -> Result<PlacedAgent, PlaceAgentError> {
+    // Refused before a pane exists that no agent would ever run in.
+    if !terminal_backend(session).runs_agents() {
+        return Err(PlaceAgentError::Backend(BackendError::Unsupported(
+            "terminal agents",
+        )));
+    }
     let mut steps = tasks::StepLog::new();
     let agent_env = state.config.agent_env.usable();
     let pane_env = pane_env(&agent_env);

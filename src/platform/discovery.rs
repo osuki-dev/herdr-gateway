@@ -192,6 +192,11 @@ pub struct TerminalBackendFeatures {
     /// Ranged `recent-unwrapped` reads (`start`/`end` on the pane output
     /// route) are served. false on herdr, which pages by a longer tail.
     pub range_reads: bool,
+    /// Terminals only: no terminal agents (spawn, task delegation to a pane
+    /// agent, agent prompts) on this backend -- herdr-core. Absent (false) from
+    /// older gateways, whose every backend runs them.
+    #[serde(default)]
+    pub terminals_only: bool,
 }
 
 impl TerminalBackendFeatures {
@@ -205,6 +210,7 @@ impl TerminalBackendFeatures {
         Self {
             paged_history: connected,
             range_reads: connected && kind == BackendKind::Tmux,
+            terminals_only: kind == BackendKind::HerdrCore,
         }
     }
 }
@@ -325,12 +331,12 @@ pub(crate) async fn build_terminal_plane_discovery(state: &AppState) -> Terminal
 
     let has_pty = backends
         .iter()
-        .any(|b| b.kind == "tmux" || b.kind == "pty" || b.kind == "herdr");
+        .any(|b| matches!(b.kind.as_str(), "tmux" | "pty" | "herdr" | "herdr-core"));
 
     TerminalPlaneDiscovery {
         supported,
         mode: "auto".to_string(),
-        active_backend: primary.map(|s| format!("{:?}", s.backend).to_lowercase()),
+        active_backend: primary.map(|s| s.backend.as_str().to_owned()),
         backends,
         features: TerminalFeatures {
             captured_history: true,
@@ -509,6 +515,7 @@ pub(crate) async fn build_discovery(state: &AppState, _sealed: bool, authenticat
         collaboration_somewhere,
         state.config.mcp.enabled && crate::mcp::serves_agents(&state.config.listen),
         state.config.history.checkpoints(),
+        crate::platform::metadata::herdr_core_ready(&state.config),
     )
     .into_iter()
     .map(String::from)
@@ -919,8 +926,8 @@ mod tests {
     #[test]
     fn mcp_server_capability_follows_the_config() {
         assert!(!crate::API_CAPABILITIES.contains(&"mcp_server"));
-        assert!(crate::gateway_capabilities(false, true, false).contains(&"mcp_server"));
-        assert!(!crate::gateway_capabilities(false, false, false).contains(&"mcp_server"));
+        assert!(crate::gateway_capabilities(false, true, false, false).contains(&"mcp_server"));
+        assert!(!crate::gateway_capabilities(false, false, false, false).contains(&"mcp_server"));
     }
 
     #[test]

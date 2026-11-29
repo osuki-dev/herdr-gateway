@@ -680,10 +680,6 @@ impl DesktopPlugin for SysInfoPlugin {
                 s.install_managed_runtime(RuntimeKind::Bun);
                 true
             }
-            "sysinfo.install_herdr_core" => {
-                s.install_managed_runtime(RuntimeKind::HerdrCore);
-                true
-            }
             "sysinfo.install_herdr" => {
                 s.install_managed_runtime(RuntimeKind::Herdr);
                 true

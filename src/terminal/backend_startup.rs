@@ -59,9 +59,11 @@ pub(crate) fn validate(session: &SessionConfig) -> anyhow::Result<()> {
 pub(crate) fn spawn(config: &Config) {
     let mut started = std::collections::HashSet::new();
     for session in &config.sessions {
-        let should_autostart = session.backend == BackendKind::HerdrCore
-            || config.autostart_backends.contains(&session.id);
-        if !should_autostart {
+        // herdr-core is the gateway's own and always supervised
+        // (`terminal::kept::supervise`), not an opt-in one-shot start.
+        if session.backend == BackendKind::HerdrCore
+            || !config.autostart_backends.contains(&session.id)
+        {
             continue;
         }
         if !started.insert((session.backend.as_str(), session.socket_path.clone())) {
@@ -200,8 +202,7 @@ async fn start(session: &SessionConfig) -> anyhow::Result<()> {
             anyhow::ensure!(status.success(), "tmux did not create its initial session");
         }
         BackendKind::HerdrCore => {
-            let socket = (!session.socket_path.is_empty()).then(|| Path::new(&session.socket_path));
-            crate::terminal::backend::herdr_core::ensure_server_running(socket, true).await?;
+            anyhow::bail!("herdr-core is started by the gateway's supervisor")
         }
         BackendKind::Herdr => {
             #[cfg(unix)]

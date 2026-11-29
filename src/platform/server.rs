@@ -220,6 +220,10 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         system_ops: None,
         db,
     };
+    // The gateway's own herdr-core, when the configuration has one: kept
+    // running, upgraded, and rid of revoked devices' terminals.
+    #[cfg(unix)]
+    terminal::kept::supervise(state.clone());
     // A registration handed to a session agent's service outlives a switch
     // turned off; its token does not.
     crate::mcp::inject::startup_cleanup(&state.config, state.mcp_tokens.as_ref()).await;

@@ -199,6 +199,12 @@ impl UiState {
                 self.open_computer_file(origin, super::timeline::without_position(path));
                 return;
             }
+            // Neither paired nor the session's: this computer's own id, or
+            // one this desktop cannot ask. A file that is here opens here.
+            if let Some(local) = self.local_timeline_path(path) {
+                self.open_file_here(local.into());
+                return;
+            }
             if self.is_other_linked_computer(origin) {
                 let language = self.cfg.general.language;
                 let line = probe_line(language, &self.computer_name(origin), &FileProbe::NotPaired);
@@ -207,14 +213,6 @@ impl UiState {
                     Some(format!("{line}\n{path}")),
                 );
                 return;
-            }
-            // Neither paired nor linked: this computer's own id, or one
-            // unknown here. A file that is here opens here.
-            if Self::is_remote_computer_id(&session) {
-                if let Some(local) = self.local_timeline_path(path) {
-                    self.open_file(local);
-                    return;
-                }
             }
         }
         if Self::is_remote_computer_id(&session) {

@@ -89,6 +89,12 @@ impl UiState {
             self.show_remote(&active_comp, raw_path, &target, read);
             return;
         }
+        self.open_file_here(target);
+    }
+
+    /// Show `target` from this computer, whichever computer the session
+    /// runs on.
+    pub(crate) fn open_file_here(&mut self, target: FileRef) {
         let path = target.resolve();
         if let Some(folder) = path.as_deref().filter(|path| path.is_dir()) {
             crate::platform::shell::open_folder(folder);

@@ -468,3 +468,53 @@ fn a_real_gateway_hands_over_its_own_file_and_says_when_it_has_none() {
         );
     });
 }
+
+#[tokio::test]
+async fn in_a_session_on_another_computer_a_file_from_this_one_opens_here() {
+    let dir = tempfile::tempdir().unwrap();
+    let file = dir.path().join("made-here.txt");
+    std::fs::write(&file, "here").unwrap();
+    let mini = fake_computer("mini-id", true, &[]).await;
+    let (mut ui, core, mut rx) = desktop(&[("mini-id", profile("mini", &mini))], vec![]);
+    ui.cfg.current_computer = "mini-id".into();
+
+    // The result names this computer's own gateway, which is no paired
+    // remote; the file is here.
+    ui.open_timeline_file_on(file.to_str().unwrap(), Some("this-computer-id"));
+    let sent: Vec<Command> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    settle(&mut ui, &core, &mut rx).await;
+
+    assert!(
+        !sent.iter().any(|c| matches!(
+            c,
+            Command::ReadRemoteFile { .. } | Command::LocateFile { .. }
+        )),
+        "{sent:?}"
+    );
+    let v = ui.viewer.as_ref().unwrap();
+    assert_eq!(v.path.as_deref(), Some(file.as_path()));
+    assert_eq!(v.remote_computer, None);
+}
+
+#[test]
+fn in_a_session_on_another_computer_a_bare_path_goes_to_it_without_its_position() {
+    let (tx, mut rx) = commands::channel();
+    let mut ui = UiState::new(tx);
+    ui.cfg.general.files_in_editor = false;
+    ui.cfg.current_computer = "mini-id".into();
+    ui.selected = Some("sess-remote".into());
+
+    ui.open_timeline_file("/Users/mini/work/main.rs:12:5");
+
+    let sent: Vec<Command> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+    assert!(
+        sent.iter().any(|c| matches!(c,
+            Command::ReadRemoteFile { asid, path }
+                if asid.0 == "sess-remote" && path == "/Users/mini/work/main.rs")),
+        "{sent:?}"
+    );
+    assert_eq!(
+        shown(&ui),
+        (Some("mini-id"), Some("/Users/mini/work/main.rs"))
+    );
+}

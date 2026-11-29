@@ -2,6 +2,18 @@
 
 ## Changes and fixes
 
+- **Desktop now works only through Muqun Gateway.** Terminals, sessions and settings all go through the Gateway on this computer; the in-process standalone mode and Desktop's own terminal daemon are gone. With no Gateway, Desktop shows "Muqun Gateway is required" with one action that fits the situation: **Install Muqun Gateway**, **Start Muqun Gateway**, or instructions on a development build. It keeps checking and continues by itself once Gateway answers. A terminal service left over from an older Desktop is no longer managed; Desktop says so once.
+- **Terminals that stay.** A terminal tab now lives in Gateway's built-in terminal: it survives quitting Desktop and a Gateway restart or update, and reconnects to the same shell with its scrollback. Desktop restores only the tabs it created itself. Closing a tab ends its terminal. Terminals on another computer are kept and reattached the same way. If Gateway is too old for kept terminals, or its terminal is not running or is held by another program, Desktop says which.
+- **Tool calls fold into one row.** Between two messages, a run of tool calls is a single row that shows the latest call live, how many there are, lines added and removed, elapsed time and a "failed" badge that opens the group at the first failure. A call waiting for approval stays visible. Click the row for the full list. Turn it off in `Settings → General → Timeline → Group tool calls`.
+- **Files and pictures on another computer.** In a session on this computer, a file the agent used on a linked computer now opens from that computer instead of "File not found on this computer", and its pictures show inline in the timeline with the computer's name. Desktop looks only on computers the session actually worked on; "Look on other computers" widens the search and always lets you choose. A link that ends in a line number (`notes.md:64`) opens the file.
+- **Agent settings come from Gateway.** `Settings → Agents` reads and changes the connected Gateway's agent configuration (it needs a Gateway restart to apply) and shows why a setting is unavailable on an older Gateway. The local-only agent switches are removed.
+- **macOS folder access.** `Settings → Computers` shows whether terminals can open Documents, Desktop, Downloads and external disks, with **Allow now**. macOS asks once per folder for "Muqun Terminal".
+- **Wording.** The built-in terminal is called "Terminal" everywhere; the terminal-backend settings are gone because there is nothing to choose.
+- A development build installs and updates the preview Gateway; released builds are unchanged.
+
+Notes below about the terminal daemon describe earlier previews; that daemon no longer exists.
+
+
 - **Rune `dd15d6a7` sync, local Gateway Control Panel, Pick Session redesign, Question UX & Paste, Unified SVG Icon Catalog, and Button/Corner Consistency**:
   - **Synced Rune UI engine to `anomalyco/rune@dd15d6a7`** (`ryuhzk/rune@4be7043`, dropping the upstreamed `on_input_paste` patch `#1921` and picking up off-thread GPU pipeline prewarming, tray/menu improvements, and layout/focus fixes).
   - **Graphical local Gateway management (`Settings → Computers`)**: Added live status & restart indicator, Start / Stop / Restart controls, login autostart (`systemd` / `LaunchAgent`), editable computer name, public URL (with one-click address auto-detection), listen port, security & notification toggles (transport encryption, remote auto-approve, automatic workspace folder trust, detailed mobile push notifications), and terminal backend management (`tmux` / `Herdr` add, remove, default selection, and autostart) right alongside device pairing QR/codes and revocation.

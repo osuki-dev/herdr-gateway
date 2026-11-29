@@ -168,7 +168,12 @@ identifier remains only for migration compatibility.
   session's last message (`marker.rs`, read by `service::turn_end`), or the
   device's `POST /api/tasks/{id}/complete`; a stop without one is
   `idle_unconfirmed`. Command tasks (`exec.run`) still run in a terminal tab
-  (`run_command.rs`, `TaskBinding::Pane`).
+  (`run_command.rs`, `TaskBinding::Pane`); a named one (`name`, the task's
+  `label`, unique among the caller's running commands) is how agents keep a
+  server or watcher running across gateway restarts, with `ready` ending the
+  start's wait early and `tasks.wait`/`tasks.cancel`/`tasks.read(what:
+  "commands")` finding it by name (`TaskService::named_commands`). The
+  server instructions and the `fleet-and-exec` skill tell agents so.
   The goal goes to the agent alone: how to finish is the MCP server's
   `instructions` and the `tasks.complete` description, never conversation
   text. `transcript.rs` cuts the consumed marker (and the instruction older

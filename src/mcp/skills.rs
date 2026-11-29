@@ -54,11 +54,18 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
 
 ## 2. Prefer `exec.run` for commands and short scripts
 - When you only need to run a shell command, check status, run tests, or inspect files on a linked computer, call `exec.run(machine=...)` first — do **not** spin up a full coding agent with `tasks.delegate`.
-- `exec.run` runs inside a visible terminal pane, records output, can be interrupted, and respects approvals.
+- `exec.run` runs in a Terminal the user can watch, records output and can be interrupted. It runs outside your host's sandbox and approval rules: the host approves only the `exec.run` call itself.
 - Fall back to your own SSH only if the target computer is not linked or `exec.run` cannot handle the case (interactive TUI session or directory outside home), and state why.
 
 ## 3. Delegate to an agent only when reasoning/editing is needed
-- Use `tasks.delegate` when the target machine needs an autonomous coding agent to explore, edit code, iterate on failures, or synthesize findings.
+- Use `tasks.delegate` when the target machine needs an autonomous coding agent to explore, edit code, iterate on failures, or synthesize findings. It starts an agent session there; on a linked computer only agents that give each session its own credential take the goal (Claude Code, Cursor, Antigravity, Copilot, Qoder, FX).
+
+## 4. Keep long-running processes in a Terminal
+- Anything that must keep running -- a dev server, a file watcher, a daemon, a long build -- goes through `exec.run` with a `name`, never into the background of your own shell tool (`&`, `nohup`, a backgrounded tool call). Muqun Gateway stops those when it restarts or updates; an `exec.run` Terminal keeps running.
+- Rule of thumb: if you would not wait for it to exit, give it a `name` and a `ready` text.
+- Start: `exec.run(cwd: \"~/app\", command: \"npm run dev\", name: \"web\", ready: \"Local:\", timeout_s: 45)` returns as soon as the output shows `Local:` (`ready: true`), or after `timeout_s` with `ready: false`; either way the server keeps running.
+- Find it again, in this or a later session: `tasks.read(what: \"commands\")`. Read its latest output: `tasks.wait(name: \"web\", timeout_s: 1)`. Stop it: `tasks.cancel(name: \"web\")` (Ctrl-C).
+- Starting a name that is still running is refused with `name_in_use` and its `task_id`: read or stop that one instead of starting a second. Nothing restarts a command that exits; check it and start it again yourself.
 ",
     },
     BuiltinSkill {
@@ -108,7 +115,8 @@ Follow these rules whenever a task spans multiple linked computers.
 
 ## 2. Handle uncertain network responses safely
 - If `tasks.delegate(machine=...)` returns a `note` saying the peer did not answer in time, **do not delegate again**: wait on or read the returned `task_id` while the mirror reconciles.
-- Cross-machine delegation is one hop from an incoming peer task (`delegation_loop`). If you cannot forward further, finish with `tasks.complete(outcome=\"blocked\", ...)` explaining what needs the other computer.
+- Work handed over is one hop. A session started for a task another computer sent can only read and complete its own task: `exec.run`, `tasks.delegate` and `fleet.*` answer `not_permitted` there. If the work needs another computer, finish with `tasks.complete(outcome=\"blocked\", ...)` explaining what needs it.
+- `delegation_scope_unsupported` from `tasks.delegate(machine=...)`: the agent there shares one credential across its sessions (or that computer runs an older gateway); name `claude`, `cursor`, `antigravity`, `copilot`, `qoder` or `fx`, or leave `agent_id` out.
 
 ## 3. Share outputs without dumping huge payloads
 - Use `files.present(path, machine=...)` to show images, logs, builds, or documents to the user in Muqun Desktop/App rather than pasting raw file dumps into chat.

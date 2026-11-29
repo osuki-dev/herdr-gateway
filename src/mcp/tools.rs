@@ -233,8 +233,8 @@ fn task_error(error: TaskError) -> CallToolResult {
         TaskError::PaneAgentsUnsupported(agent) => fail(
             "feature_unsupported",
             &format!(
-                "'{agent}' cannot take tasks here: agents are no longer started in terminal \
-                 panes, and no agent session adapter serves it. Delegate to a session agent."
+                "'{agent}' cannot take tasks here: this computer cannot run it as an agent \
+                 session. Delegate to an agent fleet.describe lists, such as claude or codex."
             ),
         ),
         TaskError::UnknownModel(_) => invalid(
@@ -465,7 +465,7 @@ pub(crate) struct DelegateArgs {
     /// Absolute project directory on this computer (any existing one).
     #[serde(default)]
     pub cwd: Option<String>,
-    /// Agent to use: a structured agent, e.g. "opencode", or any of the native agents (e.g. "claude", "codex", "cursor"), run as an agent session. An agent with no session adapter on this computer is refused (feature_unsupported): agents are no longer started in terminal panes. Default: the primary agent.
+    /// Agent to use, e.g. "claude", "codex", "opencode" or "cursor", run as an agent session. An agent this computer cannot run as a session is refused (feature_unsupported). Default: the primary agent. On a linked computer (machine) only agents that give each session its own tool credential take the goal (claude, cursor, antigravity, copilot, qoder, fx); default there: the first of those it has.
     #[serde(default)]
     pub agent_id: Option<String>,
     /// Agent mode, e.g. "build" or "plan".
@@ -480,7 +480,7 @@ pub(crate) struct DelegateArgs {
     /// The computer to run on: "self" (default), or the name of a linked computer from fleet.describe (e.g. "mini"); cwd is then a directory on that computer.
     #[serde(default)]
     pub machine: Option<String>,
-    /// Not used to place an agent (agents no longer run in terminal panes); a terminal session id this computer does not have is still refused.
+    /// Ignored when placing the agent; a Terminal session id this computer does not have is refused.
     #[serde(default)]
     pub terminal: Option<String>,
     /// Optional task_id of a previous completed/idle sub-task you created: sends this goal as a follow-up in that same warm agent session instead of cold-starting a new session.
@@ -968,7 +968,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "exec.run",
-        description = "Run a shell command in a visible pane on this computer or a linked machine (blocks <=45s, else returns task_id). Prefer this over SSH or tasks.delegate for commands/scripts."
+        description = "Run a shell command in a Terminal on this computer or a linked one. Returns its exit code and output within timeout_s (<=45s), else a task_id while it keeps running. Use it, with name and ready, for anything that must keep running (dev server, watcher, daemon, long build): a Terminal survives a Muqun Gateway restart, while what you start in the background with your own shell tool is stopped then. Prefer this over SSH or tasks.delegate for commands and scripts."
     )]
     async fn exec_run(
         &self,
@@ -1113,7 +1113,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.delegate",
-        description = "Delegate a goal to a coding agent on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for single-wakeup parallel fan-out). Returns task_id; end your turn for long jobs."
+        description = "Delegate a goal to a coding agent session on this computer or a linked machine (supports reuse_task_id for warm local sessions and barrier_group for single-wakeup parallel fan-out). Returns task_id; end your turn for long jobs. A session on a linked computer can only read and complete its own task there: it cannot run commands or hand work on through Muqun."
     )]
     async fn tasks_delegate(
         &self,
@@ -1233,7 +1233,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.wait",
-        description = "Wait <=45s for one task_id or parallel task_ids (up to 16, wait_for: \"all\"|\"any\") to settle; returns compact redacted summary and key_errors. For long jobs, end your turn instead of polling."
+        description = "Wait <=45s for one task_id (or a named exec.run command: name) or parallel task_ids (up to 16, wait_for: \"all\"|\"any\") to settle; returns compact redacted summary, key_errors and a command's latest output (stdout_tail). For long jobs, end your turn instead of polling."
     )]
     async fn tasks_wait(
         &self,
@@ -1404,7 +1404,7 @@ impl MuqunMcp {
 
     #[tool(
         name = "tasks.read",
-        description = "Read a delegated task's summary or timeline. Omit task_id to check your own active Muqun task and user-named machines (mentions)."
+        description = "Read a delegated task's summary or timeline. Omit task_id to check your own active Muqun task and user-named machines (mentions); what: \"commands\" lists the named commands you started with exec.run."
     )]
     async fn tasks_read(
         &self,
@@ -1520,7 +1520,10 @@ impl MuqunMcp {
         )
     }
 
-    #[tool(name = "tasks.cancel", description = "Interrupt a task you created.")]
+    #[tool(
+        name = "tasks.cancel",
+        description = "Interrupt a task you created, by task_id or (a command started with exec.run name) by name. A command gets Ctrl-C."
+    )]
     async fn tasks_cancel(
         &self,
         Parameters(args): Parameters<CancelArgs>,
@@ -2002,7 +2005,13 @@ pub(crate) fn instructions_for(
     let about = "Muqun Gateway on this computer. Use fleet.describe for capabilities/peers, \
                  exec.run for commands/scripts (prefer over SSH), and tasks.delegate for \
                  sub-tasks (use barrier_group for single-wakeup parallel fan-out; end your \
-                 turn for long jobs). Use hub.search_tools and hub.call_tool to discover \
+                 turn for long jobs). Anything that must keep running -- a dev server, a \
+                 watcher, a daemon, a long build -- start with exec.run and a name (e.g. \
+                 exec.run(cwd, command: \"npm run dev\", name: \"web\", ready: \"Local:\")), \
+                 never in the background of your own shell tool: Muqun Gateway stops those \
+                 when it restarts or updates, while an exec.run Terminal keeps running. Find \
+                 it again with tasks.read(what: \"commands\"), read it with tasks.wait(name) \
+                 and stop it with tasks.cancel(name). Use hub.search_tools and hub.call_tool to discover \
                  and invoke external MCP servers configured in Muqun's unified MCP Hub. \
                  Detailed playbooks are published as Skills over MCP (skill://muqun/... \
                  or skills.read). Do not restate the completion protocol in a delegated goal.";

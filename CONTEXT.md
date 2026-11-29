@@ -207,6 +207,10 @@ identifier remains only for migration compatibility.
   routes except `complete`, `subscribe_tasks`, `GET /api/fleet/self`,
   its own `DELETE /api/pairings/{id}`); `require_device` refuses it with
   `peer_forbidden`. `fleet.accept_delegations` is the accept switch.
+  A linked computer's agent goal runs only on an agent with
+  `AgentPort::scoped_session_credentials` (the ACP drivers), in a session
+  with a task-session credential (`mcp/session_tokens.rs`); other agents
+  refuse it with `delegation_scope_unsupported`.
   `exec.run(machine)` uses `POST /api/tasks` with `kind: command` to run a
   short command on a peer without starting an agent. It retains a command
   mirror and returns bounded output through `tasks.wait`; the receiver
@@ -232,6 +236,13 @@ identifier remains only for migration compatibility.
   `auth.rs`), the tools in `tools.rs` (which file what they start under
   the calling task through `lineage.rs`), assistant tokens (`tokens.rs`,
   `tokens_sqlite.rs`, pane-bound issue and sweep in `issue.rs`,
+  task-session credentials for sessions started for another computer's task
+  in `session_tokens.rs` -- minted per task, given only in that session's
+  ACP `mcpServers`, limited to its own `tasks.read`/`tasks.complete`
+  (`ALLOWED_TOOLS`), dead when the task ends and revoked then, on session
+  deletion and at every start, which also fails such tasks left open;
+  `task_scoped_sessions` records those sessions so the ACP driver never
+  gives one the shared credential (`AcpDriver::start_servers` fails closed),
   `/api/mcp/tokens*` in `token_routes.rs`), per-host client config in
   `hosts.rs`, and the server handed to the session agents the gateway
   drives (`inject.rs`: OpenCode's runtime API and the ACP drivers' session

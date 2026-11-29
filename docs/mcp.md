@@ -36,8 +36,10 @@ the assistant starts is a task, so the phone sees it.
 > calling `exec.run` at all -- leave it on approval if you want to see each
 > command first.
 >
-> A delegated session is an ordinary agent session with the same `muqun`
-> tools, so it can delegate again. P1 does not bound that recursion.
+> A session delegated on this computer is an ordinary agent session with the
+> same `muqun` tools, so it can delegate again. P1 does not bound that
+> recursion. A session started for another computer's task cannot: see
+> [Delegating to another computer](#delegating-to-another-computer).
 
 ### What pane binding is
 
@@ -121,6 +123,12 @@ issued it.
   denies subsequent MCP calls immediately and prevents renewal; the sweep
   also revokes those rows. Revoking one token does not prevent an authorized
   helper from obtaining another token for a retained task.
+- **Task-session** (a session started for a task another computer sent).
+  A `kind: "task"` row bound to that task, labelled `<agent> (task session)`,
+  handed to the session alone in ACP `session/new` `mcpServers`; it is never
+  written to a file or passed to any helper. See [Delegating to another
+  computer](#delegating-to-another-computer) for what it may do and when
+  it dies.
 - **OpenCode run by hand** is not pane-bound by itself: it reads
   `MUQUN_MCP_TOKEN` from its environment. From inside a pane the gateway
   manages, `export MUQUN_MCP_TOKEN=$(muqun-gateway mcp token-helper --bearer)`
@@ -230,6 +238,8 @@ Error codes:
 | `machine_unknown` | `machine` names neither this computer nor a linked one; the message lists the names that work. |
 | `machine_unreachable` | `fleet.describe` or `tasks.delegate` named a linked computer that does not answer now; nothing was started there. |
 | `children_open` | `tasks.complete` (done) on a task with a sub-task that has not ended -- working, paused (`idle_unconfirmed`) or `waiting`: the message names each ("mini is still on 'Checking Xcode version'; wait for it or cancel it."). `outcome: "blocked"` is still taken. A done marker line, or the owner confirming from the phone, still ends such a task: the rule is the agent's tool call only. |
+| `not_permitted` | The caller holds a task-session credential (a session started for another computer's task), and the tool is not one it may call. |
+| `delegation_scope_unsupported` | Another computer's goal named an agent that gives all its sessions one shared credential (OpenCode, DeepSeek, Codex, Pi, T3 Code); for `tasks.delegate(machine)`, the linked computer said so, or it runs a gateway too old to isolate one. Nothing was started. |
 | `delegation_loop` | Remote delegation or execution named a linked computer from a task another computer handed here (itself or an ancestor `origin: "peer"`); nothing is forwarded. |
 | `lineage_unresolved` | A legacy credential has no explicit remote grant, or a bound credential's stored ancestry is missing, ambiguous or unavailable. Nothing was forwarded. Reconnect a legacy host through supported registration; shared runtime execution never inspects provider history. |
 | `delegations_disabled` | `tasks.delegate` named a linked computer whose owner switched off work from other computers. |
@@ -819,17 +829,49 @@ named from the device record its token belongs to); this computer keeps a
 mirror of it under the caller's task, `binding: {kind: "peer", peer_id,
 peer_server_id, remote_task_id, peer_name}`.
 
-- The receiving computer refuses an agent goal with
-  `delegation_scope_unsupported`. Every session adapter gives its sessions
-  one shared, runtime-bound MCP credential (OpenCode's service, the Codex
-  daemon, DeepSeek, Pi, and the ACP drivers' driver-wide `mcpServers`), and
-  forwarding through such a credential is not tied to a task, so the session
-  started for another computer's goal could hand work on to a third computer
-  (or to a local task that does). The pane that used to take these goals with
-  a pane-bound credential is gone with pane agents. Lifting this needs a
-  task-bound token per delegated session (ACP `session/new` `mcpServers`
-  per session); the wire between gateways does not change. Commands
-  (`exec.run(machine)`) still run there.
+- The receiving computer runs the goal in a new session of an agent that
+  can give one session MCP servers of its own: Claude Code, Cursor,
+  Antigravity, Copilot CLI, Qoder CLI or FX (the ACP drivers). Without
+  `agent_id` it takes the first of those attached, in the usual preference
+  order. OpenCode, DeepSeek, Codex (shared daemon), Pi (one environment for
+  every child) and T3 Code (no MCP) give all their sessions one credential,
+  so a goal for them is refused with `delegation_scope_unsupported` before
+  anything is made. A goal into an existing session, or with
+  `computer_ids`, is refused the same way.
+- That session's credential is its own: a task token minted for that task
+  (store: the `mcp` namespace's `assistant_tokens`, `kind: "task"`), given
+  in that session's `session/new` `mcpServers` instead of the agent's shared
+  one. It may call `tasks.read` and `tasks.complete` for its own task only
+  (another task id is `task_not_found`), `skills.read`, and `hub.*` with the
+  scope a task from another computer already has there (upstreams with
+  scope `all` only); `tools/list` shows nothing else, and every other tool
+  -- `tasks.delegate` and `exec.run` with or without `machine`, `fleet.*`,
+  `files.present`, `tasks.wait`, `tasks.cancel` -- answers `not_permitted`.
+- It is good only while the task is open and was never reopened from an
+  end: from the moment the task is `done`, `failed`, `cancelled` or deleted
+  `/mcp` answers it `403 task_not_available`, and its row is revoked at once
+  (or by the 60 s sweep). Deleting the session revokes it too. Its expiry
+  is 7 days. At startup, before `/mcp` serves, every such task still open
+  fails with "the gateway restarted while this task from another computer
+  ran; its session was stopped and its credential revoked", and every
+  task-session token left is revoked: none outlives the process that held
+  it. The mirror on the sending computer follows it to `failed`.
+- The sessions started this way are recorded (`task_scoped_sessions`, its
+  own store namespace). The ACP driver gives such a session its own servers
+  again on `session/load` and `session/resume` within the same run, and no
+  servers at all after a restart; a fork of it gets none either. A session
+  the store marks restricted, or any loaded session when the store cannot be
+  read, also gets none: only a session the store shows to be ordinary gets
+  the agent's shared credential. Since such a session can never hold the
+  shared credential, it does not withhold that credential from the agent's
+  other sessions (see `RuntimeBlock`); a restricted session not recorded
+  this way still does.
+- Progress, completion and cancellation use the existing task channel: the
+  mirror follows the task there, and `tasks.cancel` on the mirror interrupts
+  the session there. The wire between gateways is unchanged; an older
+  gateway answers such a goal as it did (in a pane, or with the same typed
+  `delegation_scope_unsupported`), never a hang. Commands
+  (`exec.run(machine)`) run there as before.
 - A computer not heard from in the last 2 minutes is checked first; if it
   still does not answer, `machine_unreachable` and nothing is created.
 - One hop only: an agent working on a task another computer handed here

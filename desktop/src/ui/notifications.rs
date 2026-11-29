@@ -110,6 +110,13 @@ fn file_lookup(k: &Kit, found: super::file_lookup::Summary, language: Language) 
     if found.retry {
         item = item.child(action(k, copy::tr(language, "Retry"), |s| s.retry_lookup()));
     }
+    if found.widen {
+        item = item.child(action(
+            k,
+            copy::tr(language, "Look on other computers"),
+            |s| s.widen_lookup(),
+        ));
+    }
     item
 }
 

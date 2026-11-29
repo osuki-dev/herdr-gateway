@@ -1481,5 +1481,6 @@
   "{computers} could not be reached.": "{computers} ist nicht erreichbar.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} kann noch keine Dateien für andere Computer öffnen. Aktualisiere sein Muqun Gateway.",
   "{computers} refused this desktop. Pair it again.": "{computers} hat diesen Desktop abgelehnt. Koppele ihn erneut.",
-  "{computers} is not paired with this desktop.": "{computers} ist nicht mit diesem Desktop gekoppelt."
+  "{computers} is not paired with this desktop.": "{computers} ist nicht mit diesem Desktop gekoppelt.",
+  "Look on other computers": "Auf anderen Computern suchen"
 }

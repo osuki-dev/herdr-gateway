@@ -2,14 +2,19 @@
 //! ones.
 //!
 //! A timeline names files by path: in a tool card that ran on another
-//! computer (its result's `server_id` says which), or in plain prose. A path
-//! that carries its computer opens there. A bare one opens here when it is
-//! here; otherwise each linked computer this desktop is paired with is asked,
-//! at once, through its own `files.present` policy (`POST
-//! /api/mcp/files/present`, the explicit-file read the App uses for another
-//! computer's file) with this desktop's own credential for it. One that has
-//! it opens it in the viewer; two or more are offered to choose from; none
-//! says which computers were asked and which could not be.
+//! computer (its result's `server_id` says which), or in plain prose. Both
+//! come from agent output, which untrusted content can steer, so a reference
+//! never picks a credential by itself: a named computer is used only when
+//! this desktop is paired with it and the session's own Muqun calls ran
+//! there. A bare path opens here when it is here; otherwise the computers the
+//! session's calls ran on are asked, at once, through their `files.present`
+//! policy (`POST /api/mcp/files/present`, the explicit-file read the App uses
+//! for another computer's file) with this desktop's own credential for each.
+//! One that has it opens it, the viewer naming the computer; two or more are
+//! offered to choose from. Other paired computers are asked only when the
+//! owner says so ("Look on other computers"), and what that finds is always
+//! offered as a choice. A failure says which computers were asked and which
+//! could not be.
 
 use muqun_gateway::agents::{AgentPart, TimelineItem};
 
@@ -27,6 +32,10 @@ pub struct FileLookup {
     pub attempt: u64,
     pub path: String,
     pub asked: Vec<(String, Option<FileProbe>)>,
+    /// Paired computers not asked yet: asked only on the owner's word.
+    pub others: Vec<String>,
+    /// The owner widened the search to `others`: anything found is a choice.
+    pub widened: bool,
 }
 
 /// Where a lookup stands.
@@ -61,7 +70,7 @@ impl FileLookup {
             .collect();
         match found.len() {
             0 => Outcome::Failed,
-            1 => Outcome::Open(found.remove(0)),
+            1 if !self.widened => Outcome::Open(found.remove(0)),
             _ => Outcome::Choose(found),
         }
     }
@@ -179,6 +188,8 @@ pub struct Summary {
     /// Computers to open it from (id, name): the picker.
     pub choices: Vec<(String, String)>,
     pub retry: bool,
+    /// Offer to ask the paired computers not asked yet.
+    pub widen: bool,
 }
 
 impl UiState {
@@ -194,24 +205,19 @@ impl UiState {
         }
         let session = self.active_session_computer();
         if let Some(origin) = origin.filter(|o| Self::is_remote_computer_id(o) && *o != session) {
-            if self.remote_gateway_for(origin).is_some() {
+            // Agent output names the computer: believed only for one this
+            // desktop is paired with and the session's own calls ran on.
+            if self.remote_gateway_for(origin).is_some()
+                && self.touched_computers().iter().any(|c| c == origin)
+            {
                 self.file_lookup = None;
                 self.open_computer_file(origin, super::timeline::without_position(path));
                 return;
             }
-            // Neither paired nor the session's: this computer's own id, or
-            // one this desktop cannot ask. A file that is here opens here.
+            // Otherwise it is a bare path; one that is here (this computer
+            // named itself) opens here, without any credential.
             if let Some(local) = self.local_timeline_path(path) {
                 self.open_file_here(local.into());
-                return;
-            }
-            if self.is_other_linked_computer(origin) {
-                let language = self.cfg.general.language;
-                let line = probe_line(language, &self.computer_name(origin), &FileProbe::NotPaired);
-                self.toast_error(
-                    tr_ref(language, "Could not open this file"),
-                    Some(format!("{line}\n{path}")),
-                );
                 return;
             }
         }
@@ -228,26 +234,28 @@ impl UiState {
         }
     }
 
-    /// A linked computer of this computer's gateway that is not this one.
-    fn is_other_linked_computer(&self, id: &str) -> bool {
-        self.peers.iter().any(|p| {
-            !matches!(p.server_id.as_str(), "self" | "local")
-                && (p.server_id == id || p.machine_id.as_deref() == Some(id))
-        })
-    }
-
-    /// Ask the linked computers for `path`, which is not on this one.
+    /// Ask the computers the session's calls ran on for `path`, which is
+    /// not on this one; the other paired ones wait for the owner's word.
     fn look_elsewhere(&mut self, path: &str) {
         let language = self.cfg.general.language;
         let file = super::timeline::without_position(path).to_string();
-        let asked = if is_rooted(&file) {
-            let touched = self.touched_computers();
+        let (touched, others) = if is_rooted(&file) {
             let paired = self.paired_computers();
-            candidates(&file, &touched, &paired, |c| self.known_family(c))
+            let os = |c: &str| self.known_family(c);
+            let ran_on = self.touched_computers();
+            let touched: Vec<String> = candidates(&file, &ran_on, &paired, os)
+                .into_iter()
+                .filter(|c| ran_on.contains(c))
+                .collect();
+            let others: Vec<String> = candidates(&file, &[], &paired, os)
+                .into_iter()
+                .filter(|c| !touched.contains(c))
+                .collect();
+            (touched, others)
         } else {
-            Vec::new()
+            (Vec::new(), Vec::new())
         };
-        if asked.is_empty() {
+        if touched.is_empty() && others.is_empty() {
             self.file_lookup = None;
             self.toast(
                 tr_ref(language, "File not found on this computer"),
@@ -255,22 +263,42 @@ impl UiState {
             );
             return;
         }
-        self.start_lookup(file, asked);
+        self.start_lookup(file, Vec::new(), touched, others, false);
     }
 
-    fn start_lookup(&mut self, path: String, computers: Vec<String>) {
+    /// Ask `computers` for `path`, keeping the answers already in `asked`.
+    fn start_lookup(
+        &mut self,
+        path: String,
+        mut asked: Vec<(String, Option<FileProbe>)>,
+        computers: Vec<String>,
+        others: Vec<String>,
+        widened: bool,
+    ) {
         self.file_lookup_attempts += 1;
         let attempt = self.file_lookup_attempts;
+        asked.extend(computers.iter().map(|c| (c.clone(), None)));
         self.file_lookup = Some(FileLookup {
             attempt,
             path: path.clone(),
-            asked: computers.iter().map(|c| (c.clone(), None)).collect(),
+            asked,
+            others,
+            widened,
         });
-        self.send(Command::LocateFile {
-            attempt,
-            path,
-            computers,
-        });
+        if !computers.is_empty() {
+            self.send(Command::LocateFile {
+                attempt,
+                path,
+                computers,
+            });
+        }
+    }
+
+    /// The owner asked to look on the paired computers not asked yet.
+    pub fn widen_lookup(&mut self) {
+        if let Some(lookup) = self.file_lookup.take() {
+            self.start_lookup(lookup.path, lookup.asked, lookup.others, Vec::new(), true);
+        }
     }
 
     /// One computer answered `Command::LocateFile`.
@@ -299,7 +327,13 @@ impl UiState {
     pub fn retry_lookup(&mut self) {
         if let Some(lookup) = self.file_lookup.take() {
             let computers = lookup.asked.into_iter().map(|(c, _)| c).collect();
-            self.start_lookup(lookup.path, computers);
+            self.start_lookup(
+                lookup.path,
+                Vec::new(),
+                computers,
+                lookup.others,
+                lookup.widened,
+            );
         }
     }
 
@@ -319,6 +353,7 @@ impl UiState {
                 detail: lookup.path.clone(),
                 choices: Vec::new(),
                 retry: false,
+                widen: false,
             },
             Outcome::Choose(found) => Summary {
                 title: tr_ref(language, "Open from which computer?").to_string(),
@@ -332,6 +367,7 @@ impl UiState {
                     .map(|id| (id.clone(), self.computer_name(id)))
                     .collect(),
                 retry: false,
+                widen: false,
             },
             // Opened as it arrives; drawn only for the frame in between.
             Outcome::Open(_) => return None,
@@ -376,6 +412,7 @@ impl UiState {
                     detail: lines.join("\n"),
                     choices: Vec::new(),
                     retry: lookup.retryable(),
+                    widen: !lookup.widened && !lookup.others.is_empty(),
                 }
             }
         })
@@ -414,24 +451,14 @@ impl UiState {
                 continue;
             };
             let Some(m) = tv::muqun(call) else { continue };
-            let id = m
-                .server_id
-                .filter(|id| self.cfg.computers.contains_key(id))
-                .or_else(|| self.computer_named(m.machine.as_deref()?));
+            // The gateway's record of where the call ran, never the
+            // computer's name as the output words it.
+            let id = m.server_id.filter(|id| self.cfg.computers.contains_key(id));
             if let Some(id) = id.filter(|id| !out.contains(id)) {
                 out.push(id);
             }
         }
         out
-    }
-
-    /// The paired computer called `name`.
-    fn computer_named(&self, name: &str) -> Option<String> {
-        self.cfg
-            .computers
-            .keys()
-            .find(|id| self.computer_name(id).eq_ignore_ascii_case(name))
-            .cloned()
     }
 
     /// The kind of computer `id` is, as the session's fleet calls described it.

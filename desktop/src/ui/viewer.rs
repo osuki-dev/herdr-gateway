@@ -83,6 +83,7 @@ impl UiState {
                 let asid = self.selected.clone()?;
                 Some(crate::model::commands::Command::ReadRemoteFile {
                     asid: muqun_gateway::agents::AgentSessionId(asid),
+                    computer: active_comp.clone(),
                     path: path.clone(),
                 })
             });
@@ -390,18 +391,18 @@ impl UiState {
         };
     }
 
-    /// A remote file read finished: `Command::ReadRemoteFile` (no
-    /// `computer`: the session's) or `Command::ReadComputerFile` (that
-    /// computer's, so the same path from another computer is left alone).
+    /// A remote file read finished (`Command::ReadRemoteFile` or
+    /// `Command::ReadComputerFile`). Shown only in a viewer waiting for that
+    /// path from that same computer: the same path from another computer is
+    /// another file.
     pub fn remote_file_loaded(
         &mut self,
-        computer: Option<&str>,
+        computer: &str,
         path: &str,
         result: Result<crate::hub::RemoteFile, String>,
     ) {
         let Some(v) = self.viewer.as_mut().filter(|v| {
-            v.remote_path.as_deref() == Some(path)
-                && computer.is_none_or(|c| v.remote_computer.as_deref() == Some(c))
+            v.remote_path.as_deref() == Some(path) && v.remote_computer.as_deref() == Some(computer)
         }) else {
             return;
         };
@@ -680,13 +681,43 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         .grow(1.0)
         .shrink()
         .gap(2.0)
-        .child(
-            text(v.name.clone())
+        .child({
+            let name = text(v.name.clone())
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate_middle()
-                .help_when_truncated(v.name.clone()),
-        )
+                .help_when_truncated(v.name.clone());
+            // Another computer's file says whose it is, up front.
+            match &v.remote_computer {
+                Some(comp) => row()
+                    .key("viewer-source")
+                    .gap(8.0)
+                    .center_y()
+                    .child(name.shrink())
+                    .child(
+                        row()
+                            .key("viewer-computer")
+                            .gap(5.0)
+                            .px(8.0)
+                            .py(2.0)
+                            .center_y()
+                            .radius(k.radius.sm)
+                            .fill(k.alpha(k.c.icon_accent, 0.14))
+                            .child(
+                                rune::icon(&super::parts::glyphs::COMPUTER, 12.0)
+                                    .color(k.c.icon_accent)
+                                    .a11y_hidden(),
+                            )
+                            .child(
+                                text(s.computer_name(comp))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .single_line(),
+                            ),
+                    ),
+                None => name,
+            }
+        })
         .child(
             text(meta_line(v, language))
                 .font(k.ty.small)
@@ -1489,14 +1520,14 @@ mod tests {
         assert!(
             sent.iter().any(|cmd| matches!(
                 cmd,
-                crate::model::commands::Command::ReadRemoteFile { asid, path }
+                crate::model::commands::Command::ReadRemoteFile { asid, path, .. }
                     if asid.0 == "sess-remote" && path == "/Users/mini/work/main.rs"
             )),
             "expected ReadRemoteFile in {sent:?}"
         );
 
         s.remote_file_loaded(
-            None,
+            "mini",
             "/Users/mini/work/main.rs",
             Ok(crate::hub::RemoteFile {
                 name: "main.rs".into(),

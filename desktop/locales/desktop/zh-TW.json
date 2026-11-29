@@ -1493,5 +1493,6 @@
   "{computers} could not be reached.": "無法連線到 {computers}。",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} 還不能為其他電腦開啟檔案，請更新它的 Muqun Gateway。",
   "{computers} refused this desktop. Pair it again.": "{computers} 拒絕了此桌面端，請重新配對。",
-  "{computers} is not paired with this desktop.": "{computers} 尚未與此桌面端配對。"
+  "{computers} is not paired with this desktop.": "{computers} 尚未與此桌面端配對。",
+  "Look on other computers": "在其他電腦上尋找"
 }

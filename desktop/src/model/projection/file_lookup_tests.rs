@@ -176,6 +176,13 @@ fn desktop(
             cfg.computers.insert(id.to_string(), profile.clone());
         }
     });
+    ui.sessions.push(
+        serde_json::from_value(json!({
+            "asid": "here", "agent_id": "codex", "title": "t", "status": "idle",
+            "directory": "/tmp", "updated_ms": 1,
+        }))
+        .unwrap(),
+    );
     ui.selected = Some("here".into());
     ui.timelines
         .entry("here".into())
@@ -252,7 +259,10 @@ async fn a_reference_that_names_its_computer_opens_there_without_its_position() 
             ("mini-id", profile("mini", &mini)),
             ("studio-id", profile("studio", &studio)),
         ],
-        vec![],
+        vec![
+            ran_on("t1", "mini", "mini-id"),
+            ran_on("t2", "studio", "studio-id"),
+        ],
     );
 
     ui.open_timeline_file_on(&format!("{path}:3:1"), Some("mini-id"));
@@ -280,7 +290,10 @@ async fn a_bare_path_missing_here_opens_on_the_one_computer_that_has_it() {
             ("mini-id", profile("mini", &mini)),
             ("studio-id", profile("studio", &studio)),
         ],
-        vec![],
+        vec![
+            ran_on("t1", "mini", "mini-id"),
+            ran_on("t2", "studio", "studio-id"),
+        ],
     );
 
     ui.open_timeline_file(&format!("{path}#L4"));
@@ -300,14 +313,17 @@ async fn a_path_on_two_computers_is_offered_to_choose_from_with_the_sessions_own
     let path = "/Users/okk/report.pdf";
     let mini = fake_computer("mini-id", true, &[(path, b"%PDF mini".to_vec())]).await;
     let studio = fake_computer("studio-id", true, &[(path, b"%PDF studio".to_vec())]).await;
-    // The session ran a command on studio, so studio is asked first though
-    // mini sorts first by name.
+    // The session ran a command on studio last, so studio is asked first
+    // though mini sorts first by name.
     let (mut ui, core, mut rx) = desktop(
         &[
             ("mini-id", profile("mini", &mini)),
             ("studio-id", profile("studio", &studio)),
         ],
-        vec![ran_on("t1", "studio", "studio-id")],
+        vec![
+            ran_on("t1", "mini", "mini-id"),
+            ran_on("t2", "studio", "studio-id"),
+        ],
     );
 
     ui.open_timeline_file(path);
@@ -355,7 +371,12 @@ async fn an_unreachable_computer_is_reported_as_unreachable_not_as_missing() {
             ("old-id", profile("old", &old)),
             ("imp-id", profile("imp", &impostor)),
         ],
-        vec![],
+        vec![
+            ran_on("t1", "mini", "mini-id"),
+            ran_on("t2", "studio", "studio-id"),
+            ran_on("t3", "old", "old-id"),
+            ran_on("t4", "imp", "imp-id"),
+        ],
     );
 
     ui.open_timeline_file(path);
@@ -386,7 +407,10 @@ async fn an_unreachable_computer_is_reported_as_unreachable_not_as_missing() {
 
 #[tokio::test]
 async fn a_late_answer_to_an_earlier_lookup_changes_nothing() {
-    let (mut ui, _core, _rx) = desktop(&[("mini-id", profile("mini", DOWN))], vec![]);
+    let (mut ui, _core, _rx) = desktop(
+        &[("mini-id", profile("mini", DOWN))],
+        vec![ran_on("t1", "mini", "mini-id")],
+    );
     ui.open_timeline_file("/Users/okk/a.png");
     let first = ui.file_lookup.as_ref().unwrap().attempt;
     ui.retry_lookup();
@@ -509,12 +533,105 @@ fn in_a_session_on_another_computer_a_bare_path_goes_to_it_without_its_position(
     let sent: Vec<Command> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
     assert!(
         sent.iter().any(|c| matches!(c,
-            Command::ReadRemoteFile { asid, path }
-                if asid.0 == "sess-remote" && path == "/Users/mini/work/main.rs")),
+            Command::ReadRemoteFile { asid, path, computer }
+                if asid.0 == "sess-remote" && computer == "mini-id" && path == "/Users/mini/work/main.rs")),
         "{sent:?}"
     );
     assert_eq!(
         shown(&ui),
         (Some("mini-id"), Some("/Users/mini/work/main.rs"))
+    );
+}
+
+#[tokio::test]
+async fn an_origin_the_session_never_ran_on_or_unknown_here_is_not_believed() {
+    let path = "/Users/okk/muqun/desktop-native-actual.png";
+    let mini = fake_computer("mini-id", true, &[(path, png())]).await;
+    let studio = fake_computer("studio-id", true, &[(path, b"other".to_vec())]).await;
+    let (mut ui, core, mut rx) = desktop(
+        &[
+            ("mini-id", profile("mini", &mini)),
+            ("studio-id", profile("studio", &studio)),
+        ],
+        vec![ran_on("t1", "mini", "mini-id")],
+    );
+
+    // Paired, but the session never ran anything there; then unknown here.
+    for origin in ["studio-id", "ghost-id"] {
+        // The owner closes the viewer and clicks again in the session.
+        ui.close_viewer();
+        ui.selected = Some("here".into());
+        ui.open_timeline_file_on(path, Some(origin));
+        let ran = settle(&mut ui, &core, &mut rx).await;
+        assert!(
+            matches!(ran.as_slice(), [Command::LocateFile { computers, .. }, Command::ReadComputerFile { computer, .. }]
+                if computers == &["mini-id"] && computer == "mini-id"),
+            "{origin}: {ran:?}"
+        );
+        assert_eq!(shown(&ui), (Some("mini-id"), Some(path)), "{origin}");
+    }
+}
+
+#[tokio::test]
+async fn other_computers_are_asked_only_on_the_owners_word_and_offered_as_a_choice() {
+    let path = "/Users/okk/muqun/desktop-native-actual.png";
+    let studio = fake_computer("studio-id", true, &[(path, png())]).await;
+    let (mut ui, core, mut rx) = desktop(&[("studio-id", profile("studio", &studio))], vec![]);
+
+    ui.open_timeline_file(path);
+    let ran = settle(&mut ui, &core, &mut rx).await;
+    assert!(
+        ran.is_empty(),
+        "nothing asked of a computer the session never used: {ran:?}"
+    );
+    assert!(ui.viewer.is_none());
+    assert!(ui.file_lookup_summary().unwrap().widen);
+
+    ui.widen_lookup();
+    let ran = settle(&mut ui, &core, &mut rx).await;
+    assert!(
+        matches!(&ran[0], Command::LocateFile { computers, .. } if computers == &["studio-id"])
+    );
+    // A single hit found by widening is still the owner's choice.
+    assert!(ui.viewer.is_none());
+    assert_eq!(
+        ui.file_lookup.as_ref().unwrap().outcome(),
+        Outcome::Choose(vec!["studio-id".into()])
+    );
+}
+
+#[test]
+fn an_answer_from_another_computer_never_fills_the_viewer() {
+    let (tx, _rx) = commands::channel();
+    let mut ui = UiState::new(tx);
+    ui.cfg.general.files_in_editor = false;
+    let path = "/Users/okk/notes.txt";
+    ui.open_computer_file("mini-id", path);
+    let file = |text: &str| crate::hub::RemoteFile {
+        name: "notes.txt".into(),
+        mime: Some("text/plain".into()),
+        size: None,
+        bytes: text.as_bytes().to_vec(),
+    };
+    ui.apply_updates(vec![
+        crate::model::inbox::Update::ComputerFileLoaded {
+            computer: "studio-id".into(),
+            path: path.into(),
+            result: Ok(file("studio's")),
+        },
+        crate::model::inbox::Update::RemoteFileLoaded {
+            computer: "studio-id".into(),
+            path: path.into(),
+            result: Ok(file("studio's")),
+        },
+    ]);
+    assert!(matches!(ui.viewer.as_ref().unwrap().body, Body::Loading));
+    ui.apply_updates(vec![crate::model::inbox::Update::ComputerFileLoaded {
+        computer: "mini-id".into(),
+        path: path.into(),
+        result: Ok(file("mini's")),
+    }]);
+    assert!(
+        matches!(&ui.viewer.as_ref().unwrap().body, Body::Text { text, .. } if &**text == "mini's")
     );
 }

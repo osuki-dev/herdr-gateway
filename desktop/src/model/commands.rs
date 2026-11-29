@@ -67,6 +67,8 @@ pub enum Command {
     /// Read one file from the active remote computer through its Gateway.
     ReadRemoteFile {
         asid: AgentSessionId,
+        /// The session's computer: the answer is shown only for it.
+        computer: String,
         path: String,
     },
     /// Ask each linked computer in `computers` whether it has `path`

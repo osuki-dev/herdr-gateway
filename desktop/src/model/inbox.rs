@@ -197,6 +197,7 @@ pub enum Update {
     },
     /// One remote file fetched over the remote computer's Gateway.
     RemoteFileLoaded {
+        computer: String,
         path: String,
         result: Result<crate::hub::RemoteFile, String>,
     },

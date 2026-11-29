@@ -28,6 +28,10 @@ fn remote_files_state(s: &mut UiState) {
             "output": { "state": "done", "exit_code": 0, "stdout_tail": MAC_SHOT, "machine": "mini", "server_id": "mini-id",
                 "files": [{ "path": MAC_SHOT, "name": "desktop-native-actual.png", "size": 48_213 }] },
         })),
+        tool_item("x2", "mcp__muqun__exec_run", "completed", json!({
+            "input": { "command": "ls ~/muqun", "cwd": "~", "machine": "studio" },
+            "output": { "state": "done", "exit_code": 0, "stdout_tail": "notes.md", "machine": "studio", "server_id": "studio-id" },
+        })),
         item("a1", Assistant, AgentPart::Text {
             text: format!("Saved the screenshot to [{MAC_SHOT}]({MAC_SHOT}). The window renders at its native size."),
         }),
@@ -74,6 +78,28 @@ fn remote_file_scenes() -> Vec<Scene> {
     use crate::hub::FileProbe;
     vec![
         ("remote-file-looking", |s| remote_files_lookup(s, &[])),
+        // Neither computer the session used has it: the others wait for
+        // the owner's word.
+        ("remote-file-widen", |s| {
+            remote_files_lookup(
+                s,
+                &[("mini-id", FileProbe::Missing), ("studio-id", FileProbe::Missing)],
+            );
+            s.demo = false;
+            s.cfg.computers.insert(
+                "lab-id".into(),
+                crate::config::ComputerProfile {
+                    name: "lab".into(),
+                    url: Some("http://lab.example:23847".into()),
+                    token: Some("scene".into()),
+                    ..Default::default()
+                },
+            );
+            if let Some(lookup) = s.file_lookup.as_mut() {
+                lookup.others = vec!["lab-id".into()];
+            }
+            s.demo = true;
+        }),
         ("remote-file-picker", |s| {
             remote_files_lookup(s, &[("mini-id", found_shot()), ("studio-id", found_shot())])
         }),

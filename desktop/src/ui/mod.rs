@@ -4265,9 +4265,11 @@ impl UiState {
                 }
                 Update::Ui(action) => self.on_action(action),
                 Update::Detail { asid, result } => self.on_detail(asid, result),
-                Update::RemoteFileLoaded { path, result } => {
-                    self.remote_file_loaded(None, &path, result)
-                }
+                Update::RemoteFileLoaded {
+                    computer,
+                    path,
+                    result,
+                } => self.remote_file_loaded(&computer, &path, result),
                 Update::FileProbed {
                     attempt,
                     computer,
@@ -4282,7 +4284,7 @@ impl UiState {
                     let result = result.map_err(|probe| {
                         file_lookup::probe_line(language, &self.computer_name(&computer), &probe)
                     });
-                    self.remote_file_loaded(Some(&computer), &path, result)
+                    self.remote_file_loaded(&computer, &path, result)
                 }
                 Update::AccountLimits { agent, limits } => {
                     self.account_limits_loading.remove(&agent);

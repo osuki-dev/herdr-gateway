@@ -1493,5 +1493,6 @@
   "{computers} could not be reached.": "{computers} could not be reached.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} cannot open files for other computers. Update its Muqun Gateway.",
   "{computers} refused this desktop. Pair it again.": "{computers} refused this desktop. Pair it again.",
-  "{computers} is not paired with this desktop.": "{computers} is not paired with this desktop."
+  "{computers} is not paired with this desktop.": "{computers} is not paired with this desktop.",
+  "Look on other computers": "Look on other computers"
 }

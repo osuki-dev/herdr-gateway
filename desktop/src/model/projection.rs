@@ -812,13 +812,21 @@ impl Core {
                     result: read.map(Box::new).map_err(|err| err.to_string()),
                 });
             }
-            Command::ReadRemoteFile { asid, path } => {
+            Command::ReadRemoteFile {
+                asid,
+                computer,
+                path,
+            } => {
                 let result = self
                     .hub
                     .read_file(&asid, &path)
                     .await
                     .map_err(|err| err.to_string());
-                self.inbox.push(Update::RemoteFileLoaded { path, result });
+                self.inbox.push(Update::RemoteFileLoaded {
+                    computer,
+                    path,
+                    result,
+                });
             }
             Command::LocateFile {
                 attempt,

@@ -1481,5 +1481,6 @@
   "{computers} could not be reached.": "Не удалось связаться с {computers}.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} пока не может открывать файлы для других компьютеров. Обновите его Muqun Gateway.",
   "{computers} refused this desktop. Pair it again.": "{computers} отклонил этот компьютер. Подключите его заново.",
-  "{computers} is not paired with this desktop.": "{computers} не подключён к этому компьютеру."
+  "{computers} is not paired with this desktop.": "{computers} не подключён к этому компьютеру.",
+  "Look on other computers": "Искать на других компьютерах"
 }

@@ -1481,5 +1481,6 @@
   "{computers} could not be reached.": "Không kết nối được với {computers}.",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} chưa thể mở tệp cho máy tính khác. Hãy cập nhật Muqun Gateway của máy đó.",
   "{computers} refused this desktop. Pair it again.": "{computers} đã từ chối máy này. Hãy ghép nối lại.",
-  "{computers} is not paired with this desktop.": "{computers} chưa được ghép nối với máy này."
+  "{computers} is not paired with this desktop.": "{computers} chưa được ghép nối với máy này.",
+  "Look on other computers": "Tìm trên máy tính khác"
 }

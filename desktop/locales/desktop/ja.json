@@ -1481,5 +1481,6 @@
   "{computers} could not be reached.": "{computers} に接続できませんでした。",
   "{computers} cannot open files for other computers. Update its Muqun Gateway.": "{computers} は他のコンピュータ向けにファイルを開けません。Muqun Gateway を更新してください。",
   "{computers} refused this desktop. Pair it again.": "{computers} がこのデスクトップを拒否しました。もう一度ペアリングしてください。",
-  "{computers} is not paired with this desktop.": "{computers} はこのデスクトップとペアリングされていません。"
+  "{computers} is not paired with this desktop.": "{computers} はこのデスクトップとペアリングされていません。",
+  "Look on other computers": "他のコンピュータで探す"
 }

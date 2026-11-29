@@ -44,9 +44,8 @@ pub(crate) fn status() -> anyhow::Result<()> {
     for session in config.sessions {
         let endpoint = backend_endpoint(&session);
         println!(
-            "session {}: backend={} endpoint={endpoint}",
-            session.id,
-            session.backend.as_str()
+            "session {}: terminal ({}) endpoint={endpoint}",
+            session.id, session.label
         );
     }
     println!("gateway: {}", lifecycle::summary()?);
@@ -812,7 +811,7 @@ struct HeaderStatus<'a> {
     devices: usize,
 }
 
-/// The persistent header: version, where the gateway listens, whether Herdr
+/// The persistent header: version, where the gateway listens, whether the terminal
 /// and the agent service answer, and how many phones are paired. Falls back
 /// to a shorter form when the full one does not fit the width.
 fn header_line(status: &HeaderStatus<'_>, width: usize) -> String {
@@ -822,7 +821,7 @@ fn header_line(status: &HeaderStatus<'_>, width: usize) -> String {
         if status.devices == 1 { "" } else { "s" }
     );
     let links = format!(
-        "Herdr {} · Agents {}",
+        "Terminal {} · Agents {}",
         status.links.herdr.label(),
         status
             .links
@@ -869,7 +868,7 @@ fn connectivity_from_discovery(value: &Value) -> Connectivity {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|backend| backend["kind"] == "herdr")
+        .filter(|backend| matches!(backend["kind"].as_str(), Some("herdr" | "herdr-core")))
         .map(|backend| backend["connected"] == true)
         .collect();
     let agents: Vec<&str> = planes["agents"]["agents"]
@@ -1782,7 +1781,7 @@ fn print_manage_screen(
     let backend_states = config
         .sessions
         .iter()
-        .map(|_| String::from("Built-in herdr-core managed by Gateway"))
+        .map(|_| String::from("Built-in terminal managed by Gateway"))
         .collect::<Vec<_>>();
     let qr_result =
         if ui.section == Section::Devices
@@ -2262,9 +2261,7 @@ fn manage_lines(
                 })
                 .collect::<Vec<_>>();
             if rows.is_empty() {
-                rows.push(ScreenLine::plain(
-                    "No backends. Open 3 Terminals to add Herdr or tmux.",
-                ));
+                rows.push(ScreenLine::plain("No terminal service is configured."));
             }
             panel(&mut body, "Terminal servers", rows, content, framed);
             body.push(ScreenLine::text(
@@ -2306,8 +2303,8 @@ fn manage_lines(
             body.push(ScreenLine::plain(""));
             body.extend(
                 word_wrap(
-                    "Terminals run in the built-in herdr-core, which keeps them running across \
-                     Gateway restarts. tmux and Herdr are no longer used.",
+                    "Terminals run in the built-in terminal service, which keeps them running across \
+                     Gateway restarts.",
                     content,
                 )
                 .into_iter()
@@ -3325,12 +3322,12 @@ mod tests {
             (
                 HeaderStatus { version: "1.2.3", listen: "0.0.0.0:23100", running: true, links: &links, devices: 2 },
                 96,
-                "Muqun Gateway v1.2.3 · Running 0.0.0.0:23100 · Herdr connected · Agents offline · 2 devices",
+                "Muqun Gateway v1.2.3 · Running 0.0.0.0:23100 · Terminal connected · Agents offline · 2 devices",
             ),
             (
                 HeaderStatus { version: "1.2.3", listen: "0.0.0.0:23100", running: true, links: &links, devices: 1 },
                 80,
-                "v1.2.3 · Running 0.0.0.0:23100 · Herdr connected · Agents offline · 1 device",
+                "v1.2.3 · Running 0.0.0.0:23100 · Terminal connected · Agents offline · 1 device",
             ),
             (
                 HeaderStatus { version: "1.2.3", listen: "127.0.0.1:23100", running: false, links: &Connectivity::default(), devices: 0 },

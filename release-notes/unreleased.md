@@ -4,15 +4,15 @@
 
 Gateway now resolves the stable and preview channels on muqun.dev. Each version has a manifest for all four Linux and macOS binaries. The installer and self-updater verify the download against its SHA-256 before running it and display the verified digest. Use `muqun-gateway update --channel preview --check` to check for a preview, and omit `--check` to install it. Installation retains the existing protection against downgrades.
 
-On a fresh computer with Muqun Desktop, Gateway can pair before Desktop opens. The installer no longer looks for tmux or Herdr and asks nothing about terminal backends.
+On a fresh computer with Muqun Desktop, Gateway can pair before Desktop opens. The installer no longer looks for tmux or any other terminal program and asks nothing about terminal backends.
 
-## Built-in terminals (herdr-core)
+## Built-in terminal
 
-Gateway now carries its own terminal server, herdr-core 0.1.22 (protocol generation 1, Apache-2.0; see `THIRD-PARTY.md`), on Linux and macOS for x86-64 and ARM64, and uses it for every terminal. You do not install herdr-core: it ships, updates and upgrades with Gateway, which writes it under its state directory and runs only that copy. There is no backend to choose any more: `setup --backend`, `setup --desktop-terminal`, the `backend` command and manage's backend actions are gone.
+Gateway now carries its own built-in terminal, on Linux and macOS for x86-64 and ARM64, and uses it for every terminal. You do not install anything: it ships, updates and upgrades with Gateway, which writes it under its state directory and runs only that copy. There is no backend to choose any more: `setup --backend`, `setup --desktop-terminal`, the `backend` command and manage's backend actions are gone.
 
-## tmux and Herdr removed
+## Earlier terminal backends removed
 
-The tmux backend, the external Herdr backend and the Muqun Desktop terminal-daemon backend are removed, together with everything that drove agents inside terminal panes:
+The tmux backend, the external Herdr terminal backend and the Muqun Desktop terminal-daemon backend are removed, together with everything that drove agents inside terminal panes:
 
 - Starting an agent in a pane, prompting, focusing or listing it, and running its skills (`POST /api/sessions/{id}/spawn`, `.../agents/spawn`, `.../tasks`, `.../agents/{target}`, `/focus`, `/send`, `/skill`) now answer `501 feature_unsupported`. `GET /api/agents/catalog` answers an empty list and `GET .../agents` an empty one, so pickers offer nothing that cannot start.
 - Delegating a task to a terminal-only agent (one with no agent-session adapter, such as amp, gemini or a custom `agent_commands` entry), or with `delivery: "pane"`, is refused at once with `feature_unsupported`; nothing is recorded. Claude Code, Codex and the other native agents take tasks as agent sessions, as before. A task an older Gateway started in a pane is marked failed with that reason on the first pass after the upgrade.
@@ -24,15 +24,15 @@ The tmux backend, the external Herdr backend and the Muqun Desktop terminal-daem
 
 You can still run any agent CLI by hand in a terminal.
 
-**What older Apps lose:** Herdr collaboration (assigning work to an agent in a pane), starting a task or an agent in a terminal pane, and the terminal agent list. Terminals, kept terminals, agent sessions and command tasks keep working.
+**What older Apps lose:** agent collaboration in terminal panes (assigning work to an agent in a pane), starting a task or an agent in a terminal pane, and the terminal agent list. Terminals, kept terminals, agent sessions and command tasks keep working.
 
-**Existing configurations:** a `config.json` naming tmux, Herdr or the Desktop terminal daemon loads as one built-in herdr-core session that keeps the first session's id, so a paired App opens it as before. On its first successful start Gateway logs once which sessions it no longer manages and writes the config back without them (a start that fails leaves the file untouched); `autostart_backends`, `agent_launch_args`, `agent_env` and `agent_trust_folders` are dropped the same way. Running tmux and Herdr sessions are never stopped, moved or adopted: they keep running outside Gateway and you can attach to them from a terminal as usual.
+**Existing configurations:** a `config.json` naming tmux, Herdr or the Desktop terminal daemon loads as one built-in terminal session that keeps the first session's id, so a paired App opens it as before. A session still labelled "Herdr Core" is shown as "Terminal"; a label you chose is kept. On its first successful start Gateway logs once which sessions it no longer manages and writes the config back without them (a start that fails leaves the file untouched); `autostart_backends`, `agent_launch_args`, `agent_env` and `agent_trust_folders` are dropped the same way. Running tmux and Herdr sessions are never stopped, moved or adopted: they keep running outside Gateway and you can attach to them from a terminal as usual.
 
-**Builds without herdr-core** (targets herdr-core has no release for) have no terminals: terminal routes answer `501 terminals_unavailable`. Pairing and agent sessions are unaffected.
+**Builds without the built-in terminal** (targets it has no release for) have no terminals: terminal routes answer `501 terminals_unavailable`. Pairing and agent sessions are unaffected.
 
-Terminals opened through the remote PTY can now be kept: a client that sends `persistent: true` gets a terminal that survives disconnects and can be reattached by the same device with `terminal_id`. A client that does not ask still gets the ephemeral terminal it always had. A device keeps at most 16 terminals, sees only its own, and the terminals of a revoked device are ended. `/api/pty/terminals` lists, creates, ends, types into and reads a device's kept terminals, and a creator can tag them with an `origin` (such as `desktop`) to find its own again. The capabilities `herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` and `pty_terminals_v2` are advertised only while herdr-core is actually running.
+Terminals opened through the remote PTY can now be kept: a client that sends `persistent: true` gets a terminal that survives disconnects and can be reattached by the same device with `terminal_id`. A client that does not ask still gets the ephemeral terminal it always had. A device keeps at most 16 terminals, sees only its own, and the terminals of a revoked device are ended. `/api/pty/terminals` lists, creates, ends, types into and reads a device's kept terminals, and a creator can tag them with an `origin` (such as `desktop`) to find its own again. The capabilities `herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` and `pty_terminals_v2` are advertised only while the built-in terminal is actually running.
 
-When a Gateway upgrade carries a newer herdr-core, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer herdr-core running. Restarting or stopping Gateway never closes terminals.
+When a Gateway upgrade carries a newer built-in terminal, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer one running. Restarting or stopping Gateway never closes terminals.
 
 ## Restarts clean up after agents
 
@@ -90,6 +90,8 @@ On macOS and on Linux without systemd, the LaunchAgent and the processes that su
 
 ## Compatibility and upgrade
 
-Linux and macOS packages are available for x86-64 and ARM64, each with herdr-core 0.1.22 built in. tmux and Herdr are no longer supported (see above). Older Apps keep using the existing endpoints and get ephemeral remote terminals; kept terminals need an App or Desktop that checks `persistent_pty_v1`. Gateway only uses a herdr-core it started from its own copy. An install set up during this preview's development whose herdr-core was started some other way reports that server as unavailable and leaves it running: stop it once as it was started (`herdr-core server stop` with the same `HC_SESSION`, `HC_SOCKET` and `XDG_STATE_HOME`; this ends the programs in its terminals) and Gateway starts its own. Existing Apps can continue using their current endpoints, except the removed pane-agent ones. Optional capabilities such as retained history windows and pending-request recovery require client support.
+Linux and macOS packages are available for x86-64 and ARM64, each with the built-in terminal. tmux and Herdr are no longer supported (see above). Older Apps keep using the existing endpoints and get ephemeral remote terminals; kept terminals need an App or Desktop that checks `persistent_pty_v1`. Gateway only uses a terminal service it started from its own copy. An install set up during this preview's development whose terminal service was started some other way reports it as unavailable and leaves it running: stop it once as it was started (`herdr-core server stop` with the same `HC_SESSION`, `HC_SOCKET` and `XDG_STATE_HOME`; this ends the programs in its terminals) and Gateway starts its own. Existing Apps can continue using their current endpoints, except the removed pane-agent ones. Optional capabilities such as retained history windows and pending-request recovery require client support.
+
+Technical: the built-in terminal is herdr-core 0.1.22 (protocol generation 1, Apache-2.0; see `THIRD-PARTY.md`).
 
 Back up the Gateway store before upgrading, particularly from an older stable release. Finish any active agent turns and restart Gateway to load the new binary; that first start rewrites a tmux/Herdr config as described above and keeps the file as it was beside it as `config.json.before-herdr-core`. Released Gateways before this one do not know the `herdr-core` backend and cannot load the rewritten file: to roll back, restore that copy. Startup applies pending store migrations. If rollback crosses a schema change, restore the database backup that matches the earlier binary. Existing transport-encrypted pairings carry over. Older unencrypted devices must pair again on a Gateway configured to require encrypted transport.

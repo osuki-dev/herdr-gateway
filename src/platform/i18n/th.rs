@@ -20,8 +20,6 @@ pub(super) const TH: &[(&str, &str)] = &[
     ("{name} finished running.", "{name} ทำงานเสร็จแล้ว"),
     ("Muqun push notifications are connected.", "การแจ้งเตือนแบบพุชของ Muqun เชื่อมต่อแล้ว"),
     ("Expo push service request failed", "คำขอไปยังบริการแจ้งเตือนแบบพุชของ Expo ล้มเหลว"),
-    ("Herdr did not return the created pane id", "Herdr ไม่ได้ส่ง id ของเพนที่สร้างขึ้นกลับมา"),
-    ("Herdr is unavailable", "เชื่อมต่อกับ Herdr ไม่ได้"),
     ("No terminal pane belongs to the calling process", "ไม่มีเพนของเทอร์มินัลที่เป็นของโปรเซสที่เรียกใช้"),
     ("Task not found", "ไม่พบงาน"),
     ("Token expired", "โทเคนหมดอายุแล้ว"),

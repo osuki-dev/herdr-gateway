@@ -547,7 +547,7 @@ if [ "$gateway_state" = running ]; then
 else
   echo "Gateway readiness: unconfirmed; check service status."
 fi
-echo "Terminals: built-in herdr-core."
+echo "Terminals: built-in."
 echo
 echo "Open the pairing QR any time with:"
 echo "  $binary manage"

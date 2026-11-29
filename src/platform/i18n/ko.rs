@@ -26,8 +26,6 @@ pub(super) const KO: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Muqun 푸시 알림이 연결되었습니다."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Expo 푸시 서비스 요청에 실패했습니다"),
-    ("Herdr did not return the created pane id", "Herdr가 생성된 패널의 id를 반환하지 않았습니다"),
-    ("Herdr is unavailable", "Herdr를 사용할 수 없습니다"),
     ("No terminal pane belongs to the calling process", "호출한 프로세스에 속한 터미널 패널이 없습니다"),
     ("Task not found", "작업을 찾을 수 없습니다"),
     ("Token expired", "토큰이 만료되었습니다"),

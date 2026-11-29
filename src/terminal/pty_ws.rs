@@ -552,7 +552,10 @@ async fn run_kept_pty(
         {
             Ok(terminal) => (terminal, false),
             Err(
-                error @ (KeptError::TooMany | KeptError::Unavailable(_) | KeptError::Invalid(..)),
+                error @ (KeptError::TooMany
+                | KeptError::Unavailable(_)
+                | KeptError::Foreign(_)
+                | KeptError::Invalid(..)),
             ) => {
                 refuse(socket, codec, error.code(), &error.message()).await;
                 return;
@@ -572,7 +575,7 @@ async fn run_kept_pty(
             socket,
             codec,
             "persistent_unavailable",
-            "herdr-core is unavailable",
+            "the terminal service is not running",
         )
         .await;
         return;
@@ -692,7 +695,7 @@ async fn run_kept_pty(
                     let _ = send_frame(
                         socket,
                         codec,
-                        &json!({"t": "error", "code": "herdr_core_disconnected", "message": "herdr-core closed the stream"})
+                        &json!({"t": "error", "code": "herdr_core_disconnected", "message": "the terminal service closed the stream"})
                             .to_string(),
                     )
                     .await;

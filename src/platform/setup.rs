@@ -203,7 +203,7 @@ pub(crate) fn ensure_terminal_session(config: &mut Config) {
 }
 
 /// Say once, where a person reads it, that sessions of the removed tmux,
-/// Herdr and Desktop-terminal backends are no longer managed.
+/// older terminal and Desktop-terminal backends are no longer managed.
 pub(crate) fn print_retired_sessions(retired: &[String]) {
     if retired.is_empty() {
         return;
@@ -212,8 +212,10 @@ pub(crate) fn print_retired_sessions(retired: &[String]) {
         "note: terminal sessions of removed backends are no longer managed: {}",
         retired.join(", ")
     );
-    println!("      any tmux or Herdr session still running keeps running outside the gateway;");
-    println!("      terminals now use the built-in herdr-core.");
+    println!(
+        "      any tmux or older terminal session still running keeps running outside the gateway;"
+    );
+    println!("      terminals now use the built-in terminal.");
 }
 
 pub(crate) fn validate_session_id(id: &str) -> anyhow::Result<()> {
@@ -290,7 +292,7 @@ pub(crate) fn import_herdr_plugin(
         &source_config_dir.join(CONFIG_FILE),
         &source_config_dir.join(PAIRING_FILE),
     )
-    .context("Herdr plugin config and pairing files are missing or inconsistent")?;
+    .context("plugin config and pairing files are missing or inconsistent")?;
     let target_config_dir = target_config_dir.unwrap_or(standalone_config_dir()?);
     let target_state_dir = target_state_dir.unwrap_or(standalone_state_dir()?);
     std::fs::create_dir_all(&target_config_dir)?;
@@ -309,7 +311,7 @@ pub(crate) fn import_herdr_plugin(
         gateway_listener_pids(source.config.port())
             .unwrap_or_default()
             .is_empty(),
-        "stop the running Herdr plugin gateway before importing its pairing identity"
+        "stop the running plugin gateway before importing its pairing identity"
     );
     let target_config_path = target_config_dir.join(CONFIG_FILE);
     let target_pairing_path = target_config_dir.join(PAIRING_FILE);
@@ -360,7 +362,7 @@ pub(crate) fn import_herdr_plugin(
     )?;
 
     println!(
-        "imported Herdr plugin pairing into {}",
+        "imported plugin pairing into {}",
         target_config_dir.display()
     );
     println!("preserved server id: {}", merged.server_id);

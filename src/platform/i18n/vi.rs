@@ -25,8 +25,6 @@ pub(super) const VI: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Thông báo đẩy của Muqun đã được kết nối."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "yêu cầu tới dịch vụ thông báo đẩy của Expo thất bại"),
-    ("Herdr did not return the created pane id", "Herdr không trả về id của ngăn vừa tạo"),
-    ("Herdr is unavailable", "không kết nối được với Herdr"),
     ("No terminal pane belongs to the calling process", "Không có pane terminal nào thuộc về tiến trình đang gọi"),
     ("Task not found", "Không tìm thấy tác vụ"),
     ("Token expired", "Token đã hết hạn"),

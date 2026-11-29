@@ -27,11 +27,6 @@ pub(super) const DE: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Muqun-Push-Benachrichtigungen sind verbunden."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Anfrage an den Expo-Push-Dienst fehlgeschlagen"),
-    (
-        "Herdr did not return the created pane id",
-        "Herdr hat die id des erstellten Panels nicht zurückgegeben",
-    ),
-    ("Herdr is unavailable", "Herdr ist nicht erreichbar"),
     ("No terminal pane belongs to the calling process", "Kein Terminal-Panel gehört zum aufrufenden Prozess"),
     ("Task not found", "Aufgabe nicht gefunden"),
     ("Token expired", "Token abgelaufen"),

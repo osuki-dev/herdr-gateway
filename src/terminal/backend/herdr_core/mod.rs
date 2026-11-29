@@ -28,7 +28,7 @@ pub mod server {
     pub const VERSION: &str = env!("MUQUN_HERDR_CORE_VERSION");
     pub const EMBEDDED: bool = false;
     pub fn session_socket(_configured: &str) -> anyhow::Result<std::path::PathBuf> {
-        anyhow::bail!("herdr-core needs a Unix host")
+        anyhow::bail!("terminals need a Unix host")
     }
 }
 
@@ -56,7 +56,7 @@ use super::{
 /// refused (`server::ensure_blocking`).
 pub const PROTOCOL_GENERATION: u32 = 1;
 pub const DEFAULT_WORKSPACE_ID: &str = "herdr-core";
-pub const DEFAULT_WORKSPACE_LABEL: &str = "Herdr Core";
+pub const DEFAULT_WORKSPACE_LABEL: &str = "Terminal";
 
 const LABEL_WORKSPACE: &str = "muqun.workspace";
 const LABEL_WORKSPACE_TITLE: &str = "muqun.workspace_label";
@@ -273,7 +273,7 @@ pub(crate) fn map_error(error: &Value) -> BackendError {
             code: kind.map(str::to_owned),
             message: error["message"]
                 .as_str()
-                .unwrap_or("herdr-core request refused")
+                .unwrap_or("terminal request refused")
                 .to_owned(),
         },
     }

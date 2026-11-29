@@ -87,6 +87,8 @@ pub(crate) fn label_checked(label: Option<&str>) -> Result<Option<&str>, KeptErr
 pub(crate) enum KeptError {
     NotConfigured,
     Unavailable(String),
+    /// A terminal server that is not this gateway's own holds the socket.
+    Foreign(String),
     TooMany,
     NotFound,
     Invalid(&'static str, &'static str),
@@ -97,7 +99,7 @@ impl KeptError {
     pub(crate) fn code(&self) -> &'static str {
         match self {
             Self::NotConfigured => "herdr_core_not_configured",
-            Self::Unavailable(_) => "herdr_core_unavailable",
+            Self::Unavailable(_) | Self::Foreign(_) => "herdr_core_unavailable",
             Self::TooMany => "too_many_terminals",
             Self::NotFound => "terminal_not_found",
             Self::Invalid(code, _) => code,
@@ -107,21 +109,22 @@ impl KeptError {
 
     pub(crate) fn message(&self) -> String {
         match self {
-            Self::NotConfigured => "this gateway has no herdr-core terminal backend".to_owned(),
-            Self::Unavailable(detail) => format!("herdr-core is unavailable: {detail}"),
+            Self::NotConfigured => "this gateway has no terminal service".to_owned(),
+            Self::Unavailable(_) => "the terminal service is not running".to_owned(),
+            Self::Foreign(_) => "another program is holding the terminal service".to_owned(),
             Self::TooMany => {
                 format!("this device already keeps {MAX_KEPT_PER_DEVICE} terminals")
             }
             Self::NotFound => "no such terminal of this device".to_owned(),
             Self::Invalid(_, message) => (*message).to_owned(),
-            Self::Backend(_) => "herdr-core request failed".to_owned(),
+            Self::Backend(_) => "terminal request failed".to_owned(),
         }
     }
 
     fn status(&self) -> StatusCode {
         match self {
             Self::NotConfigured | Self::NotFound => StatusCode::NOT_FOUND,
-            Self::Unavailable(_) => StatusCode::SERVICE_UNAVAILABLE,
+            Self::Unavailable(_) | Self::Foreign(_) => StatusCode::SERVICE_UNAVAILABLE,
             Self::TooMany => StatusCode::TOO_MANY_REQUESTS,
             Self::Invalid(..) => StatusCode::BAD_REQUEST,
             Self::Backend(_) => StatusCode::BAD_GATEWAY,
@@ -157,9 +160,38 @@ pub(crate) fn session(config: &Config) -> Option<&SessionConfig> {
 // --- server health -----------------------------------------------------------
 
 /// The supervisor's last verdict: the running version, or why it is down.
-static HEALTH: Mutex<Option<Result<String, String>>> = Mutex::new(None);
+static HEALTH: Mutex<Option<Result<String, Down>>> = Mutex::new(None);
 
-fn set_health(health: Result<String, String>) {
+/// Why the terminal server is not usable.
+#[derive(Clone, Copy, Debug, PartialEq)]
+enum Down {
+    /// Another program's server holds the socket.
+    Foreign,
+    /// Down, failing to start or upgrade, of another protocol generation, or
+    /// not checked yet.
+    Other,
+}
+
+impl KeptError {
+    fn down(&self) -> Down {
+        match self {
+            Self::Foreign(_) => Down::Foreign,
+            _ => Down::Other,
+        }
+    }
+}
+
+/// Sort a start or upgrade failure into a [`KeptError`].
+fn classify(error: anyhow::Error) -> KeptError {
+    let detail = format!("{error:#}");
+    if error.chain().any(|e| e.is::<server::ForeignServer>()) {
+        KeptError::Foreign(detail)
+    } else {
+        KeptError::Unavailable(detail)
+    }
+}
+
+fn set_health(health: Result<String, Down>) {
     *HEALTH.lock().unwrap_or_else(|e| e.into_inner()) = Some(health);
 }
 
@@ -183,11 +215,7 @@ pub(crate) fn status(config: &Config) -> serde_json::Value {
     } else {
         match &health {
             Some(Ok(_)) => None,
-            Some(Err(message)) if message.contains(server::FOREIGN_SERVER) => {
-                Some("server_foreign")
-            }
-            // Down, failing to start or upgrade, of another protocol
-            // generation, or not checked yet.
+            Some(Err(Down::Foreign)) => Some("server_foreign"),
             _ => Some("server_down"),
         }
     };
@@ -207,7 +235,7 @@ pub(crate) async fn backend(config: &Config) -> Result<(HerdrCoreBackend, String
     let root = server::binary_root().map_err(|error| KeptError::Unavailable(error.to_string()))?;
     server::ensure(socket.clone(), root)
         .await
-        .map_err(|error| KeptError::Unavailable(format!("{error:#}")))?;
+        .map_err(classify)?;
     Ok((HerdrCoreBackend::new(Some(socket)), session.id.clone()))
 }
 
@@ -220,10 +248,10 @@ pub(crate) fn supervise(state: AppState) {
         return;
     }
     if !server::EMBEDDED {
-        let message = "the configuration has a herdr-core backend, but this build does not \
-                       include herdr-core";
-        tracing::error!("{message}");
-        set_health(Err(message.to_owned()));
+        tracing::error!(
+            "the configuration has a herdr-core backend, but this build does not include herdr-core"
+        );
+        set_health(Err(Down::Other));
         return;
     }
     tokio::spawn(async move {
@@ -247,14 +275,20 @@ pub(crate) fn supervise(state: AppState) {
                 }
                 Err(error) => {
                     let message = error.message();
-                    if last_error.as_deref() != Some(message.as_str()) {
+                    let logged = match &error {
+                        KeptError::Unavailable(detail) | KeptError::Foreign(detail) => {
+                            format!("herdr-core is unavailable: {detail}")
+                        }
+                        _ => message.clone(),
+                    };
+                    if last_error.as_deref() != Some(logged.as_str()) {
                         tracing::error!(
-                            "{message}; kept terminals and the herdr-core backend are \
+                            "{logged}; kept terminals and the herdr-core backend are \
                              unavailable until it recovers"
                         );
                     }
-                    set_health(Err(message.clone()));
-                    last_error = Some(message);
+                    set_health(Err(error.down()));
+                    last_error = Some(logged);
                     tokio::time::sleep(retry).await;
                     retry = (retry * 2).min(MAX_RETRY);
                 }
@@ -538,6 +572,25 @@ mod tests {
     use super::*;
     use crate::backend::herdr_core::test_core::TestCore;
     use crate::test_support::{serve, test_state};
+
+    #[test]
+    fn a_foreign_server_is_reported_apart_from_an_outage() {
+        let state = test_state("admin", vec![]);
+        let reason = |health: Result<String, Down>| {
+            set_health(health);
+            status(&state.config)["reason"].clone()
+        };
+        let foreign = classify(
+            anyhow::Error::new(server::ForeignServer("runs /usr/bin/other".into()))
+                .context("starting the terminal service"),
+        );
+        let absent = classify(anyhow::anyhow!("herdr-core on the socket went away"));
+        assert!(matches!(foreign, KeptError::Foreign(_)));
+        assert!(matches!(absent, KeptError::Unavailable(_)));
+        assert_eq!(reason(Err(foreign.down())), "server_foreign");
+        assert_eq!(reason(Err(absent.down())), "server_down");
+        assert_eq!(reason(Ok("0.1".into())), serde_json::Value::Null);
+    }
 
     fn device(id: &str, token: &str) -> crate::DeviceRecord {
         crate::DeviceRecord {

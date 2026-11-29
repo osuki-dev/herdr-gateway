@@ -41,7 +41,7 @@ pub fn decode_header(h: &[u8; HEADER]) -> io::Result<(u32, u8, usize)> {
     if len > MAX_PAYLOAD {
         return Err(io::Error::new(
             io::ErrorKind::InvalidData,
-            format!("herdr-core frame of {len} bytes exceeds {MAX_PAYLOAD}"),
+            format!("terminal frame of {len} bytes exceeds {MAX_PAYLOAD}"),
         ));
     }
     Ok((channel, kind, len))

@@ -819,6 +819,11 @@ named from the device record its token belongs to); this computer keeps a
 mirror of it under the caller's task, `binding: {kind: "peer", peer_id,
 peer_server_id, remote_task_id, peer_name}`.
 
+- The receiving computer refuses an agent goal with
+  `delegation_scope_unsupported`: no session adapter binds a credential to a
+  task another computer sent, and the terminal pane that used to take Claude
+  Code and Codex goals from linked computers is gone with pane agents.
+  Commands (`exec.run(machine)`) still run there.
 - A computer not heard from in the last 2 minutes is checked first; if it
   still does not answer, `machine_unreachable` and nothing is created.
 - One hop only: an agent working on a task another computer handed here

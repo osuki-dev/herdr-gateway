@@ -321,8 +321,9 @@ entries are kept as written; `tmux`, Herdr (no `backend` key) and Desktop
 terminal-daemon entries are dropped and recorded (`config::retired_sessions`).
 When nothing herdr-core remains, one gateway-managed herdr-core session takes
 the first entry's id, so a client that remembered it keeps it. `run` and
-`setup` say once which sessions are no longer managed, and `run` writes the
-config back without them; `backend` is always written so a rolled-back binary
+`setup` say once which sessions are no longer managed, and `run`, once it
+holds its state lock and port, writes the config back without them (the
+original kept as `config.json.before-herdr-core`); `backend` is always written so an earlier herdr-core-aware binary
 reads herdr-core. Fields that applied only to removed features
 (`autostart_backends`, `agent_launch_args`, `agent_env`, `agent_trust_folders`)
 are ignored on read and dropped on write. Live tmux/Herdr servers are never

@@ -91,6 +91,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // spot and leave this gateway believing it owned a directory it had
     // already released.
     let _state_lock = state_lock::StateLock::acquire_owner(&state_dir()?)?;
+    super::service::spawn_unit_upgrade();
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;
     let config = load_config(config_path)?;

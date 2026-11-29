@@ -187,8 +187,10 @@ fn validate_install_unit(contents: &str, paths: &ServicePaths) -> Result<()> {
         "the installed service uses different config/state paths; refusing to control another installation");
     anyhow::ensure!(if cfg!(target_os = "macos") {
         plist_true(contents, "AbandonProcessGroup")
-    } else { contents.contains("KillMode=process") || contents.contains("KillMode=none") },
-        "the service may terminate terminal tasks; update its child-process lifetime rules before controlling it");
+    } else {
+        contents.lines().filter_map(|line| line.trim().strip_prefix("KillMode=")).any(known_kill_mode)
+    },
+        "the service uses a child-process lifetime policy this gateway does not know; reinstall it with `muqun-gateway service install`");
     Ok(())
 }
 
@@ -400,8 +402,9 @@ fn validate_effective_unit(
             .with_context(|| format!("missing effective systemd {name}"))
     };
     anyhow::ensure!(
-        matches!(policy, "process" | "none") && property("KillMode")?.as_str() == Some(policy),
-        "the effective service may terminate terminal tasks; require KillMode=process or none"
+        known_kill_mode(policy) && property("KillMode")?.as_str() == Some(policy),
+        "the effective service uses KillMode={policy}; this gateway knows control-group (current), \
+         process and none (earlier installs). Reinstall it with `muqun-gateway service install`"
     );
     for name in [
         "EnvironmentFiles",
@@ -519,6 +522,127 @@ fn validate_effective_unit(
         "effective config/state paths belong to another installation; refusing lifecycle action"
     );
     Ok(())
+}
+
+/// The `KillMode` this gateway installs (`control-group`), and the two earlier
+/// installs used (`process`, `none`) which it still controls so that it can
+/// upgrade them. `mixed` or anything else was not written by any gateway.
+///
+/// `process` existed to keep terminals alive across a restart; terminals now
+/// live in herdr-core's own units, so the only processes a control-group stop
+/// ends are the gateway's own helpers -- and anything an agent started in the
+/// background, which does not survive a restart any more (see CONTEXT.md).
+fn known_kill_mode(policy: &str) -> bool {
+    matches!(policy, "control-group" | "process" | "none")
+}
+
+/// The lines an install of this version carries for the stop policy.
+const STOP_POLICY: &str = "KillMode=control-group\nTimeoutStopSec=30\n";
+
+fn earlier_stop_policy(directive: &str) -> bool {
+    matches!(directive, "KillMode=process" | "KillMode=none")
+}
+
+/// Rewrite an earlier install's unit file at `unit` to this version's stop
+/// policy (`KillMode=process` or `none` becomes [`STOP_POLICY`]). Returns
+/// whether the file changed. Nothing else in the file is touched: the paths
+/// and environment it pins are the install's own and are validated separately.
+/// The replacement is written beside the file and renamed over it.
+pub(crate) fn upgrade_unit_file(unit: &Path) -> Result<bool> {
+    let contents = std::fs::read_to_string(unit)
+        .with_context(|| format!("failed to read {}", unit.display()))?;
+    let mut upgraded = String::with_capacity(contents.len() + 32);
+    let mut changed = false;
+    for line in contents.split_inclusive('\n') {
+        let directive = line.trim();
+        if earlier_stop_policy(directive) {
+            upgraded.push_str(STOP_POLICY);
+            changed = true;
+        } else if directive.starts_with("TimeoutStopSec=") && changed {
+            // Superseded by the line written with the new policy.
+        } else {
+            upgraded.push_str(line);
+        }
+    }
+    if !changed {
+        return Ok(false);
+    }
+    let staged = unit.with_extension("service.upgrade");
+    std::fs::write(&staged, upgraded)
+        .with_context(|| format!("failed to write {}", staged.display()))?;
+    if let Ok(metadata) = std::fs::metadata(unit) {
+        let _ = std::fs::set_permissions(&staged, metadata.permissions());
+    }
+    std::fs::rename(&staged, unit)
+        .with_context(|| format!("failed to replace {}", unit.display()))?;
+    Ok(true)
+}
+
+/// Bring the installed unit this gateway runs under up to this version's stop
+/// policy, without a manual step.
+///
+/// The first update to this version is applied by the *previous* binary's
+/// updater, which knows nothing about the new policy; so the new gateway does
+/// it once it is up. Only when this process is the `MainPID` of the installed
+/// user unit, only when that unit validates as this installation, and only
+/// while no lifecycle command holds the lifecycle lock (an updater mid-
+/// readiness-check or rollback must not have the policy change under it): the
+/// attempt waits and retries for a while, then gives up with a warning. The new
+/// policy applies from the next stop; this start is not disturbed.
+#[cfg(target_os = "linux")]
+pub(crate) fn spawn_unit_upgrade() {
+    std::thread::spawn(|| {
+        const ATTEMPTS: u32 = 40;
+        for attempt in 0..ATTEMPTS {
+            match upgrade_own_unit() {
+                Ok(Some(true)) => {
+                    tracing::info!("the user service now stops with KillMode=control-group");
+                    return;
+                }
+                Ok(Some(false)) | Ok(None) => return,
+                Err(error) if attempt + 1 == ATTEMPTS => {
+                    tracing::warn!(
+                        "could not update the user service's stop policy: {error:#}; \
+                         run `muqun-gateway service install` to update it"
+                    );
+                }
+                Err(_) => std::thread::sleep(std::time::Duration::from_secs(15)),
+            }
+        }
+    });
+}
+
+#[cfg(not(target_os = "linux"))]
+pub(crate) fn spawn_unit_upgrade() {}
+
+/// `None` when this gateway is not the installed unit's main process.
+#[cfg(target_os = "linux")]
+fn upgrade_own_unit() -> Result<Option<bool>> {
+    let unit_name = format!("{SERVICE_LABEL}.service");
+    let own = crate::supervision::gateway_supervisor(std::process::id())?;
+    if !own.is_some_and(|unit| unit.user_manager && unit.unit == unit_name) {
+        return Ok(None);
+    }
+    let unit = unit_path()?;
+    let Ok(contents) = std::fs::read_to_string(&unit) else {
+        return Ok(None);
+    };
+    if !contents
+        .lines()
+        .any(|line| earlier_stop_policy(line.trim()))
+    {
+        return Ok(Some(false));
+    }
+    let _lock =
+        super::state_lock::StateLock::acquire_strict(&crate::state_dir()?.join("lifecycle"))?;
+    let paths = super::setup::service_paths()?;
+    ensure_effective_unit(&unit_name, &paths)?;
+    if !upgrade_unit_file(&unit)? {
+        return Ok(Some(false));
+    }
+    // Validate what the manager now has, as every lifecycle command does.
+    ensure_effective_unit(&unit_name, &paths)?;
+    Ok(Some(true))
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -686,6 +810,16 @@ fn launch_agent_plist(paths: &ServicePaths) -> String {
 /// Output is left to the journal instead of being redirected at the log file
 /// the way the plist does it -- systemd already captures stdout, and pointing
 /// two writers at one file is how a log ends up interleaved mid-line.
+///
+/// `KillMode=control-group`: a stop, a restart or a crash ends everything left
+/// in the unit's cgroup -- ACP adapters, MCP stdio servers, probes, and
+/// whatever an agent started in the background. Processes meant to outlive
+/// the gateway are not in it: herdr-core and its terminals run in their own
+/// `hc-*` units, and the shared agent servers and the restart/update child in
+/// their own scopes (`scope`). systemd sends SIGTERM to the gateway and its
+/// children together; the gateway's own shutdown still runs, and
+/// `TimeoutStopSec` bounds how long a straggler that ignores SIGTERM can hold
+/// a restart before SIGKILL.
 fn systemd_unit(paths: &ServicePaths) -> Result<String> {
     let path_text = |path: &Path| -> Result<String> {
         Ok(path
@@ -722,7 +856,7 @@ fn systemd_unit(paths: &ServicePaths) -> Result<String> {
          ExecStart={exe} run --config {config}\n\
          Restart=always\n\
          RestartSec=3\n\
-         KillMode=process\n\
+         {STOP_POLICY}\
          \n\
          [Install]\n\
          WantedBy=default.target\n"
@@ -934,7 +1068,6 @@ mod tests {
         // agent does not.
         let plist = launch_agent_plist(&paths());
         assert!(plist.contains("<key>AbandonProcessGroup</key>"));
-        assert!(systemd_unit(&paths()).unwrap().contains("KillMode=process"));
         assert!(plist.contains("<key>PATH</key>"));
         assert!(plist.contains("<string>/opt/homebrew/bin:/usr/bin:/bin</string>"));
         assert!(plist.contains("<key>LC_CTYPE</key>"));
@@ -985,7 +1118,7 @@ mod tests {
         other.config = "/another/config.json".into();
         assert!(validate_install_unit(&unit, &other).is_err());
         let unsafe_unit = unit
-            .replace("KillMode=process", "KillMode=control-group")
+            .replace("KillMode=control-group", "KillMode=mixed")
             .replace(
                 "<key>AbandonProcessGroup</key>\n  <true/>",
                 "<key>AbandonProcessGroup</key>\n  <false/>",
@@ -1115,6 +1248,17 @@ mod tests {
             );
         }
         assert!(validate_effective_unit(&valid, "none", &fixture, &[]).is_err());
+        // This version's policy, and the earlier one it upgrades from, are
+        // controlled; one no gateway wrote is not.
+        for (policy, known) in [("control-group", true), ("process", true), ("mixed", false)] {
+            let mut unit = valid.clone();
+            unit["data"][0]["KillMode"]["data"] = serde_json::json!(policy);
+            assert_eq!(
+                validate_effective_unit(&unit, policy, &fixture, &[]).is_ok(),
+                known,
+                "{policy}"
+            );
+        }
         assert!(validate_effective_unit(&serde_json::json!({}), "process", &fixture, &[]).is_err());
 
         let mut legacy_paths = paths();
@@ -1143,6 +1287,118 @@ mod tests {
                     .is_ok()
             );
         }
+    }
+
+    /// The unit file an install before control-group wrote: today's template
+    /// with the old stop policy.
+    fn earlier_unit(paths: &ServicePaths) -> String {
+        let current = systemd_unit(paths).unwrap();
+        assert!(current.contains(STOP_POLICY));
+        current.replace(STOP_POLICY, "KillMode=process\n")
+    }
+
+    #[test]
+    fn an_earlier_process_unit_upgrades_in_place_to_exactly_a_fresh_install() {
+        let dir = crate::test_state_dir().join(format!("unit-upgrade-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let unit = dir.join(format!("{SERVICE_LABEL}.service"));
+        let fixture = paths();
+        std::fs::write(&unit, earlier_unit(&fixture)).unwrap();
+        // An earlier install is still controllable, so it can be upgraded.
+        validate_install_unit(&std::fs::read_to_string(&unit).unwrap(), &fixture).unwrap();
+
+        assert!(upgrade_unit_file(&unit).unwrap());
+        let upgraded = std::fs::read_to_string(&unit).unwrap();
+        assert_eq!(upgraded, systemd_unit(&fixture).unwrap());
+        validate_install_unit(&upgraded, &fixture).unwrap();
+        // Nothing left to do the second time; no staging file left behind.
+        assert!(!upgrade_unit_file(&unit).unwrap());
+        assert_eq!(std::fs::read_dir(&dir).unwrap().count(), 1);
+
+        // A policy no gateway wrote is neither rewritten nor controlled.
+        let foreign = upgraded.replace("KillMode=control-group", "KillMode=mixed");
+        std::fs::write(&unit, &foreign).unwrap();
+        assert!(!upgrade_unit_file(&unit).unwrap());
+        assert_eq!(std::fs::read_to_string(&unit).unwrap(), foreign);
+        assert!(validate_install_unit(&foreign, &fixture).is_err());
+        std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    /// Needs the real user systemd manager. Writes a scratch unit
+    /// (`muqun-gateway-lifecycle-test-*.service`) into the runtime unit
+    /// directory, runs a stub under it, and removes both. Run with
+    /// `cargo test --lib -- --ignored systemd_user_ --test-threads=1`.
+    #[cfg(target_os = "linux")]
+    #[test]
+    #[ignore = "starts a scratch unit under the real user systemd manager"]
+    fn systemd_user_upgrade_of_a_process_unit_ends_on_control_group_and_kills_leftovers() {
+        let id = uuid::Uuid::new_v4().simple().to_string();
+        let name = format!("muqun-gateway-lifecycle-test-{}.service", &id[..12]);
+        let root = std::path::PathBuf::from(format!("/tmp/muqun-lifecycle-test-{}", &id[..12]));
+        let bin = root.join("bin");
+        std::fs::create_dir_all(&bin).unwrap();
+        std::fs::create_dir_all(root.join("config")).unwrap();
+        std::fs::create_dir_all(root.join("state")).unwrap();
+        let exe = bin.join("muqun-gateway");
+        let leftover = root.join("leftover.pid");
+        std::fs::write(
+            &exe,
+            format!(
+                "#!/bin/sh\nsleep 300 &\necho $! > {}\nexec sleep 300\n",
+                leftover.display()
+            ),
+        )
+        .unwrap();
+        use std::os::unix::fs::PermissionsExt as _;
+        std::fs::set_permissions(&exe, std::fs::Permissions::from_mode(0o755)).unwrap();
+        let fixture = ServicePaths {
+            exe: exe.clone(),
+            config: root.join("config/config.json"),
+            state: root.join("state"),
+            log: root.join("state/gateway.log"),
+            home: root.clone(),
+            path: String::from("/usr/bin:/bin"),
+            lc_ctype: String::from("C.UTF-8"),
+        };
+        let runtime = std::env::var("XDG_RUNTIME_DIR").expect("XDG_RUNTIME_DIR");
+        let unit_dir = std::path::PathBuf::from(runtime).join("systemd/user");
+        std::fs::create_dir_all(&unit_dir).unwrap();
+        let unit = unit_dir.join(&name);
+        std::fs::write(&unit, earlier_unit(&fixture)).unwrap();
+        let systemctl = |args: &[&str]| {
+            let mut all = vec!["--user"];
+            all.extend_from_slice(args);
+            checked_command("systemctl", &all)
+        };
+        let outcome = (|| -> Result<()> {
+            systemctl(&["daemon-reload"])?;
+            systemctl(&["start", &name])?;
+            ensure_effective_unit(&name, &fixture).context("the earlier unit is controllable")?;
+            anyhow::ensure!(upgrade_unit_file(&unit)?, "the unit was not upgraded");
+            ensure_effective_unit(&name, &fixture).context("the upgraded unit is controllable")?;
+            let policy = command_output(
+                "systemctl",
+                &["--user", "show", &name, "--property=KillMode", "--value"],
+            )?;
+            anyhow::ensure!(
+                policy.trim() == "control-group",
+                "effective KillMode={policy}"
+            );
+            let pid: i32 = std::fs::read_to_string(&leftover)?.trim().parse()?;
+            systemctl(&["stop", &name])?;
+            // SAFETY: signal 0 only checks for existence.
+            anyhow::ensure!(
+                unsafe { libc::kill(pid, 0) } == -1,
+                "the unit's leftover child {pid} survived the stop"
+            );
+            Ok(())
+        })();
+        let _ = systemctl(&["stop", &name]);
+        let _ = std::fs::remove_file(&unit);
+        let _ = systemctl(&["daemon-reload"]);
+        let _ = systemctl(&["reset-failed", &name]);
+        let _ = std::fs::remove_dir_all(&root);
+        outcome.unwrap();
     }
 
     #[test]

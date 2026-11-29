@@ -997,12 +997,12 @@
   "Changed files": "Changed files",
   "View diff": "View diff",
   "No changed files captured yet.": "No changed files captured yet.",
-  "Waiting for approval": "Waiting for approval",
+  "Waiting for approval": "Đang chờ phê duyệt",
   "Pending start": "Pending start",
   "Waiting for session assignment…": "Waiting for session assignment…",
   "Active tool": "Active tool",
   "changed files": "changed files",
-  "tool calls": "tool calls",
+  "tool calls": "lệnh gọi công cụ",
   "Enter session": "Enter session",
   "Review action": "Review action",
   "Gate: Coding": "Gate: Coding",
@@ -1464,5 +1464,9 @@
   "config.json syntax is valid again.": "config.json syntax is valid again.",
   "Share this code with another Gateway to link it.": "Share this code with another Gateway to link it.",
   "Expires in ~1 minute.": "Expires in ~1 minute.",
-  "Expires in ~{min} minutes.": "Expires in ~{min} minutes."
+  "Expires in ~{min} minutes.": "Expires in ~{min} minutes.",
+  "tool call": "lệnh gọi công cụ",
+  "Group tool calls": "Gộp các lệnh gọi công cụ",
+  "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Các lệnh gọi công cụ giữa hai tin nhắn được gộp thành một dòng hiển thị lệnh gọi mới nhất; bấm để xem toàn bộ danh sách.",
+  "Show the first failed call": "Hiện lệnh gọi lỗi đầu tiên"
 }

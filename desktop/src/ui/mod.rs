@@ -1137,7 +1137,16 @@ impl UiState {
             }
         }
         keymap::sync_active_keymap(&self.cfg.keymap);
+        self.sync_tool_grouping();
         self.send(Command::Edit(edit));
+    }
+
+    /// Every open timeline follows the "Group tool calls" setting.
+    fn sync_tool_grouping(&mut self) {
+        let flat = self.cfg.general.flat_tool_calls;
+        for tl in self.timelines.values_mut() {
+            tl.set_flat(flat);
+        }
     }
 
     /// Open `<config_dir>/config.json` in the system editor/handler.
@@ -1176,6 +1185,7 @@ impl UiState {
             }
             self.dark = !matches!(self.cfg.appearance.scheme, Scheme::Light);
             keymap::sync_active_keymap(&self.cfg.keymap);
+            self.sync_tool_grouping();
 
             if old_cwd != self.cfg.general.default_cwd && !self.cwd_input.focused {
                 self.cwd_input = TextEdit::new(
@@ -4551,20 +4561,6 @@ impl UiState {
         if LAYOUT_DIRTY.swap(false, Ordering::AcqRel) {
             self.persist_layout();
         }
-        // Keep streaming tool rows stable throughout a turn; fold them once
-        // after its final status, including snapshots and parked split panes.
-        for info in &self.sessions {
-            if matches!(
-                info.status,
-                AgentSessionStatus::Idle
-                    | AgentSessionStatus::Failed
-                    | AgentSessionStatus::Interrupted
-            ) {
-                if let Some(tl) = self.timelines.get_mut(&info.asid.0) {
-                    tl.settle_activity();
-                }
-            }
-        }
         self.note_busy();
         inbox::note_waiting(self);
         orchestration::poll_active_gateway_runs(self, false);
@@ -4783,10 +4779,10 @@ impl UiState {
         self.merge_sessions(vec![snapshot.info.clone()]);
         self.remember_timeline_lineage(&asid, &snapshot.timeline);
         let count = snapshot.timeline.len();
-        self.timelines
-            .entry(asid.clone())
-            .or_default()
-            .replace(snapshot.timeline);
+        let flat = self.cfg.general.flat_tool_calls;
+        let tl = self.timelines.entry(asid.clone()).or_default();
+        tl.flat = flat;
+        tl.replace(snapshot.timeline);
         self.echo_rows(&asid);
         self.waiting_perms
             .insert(asid.clone(), snapshot.permissions);

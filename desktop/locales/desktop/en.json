@@ -1476,5 +1476,9 @@
   "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.",
   "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.": "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.",
   "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.",
-  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why."
+  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.",
+  "tool call": "tool call",
+  "Group tool calls": "Group tool calls",
+  "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.",
+  "Show the first failed call": "Show the first failed call"
 }

@@ -106,10 +106,17 @@ pub struct SessionTimeline {
     pub rev: u64,
     /// The list's rows: items, and runs of tool activity folded together.
     pub blocks: Vec<Block>,
-    /// Commands exposed while running keep their row until the turn ends.
-    /// Otherwise each completion merges adjacent groups and removes visible rows.
-    live_commands: HashSet<String>,
+    /// Every item its own row (Settings → General → Group tool calls off).
+    pub flat: bool,
+    /// Grouping state at the list's end, so appending costs O(1).
+    fold: activity::Fold,
+    /// Items that name their group: a group's key is its first member's
+    /// id, unless an older page grew it upward (see [`Self::prepend`]).
+    anchors: HashSet<String>,
+    /// Each block's virtual-list key, in step with `blocks`.
     row_keys: Vec<String>,
+    /// Group summaries by key, dropped when one of their rows changes.
+    stats: RefCell<HashMap<String, std::rc::Rc<activity::Summary>>>,
     pub(super) sent_images: HashMap<String, Vec<String>>,
     inbox_ids: HashSet<String>,
     inbox_seq: u64,
@@ -124,11 +131,6 @@ pub struct SessionTimeline {
     pub flash: Option<(String, std::time::Instant)>,
 }
 
-/// A folded group's key: its first item's.
-pub fn group_key(first: &TimelineItem) -> String {
-    format!("grp-{}", first.id)
-}
-
 impl SessionTimeline {
     /// A snapshot: the whole list, as of now. Reader state stays.
     pub fn replace(&mut self, mut items: Vec<TimelineItem>) {
@@ -139,7 +141,7 @@ impl SessionTimeline {
         let keep: HashSet<&str> = items.iter().map(|i| i.id.as_str()).collect();
         self.sent_images.retain(|id, _| keep.contains(id.as_str()));
         self.diffs.retain(|id, _| keep.contains(id.as_str()));
-        self.live_commands.retain(|id| keep.contains(id.as_str()));
+        self.anchors.retain(|id| keep.contains(id.as_str()));
         for item in &items {
             self.ingest(item);
         }
@@ -152,7 +154,9 @@ impl SessionTimeline {
         );
     }
 
-    /// Live rows: replace by id, else append.
+    /// Live rows: replace by id, else append. An update that leaves an
+    /// item's [`activity::Class`] alone (a streamed token, a call's output or
+    /// state) changes no row; an append touches only the end of the list.
     pub fn upsert(&mut self, items: Vec<TimelineItem>) {
         let mut regroup = false;
         for mut item in items {
@@ -161,20 +165,20 @@ impl SessionTimeline {
             // New and updated rows are nearly always at the tail.
             match self.items.iter().rposition(|t| t.id == item.id) {
                 Some(at) => {
-                    // Streaming words never change the folding; anything
-                    // else (a call's picture, a blank turning into words) may.
-                    let words = |t: &TimelineItem| {
-                        matches!(t.part, AgentPart::Text { .. }) && !activity::invisible(t)
-                    };
-                    regroup |= !(words(&self.items[at]) && words(&item));
+                    regroup |= activity::class(&self.items[at]) != activity::class(&item);
                     self.items[at] = item;
+                    if !regroup {
+                        self.forget_stats_at(at);
+                    }
                 }
                 None => {
                     if self.away && matches!(item.part, AgentPart::Text { .. }) {
                         self.unseen += 1;
                     }
                     self.items.push(item);
-                    regroup = true;
+                    if !regroup {
+                        self.append_last();
+                    }
                 }
             }
         }
@@ -183,7 +187,132 @@ impl SessionTimeline {
         }
     }
 
-    /// The list's viewport reached its bottom (`true`) or left it. Arriving
+    /// Fold the newest item into the rows.
+    fn append_last(&mut self) {
+        let i = self.items.len() - 1;
+        let hidden = self.hidden(&self.items[i]);
+        let before = self.fold.members();
+        match self
+            .fold
+            .push(&mut self.blocks, &self.items[i], i, !self.flat, hidden)
+        {
+            activity::Step::Quiet => {}
+            activity::Step::Grew => {
+                let b = self.blocks.len() - 1;
+                self.stats.borrow_mut().remove(&self.row_keys[b]);
+                // A lone call the reader opened becomes a group: open the
+                // group too, so the call stays in view.
+                if before == 1 && self.fold.members() == 2 {
+                    if let Block::Group { start, .. } = self.blocks[b] {
+                        let first = self.items[start..i]
+                            .iter()
+                            .find(|t| !activity::invisible(t))
+                            .map(|t| t.id.clone());
+                        let key = self.row_keys[b].clone();
+                        if first.is_some_and(|id| self.flipped.contains(&id))
+                            && !self.flipped.contains(&key)
+                        {
+                            self.flipped.insert(key);
+                        }
+                    }
+                }
+            }
+            activity::Step::Added => {
+                let b = self.blocks.len() - 1;
+                self.row_keys.push(self.key_of(self.blocks[b]));
+                self.rev += 1;
+            }
+        }
+    }
+
+    /// The block holding item `at`, by its start (blocks are in order).
+    fn block_at(&self, at: usize) -> Option<usize> {
+        let b = self
+            .blocks
+            .partition_point(|block| match *block {
+                Block::Item(i) | Block::Group { start: i, .. } => i <= at,
+            })
+            .checked_sub(1)?;
+        match self.blocks[b] {
+            Block::Item(i) => (i == at).then_some(b),
+            Block::Group { end, .. } => (at < end).then_some(b),
+        }
+    }
+
+    fn forget_stats_at(&self, at: usize) {
+        if let Some(b) = self.block_at(at) {
+            self.stats.borrow_mut().remove(&self.row_keys[b]);
+        }
+    }
+
+    /// The reader's virtual-list key of a block: an item's id, or
+    /// `grp-<id>` of the item that names its group.
+    fn key_of(&self, block: Block) -> String {
+        match block {
+            Block::Item(i) => self.items[i].id.clone(),
+            Block::Group { start, end } => {
+                let named = (!self.anchors.is_empty())
+                    .then(|| {
+                        self.items[start..end]
+                            .iter()
+                            .find(|t| self.anchors.contains(&t.id))
+                    })
+                    .flatten()
+                    .unwrap_or(&self.items[start]);
+                group_key(named)
+            }
+        }
+    }
+
+    /// Block `b`'s key (what scrolling and the keyboard address).
+    pub fn block_key(&self, b: usize) -> Option<&str> {
+        self.row_keys.get(b).map(String::as_str)
+    }
+
+    /// A group's summary, counted once per change to its rows.
+    pub fn group_stats(
+        &self,
+        key: &str,
+        start: usize,
+        end: usize,
+    ) -> std::rc::Rc<activity::Summary> {
+        if let Some(hit) = self.stats.borrow().get(key) {
+            return hit.clone();
+        }
+        let items = &self.items[start..end];
+        let mut summary = activity::summarize(items);
+        for item in items {
+            if let Some(files) = self.diffs.get(&item.id).map(LazyDiff::files) {
+                summary.added += files.iter().map(|f| f.additions()).sum::<usize>();
+                summary.removed += files.iter().map(|f| f.deletions()).sum::<usize>();
+            }
+        }
+        let summary = std::rc::Rc::new(summary);
+        self.stats
+            .borrow_mut()
+            .insert(key.to_string(), summary.clone());
+        summary
+    }
+
+    /// Whether a group draws folded: it holds more than one row (a run of
+    /// one draws as that plain row). Counts classes only, no summary.
+    pub fn folds(&self, start: usize, end: usize) -> bool {
+        self.items[start..end]
+            .iter()
+            .filter(|t| activity::class(t) == activity::Class::Activity)
+            .nth(1)
+            .is_some()
+    }
+
+    /// Turn grouping on (`flat` false) or off, refolding when it changes.
+    pub fn set_flat(&mut self, flat: bool) {
+        if self.flat != flat {
+            self.flat = flat;
+            self.regroup();
+        }
+    }
+
+    /// The viewport reached its bottom (`true`) or left it. Arriving
     /// back is when the new messages count as seen.
     pub fn at_bottom(&mut self, at: bool) {
         if at && self.away {
@@ -223,56 +352,27 @@ impl SessionTimeline {
         }
     }
 
-    /// Fold the rows again, after the list changed.
+    /// A prompt the inbox still holds: not shown in the list yet.
+    fn hidden(&self, row: &TimelineItem) -> bool {
+        row.role == TimelineRole::User && self.inbox_ids.contains(&row.message_id)
+    }
+
+    /// Fold every row again, after the list changed other than at its end.
     pub(super) fn regroup(&mut self) {
-        self.blocks = activity::blocks(&self.items, |id| self.live_commands.contains(id));
-        if !self.inbox_ids.is_empty() {
-            self.blocks.retain(|block| match *block {
-                Block::Item(i) => {
-                    let row = &self.items[i];
-                    row.role != TimelineRole::User || !self.inbox_ids.contains(&row.message_id)
-                }
-                Block::Group { .. } => true,
-            });
-        }
-        let same_keys = self.blocks.len() == self.row_keys.len()
-            && self
-                .blocks
-                .iter()
-                .zip(&self.row_keys)
-                .all(|(block, key)| match *block {
-                    Block::Item(i) => key == &self.items[i].id,
-                    Block::Group { start, .. } => {
-                        key.strip_prefix("grp-") == Some(self.items[start].id.as_str())
-                    }
-                });
-        // Rune's version caches keys, not row contents or measurements. Updating
-        // output must repaint the row without rescanning the whole list's keys.
-        if !same_keys {
-            self.row_keys = self
-                .blocks
-                .iter()
-                .map(|block| match *block {
-                    Block::Item(i) => self.items[i].id.clone(),
-                    Block::Group { start, .. } => group_key(&self.items[start]),
-                })
-                .collect();
+        let (blocks, fold) = activity::blocks(&self.items, !self.flat, |row| self.hidden(row));
+        self.blocks = blocks;
+        self.fold = fold;
+        self.stats.borrow_mut().clear();
+        let keys: Vec<String> = self.blocks.iter().map(|b| self.key_of(*b)).collect();
+        // Rune's version caches keys, not row contents or measurements.
+        if keys != self.row_keys {
+            self.row_keys = keys;
             self.rev += 1;
         }
     }
 
-    /// Once a turn settles, compact its activity once, and release its row pins.
-    pub fn settle_activity(&mut self) {
-        if self.live_commands.is_empty() {
-            return;
-        }
-        self.live_commands.clear();
-        self.regroup();
-    }
-
     pub fn remove(&mut self, ids: &[String]) {
         self.items.retain(|t| !ids.contains(&t.id));
-        self.live_commands.retain(|id| !ids.contains(id));
         self.regroup();
         for id in ids {
             self.sent_images.remove(id);
@@ -280,7 +380,9 @@ impl SessionTimeline {
         }
     }
 
-    /// An older page, above what is loaded.
+    /// An older page, above what is loaded. When it continues the top
+    /// group upward, that group keeps its key (and so its expansion, its
+    /// selection and the reader's place).
     pub fn prepend(&mut self, older: Vec<TimelineItem>, exhausted: bool) {
         self.loading_earlier = false;
         self.paged_at = Some(std::time::Instant::now());
@@ -293,6 +395,13 @@ impl SessionTimeline {
         for item in &older {
             self.ingest(item);
         }
+        if let Some(id) = self
+            .row_keys
+            .first()
+            .and_then(|key| key.strip_prefix("grp-"))
+        {
+            self.anchors.insert(id.to_string());
+        }
         older.append(&mut self.items);
         self.items = older;
         self.regroup();
@@ -300,9 +409,6 @@ impl SessionTimeline {
 
     /// Parse the item's change (a diff part, an edit's files) once, for drawing.
     fn ingest(&mut self, item: &TimelineItem) {
-        if activity::running(item) && activity::family(item) == Some(activity::Family::Run) {
-            self.live_commands.insert(item.id.clone());
-        }
         match parts::files::diff_source(item) {
             None => {
                 self.diffs.remove(&item.id);
@@ -332,6 +438,11 @@ impl SessionTimeline {
             self.flipped.insert(id.to_string());
         }
     }
+}
+
+/// A folded group's key, from the item that names it.
+fn group_key(first: &TimelineItem) -> String {
+    format!("grp-{}", first.id)
 }
 
 impl UiState {
@@ -439,7 +550,8 @@ fn empty(s: &UiState, k: &Kit, key: &str) -> El {
 enum Row<'a> {
     Top,
     Item(&'a TimelineItem),
-    Group(&'a [TimelineItem]),
+    /// A run of activity: its key and `start..end`.
+    Group(&'a str, usize, usize),
     /// A prompt just sent, before its own row arrives (`echo.rs`).
     Echo(&'a super::echo::Echo),
     Working,
@@ -452,7 +564,9 @@ fn row_at<'a>(s: &'a UiState, asid: &str, i: usize) -> Option<Row<'a>> {
     }
     match tl.blocks.get(i - 1) {
         Some(Block::Item(at)) => tl.items.get(*at).map(Row::Item),
-        Some(Block::Group { start, end }) => tl.items.get(*start..*end).map(Row::Group),
+        Some(Block::Group { start, end }) => {
+            tl.block_key(i - 1).map(|key| Row::Group(key, *start, *end))
+        }
         None => match s.timeline_echoes(asid).nth(i - 1 - tl.blocks.len()) {
             Some(echo) => Some(Row::Echo(echo)),
             None => Some(Row::Working),
@@ -532,7 +646,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
             move |s: &UiState, i| -> Cow<'_, str> {
                 match row_at(s, &key_asid, i) {
                     Some(Row::Item(item)) => Cow::Borrowed(item.id.as_str()),
-                    Some(Row::Group(items)) => Cow::Owned(group_key(&items[0])),
+                    Some(Row::Group(key, ..)) => Cow::Borrowed(key),
                     Some(Row::Top) => Cow::Borrowed("tl-top"),
                     Some(Row::Echo(echo)) => Cow::Owned(format!("echo-{}", echo.token)),
                     _ => Cow::Borrowed("tl-working"),
@@ -548,7 +662,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                         .and_then(|t| t.flash.as_ref())
                         .is_some_and(|(key, _)| match &row {
                             Some(Row::Item(item)) => &item.id == key,
-                            Some(Row::Group(items)) => &group_key(&items[0]) == key,
+                            Some(Row::Group(group, ..)) => *group == key,
                             _ => false,
                         });
                 let body = match row {
@@ -561,7 +675,13 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                                 == Some(&item.id);
                         item_row(&cx, item)
                     }
-                    Some(Row::Group(items)) => parts::group::view(&cx, items),
+                    Some(Row::Group(key, start, end)) => {
+                        match parts::group::lone(&cx, start, end) {
+                            // One call between two messages: its own plain row.
+                            Some(item) => item_row(&cx, item),
+                            None => parts::group::view(&cx, key, start, end),
+                        }
+                    }
                     Some(Row::Echo(echo)) => super::echo::view(&cx, echo),
                     Some(Row::Working) | None => working_row(&cx),
                 };
@@ -1497,90 +1617,167 @@ mod tests {
         assert!(tl.is_open("c", false));
     }
 
-    #[test]
-    fn streaming_command_keeps_its_row_until_the_turn_finishes() {
-        use crate::model::inbox::Update;
-        use muqun_gateway::agents::AgentDomainEvent;
-        use serde_json::json;
+    fn call(id: &str, state: &str, output: &str) -> TimelineItem {
+        serde_json::from_value(serde_json::json!({
+            "id": id, "message_id": id, "role": "assistant", "seq": 0,
+            "updated_ms": 0, "ordinal": 0,
+            "part": { "type": "tool", "id": id, "name": "bash",
+                "input": {"command": "cargo check"}, "output": output,
+                "state": state, "status": state }
+        }))
+        .unwrap()
+    }
 
-        let tool = |id: &str, state: &str, output: &str| -> TimelineItem {
-            serde_json::from_value(json!({
-                "id": id, "message_id": id, "role": "assistant", "seq": 0,
-                "updated_ms": 0, "ordinal": 0,
-                "part": { "type": "tool", "id": id, "name": "bash",
-                    "input": {"command": "cargo check"}, "output": output,
-                    "state": state, "status": state }
-            }))
-            .unwrap()
-        };
+    #[test]
+    fn a_live_group_keeps_its_key_and_expansion_while_it_streams_and_seals_on_words() {
+        let mut tl = SessionTimeline::default();
+        tl.replace(vec![text_item("ask"), call("c1", "completed", "")]);
+        // A second call arrives: the run's one row, under one key, grows.
+        tl.upsert(vec![call("c2", "running", "")]);
+        assert_eq!(
+            tl.blocks,
+            [Block::Item(0), Block::Group { start: 1, end: 3 }]
+        );
+        let key = tl.block_key(1).unwrap().to_string();
+        tl.flip(&key);
+        let rev = tl.rev;
+        // Streamed output, then a failure: nothing about the rows changes,
+        // but the folded line's counts follow the newest call.
+        for (state, out) in [
+            ("running", "checking"),
+            ("running", "more"),
+            ("failed", "boom"),
+        ] {
+            tl.upsert(vec![call("c2", state, out)]);
+            assert_eq!(
+                tl.blocks,
+                [Block::Item(0), Block::Group { start: 1, end: 3 }]
+            );
+            assert_eq!(tl.rev, rev, "no row was added or re-keyed");
+            assert_eq!(tl.block_key(1), Some(key.as_str()));
+            assert!(tl.is_open(&key, false), "the reader's expansion holds");
+        }
+        let stats = tl.group_stats(&key, 1, 3);
+        assert_eq!((stats.calls, stats.failed, stats.latest), (2, 1, Some(1)));
+        // The agent's words seal the group; the next call starts another.
+        tl.upsert(vec![text_item("found"), call("c3", "running", "")]);
+        assert_eq!(
+            tl.blocks,
+            [
+                Block::Item(0),
+                Block::Group { start: 1, end: 3 },
+                Block::Item(3),
+                Block::Group { start: 4, end: 5 },
+            ]
+        );
+        assert_eq!(tl.block_key(1), Some(key.as_str()));
+        assert!(tl.is_open(&key, false));
+        assert!(!tl.is_open(tl.block_key(3).unwrap(), false));
+    }
+
+    #[test]
+    fn a_lone_call_the_reader_opened_stays_open_when_its_run_grows() {
+        let mut tl = SessionTimeline::default();
+        tl.replace(vec![text_item("ask"), call("c1", "completed", "out")]);
+        tl.flip("c1");
+        tl.upsert(vec![call("c2", "running", "")]);
+        let key = tl.block_key(1).unwrap().to_string();
+        assert!(tl.is_open(&key, false));
+        assert!(tl.is_open("c1", false));
+    }
+
+    #[test]
+    fn an_older_page_that_continues_the_top_group_keeps_its_key() {
+        let mut tl = SessionTimeline::default();
+        tl.replace(vec![
+            call("c3", "completed", ""),
+            call("c4", "completed", ""),
+        ]);
+        let key = tl.block_key(0).unwrap().to_string();
+        tl.flip(&key);
+        tl.selected = Some(key.clone());
+        tl.prepend(
+            vec![
+                text_item("ask"),
+                call("c1", "completed", ""),
+                call("c2", "completed", ""),
+            ],
+            true,
+        );
+        assert_eq!(
+            tl.blocks,
+            [Block::Item(0), Block::Group { start: 1, end: 5 }]
+        );
+        assert_eq!(tl.block_key(1), Some(key.as_str()));
+        assert!(tl.is_open(&key, false));
+    }
+
+    #[test]
+    fn turning_grouping_off_shows_every_call_and_back_on_restores_the_groups() {
         let (tx, _rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.sessions.push(
-            serde_json::from_value(json!({
-                "asid": "commands", "agent_id": "codex", "title": "",
-                "status": "busy", "updated_ms": 1u64
-            }))
-            .unwrap(),
-        );
         let mut tl = SessionTimeline::default();
-        let mut rows = vec![
-            tool("before-1", "completed", ""),
-            tool("before-2", "completed", ""),
-            tool("live", "running", "checking"),
-            tool("after-1", "completed", ""),
-            tool("after-2", "completed", ""),
-        ];
-        tl.replace(rows.clone());
-        let blocks = tl.blocks.clone();
-        let rev = tl.rev;
-        tl.flip("live");
-        for state in ["running", "completed"] {
-            rows[2] = tool("live", state, "finished output");
-            tl.upsert(vec![rows[2].clone()]);
-            assert_eq!(
-                tl.blocks, blocks,
-                "streaming and completion preserve neighbouring groups"
-            );
-            assert_eq!(tl.rev, rev);
-            assert_eq!(tl.items[2], rows[2], "contents still update");
-        }
-        // A reconnect's snapshot must not undo that stability either.
-        tl.replace(rows);
-        assert_eq!(tl.blocks, blocks);
-        assert_eq!(tl.rev, rev);
-        assert!(tl.is_open("live", false));
-        s.timelines.insert("commands".into(), tl);
-        for status in [
-            AgentSessionStatus::Busy,
-            AgentSessionStatus::Unknown,
-            AgentSessionStatus::Retry,
-        ] {
-            s.apply_updates(vec![Update::event(AgentDomainEvent::StatusChanged {
-                asid: AgentSessionId("commands".into()),
-                status,
-                error: None,
-                seq: 1,
-            })]);
-            assert_eq!(s.timelines["commands"].blocks, blocks);
-            assert_eq!(s.timelines["commands"].rev, rev);
-        }
-        s.apply_updates(vec![Update::event(AgentDomainEvent::StatusChanged {
-            asid: AgentSessionId("commands".into()),
-            status: AgentSessionStatus::Idle,
-            error: None,
-            seq: 1,
-        })]);
-        let tl = &s.timelines["commands"];
-        assert_eq!(tl.blocks, [Block::Group { start: 0, end: 5 }]);
-        assert!(
-            tl.live_commands.is_empty(),
-            "pins are released after the turn"
+        tl.replace(vec![
+            text_item("ask"),
+            call("c1", "completed", ""),
+            call("c2", "completed", ""),
+            text_item("done"),
+        ]);
+        s.timelines.insert("a".into(), tl);
+        s.edit(crate::config::ConfigEdit::FlatToolCalls(true));
+        assert_eq!(s.timelines["a"].blocks, [0, 1, 2, 3].map(Block::Item));
+        s.edit(crate::config::ConfigEdit::FlatToolCalls(false));
+        assert_eq!(
+            s.timelines["a"].blocks,
+            [
+                Block::Item(0),
+                Block::Group { start: 1, end: 3 },
+                Block::Item(3)
+            ]
         );
-        assert!(tl.rev > rev);
-        assert!(
-            tl.is_open("live", false),
-            "the expanded call survives inside its group"
+    }
+
+    #[test]
+    fn the_failure_badge_on_a_folded_group_opens_it_at_the_failed_call() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let (_, scene) = crate::ui::scenes::scenes()
+            .iter()
+            .find(|(name, _)| *name == "tool-groups")
+            .expect("the tool groups scene");
+        scene(&mut s);
+        let mut rt = rune::Runtime::new(
+            s,
+            crate::ui::view,
+            (1280.0, 1000.0),
+            rune::Env::new(true, 1.0),
         );
+        let mut now = 0.0;
+        let mut settle = |rt: &mut rune::Runtime<UiState>| {
+            for _ in 0..30 {
+                now += 1.0 / 60.0;
+                rt.frame(now);
+            }
+        };
+        settle(&mut rt);
+        assert!(!rt.state.timelines["s1"].is_open("grp-g1-r1", false));
+        assert!(
+            rt.find("in-g1-8").is_none(),
+            "folded: the failed call is out of view"
+        );
+        let [x, y, w, h] = rt
+            .elements()
+            .into_iter()
+            .find(|e| e.key.as_deref() == Some("failed"))
+            .expect("the failure badge")
+            .rect;
+        rt.pointer_down(x + w / 2.0, y + h / 2.0);
+        rt.pointer_up(x + w / 2.0, y + h / 2.0);
+        settle(&mut rt);
+        let tl = &rt.state.timelines["s1"];
+        assert!(tl.is_open("grp-g1-r1", false), "one press opens the group");
+        assert_eq!(tl.selected.as_deref(), Some("g1-8"));
+        assert!(rt.find("in-g1-8").is_some(), "the failed call is in view");
     }
 
     #[test]

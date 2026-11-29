@@ -1,14 +1,15 @@
-//! How the timeline folds the agent's tool activity: consecutive tool calls
-//! (and the thinking between them) read as one summary line, `Read 6 files
-//! · ran 12 commands`, so the agent's words stay the main thing on screen.
-//! What needs the owner, or carries a picture, stays a row of its own.
+//! How the timeline folds the agent's tool activity: every run of tool calls
+//! (and the thinking between them) between two messages reads as one line
+//! showing its newest call and how many it holds, so the owner's and the
+//! agent's words stay the main thing on screen. A folded group still shows
+//! what needs the owner: a call waiting for approval, failures, pictures.
 
-use muqun_gateway::agents::{AgentPart, TimelineItem, ToolCall, ToolCallStatus};
+use muqun_gateway::agents::{AgentPart, PermissionRequest, TimelineItem, ToolCall, ToolCallStatus};
 
 use super::tool_view::{self as tv, ToolKind};
 
 /// One row of the timeline list: an item, or a run of activity items
-/// `start..end` (two or more) folded under a summary.
+/// `start..end` between two messages, folded under a summary.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Block {
     Item(usize),
@@ -54,29 +55,18 @@ fn family_of(kind: ToolKind) -> Family {
     }
 }
 
-/// The family an item folds as, or `None` when it stands on its own: words,
-/// approvals, questions, a checklist, presented files, anything with a picture.
+/// The family a call counts as in a group's summary; `None` for what is not
+/// activity (words, approvals, questions, notices).
 pub fn family(item: &TimelineItem) -> Option<Family> {
+    if class(item) != Class::Activity {
+        return None;
+    }
     match &item.part {
         AgentPart::Reasoning { .. } => Some(Family::Thought),
         AgentPart::Shell { .. } => Some(Family::Run),
         AgentPart::Diff { .. } => Some(Family::Edit),
-        AgentPart::Tool(call) => {
-            if let Some(m) = tv::muqun(call) {
-                return m.files.is_empty().then_some(Family::Other);
-            }
-            let kind = tool_kind(call);
-            if matches!(kind, ToolKind::Question | ToolKind::Todo) {
-                return None;
-            }
-            if !super::media::tool_image_refs(call).is_empty()
-                || item.image_assets.as_ref().is_some_and(|a| !a.is_empty())
-            {
-                return None;
-            }
-            Some(family_of(kind))
-        }
-        _ => None,
+        AgentPart::Tool(call) if tv::muqun(call).is_none() => Some(family_of(tool_kind(call))),
+        _ => Some(Family::Other),
     }
 }
 
@@ -93,64 +83,132 @@ pub fn invisible(item: &TimelineItem) -> bool {
     }
 }
 
-/// The list's rows: runs of two or more activity items fold into a group
-/// (invisible items inside a run do not break it); everything else is its
-/// own row. Invisible items get no row.
-pub fn blocks(items: &[TimelineItem], keep_standalone: impl Fn(&str) -> bool) -> Vec<Block> {
-    let mut out = Vec::new();
-    let mut run: Option<(usize, usize, usize)> = None; // start, end, members
-    let flush = |run: &mut Option<(usize, usize, usize)>, out: &mut Vec<Block>| {
-        if let Some((start, end, members)) = run.take() {
-            if members >= 2 {
-                out.push(Block::Group { start, end });
-            } else {
-                // One call: its own row (skipping any invisible tail).
-                if let Some(i) = (start..end).find(|&i| !invisible(&items[i])) {
-                    out.push(Block::Item(i));
-                }
-            }
-        }
-    };
-    for (i, item) in items.iter().enumerate() {
-        if invisible(item) {
-            if let Some(r) = run.as_mut() {
-                r.1 = i + 1;
-            }
-            continue;
-        }
-        // Child sessions and background task handles remain discoverable after
-        // the spawning call completes. A running command must not disappear
-        // inside an unrelated run of file reads.
-        let standalone = keep_standalone(&item.id)
-            || match &item.part {
-                AgentPart::Tool(call) => {
-                    tool_kind(call) == ToolKind::Subagent
-                        || call.background
-                        || call.child_session_id.is_some()
-                        || tv::muqun(call).is_some_and(|task| task.task_id.is_some())
-                        || (tool_kind(call) == ToolKind::Shell && running(item))
-                }
-                AgentPart::Shell { .. } => running(item),
-                _ => false,
-            };
-        if !standalone && family(item).is_some() {
-            match run.as_mut() {
-                Some(r) => {
-                    r.1 = i + 1;
-                    r.2 += 1;
-                }
-                None => run = Some((i, i + 1, 1)),
-            }
-            continue;
-        }
-        flush(&mut run, &mut out);
-        out.push(Block::Item(i));
-    }
-    flush(&mut run, &mut out);
-    out
+/// How an item takes part in grouping. Decided only from what an item is
+/// (its part, role and tool name), never from how its call is going, so a
+/// call streaming, finishing, failing or attaching a picture never re-splits
+/// the list: a group keeps its identity while it grows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Class {
+    /// The owner's or the agent's words: they end a group.
+    Message,
+    /// A tool call, a command, a change, thinking, a checklist: grouped.
+    Activity,
+    /// Its own row, which also ends a group: a question to the owner, an
+    /// approval or form record, a notice (compaction, model switch, …).
+    Standalone,
+    /// Draws nothing and changes nothing.
+    Invisible,
 }
 
-/// What a group did, for its summary line.
+pub fn class(item: &TimelineItem) -> Class {
+    if invisible(item) {
+        return Class::Invisible;
+    }
+    match &item.part {
+        AgentPart::Text { .. } => Class::Message,
+        AgentPart::Reasoning { .. }
+        | AgentPart::Shell { .. }
+        | AgentPart::Diff { .. }
+        | AgentPart::Todo { .. } => Class::Activity,
+        AgentPart::Tool(call) if tool_kind(call) == ToolKind::Question => Class::Standalone,
+        AgentPart::Tool(_) => Class::Activity,
+        _ => Class::Standalone,
+    }
+}
+
+/// What appending one item did to the list's rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum Step {
+    /// No row changed.
+    Quiet,
+    /// The last group took the item in: same row, same key.
+    Grew,
+    /// A new row.
+    Added,
+}
+
+/// The grouping state at the end of the list, so an appended item costs
+/// O(1): every run of activity between two messages is one
+/// [`Block::Group`], even a run of one (its key never changes as it grows).
+#[derive(Debug, Clone, Default)]
+pub struct Fold {
+    /// The run still open at the end: its block and its visible members.
+    run: Option<(usize, usize)>,
+}
+
+impl Fold {
+    /// Fold item `i` in. `hidden` rows (a prompt still in the inbox) end a
+    /// group but get no row; `grouping` off gives every item its own row.
+    pub fn push(
+        &mut self,
+        blocks: &mut Vec<Block>,
+        item: &TimelineItem,
+        i: usize,
+        grouping: bool,
+        hidden: bool,
+    ) -> Step {
+        let class = if hidden { Class::Message } else { class(item) };
+        match class {
+            Class::Invisible => match self.run {
+                Some((b, _)) => {
+                    if let Block::Group { end, .. } = &mut blocks[b] {
+                        *end = i + 1;
+                    }
+                    Step::Grew
+                }
+                None => Step::Quiet,
+            },
+            Class::Activity if grouping => match self.run.as_mut() {
+                Some((b, members)) => {
+                    if let Block::Group { end, .. } = &mut blocks[*b] {
+                        *end = i + 1;
+                    }
+                    *members += 1;
+                    Step::Grew
+                }
+                None => {
+                    blocks.push(Block::Group {
+                        start: i,
+                        end: i + 1,
+                    });
+                    self.run = Some((blocks.len() - 1, 1));
+                    Step::Added
+                }
+            },
+            _ => {
+                self.run = None;
+                if hidden {
+                    Step::Quiet
+                } else {
+                    blocks.push(Block::Item(i));
+                    Step::Added
+                }
+            }
+        }
+    }
+
+    /// Visible members of the group still open at the end (0: none open).
+    pub fn members(&self) -> usize {
+        self.run.map_or(0, |(_, n)| n)
+    }
+}
+
+/// The list's rows, from scratch: runs of activity between messages fold
+/// into groups (see [`Fold`]). Invisible items get no row.
+pub fn blocks(
+    items: &[TimelineItem],
+    grouping: bool,
+    hidden: impl Fn(&TimelineItem) -> bool,
+) -> (Vec<Block>, Fold) {
+    let mut out = Vec::new();
+    let mut fold = Fold::default();
+    for (i, item) in items.iter().enumerate() {
+        fold.push(&mut out, item, i, grouping, hidden(item));
+    }
+    (out, fold)
+}
+
+/// What a group did, for its summary line. Offsets are into the group.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
 pub struct Summary {
     pub read: usize,
@@ -163,6 +221,79 @@ pub struct Summary {
     pub failed: usize,
     /// The last call still running, if any.
     pub running: Option<usize>,
+    /// Calls, not thoughts: the count the summary line names.
+    pub calls: usize,
+    /// The newest row: what the folded line shows.
+    pub latest: Option<usize>,
+    pub first_failed: Option<usize>,
+    /// Calls carrying a picture or presented files: kept in view folded.
+    pub media: Vec<usize>,
+    /// First start and last finish of the calls, when they say.
+    pub span: Option<(u64, u64)>,
+    /// Lines the group's changes add and remove (filled by the timeline,
+    /// which holds the parsed diffs).
+    pub added: usize,
+    pub removed: usize,
+}
+
+impl Summary {
+    /// How long the group took, once every call has finished.
+    pub fn elapsed_ms(&self) -> Option<u64> {
+        if self.running.is_some() {
+            return None;
+        }
+        self.span.map(|(a, b)| b.saturating_sub(a))
+    }
+}
+
+/// Whether a row shows a picture or presented files of its own.
+pub fn has_media(item: &TimelineItem) -> bool {
+    match &item.part {
+        AgentPart::Tool(call) => {
+            !super::media::tool_image_refs(call).is_empty()
+                || item.image_assets.as_ref().is_some_and(|a| !a.is_empty())
+                || tv::muqun(call).is_some_and(|m| !m.files.is_empty())
+        }
+        _ => false,
+    }
+}
+
+/// The rows of a folded group the owner must still see, as offsets in
+/// order: calls showing a picture or presented files, and the call waiting
+/// for approval ([`awaiting`]).
+pub fn surfaced(summary: &Summary, awaiting: Option<usize>) -> Vec<usize> {
+    let mut out = summary.media.clone();
+    if let Some(at) = awaiting.filter(|at| !out.contains(at)) {
+        out.push(at);
+        out.sort_unstable();
+    }
+    out
+}
+
+/// The call in `items` an open permission request is for. `tail`: the group
+/// is the session's last, where a request that names no call belongs to the
+/// newest call still under way.
+pub fn awaiting(
+    items: &[TimelineItem],
+    waiting: &[PermissionRequest],
+    tail: bool,
+) -> Option<usize> {
+    if waiting.is_empty() {
+        return None;
+    }
+    let named = items.iter().position(|item| match &item.part {
+        AgentPart::Tool(call) => waiting.iter().any(|p| {
+            p.source_tool_call_id
+                .as_deref()
+                .is_some_and(|id| id == call.id || id == item.id)
+        }),
+        _ => false,
+    });
+    named.or_else(|| {
+        (tail && waiting.iter().any(|p| p.source_tool_call_id.is_none()))
+            .then(|| items.iter().rposition(running))
+            .flatten()
+    })
 }
 
 /// Whether a call ended badly: failed, or a command that exited non-zero.
@@ -196,7 +327,7 @@ pub fn running(item: &TimelineItem) -> bool {
     }
 }
 
-/// Count `items[start..end]` for the group's summary. Edits count files.
+/// Count a group's rows for its summary. Edits count files.
 pub fn summarize(items: &[TimelineItem]) -> Summary {
     let mut s = Summary::default();
     let mut edited: Vec<String> = Vec::new();
@@ -204,6 +335,7 @@ pub fn summarize(items: &[TimelineItem]) -> Summary {
         let Some(family) = family(item) else {
             continue;
         };
+        s.latest = Some(i);
         match family {
             Family::Read => s.read += 1,
             Family::Run => s.ran += 1,
@@ -225,11 +357,27 @@ pub fn summarize(items: &[TimelineItem]) -> Summary {
                 }
             }
         }
+        if family != Family::Thought {
+            s.calls += 1;
+        }
         if failed(item) {
             s.failed += 1;
+            s.first_failed.get_or_insert(i);
         }
         if running(item) {
             s.running = Some(i);
+        }
+        if has_media(item) {
+            s.media.push(i);
+        }
+        if let AgentPart::Tool(call) = &item.part {
+            let start = call.time.ran.or(call.time.created);
+            if let (Some(a), Some(b)) = (start, call.time.completed) {
+                s.span = Some(match s.span {
+                    Some((x, y)) => (x.min(a), y.max(b)),
+                    None => (a, b),
+                });
+            }
         }
     }
     s.edited = edited.len();
@@ -270,94 +418,88 @@ mod tests {
         it
     }
 
+    fn grouped(items: &[TimelineItem]) -> Vec<Block> {
+        blocks(items, true, |_| false).0
+    }
+
     #[test]
-    fn runs_of_calls_fold_and_words_and_owner_asks_break_them() {
+    fn messages_end_groups_and_every_kind_of_call_between_them_is_one_group() {
         let items = vec![
-            text("t0", "Looking."),
+            text("u0", "Fix it."),
             tool("r1", "Read", json!({"file_path": "a.rs"}), json!({})),
             item("th", json!({ "type": "reasoning", "text": "hm" })),
             text("blank", "  "),
-            tool("s1", "bash", json!({"command": "ls"}), json!({})),
-            text("t1", "Now a question."),
-            tool("q", "question", json!({"questions": []}), json!({})),
-            tool("s2", "bash", json!({"command": "ls"}), json!({})),
+            tool(
+                "run",
+                "bash",
+                json!({"command": "cargo test"}),
+                json!({"state": "running", "status": "running"}),
+            ),
+            tool(
+                "sub",
+                "task",
+                json!({"prompt": "Review"}),
+                json!({"child_session_id": "child-1"}),
+            ),
             tool(
                 "img",
                 "view_image",
                 json!({"path": "/tmp/x.png"}),
                 json!({}),
             ),
-            text("t2", "Done."),
+            text("t1", "Found it."),
+            tool("s2", "bash", json!({"command": "ls"}), json!({})),
+            tool("q", "question", json!({"questions": []}), json!({})),
+            tool("s3", "bash", json!({"command": "ls"}), json!({})),
         ];
         assert_eq!(
-            blocks(&items, |_| false),
+            grouped(&items),
             [
                 Block::Item(0),
-                Block::Group { start: 1, end: 5 },
-                Block::Item(5),
-                Block::Item(6),
-                // A lone call is its own row; a call with a picture stands apart.
+                Block::Group { start: 1, end: 7 },
                 Block::Item(7),
-                Block::Item(8),
+                // A run of one is still a group (its key holds as it grows).
+                Block::Group { start: 8, end: 9 },
+                // A question to the owner stands alone and ends the run.
                 Block::Item(9),
+                Block::Group { start: 10, end: 11 },
             ]
+        );
+        // Grouping off: the flat list, every visible row its own.
+        assert_eq!(
+            blocks(&items, false, |_| false).0,
+            [0, 1, 2, 4, 5, 6, 7, 8, 9, 10].map(Block::Item)
         );
     }
 
     #[test]
-    fn active_commands_and_child_sessions_remain_visible_between_completed_calls() {
+    fn a_call_finishing_or_failing_never_reshapes_the_groups() {
         let mut items = vec![
-            tool("read", "Read", json!({"file_path":"a.rs"}), json!({})),
+            tool("a", "Read", json!({"file_path": "a.rs"}), json!({})),
             tool(
                 "run",
                 "bash",
-                json!({"command":"cargo test"}),
-                json!({"state":"running"}),
+                json!({"command": "cargo test"}),
+                json!({"state": "running", "status": "running"}),
             ),
-            tool("read2", "Read", json!({"file_path":"b.rs"}), json!({})),
-            tool(
-                "child",
-                "task",
-                json!({"prompt":"Review"}),
-                json!({"child_session_id":"child-1"}),
-            ),
+            tool("b", "Read", json!({"file_path": "b.rs"}), json!({})),
         ];
-        assert_eq!(
-            blocks(&items, |_| false),
-            [
-                Block::Item(0),
-                Block::Item(1),
-                Block::Item(2),
-                Block::Item(3)
-            ]
+        let before = grouped(&items);
+        items[1] = tool(
+            "run",
+            "bash",
+            json!({"command": "cargo test"}),
+            json!({"output": "boom", "metadata": {"exit": 101}, "background": true}),
         );
-        if let AgentPart::Tool(call) = &mut items[1].part {
-            call.state = ToolCallStatus::Completed;
-        }
-        assert_eq!(
-            blocks(&items, |_| false),
-            [Block::Group { start: 0, end: 3 }, Block::Item(3)]
-        );
-        if let AgentPart::Tool(call) = &mut items[1].part {
-            call.background = true;
-        }
-        assert_eq!(
-            blocks(&items, |_| false),
-            [
-                Block::Item(0),
-                Block::Item(1),
-                Block::Item(2),
-                Block::Item(3)
-            ]
-        );
+        assert_eq!(grouped(&items), before);
+        assert_eq!(before, [Block::Group { start: 0, end: 3 }]);
     }
 
     #[test]
-    fn the_summary_counts_files_once_and_surfaces_failures() {
+    fn a_folded_group_counts_its_calls_and_keeps_failures_and_approvals_in_view() {
         let items = vec![
             tool("e1", "edit", json!({"file_path": "a.rs"}), json!({})),
-            tool("e2", "edit", json!({"file_path": "a.rs"}), json!({})),
-            tool("w1", "write", json!({"file_path": "b.rs"}), json!({})),
+            item("th", json!({ "type": "reasoning", "text": "hm" })),
             tool(
                 "s1",
                 "bash",
@@ -365,16 +507,40 @@ mod tests {
                 json!({"output": "boom", "metadata": {"exit": 101}}),
             ),
             tool(
+                "img",
+                "view_image",
+                json!({"path": "/tmp/x.png"}),
+                json!({
+                    "content": [{ "type": "image", "uri": "/tmp/x.png", "mimeType": "image/png" }],
+                }),
+            ),
+            tool(
                 "s2",
                 "bash",
-                json!({"command": "ls"}),
-                json!({"state": "running", "status": "running"}),
+                json!({"command": "git commit"}),
+                json!({"state": "pending", "status": "pending"}),
             ),
-            tool("g1", "grep", json!({"pattern": "x"}), json!({})),
         ];
         let s = summarize(&items);
-        assert_eq!((s.edited, s.ran, s.searched), (2, 2, 1));
-        assert_eq!(s.failed, 1);
+        assert_eq!((s.calls, s.latest), (4, Some(4)));
+        assert_eq!((s.failed, s.first_failed), (1, Some(2)));
         assert_eq!(s.running, Some(4));
+        let permission = |source: Option<&str>| -> PermissionRequest {
+            serde_json::from_value(json!({
+                "id": "p", "asid": "a", "action": "bash", "resources": [], "prompt": "",
+                "options": [], "source_tool_call_id": source,
+            }))
+            .unwrap()
+        };
+        let shown =
+            |waiting: &[PermissionRequest], tail| surfaced(&s, awaiting(&items, waiting, tail));
+        // Nothing waits: only the picture stays in view.
+        assert_eq!(shown(&[], true), [3]);
+        // A request naming the call surfaces it, wherever the group is.
+        assert_eq!(shown(&[permission(Some("s2"))], false), [3, 4]);
+        // One naming no call belongs to the newest call under way, in the
+        // session's last group only.
+        assert_eq!(shown(&[permission(None)], true), [3, 4]);
+        assert_eq!(shown(&[permission(None)], false), [3]);
     }
 }

@@ -58,7 +58,7 @@ fn mcp_name(name: &str) -> String {
     }
 }
 
-fn glyph(kind: ToolKind) -> &'static Icon {
+pub fn glyph(kind: ToolKind) -> &'static Icon {
     match kind {
         ToolKind::Shell => &glyphs::TERMINAL,
         ToolKind::Read => &glyphs::DOCUMENT,

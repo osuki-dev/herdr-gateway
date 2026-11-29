@@ -1476,5 +1476,9 @@
   "Desktop runs your agents and terminals in Muqun Gateway, which is not installed on this computer. Install it to continue; Desktop connects as soon as it answers.": "Desktop 的智慧體和終端都執行在 Muqun Gateway 中，而此電腦尚未安裝 Gateway。安裝後即可繼續；Gateway 一回應，Desktop 就會連線。",
   "Muqun Gateway is installed on this computer but not running. Start it to continue; Desktop connects as soon as it answers.": "此電腦已安裝 Muqun Gateway，但它沒有執行。啟動後即可繼續；Gateway 一回應，Desktop 就會連線。",
   "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`, or start an installed one with `muqun-gateway start`. Desktop connects as soon as it answers.": "Desktop 的智慧體和終端都執行在 Muqun Gateway 中，而此電腦上的 Gateway 沒有執行。請用 `curl -fsSL https://muqun.dev/gateway.sh | sh` 安裝，或用 `muqun-gateway start` 啟動已安裝的 Gateway。Gateway 一回應，Desktop 就會連線。",
-  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway 未能啟動。請重試，或在終端執行 `muqun-gateway start` 查看原因。"
+  "Muqun Gateway did not start. Retry, or run `muqun-gateway start` in a terminal to see why.": "Muqun Gateway 未能啟動。請重試，或在終端執行 `muqun-gateway start` 查看原因。",
+  "tool call": "次工具呼叫",
+  "Group tool calls": "合併工具呼叫",
+  "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "兩則訊息之間的工具呼叫合併為一行，顯示最新的呼叫；點擊可展開完整清單。",
+  "Show the first failed call": "查看第一個失敗的呼叫"
 }

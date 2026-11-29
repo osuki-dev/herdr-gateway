@@ -415,7 +415,6 @@ pub(super) fn groups(s: &UiState, k: &Kit) -> Vec<El> {
 
     let enc = snap.transport_encryption;
     let remote_auto = snap.allow_remote_auto_approve;
-    let trust_folders = snap.agent_trust_folders;
     let rich_pushes = snap.rich_agent_pushes;
 
     let security_rows = vec![
@@ -447,23 +446,6 @@ pub(super) fn groups(s: &UiState, k: &Kit) -> Vec<El> {
                 move |s: &mut UiState| {
                     s.run_local_gateway_action(GatewayControlAction::SetAllowRemoteAutoApprove(
                         !remote_auto,
-                    ));
-                },
-            ),
-        ),
-        row(
-            k,
-            "gw-trust-folders",
-            tr_s("Trust workspace folders"),
-            tr_s("Automatically accept folder trust prompts for agents launched inside your home directory."),
-            flag(
-                k,
-                "gw-trust-folders",
-                trust_folders,
-                tr_s("Trust workspace folders"),
-                move |s: &mut UiState| {
-                    s.run_local_gateway_action(GatewayControlAction::SetAgentTrustFolders(
-                        !trust_folders,
                     ));
                 },
             ),

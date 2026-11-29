@@ -1,4 +1,4 @@
-//! Managed external runtime discovery, probing, and atomic installation (`bun`, `herdr`).
+//! Managed external runtime discovery, probing, and atomic installation (`bun`).
 //!
 //! Resolves runtime binaries across three tiers in priority order:
 //! 1. [`RuntimeSource::Configured`] — an explicit user-configured binary path.
@@ -38,19 +38,16 @@ pub const VERSION_PROBE_MAX_BYTES: u64 = 1024;
 pub enum RuntimeKind {
     /// JavaScript/TypeScript runtime for the plugin host (`bun`).
     Bun,
-    /// Terminal multiplexer runtime (`herdr` or `herdr-core`).
-    Herdr,
 }
 
 impl RuntimeKind {
     /// All supported external runtime kinds.
-    pub const ALL: [RuntimeKind; 2] = [RuntimeKind::Bun, RuntimeKind::Herdr];
+    pub const ALL: [RuntimeKind; 1] = [RuntimeKind::Bun];
 
     /// Stable lowercase identifier used in directory paths and serialization.
     pub fn id(self) -> &'static str {
         match self {
             Self::Bun => "bun",
-            Self::Herdr => "herdr",
         }
     }
 
@@ -58,7 +55,6 @@ impl RuntimeKind {
     pub fn display_name(self) -> &'static str {
         match self {
             Self::Bun => "Bun",
-            Self::Herdr => "Herdr",
         }
     }
 
@@ -66,7 +62,6 @@ impl RuntimeKind {
     pub fn binary_names(self) -> &'static [&'static str] {
         match self {
             Self::Bun => &["bun"],
-            Self::Herdr => &["herdr", "herdr-core"],
         }
     }
 
@@ -74,7 +69,6 @@ impl RuntimeKind {
     pub fn primary_binary_name(self) -> &'static str {
         match self {
             Self::Bun => "bun",
-            Self::Herdr => "herdr",
         }
     }
 
@@ -82,7 +76,6 @@ impl RuntimeKind {
     pub fn release_url_env_var(self) -> &'static str {
         match self {
             Self::Bun => "MUQUN_BUN_RELEASE_URL",
-            Self::Herdr => "MUQUN_HERDR_RELEASE_URL",
         }
     }
 
@@ -101,20 +94,6 @@ impl RuntimeKind {
                 };
                 Ok(format!(
                     "https://github.com/oven-sh/bun/releases/latest/download/{asset}"
-                ))
-            }
-            Self::Herdr => {
-                let target = match (std::env::consts::OS, std::env::consts::ARCH) {
-                    ("macos", "aarch64") => "macos-aarch64",
-                    ("macos", "x86_64") => "macos-x86_64",
-                    ("linux", "x86_64") => "linux-x86_64",
-                    ("linux", "aarch64") => "linux-aarch64",
-                    (os, arch) => {
-                        anyhow::bail!("no official Herdr release binary for {os}/{arch}")
-                    }
-                };
-                Ok(format!(
-                    "https://github.com/herdrdev/herdr/releases/latest/download/herdr-{target}"
                 ))
             }
         }
@@ -148,7 +127,6 @@ impl FromStr for RuntimeKind {
     fn from_str(s: &str) -> Result<Self> {
         match s.trim().to_ascii_lowercase().as_str() {
             "bun" => Ok(Self::Bun),
-            "herdr" | "herdr-core" => Ok(Self::Herdr),
             other => anyhow::bail!("unknown runtime kind `{other}`"),
         }
     }
@@ -444,15 +422,6 @@ impl RuntimeManager {
         set_executable_permissions(&staged_binary)?;
         verify_staged_binary_header(&staged_binary)?;
 
-        // For Herdr, ensure both `herdr` and `herdr-core` resolve in the staged directory.
-        #[cfg(unix)]
-        if kind == RuntimeKind::Herdr {
-            let alias = staging_dir.join("herdr-core");
-            if !alias.exists() {
-                let _ = std::os::unix::fs::symlink(kind.primary_binary_name(), &alias);
-            }
-        }
-
         let version =
             run_version_probe(&staged_binary, INSTALL_VERSION_TIMEOUT).with_context(|| {
                 format!(
@@ -515,11 +484,6 @@ impl RuntimeManager {
                     push_unique(home.join(".local").join("share").join("mise").join("shims"));
                     push_unique(home.join(".local").join("bin"));
                     push_unique(home.join(".cargo").join("bin"));
-                }
-                RuntimeKind::Herdr => {
-                    push_unique(home.join(".cargo").join("bin"));
-                    push_unique(home.join(".local").join("bin"));
-                    push_unique(home.join(".local").join("share").join("mise").join("shims"));
                 }
             }
         }
@@ -698,7 +662,7 @@ fn run_version_probe(binary_path: &Path, timeout: Duration) -> Result<String> {
 pub fn parse_version_output(raw: &str) -> Option<String> {
     let line = raw.lines().map(str::trim).find(|line| !line.is_empty())?;
     let mut cleaned = line;
-    for prefix in ["bun ", "herdr-core ", "herdr "] {
+    for prefix in ["bun "] {
         if cleaned.len() > prefix.len() && cleaned[..prefix.len()].eq_ignore_ascii_case(prefix) {
             cleaned = cleaned[prefix.len()..].trim();
             break;
@@ -1280,37 +1244,11 @@ mod tests {
     }
 
     #[test]
-    fn herdr_discovery_recognizes_both_herdr_and_herdr_core() {
-        let temp = TempDir::new("herdr-names");
-        let state_dir = temp.path().join("state");
-        let system_dir = temp.path().join("system-bin");
-        fs::create_dir_all(&system_dir).unwrap();
-
-        let manager = RuntimeManager::with_search_dirs(&state_dir, vec![system_dir.clone()]);
-
-        // Only `herdr-core` on system PATH -> discovered as Herdr.
-        let herdr_core = system_dir.join("herdr-core");
-        write_mock_executable(&herdr_core, "echo 'herdr-core 0.9.5'");
-        let status = manager.probe(RuntimeKind::Herdr, None);
-        assert!(status.available);
-        assert_eq!(status.source, Some(RuntimeSource::System(herdr_core)));
-        assert_eq!(status.version.as_deref(), Some("0.9.5"));
-
-        // When `herdr` is also present, `herdr` takes precedence over `herdr-core`.
-        let herdr = system_dir.join("herdr");
-        write_mock_executable(&herdr, "echo 'herdr 0.10.0'");
-        let status = manager.probe(RuntimeKind::Herdr, None);
-        assert!(status.available);
-        assert_eq!(status.source, Some(RuntimeSource::System(herdr)));
-        assert_eq!(status.version.as_deref(), Some("0.10.0"));
-    }
-
-    #[test]
     fn version_probing_extracts_clean_version_and_rejects_failures() {
         let temp = TempDir::new("version-probe");
 
         let ok_script = temp.path().join("mock-runtime");
-        write_mock_executable(&ok_script, "printf 'herdr 0.14.2\\nextra line\\n'");
+        write_mock_executable(&ok_script, "printf 'bun 0.14.2\\nextra line\\n'");
         assert_eq!(probe_version(&ok_script).as_deref(), Some("0.14.2"));
 
         let fail_script = temp.path().join("failing-runtime");
@@ -1469,19 +1407,19 @@ mod tests {
         let empty_sys = temp.path().join("empty-sys");
         fs::create_dir_all(&empty_sys).unwrap();
 
-        // Build a nested directory structure like an official release archive (`herdr-release/herdr`)
-        let archive_src = temp.path().join("archive-src").join("herdr-release");
+        // A nested directory, as a release archive has (`bun-release/bun`).
+        let archive_src = temp.path().join("archive-src").join("bun-release");
         fs::create_dir_all(&archive_src).unwrap();
-        let src_bin = archive_src.join("herdr");
-        write_mock_executable(&src_bin, "echo 'herdr 0.15.0'");
+        let src_bin = archive_src.join("bun");
+        write_mock_executable(&src_bin, "echo 'bun 0.15.0'");
 
-        let tar_gz_path = temp.path().join("herdr-release.tar.gz");
+        let tar_gz_path = temp.path().join("bun-release.tar.gz");
         let tar_ok = Command::new("tar")
             .arg("-czf")
             .arg(&tar_gz_path)
             .arg("-C")
             .arg(temp.path().join("archive-src"))
-            .arg("herdr-release")
+            .arg("bun-release")
             .status()
             .is_ok_and(|s| s.success());
         if !tar_ok {
@@ -1494,17 +1432,12 @@ mod tests {
 
         let manager = RuntimeManager::with_search_dirs(&state_dir, vec![empty_sys]);
         let status = manager
-            .install_managed(RuntimeKind::Herdr, Some(&file_url), Some(&sha))
+            .install_managed(RuntimeKind::Bun, Some(&file_url), Some(&sha))
             .await
             .expect("installing from local tar.gz override should succeed");
 
         assert!(status.available);
         assert_eq!(status.version.as_deref(), Some("0.15.0"));
-        assert!(manager.managed_binary_path(RuntimeKind::Herdr).is_file());
-        #[cfg(unix)]
-        assert!(manager
-            .managed_current_dir(RuntimeKind::Herdr)
-            .join("herdr-core")
-            .exists());
+        assert!(manager.managed_binary_path(RuntimeKind::Bun).is_file());
     }
 }

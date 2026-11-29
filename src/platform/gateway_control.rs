@@ -1,6 +1,6 @@
 //! Host-facing management API for this computer's local Muqun Gateway:
 //! reads/edits `config.json` in the service directories, inspects running and
-//! login-service status, lists the terminal session, and delegates process /
+//! login-service status, and delegates process /
 //! init-service actions to the installed `muqun-gateway` CLI binary.
 
 use std::path::{Path, PathBuf};
@@ -12,21 +12,10 @@ use super::service;
 pub use super::service::ServiceState;
 use super::state_lock;
 use super::store::{service_config_dir, service_state_dir};
-use crate::terminal::factory::backend_endpoint;
 use crate::{
     auto_public_url, listen_for_explicit_public_url, validate_public_url, write_config, Config,
     TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT, MAX_WORKSPACE_LABEL_CHARS, PID_FILE,
 };
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct GatewayBackendInfo {
-    pub id: String,
-    pub label: String,
-    pub kind: String,
-    pub endpoint: String,
-    pub is_default: bool,
-    pub autostart: bool,
-}
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct GatewayControlSnapshot {
@@ -43,11 +32,7 @@ pub struct GatewayControlSnapshot {
     pub port: u16,
     pub transport_encryption: bool,
     pub allow_remote_auto_approve: bool,
-    /// Always false: folder trust applied only to agents started in
-    /// terminal panes, which this Gateway no longer starts.
-    pub agent_trust_folders: bool,
     pub rich_agent_pushes: bool,
-    pub backends: Vec<GatewayBackendInfo>,
     pub config_path: String,
 }
 
@@ -59,12 +44,7 @@ pub enum GatewayControlAction {
     SetPort(u16),
     SetTransportEncryption(bool),
     SetAllowRemoteAutoApprove(bool),
-    SetAgentTrustFolders(bool),
     SetRichAgentPushes(bool),
-    SetDefaultBackend(String),
-    SetBackendAutostart { id: String, enabled: bool },
-    AddBackend(String),
-    RemoveBackend(String),
     InstallService,
     UninstallService,
     StartGateway,
@@ -175,27 +155,11 @@ pub(crate) fn load_snapshot_at(
             port: DEFAULT_PORT,
             transport_encryption: true,
             allow_remote_auto_approve: true,
-            agent_trust_folders: true,
             rich_agent_pushes: false,
-            backends: Vec::new(),
             config_path: config_path.display().to_string(),
         });
     };
     let port = parse_port(&config.listen);
-    let backends = config
-        .sessions
-        .iter()
-        .enumerate()
-        .map(|(idx, session)| GatewayBackendInfo {
-            id: session.id.clone(),
-            label: session.label.clone(),
-            kind: session.backend.as_str().into(),
-            endpoint: backend_endpoint(session),
-            is_default: idx == 0,
-            // herdr-core is always started with the gateway.
-            autostart: true,
-        })
-        .collect();
     Ok(GatewayControlSnapshot {
         configured: true,
         running,
@@ -210,9 +174,7 @@ pub(crate) fn load_snapshot_at(
         port,
         transport_encryption: config.transport_encryption == TransportEncryptionMode::Required,
         allow_remote_auto_approve: config.allow_remote_auto_approve,
-        agent_trust_folders: false,
         rich_agent_pushes: config.rich_agent_pushes,
-        backends,
         config_path: config_path.display().to_string(),
     })
 }
@@ -292,12 +254,6 @@ fn apply_config_edit_at(
                 true,
             )
         }
-        // Folder trust applied only to agents started in terminal panes,
-        // which this gateway no longer starts; the setting is gone.
-        GatewayControlAction::SetAgentTrustFolders(_) => anyhow::bail!(
-            "Folder trust applied only to agents started in terminal panes, which this \
-             Gateway no longer starts"
-        ),
         GatewayControlAction::SetRichAgentPushes(enabled) => {
             config.rich_agent_pushes = *enabled;
             (
@@ -308,27 +264,6 @@ fn apply_config_edit_at(
                 },
                 true,
             )
-        }
-        // herdr-core is the only terminal backend: there is no other to add,
-        // none to remove, and it always starts with the gateway.
-        GatewayControlAction::SetDefaultBackend(id) => {
-            anyhow::ensure!(
-                config
-                    .sessions
-                    .first()
-                    .is_some_and(|session| session.id == *id),
-                "Backend {id} not found"
-            );
-            return Ok((format!("{id} is the terminal backend"), false));
-        }
-        GatewayControlAction::SetBackendAutostart { .. } => {
-            anyhow::bail!("The built-in herdr-core always starts with Gateway")
-        }
-        GatewayControlAction::AddBackend(_) => anyhow::bail!(
-            "Terminals use the built-in herdr-core; tmux and Herdr backends are no longer supported"
-        ),
-        GatewayControlAction::RemoveBackend(_) => {
-            anyhow::bail!("The built-in terminal backend cannot be removed")
         }
         GatewayControlAction::InstallService
         | GatewayControlAction::UninstallService
@@ -475,11 +410,6 @@ mod tests {
         assert_eq!(snap.label, "studio");
         assert_eq!(snap.port, 23847);
         assert!(snap.transport_encryption);
-        // The tmux and Herdr sessions of an older config load as the one
-        // herdr-core session, under the first one's id.
-        assert_eq!(snap.backends.len(), 1);
-        assert_eq!(snap.backends[0].kind, "herdr-core");
-        assert!(snap.backends[0].is_default);
 
         // Label validation & update
         assert!(
@@ -507,21 +437,6 @@ mod tests {
         .unwrap();
         apply_config_edit_at(&cfg_dir, &GatewayControlAction::SetRichAgentPushes(true)).unwrap();
 
-        // The one backend can be neither added to nor removed.
-        for refused in [
-            GatewayControlAction::AddBackend("tmux".into()),
-            GatewayControlAction::RemoveBackend("default".into()),
-            GatewayControlAction::SetBackendAutostart {
-                id: "default".into(),
-                enabled: false,
-            },
-        ] {
-            assert!(
-                apply_config_edit_at(&cfg_dir, &refused).is_err(),
-                "{refused:?}"
-            );
-        }
-
         let updated =
             load_snapshot_at(&cfg_dir, &state_dir, ServiceState::Installed, true).unwrap();
         assert_eq!(updated.label, "workstation");
@@ -532,7 +447,5 @@ mod tests {
         assert!(!updated.allow_remote_auto_approve);
 
         assert!(updated.rich_agent_pushes);
-        assert_eq!(updated.backends.len(), 1);
-        assert_eq!(updated.backends[0].id, "tmux");
     }
 }

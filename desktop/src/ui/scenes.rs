@@ -1058,16 +1058,7 @@ fn base_scenes() -> &'static [Scene] {
                     port: 23847,
                     transport_encryption: true,
                     allow_remote_auto_approve: true,
-                    agent_trust_folders: true,
                     rich_agent_pushes: false,
-                    backends: vec![muqun_gateway::gateway_control::GatewayBackendInfo {
-                        id: "herdr-core".into(),
-                        label: "Herdr Core".into(),
-                        kind: "herdr-core".into(),
-                        endpoint: "built in".into(),
-                        is_default: true,
-                        autostart: true,
-                    }],
                     config_path: "~/.config/muqun-gateway/config.json".into(),
                 },
             ));

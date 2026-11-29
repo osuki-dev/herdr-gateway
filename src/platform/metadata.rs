@@ -133,7 +133,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Segment-aware captured pagination in both memory and SQLite storage modes.
     "pane_captured_history_segments_v1",
     "pane_parts",
-    "codex_transcript_images_v1",
     "pane_parts_native",
     "pane_shortcuts",
     // The same three Changes routes on a terminal pane, in its cwd.

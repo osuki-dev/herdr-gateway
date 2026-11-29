@@ -502,7 +502,21 @@ pub(crate) fn retired_sessions() -> Vec<String> {
 fn sessions_on_load<'de, D: serde::Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Vec<SessionConfig>, D::Error> {
-    let stored = Vec::<StoredSession>::deserialize(deserializer)?;
+    let (sessions, retired) = map_stored_sessions(Vec::deserialize(deserializer)?);
+    if !retired.is_empty() {
+        let mut seen = RETIRED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        for session in retired {
+            if !seen.contains(&session) {
+                seen.push(session);
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+/// [`sessions_on_load`]'s mapping: the sessions kept, and the retired ones
+/// as `<id> (<backend>)`.
+fn map_stored_sessions(stored: Vec<StoredSession>) -> (Vec<SessionConfig>, Vec<String>) {
     let first_id = stored.first().map(|session| session.id.clone());
     let mut sessions = Vec::new();
     let mut retired = Vec::new();
@@ -535,15 +549,7 @@ fn sessions_on_load<'de, D: serde::Deserializer<'de>>(
             sessions.push(SessionConfig::herdr_core(id));
         }
     }
-    if !retired.is_empty() {
-        let mut seen = RETIRED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
-        for session in retired {
-            if !seen.contains(&session) {
-                seen.push(session);
-            }
-        }
-    }
-    Ok(sessions)
+    (sessions, retired)
 }
 
 /// The session id the retired Desktop terminal daemon was configured under.
@@ -767,6 +773,16 @@ mod tests {
             "agent_env": { "HTTPS_PROXY": "http://proxy:7890" },
             "agent_trust_folders": false
         });
+        let (_, retired) =
+            super::map_stored_sessions(serde_json::from_value(old["sessions"].clone()).unwrap());
+        assert_eq!(
+            retired,
+            [
+                "old-tmux-7f1 (tmux)",
+                "old-herdr-7f1 (Herdr)",
+                "desktop-terminal (Desktop terminal)"
+            ]
+        );
         let config: Config = serde_json::from_value(old).unwrap();
         assert_eq!(config.sessions.len(), 1);
         let session = &config.sessions[0];
@@ -774,14 +790,6 @@ mod tests {
         assert_eq!(session.backend, BackendKind::HerdrCore);
         assert_eq!(session.socket_path, "", "the gateway-managed socket");
         assert!(crate::terminal::kept::session(&config).is_some());
-        let retired = super::retired_sessions();
-        for named in [
-            "old-tmux-7f1 (tmux)",
-            "old-herdr-7f1 (Herdr)",
-            "desktop-terminal (Desktop terminal)",
-        ] {
-            assert!(retired.iter().any(|r| r == named), "{named}: {retired:?}");
-        }
 
         let written = serde_json::to_value(&config).unwrap();
         for gone in [
@@ -793,11 +801,11 @@ mod tests {
             assert!(written.get(gone).is_none(), "{gone}");
         }
         assert_eq!(written["sessions"][0]["backend"], "herdr-core");
-        let reloaded: Config = serde_json::from_value(written).unwrap();
-        assert_eq!(reloaded.sessions.len(), 1);
-        assert!(!super::retired_sessions()
-            .iter()
-            .any(|r| r.starts_with("old-tmux-7f1")));
+        let (reloaded, retired) = super::map_stored_sessions(
+            serde_json::from_value(written["sessions"].clone()).unwrap(),
+        );
+        assert_eq!(reloaded.len(), 1);
+        assert!(retired.is_empty(), "{retired:?}");
     }
 
     /// The mapped session serves terminals: its backend is herdr-core, here

@@ -635,13 +635,23 @@ fn a_startup_bind_failure_is_reported_and_leaves_no_detached_child() {
         serde_json::from_slice(&fs::read(install.config.join("config.json")).unwrap()).unwrap();
     let occupied = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
     config["listen"] = occupied.local_addr().unwrap().to_string().into();
-    fs::write(
-        install.config.join("config.json"),
-        serde_json::to_vec(&config).unwrap(),
-    )
-    .unwrap();
+    // A tmux session from an older install: a start that fails must leave
+    // the file exactly as it was (the rewrite waits for a held port).
+    config["sessions"] = serde_json::json!([
+        {"id": "qa", "label": "tmux", "backend": "tmux", "socket_path": ""}
+    ]);
+    let written = serde_json::to_vec(&config).unwrap();
+    fs::write(install.config.join("config.json"), &written).unwrap();
     let output = install.run(&["start"]);
     assert_eq!(output.status.code(), Some(1));
+    assert_eq!(
+        fs::read(install.config.join("config.json")).unwrap(),
+        written
+    );
+    assert!(!install
+        .config
+        .join("config.json.before-herdr-core")
+        .exists());
     let stderr = String::from_utf8_lossy(&output.stderr);
     assert!(stderr.contains("exited during startup"), "{stderr}");
     // The real cause, naming the holder -- this test process -- rather than

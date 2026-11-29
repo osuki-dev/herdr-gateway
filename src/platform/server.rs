@@ -43,8 +43,10 @@ use crate::{
 /// Say once that the sessions of the removed tmux, Herdr and Desktop-terminal
 /// backends a config still named are no longer managed, and write the config
 /// back without them (and without the settings that applied only to them), so
-/// the next start and every single-key writer see the clean file. Their
-/// servers and terminals are left running; nothing is killed or migrated.
+/// the next start and every single-key writer see the clean file. The file as
+/// it was is kept beside it (`config.json.before-herdr-core`) for a rollback.
+/// Their servers and terminals are left running; nothing is killed or
+/// migrated.
 fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
     let retired = crate::platform::config::retired_sessions();
     if retired.is_empty() {
@@ -56,8 +58,19 @@ fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
          built-in herdr-core.",
         retired.join(", ")
     );
-    let written = crate::platform::store::acquire_config_lock(config_file)
-        .and_then(|_lock| crate::write_config(config_file, config));
+    let backup = config_file.with_file_name(format!(
+        "{}.before-herdr-core",
+        config_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json")
+    ));
+    let written = crate::platform::store::acquire_config_lock(config_file).and_then(|_lock| {
+        if !backup.exists() {
+            crate::write_secret_file(&backup, &std::fs::read(config_file)?)?;
+        }
+        crate::write_config(config_file, config)
+    });
     if let Err(error) = written {
         tracing::warn!("could not rewrite {}: {error:#}", config_file.display());
     }
@@ -81,7 +94,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;
     let config = load_config(config_path)?;
-    retire_legacy_sessions(&config_file, &config);
     let addr: SocketAddr = config
         .listen
         .parse()
@@ -94,6 +106,9 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
 
     // Bind successfully before starting anything on the user's behalf.
     let listener = gateway_listener::bind(addr).await?;
+    // Only a gateway that holds its state and its port rewrites the config:
+    // a start that fails leaves the file as it found it.
+    retire_legacy_sessions(&config_file, &config);
     // Per process: minted now, removed when the gateway stops.
     let _identity = if config.mcp.enabled {
         Some(crate::mcp::mint_identity()?)

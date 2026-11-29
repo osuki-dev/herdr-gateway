@@ -3,10 +3,19 @@
 //! /api/agents/{kind}/config`). Contract in CONTEXT.md, "Agent configuration".
 //!
 //! These fields choose what this gateway executes, so only the owner may use
-//! them (`require_pairing_manager`: the admin token, the local desktop or a
-//! paired App; a linked computer's token is refused). Secrets are write-only.
-//! Changes are written under the cross-process config lock and apply when the
-//! gateway next starts.
+//! them: `require_device`, i.e. a paired App or the local desktop (and the
+//! admin token only in cleartext mode, where it already acts as the App).
+//! A linked computer's token, an agent's MCP token and the admin token in the
+//! default encrypted mode are refused. Secrets are write-only and never
+//! logged. Changes are written under the cross-process config lock and apply
+//! when the gateway next starts.
+//!
+//! Trust boundary: a path is checked when it is stored (absolute, no `..`, an
+//! executable file); what it names at launch is the owner's filesystem's, as
+//! for `config.json` itself. Any process of the same OS user can already read
+//! the local desktop's token and edit `config.json` directly, so this API adds
+//! no reach beyond the owner's account; it keeps remote and agent credentials
+//! out.
 
 use std::path::Path;
 
@@ -17,9 +26,9 @@ use axum::{
 };
 use serde::{de::DeserializeOwned, Serialize};
 use serde_json::{json, Map, Value};
-use sha2::{Digest as _, Sha256};
+use sha2::Sha256;
 
-use crate::{api_error, platform::http::require_pairing_manager, ApiResult, AppState, Config};
+use crate::{api_error, platform::http::require_device, ApiResult, AppState, Config};
 
 /// Every agent block, in the order the answer lists them.
 pub(crate) const KINDS: [&str; 11] = [
@@ -118,10 +127,32 @@ fn replace(config: &mut Config, kind: &str, map: Map<String, Value>) -> Result<(
     Ok(())
 }
 
-/// What a client may see of a block, with its revision: a digest of the
-/// stored block, secrets included, so any change to it is a new revision.
+/// The key revisions are made with: random per process, so a revision says
+/// nothing about a secret to anyone without it (a revision read before a
+/// restart is simply stale, and answers `409`).
+fn revision_key() -> &'static [u8; 32] {
+    static KEY: std::sync::OnceLock<[u8; 32]> = std::sync::OnceLock::new();
+    KEY.get_or_init(|| {
+        let mut key = [0u8; 32];
+        key[..16].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key[16..].copy_from_slice(uuid::Uuid::new_v4().as_bytes());
+        key
+    })
+}
+
+/// The revision of a stored block: a keyed digest (HMAC-SHA256 under
+/// [`revision_key`]) of all of it, secrets included, so a change to any field
+/// is a new revision while the revision cannot be used to test guesses at a
+/// secret.
+fn revision(map: &Map<String, Value>) -> String {
+    use hmac::{KeyInit as _, Mac as _};
+    let mut mac = hmac::Hmac::<Sha256>::new_from_slice(revision_key()).expect("any key length");
+    mac.update(Value::Object(map.clone()).to_string().as_bytes());
+    crate::platform::http::hex(&mac.finalize().into_bytes()[..16])
+}
+
+/// What a client may see of a block, with its [`revision`].
 fn answer(kind: &str, map: &Map<String, Value>) -> Map<String, Value> {
-    let digest = Sha256::digest(Value::Object(map.clone()).to_string().as_bytes());
     let mut shown = map.clone();
     for secret in secrets(kind) {
         let set = shown
@@ -129,10 +160,7 @@ fn answer(kind: &str, map: &Map<String, Value>) -> Map<String, Value> {
             .is_some_and(|value| value.as_str().is_some_and(|s| !s.is_empty()));
         shown.insert(secret.to_string(), json!(set));
     }
-    shown.insert(
-        "revision".into(),
-        json!(crate::platform::http::hex(&digest[..8])),
-    );
+    shown.insert("revision".into(), json!(revision(map)));
     shown
 }
 
@@ -334,7 +362,7 @@ pub(crate) async fn get_config(
     State(state): State<AppState>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
-    require_pairing_manager(&state, &headers)?;
+    require_device(&state, &headers)?;
     let config = read_config(config_file(&state)?)?;
     let agents: Map<String, Value> = KINDS
         .iter()
@@ -352,7 +380,7 @@ pub(crate) async fn patch_config(
     headers: HeaderMap,
     Json(body): Json<Map<String, Value>>,
 ) -> ApiResult<Json<Value>> {
-    require_pairing_manager(&state, &headers)?;
+    require_device(&state, &headers)?;
     if !KINDS.contains(&kind.as_str()) {
         return Err(api_error(
             StatusCode::NOT_FOUND,
@@ -454,6 +482,8 @@ mod tests {
         (state, path)
     }
 
+    /// A request from loopback, through the local desktop's gate, as a
+    /// running gateway serves it.
     async fn call(
         state: &AppState,
         method: &str,
@@ -461,17 +491,22 @@ mod tests {
         token: &str,
         body: Option<Value>,
     ) -> (StatusCode, Value) {
+        let mut request = Request::builder()
+            .method(method)
+            .uri(uri)
+            .header("authorization", format!("Bearer {token}"))
+            .header("content-type", "application/json")
+            .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
+            .unwrap();
+        request.extensions_mut().insert(axum::extract::ConnectInfo(
+            "127.0.0.1:5000".parse::<std::net::SocketAddr>().unwrap(),
+        ));
         let response = crate::platform::routes::mount(Router::new())
+            .layer(axum::middleware::from_fn(
+                crate::platform::local_client::gate,
+            ))
             .with_state(state.clone())
-            .oneshot(
-                Request::builder()
-                    .method(method)
-                    .uri(uri)
-                    .header("authorization", format!("Bearer {token}"))
-                    .header("content-type", "application/json")
-                    .body(body.map_or_else(Body::empty, |b| Body::from(b.to_string())))
-                    .unwrap(),
-            )
+            .oneshot(request)
             .await
             .unwrap();
         let status = response.status();
@@ -539,6 +574,95 @@ mod tests {
         .await;
         assert_eq!(status, StatusCode::CONFLICT, "{body}");
         assert_eq!(body["error"]["code"], "config_changed");
+    }
+
+    /// Only the owner's App and the local desktop reconfigure agents: not a
+    /// linked computer, not an agent's own MCP token (it could otherwise
+    /// swap its binary or widen its permissions), not the admin token in
+    /// the default encrypted mode.
+    #[tokio::test]
+    async fn only_the_owners_app_and_the_local_desktop_reconfigure_agents() {
+        let dir = tempfile::tempdir().unwrap();
+        let (mut state, _) = state_with_file(dir.path());
+        crate::platform::local_client::set_token_for_test("local-secret");
+        let agent_token = state
+            .mcp_tokens
+            .issue(
+                crate::mcp::tokens::TokenBinding::Runtime {
+                    agent_id: "claude".into(),
+                },
+                "claude".into(),
+                60_000,
+            )
+            .await
+            .unwrap()
+            .token;
+        let patch = || Some(json!({ "runtime_mode": "full-access" }));
+        for token in ["peer-token", agent_token.as_str()] {
+            for (method, uri, body) in [
+                ("GET", "/api/agents/config", None),
+                ("PATCH", "/api/agents/t3/config", patch()),
+            ] {
+                let (status, answer) = call(&state, method, uri, token, body).await;
+                assert_eq!(status, StatusCode::FORBIDDEN, "{method} {uri}: {answer}");
+            }
+        }
+        for token in ["app-token", "local-secret"] {
+            let (status, answer) =
+                call(&state, "PATCH", "/api/agents/t3/config", token, patch()).await;
+            assert_eq!(status, StatusCode::OK, "{answer}");
+        }
+        state.config.transport_encryption = crate::TransportEncryptionMode::Required;
+        let (status, answer) =
+            call(&state, "PATCH", "/api/agents/t3/config", "admin", patch()).await;
+        assert_eq!(status, StatusCode::FORBIDDEN, "{answer}");
+    }
+
+    /// The revision tells a change to a secret from none, but is keyed: it
+    /// is not a digest anyone could recompute to test a guess at the secret.
+    #[tokio::test]
+    async fn a_secret_changes_the_revision_without_the_revision_revealing_it() {
+        let dir = tempfile::tempdir().unwrap();
+        let (state, _) = state_with_file(dir.path());
+        let before = call(&state, "GET", "/api/agents/config", "app-token", None)
+            .await
+            .1["agents"]["t3"]
+            .clone();
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            "/api/agents/t3/config",
+            "app-token",
+            Some(json!({ "revision": before["revision"], "pairing_token": "guessable" })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::OK);
+        let after = call(&state, "GET", "/api/agents/config", "app-token", None)
+            .await
+            .1["agents"]["t3"]
+            .clone();
+        assert_eq!(after["pairing_token"], true);
+        assert_ne!(after["revision"], before["revision"]);
+        let mut guess = after.as_object().unwrap().clone();
+        guess.remove("revision");
+        guess.insert("pairing_token".into(), json!("guessable"));
+        guess.insert("token".into(), Value::Null);
+        use sha2::Digest as _;
+        let unkeyed = crate::platform::http::hex(
+            &Sha256::digest(Value::Object(guess).to_string().as_bytes())[..16],
+        );
+        assert_ne!(after["revision"], unkeyed);
+
+        // A change to only a secret still fences a writer with the old revision.
+        let (status, _) = call(
+            &state,
+            "PATCH",
+            "/api/agents/t3/config",
+            "app-token",
+            Some(json!({ "revision": before["revision"], "enabled": true })),
+        )
+        .await;
+        assert_eq!(status, StatusCode::CONFLICT);
     }
 
     #[tokio::test]

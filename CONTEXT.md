@@ -369,9 +369,13 @@ task, never through its conversation.
 
 ### Agent configuration (`agent_config_v1`)
 
-`src/agents/config_routes.rs`. Owner only (`require_pairing_manager`: the
-admin token, the local desktop, a paired App; a linked computer's token is
-refused on both verbs). Reads and writes the gateway's own `config.json`
+`src/agents/config_routes.rs`. Owner only, on both verbs (`require_device`:
+a paired App or the local desktop; the admin token only in cleartext mode,
+where it acts as the App). A linked computer's token, an agent's MCP token
+and the admin token in encrypted mode are refused. A same-user process can
+already read the local desktop's token and `config.json`, so this adds no
+reach beyond the owner's account; a path is checked when stored, not at
+launch. Reads and writes the gateway's own `config.json`
 (the path it runs from) under `acquire_config_lock`, changing only that
 agent's block.
 
@@ -397,8 +401,9 @@ agent's block.
   `approvals` `ask|never`; `idle_timeout_secs` 60-604800; secrets 1-4096
   characters, no whitespace. Errors: `400 invalid_field {field, message}`
   (nothing written), `404 unknown_agent`, `409 config_changed` when
-  `revision` no longer matches the stored block (a digest of it, secrets
-  included), `503 config_locked`/`config_unavailable`.
+  `revision` no longer matches the stored block (an HMAC of it, secrets
+  included, under a random per-process key: not an oracle for a secret, and
+  stale after a restart), `503 config_locked`/`config_unavailable`.
 - Every field applies when the gateway next starts: agent runtimes read their
   block once, at start, and none reconfigures live today.
 

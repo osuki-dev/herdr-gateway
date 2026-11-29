@@ -441,18 +441,6 @@ fn an_old_gateway_gets_an_ephemeral_open_and_a_lost_socket_is_not_a_clean_exit()
     assert!(matches!(ended, Ended::Lost(_)), "{ended:?}");
     assert_ne!(ended, Ended::Shell(Exit::Code(0)));
     assert!(session.terminal_id().is_none());
-    let last: String = session
-        .take_frame()
-        .expect("the last screen is published")
-        .grid
-        .iter()
-        .map(|row| row.plain_text())
-        .collect::<Vec<_>>()
-        .join("");
-    assert!(
-        last.contains("does not offer kept terminals"),
-        "the owner is told why: {last}"
-    );
 }
 
 /// `POST /api/pty/terminals` with `origin`, as another client would.

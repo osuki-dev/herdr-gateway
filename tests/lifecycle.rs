@@ -37,14 +37,19 @@ impl Install {
         fs::write(root.join("not-a-directory"), b"").unwrap();
         let token_hash =
             base64::engine::general_purpose::STANDARD.encode(Sha256::digest(token.as_bytes()));
-        fs::write(config.join("config.json"), serde_json::to_vec(&json!({
-            "server_id": "isolated-lifecycle", "label": "test", "listen": address.to_string(),
-            "public_url": format!("http://{address}"), "token_hash": token_hash,
-            "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core", "socket_path": root.join("not-a-directory/hc.sock")}],
-            "opencode": {"enabled": false, "autostart": false},
-            "deepseek": {"enabled": false}, "t3": {"enabled": false},
-            "codex": {"enabled": false}, "agent_runtime": {"enabled": false}
-        })).unwrap()).unwrap();
+        fs::write(
+            config.join("config.json"),
+            serde_json::to_vec(&json!({
+                "server_id": "isolated-lifecycle", "label": "test", "listen": address.to_string(),
+                "public_url": format!("http://{address}"), "token_hash": token_hash,
+                "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core"}],
+                "opencode": {"enabled": false, "autostart": false},
+                "deepseek": {"enabled": false}, "t3": {"enabled": false},
+                "codex": {"enabled": false}, "agent_runtime": {"enabled": false}
+            }))
+            .unwrap(),
+        )
+        .unwrap();
         fs::write(
             config.join("pairing.json"),
             serde_json::to_vec(&json!({"payload": {

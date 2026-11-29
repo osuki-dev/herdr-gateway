@@ -195,4 +195,115 @@ mod real_core {
         assert!(refused.contains("not this gateway's own copy"), "{refused}");
         assert!(backend(&core).hello().await.is_ok(), "it was left running");
     }
+
+    /// Two sockets for one scratch herdr-core state, as on a machine whose
+    /// earlier gateway ran its own server at a configured socket: herdr-core
+    /// runs one core per session and state, wherever it listens.
+    struct TwoSockets {
+        dir: PathBuf,
+        legacy: PathBuf,
+        default: PathBuf,
+    }
+
+    impl TwoSockets {
+        fn new() -> Self {
+            let dir = PathBuf::from(format!(
+                "/tmp/mq-mv-{}",
+                &uuid::Uuid::new_v4().simple().to_string()[..10]
+            ));
+            for sub in ["old", "new", "state", "config"] {
+                std::fs::create_dir_all(dir.join(sub)).unwrap();
+            }
+            for sub in ["old", "new"] {
+                server::private_dir(&dir.join(sub)).unwrap();
+            }
+            Self {
+                legacy: dir.join("old/hc.sock"),
+                default: dir.join("new/hc.sock"),
+                dir,
+            }
+        }
+
+        fn ensure(&self, socket: &Path) -> anyhow::Result<server::Running> {
+            server::ensure_with(
+                socket,
+                &server::binary_root().unwrap(),
+                &[
+                    ("XDG_STATE_HOME", self.dir.join("state").as_path()),
+                    ("XDG_CONFIG_HOME", self.dir.join("config").as_path()),
+                ],
+            )
+        }
+
+        fn state(&self) -> server::Retired {
+            server::retired_state(&self.legacy, &server::binary_root().unwrap())
+        }
+    }
+
+    impl Drop for TwoSockets {
+        fn drop(&mut self) {
+            for socket in [&self.legacy, &self.default] {
+                let _ = server::stop_own_server(socket);
+            }
+            let _ = std::fs::remove_dir_all(&self.dir);
+        }
+    }
+
+    /// The upgrade that left terminals down: the gateway's own empty server
+    /// on the old socket keeps a second core from starting on the new one.
+    /// The start stops it and comes up on the new socket in the same pass.
+    #[tokio::test]
+    async fn an_empty_own_server_on_another_socket_is_stopped_and_replaced() {
+        let sockets = TwoSockets::new();
+        sockets.ensure(&sockets.legacy).unwrap();
+        assert_eq!(sockets.state(), server::Retired::Empty);
+        sockets.ensure(&sockets.default).unwrap();
+        assert!(
+            server::probe(&sockets.legacy).unwrap().is_none(),
+            "the old one stopped"
+        );
+        assert!(server::probe(&sockets.default).unwrap().is_some());
+        let backend = HerdrCoreBackend::new(Some(sockets.default.clone()));
+        new_tab(&backend).await;
+    }
+
+    /// With a live terminal on the old socket the terminal stays there; once
+    /// it ends, the move stops the old server and the new socket takes over.
+    #[tokio::test]
+    async fn a_live_terminal_keeps_the_old_socket_until_it_ends() {
+        let sockets = TwoSockets::new();
+        sockets.ensure(&sockets.legacy).unwrap();
+        let old = HerdrCoreBackend::new(Some(sockets.legacy.clone()));
+        let pane = new_tab(&old).await;
+        let moved = std::sync::atomic::AtomicBool::new(false);
+        let choose = || {
+            server::retired_socket_choice(&sockets.legacy, sockets.default.clone(), &moved, |_| {
+                sockets.state()
+            })
+        };
+        assert_eq!(choose(), sockets.legacy);
+        let refused = sockets.ensure(&sockets.default).unwrap_err().to_string();
+        assert!(refused.contains("open terminals"), "{refused}");
+        assert!(
+            server::probe(&sockets.legacy).unwrap().is_some(),
+            "nothing was stopped"
+        );
+
+        old.close_pane(&pane).await.unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
+        while sockets.state() != server::Retired::Empty {
+            assert!(
+                tokio::time::Instant::now() < deadline,
+                "the terminal did not end"
+            );
+            tokio::time::sleep(Duration::from_millis(100)).await;
+        }
+        assert_eq!(choose(), sockets.default);
+        assert!(
+            server::probe(&sockets.legacy).unwrap().is_none(),
+            "the old one stopped"
+        );
+        sockets.ensure(&sockets.default).unwrap();
+        new_tab(&HerdrCoreBackend::new(Some(sockets.default.clone()))).await;
+    }
 }

@@ -183,43 +183,67 @@ pub fn session_socket(configured: &str) -> anyhow::Result<PathBuf> {
         return checked_socket(configured);
     }
     let default = default_socket()?;
-    // Remembered in the state directory too, so a config written meanwhile
-    // (which drops `socket_path`) does not leave those terminals behind.
-    let note = crate::platform::store::state_dir()
-        .ok()
-        .map(|dir| dir.join("herdr-core").join("retired-socket"));
-    let legacy = match configured.trim() {
-        "" => note
-            .as_ref()
-            .and_then(|note| fs::read_to_string(note).ok())
-            .map(|text| text.trim().to_owned())
-            .unwrap_or_default(),
-        configured => configured.to_owned(),
-    };
+    let note = retired_note();
+    // The remembered path first: the one a start was last told the core
+    // listens at, or the one a config written since no longer carries.
+    let legacy = note
+        .as_ref()
+        .and_then(|note| fs::read_to_string(note).ok())
+        .map(|text| text.trim().to_owned())
+        .filter(|text| !text.is_empty())
+        .unwrap_or_else(|| configured.trim().to_owned());
     if legacy.is_empty() || Path::new(&legacy) == default {
         return Ok(default);
     }
-    static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
-    let chosen =
-        retired_socket_choice(
-            Path::new(&legacy),
-            default,
-            &MOVED,
-            |socket| match binary_root() {
-                Ok(root) => retired_state(socket, &root),
-                Err(_) => Retired::Unknown,
-            },
-        );
-    if let Some(note) = note {
-        if chosen == Path::new(&legacy) {
-            if fs::read_to_string(&note).ok().as_deref().map(str::trim) != Some(legacy.as_str()) {
-                let _ = fs::write(&note, &legacy);
+    static CHECKED: Mutex<Option<(PathBuf, Instant, Retired)>> = Mutex::new(None);
+    let chosen = retired_socket_choice(Path::new(&legacy), default, &MOVED, |socket| {
+        let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((path, at, found)) = checked.as_ref() {
+            if path == socket && at.elapsed() < Duration::from_secs(15) {
+                return *found;
             }
-        } else if MOVED.load(std::sync::atomic::Ordering::Acquire) {
+        }
+        let found = match binary_root() {
+            Ok(root) => retired_state(socket, &root),
+            Err(_) => Retired::Unknown,
+        };
+        *checked = Some((socket.to_path_buf(), Instant::now(), found));
+        found
+    });
+    // Kept until the move is final, so a config written meanwhile (which
+    // drops `socket_path`) does not lose a socket still to be followed.
+    if let Some(note) = note {
+        if MOVED.load(std::sync::atomic::Ordering::Acquire) {
             let _ = fs::remove_file(&note);
+        } else if fs::read_to_string(&note).ok().as_deref().map(str::trim) != Some(legacy.as_str())
+        {
+            let _ = fs::write(&note, &legacy);
         }
     }
     Ok(chosen)
+}
+
+/// Whether the terminal has moved off a retired socket for good.
+static MOVED: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// `<state>/herdr-core/retired-socket`: the retired socket still followed,
+/// kept across config writes.
+fn retired_note() -> Option<PathBuf> {
+    crate::platform::store::state_dir()
+        .ok()
+        .map(|dir| dir.join("herdr-core").join("retired-socket"))
+}
+
+/// Follow `socket` again (a start found the core listening there with live
+/// terminals): remembered, and the move undone until it empties.
+pub(crate) fn remember_retired(socket: &Path) {
+    if let Some(note) = retired_note() {
+        if let Some(dir) = note.parent() {
+            let _ = fs::create_dir_all(dir);
+        }
+        let _ = fs::write(&note, socket.to_string_lossy().as_bytes());
+    }
+    MOVED.store(false, std::sync::atomic::Ordering::Release);
 }
 
 /// What a retired `socket_path` holds, as far as can be told now.
@@ -228,19 +252,24 @@ pub(crate) enum Retired {
     /// A server of this gateway's own copy, reached through a private
     /// directory, reported live terminals there.
     Held,
+    /// This gateway's own server, positively identified, listing no live
+    /// terminal: nothing a user runs is there, so it is stopped on the move.
+    Empty,
     /// Certainly nothing to stay for: an unusable or non-private path,
-    /// nothing listening, another user's or another copy's server, or this
-    /// gateway's own server with no live terminal.
+    /// nothing listening, another user's or another copy's server.
     Gone,
     /// Could not be told right now (a failed or garbled answer).
     Unknown,
 }
 
 /// Where the terminals are while a retired `socket_path` is still in a
-/// config: `legacy` only while `state` says [`Retired::Held`] (asked at most
-/// every 15 s). [`Retired::Gone`] moves to `default` for good (`moved`);
-/// [`Retired::Unknown`] uses `default` for now and asks again later, so a
-/// passing failure never strands live terminals and never keeps an
+/// config: `legacy` only while `state` says [`Retired::Held`]. Anything
+/// certainly not held moves to `default` for good (`moved`); an
+/// [`Retired::Empty`] server of this gateway's own is stopped first, since
+/// herdr-core runs one core per session and a second one could not start at
+/// `default` while it listens (a stop that fails is retried on the next
+/// call). [`Retired::Unknown`] uses `default` for now and asks again later,
+/// so a passing failure never strands live terminals and never keeps an
 /// unidentified socket. Logged once each way.
 pub(crate) fn retired_socket_choice(
     legacy: &Path,
@@ -249,24 +278,12 @@ pub(crate) fn retired_socket_choice(
     state: impl Fn(&Path) -> Retired,
 ) -> PathBuf {
     use std::sync::atomic::{AtomicBool, Ordering};
-    static CHECKED: Mutex<Option<(PathBuf, Instant, Retired)>> = Mutex::new(None);
     static KEPT_LOGGED: AtomicBool = AtomicBool::new(false);
     static UNKNOWN_LOGGED: AtomicBool = AtomicBool::new(false);
     if moved.load(Ordering::Acquire) {
         return default;
     }
-    let mut checked = CHECKED.lock().unwrap_or_else(|e| e.into_inner());
-    let found = match checked.as_ref() {
-        Some((path, at, found)) if path == legacy && at.elapsed() < Duration::from_secs(15) => {
-            *found
-        }
-        _ => {
-            let found = state(legacy);
-            *checked = Some((legacy.to_path_buf(), Instant::now(), found));
-            found
-        }
-    };
-    match found {
+    match state(legacy) {
         Retired::Held => {
             if !KEPT_LOGGED.swap(true, Ordering::AcqRel) {
                 tracing::warn!(
@@ -289,12 +306,23 @@ pub(crate) fn retired_socket_choice(
             }
             default
         }
-        Retired::Gone => {
+        found @ (Retired::Gone | Retired::Empty) => {
+            if found == Retired::Empty {
+                if let Err(error) = stop_own_server(legacy) {
+                    tracing::warn!("{error:#}");
+                    return default;
+                }
+            }
             if !moved.swap(true, Ordering::AcqRel) {
                 tracing::info!(
-                    "the built-in terminal uses {}; the socket_path {} in the config is \
+                    "the built-in terminal uses {}{}; the socket_path {} in the config is \
                      ignored and dropped when the config is next written",
                     default.display(),
+                    if found == Retired::Empty {
+                        " (this gateway's empty server on the old socket was stopped)"
+                    } else {
+                        ""
+                    },
                     legacy.display()
                 );
             }
@@ -303,10 +331,33 @@ pub(crate) fn retired_socket_choice(
     }
 }
 
+/// Stop this gateway's own server on `socket` and wait for it to go. Only
+/// called for one [`retired_state`] found empty: herdr-core's `server.stop`
+/// ends the programs in its terminals, and it has none live -- only finished
+/// terminals' records and idle holders go with it.
+pub(crate) fn stop_own_server(socket: &Path) -> anyhow::Result<()> {
+    let _ = request(socket, "server.stop", json!({}));
+    let deadline = Instant::now() + Duration::from_secs(10);
+    while Instant::now() < deadline {
+        if matches!(probe(socket), Ok(None)) {
+            return Ok(());
+        }
+        std::thread::sleep(Duration::from_millis(100));
+    }
+    anyhow::bail!(
+        "could not stop this gateway's own (empty) terminal server on {socket}, which keeps \
+         the built-in terminal from starting on its own socket; it is retried on the next \
+         pass. To stop it by hand: HC_SESSION={SESSION} HC_SOCKET={socket} \
+         <state>/herdr-core/<version>/herdr-core server stop",
+        socket = socket.display()
+    )
+}
+
 /// What the retired socket `socket` holds: [`Retired::Held`] only when its
 /// directory passes the private-directory checks, the kernel says the
 /// listening process is this user's and runs from this gateway's own copy
-/// under `root`, and that server lists a live terminal.
+/// under `root`, and that server lists a live terminal; [`Retired::Empty`]
+/// when all that holds but it lists none.
 pub(crate) fn retired_state(socket: &Path, root: &Path) -> Retired {
     if checked_socket(&socket.to_string_lossy()).is_err() {
         return Retired::Gone;
@@ -323,11 +374,20 @@ pub(crate) fn retired_state(socket: &Path, root: &Path) -> Retired {
     match request(socket, "terminal.list", json!({ "all": false })) {
         Ok(Some(reply)) => match reply["result"]["terminals"].as_array() {
             Some(terminals) if terminals.iter().any(|t| t["state"] == "live") => Retired::Held,
-            Some(_) => Retired::Gone,
+            Some(_) => Retired::Empty,
             None => Retired::Unknown,
         },
         _ => Retired::Unknown,
     }
+}
+
+/// The socket a refused `server start` says the session's core already
+/// listens at: herdr-core runs one core per session and state.
+fn listening_elsewhere(detail: &str) -> Option<PathBuf> {
+    let rest = detail.split("the core listens at ").nth(1)?;
+    let end = rest.find(", but").unwrap_or(rest.len());
+    let path = rest[..end].trim().trim_matches('"');
+    Path::new(path).is_absolute().then(|| PathBuf::from(path))
 }
 
 /// Whether the process listening on `socket` is this gateway's own copy:
@@ -571,11 +631,39 @@ pub(crate) fn ensure_with(
         Some(running) => running,
         None => {
             let binary = materialise(root)?;
-            run(
-                server_command(&binary, socket, env).args(["--json", "server", "start"]),
-                START_TIMEOUT,
-            )
-            .context("could not start herdr-core")?;
+            let start = || {
+                run(
+                    server_command(&binary, socket, env).args(["--json", "server", "start"]),
+                    START_TIMEOUT,
+                )
+            };
+            if let Err(error) = start() {
+                let detail = format!("{error:#}");
+                let Some(elsewhere) = listening_elsewhere(&detail).filter(|x| x != socket) else {
+                    return Err(error.context("could not start herdr-core"));
+                };
+                match retired_state(&elsewhere, root) {
+                    Retired::Empty => {
+                        stop_own_server(&elsewhere)?;
+                        tracing::info!(
+                            "stopped this gateway's empty terminal server on {}, which kept it \
+                             from starting on {}",
+                            elsewhere.display(),
+                            socket.display()
+                        );
+                        start().context("could not start herdr-core")?;
+                    }
+                    Retired::Held => {
+                        remember_retired(&elsewhere);
+                        anyhow::bail!(
+                            "this gateway's terminal server still runs on {} with open \
+                             terminals; the built-in terminal uses it until they are closed",
+                            elsewhere.display()
+                        );
+                    }
+                    _ => return Err(error.context("could not start herdr-core")),
+                }
+            }
             wait_ready(socket)?
         }
     };
@@ -897,7 +985,7 @@ mod tests {
 
         let empty = place("empty");
         stand_in(&empty, json!([{"id": "t2", "state": "exited"}]), false);
-        assert_eq!(retired_state(&empty, &binaries), Retired::Gone);
+        assert_eq!(retired_state(&empty, &binaries), Retired::Empty);
 
         let garbled = place("garbled");
         stand_in(&garbled, live.clone(), true);

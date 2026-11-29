@@ -601,13 +601,24 @@ Linux, `LOCAL_PEERPID` and `getpeereid` on macOS) name this user and an
 executable under `<state>/herdr-core/`, and the server lists a live
 terminal. Certainly not held (non-private path, nothing listening, another
 user or executable, no live terminal) moves to the default socket for good;
+this gateway's own server there with no live terminal (`Retired::Empty`:
+only finished terminals or idle holders) is stopped first with
+`server.stop`, since herdr-core runs one core per session and state and a
+second core would refuse to start (a failed stop is logged and retried on
+the next pass). A `server start` refused with "the core listens at X" is
+handled the same way: X empty and its own, stopped and the start retried;
+X with live terminals, followed until they close; anything else, the usual
+refusal;
 an answer that cannot be read uses the default for now and asks again in
 15 s (`retired_socket_choice`), so neither a passing failure strands
 terminals nor an unidentified socket is used. The path is remembered in
 `<state>/herdr-core/retired-socket` across config writes; each outcome is
 logged once. `ensure_own` (the foreign-server refusal) identifies the
-server the same way, from peer credentials, never from a pid it reports. The old
-server is left running; nothing is killed. A debug build takes the socket
+server the same way, from peer credentials, never from a pid it reports. A
+server with live terminals is never stopped. At start, a config whose
+sessions still carry `socket_path` or the label `Herdr Core` is written back
+once without them, as for retired backends (`config.json.before-herdr-core`
+kept). A debug build takes the socket
 from `MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET` (subprocess tests). A socket
 directory that is a symlink, not this user's, or too long fails closed. Gateway-private and
 service-manager variables (`MUQUN_*`, `HERDR_*`, `HC_*`, `TMUX*`,
@@ -628,7 +639,8 @@ every pass because an old holder resurrects an old core from its own path if
 the new core dies. A *newer* server (the gateway was rolled back) is kept:
 herdr-core state only moves forward. Old version directories are never
 deleted, since old holders run from them. Failures are logged as errors (once
-per reason), retried with backoff up to 60 s, and turn the herdr-core
+per reason, then at warn once a minute while it lasts), retried with
+backoff from 2 s up to the 15 s pass interval, and turn the herdr-core
 capabilities off. Gateway restart or shutdown never stops herdr-core or its
 terminals: they run in herdr-core's own units (below), outside the gateway
 unit's cgroup.

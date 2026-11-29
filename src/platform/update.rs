@@ -1763,7 +1763,7 @@ mod tests {
         fs::write(config.join("config.json"), serde_json::to_vec(&json!({
             "server_id": "isolated-update", "label": "update fixture", "listen": address.to_string(),
             "public_url": format!("http://{address}"), "token_hash": base64::engine::general_purpose::STANDARD.encode(Sha256::digest(token)),
-            "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core", "socket_path": fixture.0.join("not-a-directory/hc.sock")}],
+            "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core"}],
             "opencode": {"enabled": false, "autostart": false}, "deepseek": {"enabled": false}, "t3": {"enabled": false}
         })).unwrap()).unwrap();
         fs::write(config.join("pairing.json"), serde_json::to_vec(&json!({"payload": {
@@ -1782,6 +1782,11 @@ mod tests {
                 .env("XDG_DATA_HOME", home.join(".local/share"))
                 .env("MUQUN_GATEWAY_CONFIG_DIR", &config)
                 .env("MUQUN_GATEWAY_STATE_DIR", &state)
+                // A terminal socket under a plain file: no server starts.
+                .env(
+                    "MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET",
+                    fixture.0.join("not-a-directory/hc.sock"),
+                )
                 .env("PATH", format!("{}:/usr/bin:/bin", tools.display()))
                 .env("LC_CTYPE", "C.UTF-8")
                 .stdin(std::process::Stdio::null())

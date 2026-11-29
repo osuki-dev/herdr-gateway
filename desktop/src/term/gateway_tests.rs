@@ -109,8 +109,7 @@ impl TestGateway {
             "server_id": "desktop-terminal-test", "label": "test",
             "listen": format!("127.0.0.1:{port}"), "public_url": format!("http://127.0.0.1:{port}"),
             "token_hash": admin_token_hash(),
-            "sessions": [{"id": "hc", "label": "Herdr Core", "backend": "herdr-core",
-                          "socket_path": root.join("run/hc.sock")}],
+            "sessions": [{"id": "hc", "label": "Terminal", "backend": "herdr-core"}],
             "autostart_backends": [], "opencode": {"enabled": false, "autostart": false},
             "deepseek": {"enabled": false}, "t3": {"enabled": false},
             "codex": {"enabled": false}, "agent_runtime": {"enabled": false}

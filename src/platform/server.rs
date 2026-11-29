@@ -46,15 +46,25 @@ use crate::{
 /// migrated.
 fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
     let retired = crate::platform::config::retired_sessions();
-    if retired.is_empty() {
+    let stale = stale_session_settings(config_file);
+    if retired.is_empty() && !stale {
         return;
     }
-    tracing::warn!(
-        "terminal sessions of removed backends are no longer managed: {}. A tmux or Herdr \
-         session still running keeps running outside the gateway; terminals now use the \
-         built-in herdr-core.",
-        retired.join(", ")
-    );
+    if !retired.is_empty() {
+        tracing::warn!(
+            "terminal sessions of removed backends are no longer managed: {}. A tmux or Herdr \
+             session still running keeps running outside the gateway; terminals now use the \
+             built-in herdr-core.",
+            retired.join(", ")
+        );
+    }
+    // A socket the terminal may still have to follow is remembered outside
+    // the config before the config stops naming it.
+    for session in &config.sessions {
+        if !session.socket_path.trim().is_empty() {
+            let _ = crate::backend::herdr_core::server::session_socket(&session.socket_path);
+        }
+    }
     let backup = config_file.with_file_name(format!(
         "{}.before-herdr-core",
         config_file
@@ -71,6 +81,22 @@ fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
     if let Err(error) = written {
         tracing::warn!("could not rewrite {}: {error:#}", config_file.display());
     }
+}
+
+/// Whether the file's terminal sessions still carry what is no longer a
+/// setting: a `socket_path`, or the label they had before "Terminal".
+fn stale_session_settings(config_file: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read(config_file) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    value["sessions"].as_array().is_some_and(|sessions| {
+        sessions
+            .iter()
+            .any(|session| session.get("socket_path").is_some() || session["label"] == "Herdr Core")
+    })
 }
 
 pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
@@ -3239,5 +3265,39 @@ mod transport_v2_tests {
                 .0,
             StatusCode::FORBIDDEN
         );
+    }
+
+    /// A config still naming a terminal socket and the old "Herdr Core"
+    /// label is written back once at start without them, the file as it was
+    /// kept beside it.
+    #[test]
+    fn dead_terminal_settings_are_written_out_once_at_start() {
+        let dir = crate::test_state_dir().join(format!("rewrite-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let file = dir.join("config.json");
+        let old = serde_json::json!({
+            "server_id": "s1", "label": "mac", "listen": "127.0.0.1:23847",
+            "public_url": "", "token_hash": "abc",
+            "sessions": [{ "id": "hc", "label": "Herdr Core", "backend": "herdr-core",
+                           "socket_path": dir.join("run/hc.sock") }]
+        });
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let config = load_config(Some(file.to_string_lossy().into_owned())).unwrap();
+        super::retire_legacy_sessions(&file, &config);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written["sessions"],
+            serde_json::json!([{ "id": "hc", "label": "Terminal", "backend": "herdr-core" }])
+        );
+        let backup: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("config.json.before-herdr-core")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup, old);
+        // Nothing left to drop: a second start leaves the file alone.
+        let before = std::fs::read(&file).unwrap();
+        super::retire_legacy_sessions(&file, &config);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 }

@@ -37,7 +37,11 @@ pub(crate) const MAX_ATTACH_HISTORY: usize = 10_000;
 pub(crate) const PATH: &str = "/api/pty/terminals";
 const MAX_LABEL_CHARS: usize = 128;
 const HEALTHY_INTERVAL: Duration = Duration::from_secs(15);
-const MAX_RETRY: Duration = Duration::from_secs(60);
+/// The longest wait between attempts while the server is down: the healthy
+/// pass's own interval, so terminals come back within it.
+const MAX_RETRY: Duration = HEALTHY_INTERVAL;
+/// How often a failure that did not change is logged again.
+const REPEAT_LOG: Duration = Duration::from_secs(60);
 
 /// The origin of a kept terminal made without one: `/api/pty/ws` or
 /// `POST /api/pty/terminals`.
@@ -257,6 +261,7 @@ pub(crate) fn supervise(state: AppState) {
     tokio::spawn(async move {
         let mut retry = Duration::from_secs(2);
         let mut last_error: Option<String> = None;
+        let mut logged_at = tokio::time::Instant::now();
         loop {
             match backend(&state.config).await {
                 Ok((backend, _)) => {
@@ -286,6 +291,10 @@ pub(crate) fn supervise(state: AppState) {
                             "{logged}; kept terminals and the herdr-core backend are \
                              unavailable until it recovers"
                         );
+                        logged_at = tokio::time::Instant::now();
+                    } else if logged_at.elapsed() >= REPEAT_LOG {
+                        tracing::warn!("{logged}; still retrying every {}s", retry.as_secs());
+                        logged_at = tokio::time::Instant::now();
                     }
                     set_health(Err(error.down()));
                     last_error = Some(logged);

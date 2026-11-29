@@ -160,7 +160,18 @@ fn commit_permission() -> PermissionRequest {
 
 fn groups_state(s: &mut UiState, phase: GroupsPhase) {
     base(s);
+    // The calls below are Claude Code's own tools (Read, Grep, Bash, Edit,
+    // Task), so the session is a Claude Code one, on a Claude model.
+    s.agents.push(agent("claude", "Claude Code", true));
+    s.catalog = Some(composer_catalog());
     if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == "s1") {
+        info.agent_id = "claude".into();
+        info.model = Some(muqun_gateway::agents::ModelRef {
+            provider_id: "anthropic".into(),
+            model_id: "opus".into(),
+            variant: Some("medium".into()),
+        });
+        info.mode = Some("default".into());
         info.title = "Fix the double charge".into();
         info.status = if phase == GroupsPhase::Sealed {
             muqun_gateway::agents::AgentSessionStatus::Idle

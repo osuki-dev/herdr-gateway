@@ -8,9 +8,10 @@ fn composer_catalog() -> std::sync::Arc<crate::hub::CatalogView> {
     std::sync::Arc::new(crate::hub::CatalogView {
         catalog: serde_json::from_value(json!({
             "models": [
-                { "id": "opus-5.5", "name": "Opus 5.5", "provider_id": "anthropic", "variants": efforts },
-                { "id": "sonnet-5", "name": "Sonnet 5", "provider_id": "anthropic", "variants": efforts },
-                { "id": "haiku-5", "name": "Haiku 5", "provider_id": "anthropic" },
+                { "id": "fable", "name": "Fable 5.2", "provider_id": "anthropic", "variants": efforts },
+                { "id": "opus", "name": "Opus 5.5", "provider_id": "anthropic", "variants": efforts },
+                { "id": "sonnet", "name": "Sonnet 5.5", "provider_id": "anthropic", "variants": efforts },
+                { "id": "haiku", "name": "Haiku 5.5", "provider_id": "anthropic" },
             ],
             "modes": [
                 { "id": "default", "name": "Default" },
@@ -33,7 +34,7 @@ fn claude_session(s: &mut UiState) {
         info.agent_id = "claude".into();
         info.model = Some(muqun_gateway::agents::ModelRef {
             provider_id: "anthropic".into(),
-            model_id: "opus-5.5".into(),
+            model_id: "opus".into(),
             variant: Some("medium".into()),
         });
         info.mode = Some("bypassPermissions".into());

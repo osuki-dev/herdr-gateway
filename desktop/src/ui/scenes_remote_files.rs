@@ -3,7 +3,7 @@
 // lookup's states are reached through the real click and answer handlers;
 // only the answers the linked computers would give are made up.
 
-const MAC_SHOT: &str = "/Users/okk/muqun/desktop-native-actual.png";
+const MAC_SHOT: &str = "/Users/demo/muqun/desktop-native-actual.png";
 
 fn remote_files_state(s: &mut UiState) {
     use TimelineRole::{Assistant, User};
@@ -141,7 +141,7 @@ fn inline_pictures_scene(s: &mut UiState) {
     remote_files_state(s);
     let local = concat!(env!("CARGO_MANIFEST_DIR"), "/assets/themes/cover-courier/paper-light.png");
     let mut before_after = item("a2", Assistant, AgentPart::Text {
-        text: "Before (here) and after (on the Mac): ![after](/Users/okk/muqun/after.png)".into(),
+        text: "Before (here) and after (on the Mac): ![after](/Users/demo/muqun/after.png)".into(),
     });
     before_after.attachments = Some(vec![local.to_string()]);
     let items = vec![
@@ -158,12 +158,12 @@ fn inline_pictures_scene(s: &mut UiState) {
         tool_item("p1", "mcp__muqun__files_present", "completed", json!({
             "input": { "path": "~/muqun/recording-frames.png", "machine": "mini" },
             "output": { "state": "done", "server_id": "mini-id", "machine": "mini", "files": [
-                { "path": "/Users/okk/muqun/recording-frames.png", "name": "recording-frames.png", "size": 31_457_280 },
-                { "path": "/Users/okk/muqun/settings-page.png", "name": "settings-page.png", "size": 812_000 },
+                { "path": "/Users/demo/muqun/recording-frames.png", "name": "recording-frames.png", "size": 31_457_280 },
+                { "path": "/Users/demo/muqun/settings-page.png", "name": "settings-page.png", "size": 812_000 },
             ] },
         })),
         item("a3", Assistant, AgentPart::Text {
-            text: "The studio copy: ![studio](/home/ryu/shots/studio-window.png)".into(),
+            text: "The studio copy: ![studio](/home/demo/shots/studio-window.png)".into(),
         }),
     ];
     s.apply_updates(vec![crate::model::inbox::Update::Snapshot(Box::new(

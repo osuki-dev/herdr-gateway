@@ -85,7 +85,6 @@ impl UiState {
             && self.pending_file_targets.is_empty()
             && self.pending_image_uploads.is_empty()
             && self.voice.is_none()
-            && (self.hub_label != "standalone" || self.busy_since.is_empty())
     }
 
     fn restart_updated_desktop(&mut self) {

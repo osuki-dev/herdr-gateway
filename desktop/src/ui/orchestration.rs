@@ -7624,10 +7624,7 @@ pub fn is_conversational_query(prompt: &str) -> bool {
 }
 
 pub fn gateway_dispatch_available(s: &UiState) -> bool {
-    !s.demo
-        && !s.hub_label.is_empty()
-        && !s.hub_label.eq_ignore_ascii_case("standalone")
-        && !s.hub_label.eq_ignore_ascii_case("demo")
+    !s.demo && !s.hub_label.is_empty() && !s.hub_label.eq_ignore_ascii_case("demo")
 }
 
 fn format_gateway_model_id(model: &ModelRef) -> String {

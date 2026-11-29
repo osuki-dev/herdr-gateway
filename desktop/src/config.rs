@@ -10,8 +10,6 @@ use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::io::Read as _;
 use std::path::{Path, PathBuf};
 
-use muqun_gateway::agents::compose::RuntimeSettings;
-use muqun_gateway::agents::runtime::LocalAgentConfigs;
 use muqun_gateway::agents::{
     AntigravityConfig, ClaudeConfig, CodexConfig, CopilotConfig, CursorConfig, DeepseekConfig,
     FxConfig, OpencodeConfig, PiConfig, QoderConfig, T3Config,
@@ -304,27 +302,6 @@ pub struct AgentConfigs {
     pub claude: ClaudeConfig,
     pub antigravity: AntigravityConfig,
     pub cursor: CursorConfig,
-}
-
-impl AgentConfigs {
-    /// The runtime's settings, as configured.
-    pub fn runtime_settings(&self) -> RuntimeSettings {
-        RuntimeSettings {
-            opencode: self.opencode.clone(),
-            deepseek: self.deepseek.clone(),
-            t3: self.t3.clone(),
-            local: LocalAgentConfigs {
-                copilot: self.copilot.clone(),
-                codex: self.codex.clone(),
-                fx: self.fx.clone(),
-                qoder: self.qoder.clone(),
-                pi: self.pi.clone(),
-                claude: self.claude.clone(),
-                antigravity: self.antigravity.clone(),
-                cursor: self.cursor.clone(),
-            },
-        }
-    }
 }
 
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]

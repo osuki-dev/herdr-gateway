@@ -17,16 +17,13 @@ use std::path::PathBuf;
 use std::sync::{Arc, OnceLock};
 use std::time::Instant;
 
-use muqun_gateway::agents::compose::{
-    attach_store, build_runtime, RuntimeSettings, StoreEncryption,
-};
 use rune::{App, AppSpec};
 
 use crate::config::DesktopConfig;
 use crate::model::commands::{self, Command, CommandReceiver, CommandSender};
 use crate::model::inbox::Inbox;
 use crate::model::projection::{self, ConfigStore};
-use crate::platform::{coexist, instance};
+use crate::platform::instance;
 use crate::ui::UiState;
 
 static COMMANDS: OnceLock<CommandSender> = OnceLock::new();
@@ -115,7 +112,6 @@ fn main() -> anyhow::Result<()> {
     if let Some(err) = store.user_config_broken() {
         tracing::warn!("config.json syntax error ({err}); using defaults");
     }
-    let settings = runtime_settings(&config);
 
     let inbox = Arc::new(Inbox::new());
     platform::dialogs::install(inbox.clone());
@@ -138,13 +134,7 @@ fn main() -> anyhow::Result<()> {
         if !tooling {
             platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
         }
-        start_core(
-            settings,
-            state_dir.clone(),
-            inbox.clone(),
-            store.clone(),
-            rx,
-        )?;
+        start_core(inbox.clone(), store.clone(), rx)?;
     }
     commands::send(&tx, Command::Refresh);
     if !tooling {
@@ -309,24 +299,7 @@ fn init_tracing() {
         .try_init();
 }
 
-fn runtime_settings(config: &DesktopConfig) -> RuntimeSettings {
-    let mut settings = config.agents.runtime_settings();
-    let presence = coexist::detect(&coexist::gateway_state_dirs());
-    match coexist::apply(&mut settings.opencode, &presence) {
-        Some(why) => tracing::info!("OpenCode autostart off for this run: {why}"),
-        None => tracing::info!(
-            ?presence,
-            autostart = settings.opencode.autostart,
-            "OpenCode ownership"
-        ),
-    }
-    settings.deepseek.autostart = false;
-    settings
-}
-
 fn start_core(
-    settings: RuntimeSettings,
-    state_dir: PathBuf,
     inbox: Arc<Inbox>,
     store: Arc<ConfigStore>,
     commands: CommandReceiver,
@@ -344,20 +317,22 @@ fn start_core(
         .spawn(move || {
             platform::gateway_bootstrap::wait_for_setup();
             runtime.block_on(async move {
-                let (hub, connected) = select_hub(settings, &state_dir, &store.get()).await;
+                let (hub, connected) = select_hub(&store.get(), &inbox).await;
                 let dynamic_hub = hub::DynamicHub::new(hub);
-                projection::spawn(dynamic_hub, inbox, store, commands, connected, state_dir);
+                projection::spawn(dynamic_hub, inbox, store, commands, connected);
                 std::future::pending::<()>().await;
             });
         })?;
     Ok(())
 }
 
-async fn select_hub(
-    settings: RuntimeSettings,
-    state_dir: &std::path::Path,
-    config: &DesktopConfig,
-) -> (Arc<dyn hub::SessionHub>, bool) {
+/// How often a desktop without a Gateway looks for one again.
+const GATEWAY_LOOKUP: std::time::Duration = std::time::Duration::from_secs(3);
+
+/// The saved remote computer, else this computer's Gateway. Desktop runs
+/// nothing itself: without a Gateway it shows that one is required and
+/// waits until one answers.
+async fn select_hub(config: &DesktopConfig, inbox: &Inbox) -> (Arc<dyn hub::SessionHub>, bool) {
     // The sidebar restores this computer too. Restore its actual connection
     // before issuing any reads or prompts, including when it is offline.
     let connected = match configured_remote_hub(config) {
@@ -368,29 +343,35 @@ async fn select_hub(
             false
         }
     };
-    if let Some(gateway) = hub::discover_local_gateway().await {
-        match hub::RemoteHub::start(gateway.clone()) {
-            Ok(remote) => {
-                tracing::info!("hub: local gateway at {}", gateway.url);
-                return (remote, connected);
+    let mut waiting = false;
+    loop {
+        if let Some(gateway) = hub::discover_local_gateway().await {
+            match hub::RemoteHub::start(gateway.clone()) {
+                Ok(remote) => {
+                    tracing::info!("hub: local gateway at {}", gateway.url);
+                    if waiting {
+                        inbox.push(model::inbox::Update::Ui(
+                            model::inbox::UiAction::LocalGatewayStatus(
+                                platform::gateway_bootstrap::Status::Existing,
+                            ),
+                        ));
+                    }
+                    return (remote, connected);
+                }
+                Err(err) => tracing::warn!("local gateway found but unusable: {err:#}"),
             }
-            Err(err) => tracing::warn!("local gateway found but unusable: {err:#}"),
         }
+        if !waiting {
+            tracing::info!("no local gateway; waiting for one");
+            inbox.push(model::inbox::Update::Ui(
+                model::inbox::UiAction::LocalGatewayStatus(
+                    platform::gateway_bootstrap::Status::Missing,
+                ),
+            ));
+            waiting = true;
+        }
+        tokio::time::sleep(GATEWAY_LOOKUP).await;
     }
-    (standalone_hub(settings, state_dir).await, connected)
-}
-
-async fn standalone_hub(
-    settings: RuntimeSettings,
-    state_dir: &std::path::Path,
-) -> Arc<dyn hub::SessionHub> {
-    tracing::info!("hub: in-process");
-    let agents = build_runtime(settings, true, Some(state_dir.to_path_buf()));
-    if let Err(err) = attach_store(&agents, state_dir, StoreEncryption::Off).await {
-        tracing::warn!("the session store is unavailable, routes are not kept: {err:#}");
-    }
-    agents.spawn_supervisor();
-    Arc::new(hub::LocalHub::new(agents))
 }
 
 fn configured_remote_hub(

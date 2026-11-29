@@ -51,6 +51,7 @@ pub(super) fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
     let tr = |key| tr_ref(lang, key);
     let title = tr(match status {
         Status::NeedsConsent | Status::Checking => "Set up Muqun Gateway",
+        Status::Missing => "Muqun Gateway is required",
         Status::Ready => "Gateway is ready",
         Status::Failed | Status::Interrupted => "Gateway setup needs attention",
         _ => "Installing Muqun Gateway",
@@ -92,9 +93,11 @@ pub(super) fn mount(s: &UiState, k: &Kit, layer: &mut Vec<El>) {
         Status::Downloading { received, total } => {
             Some(DownloadProgress::Bytes { received, total })
         }
-        Status::Checking | Status::Installing | Status::Activating | Status::Starting => {
-            Some(DownloadProgress::Busy)
-        }
+        Status::Checking
+        | Status::Installing
+        | Status::Activating
+        | Status::Starting
+        | Status::Missing => Some(DownloadProgress::Busy),
         Status::Verifying => Some(DownloadProgress::Verifying),
         Status::Ready => Some(DownloadProgress::Complete),
         _ => None,

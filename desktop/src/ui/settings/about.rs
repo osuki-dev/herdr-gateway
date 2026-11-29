@@ -70,7 +70,6 @@ fn hub_label(language: Language, raw: &str) -> String {
     match raw {
         "" => tr(language, "Connecting…"),
         "local gateway" => tr(language, "Local gateway"),
-        "standalone" => tr(language, "Standalone"),
         other => other.to_string(),
     }
 }
@@ -290,7 +289,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
     let legacy_gateway_result = match &s.gateway_update {
         GatewayStatus::Idle => String::new(),
         GatewayStatus::Checking => tr(language, "Checking…"),
-        GatewayStatus::Standalone => tr(language, "Standalone mode (embedded)"),
+        GatewayStatus::NotInstalled => tr(language, "Not installed on this computer"),
         GatewayStatus::Current { installed } => {
             format!("v{installed} · {}", tr_ref(language, "Up to date"))
         }
@@ -535,10 +534,6 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                         "local gateway" => tr_ref(
                             language,
                             "Sessions come from the Muqun gateway on this computer; your phone sees the same ones."
-                        ),
-                        "standalone" => tr_ref(
-                            language,
-                            "No gateway is running; this window talks to the agents directly."
                         ),
                         _ => tr_ref(language, "How this window reaches the agents."),
                     },

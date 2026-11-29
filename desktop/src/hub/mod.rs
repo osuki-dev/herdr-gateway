@@ -2,12 +2,11 @@
 //! (architecture §3).
 //!
 //! Every argument and result is the gateway's own `agents::domain` type --
-//! there is no second session model. [`LocalHub`] runs the gateway's agents
-//! plane in this process; a `RemoteHub` over the App's HTTP contract can
-//! implement the same trait later without the UI changing.
+//! there is no second session model. Desktop runs no agents itself: a
+//! [`RemoteHub`] reaches this computer's Gateway (or a paired computer's)
+//! over the App's HTTP contract.
 
 mod dynamic;
-mod local;
 mod remote;
 
 use std::future::Future;
@@ -27,7 +26,6 @@ use tokio::sync::broadcast;
 pub use dynamic::{
     connection_origin, is_local_connection, spawn_connected, ConnectionContext, DynamicHub,
 };
-pub use local::LocalHub;
 pub(crate) use remote::{
     build_ws_request, local_gateway_credential, WsClientCodec, WsUpgradeRequest,
 };
@@ -647,17 +645,14 @@ pub struct SearchPage {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum HubMode {
     /// The gateway service on this computer, over loopback.
-    LocalGateway,
-    /// The agents plane inside this process; no gateway service.
     #[default]
-    Standalone,
+    LocalGateway,
 }
 
 impl std::fmt::Display for HubMode {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.write_str(match self {
             Self::LocalGateway => "local gateway",
-            Self::Standalone => "standalone",
         })
     }
 }
@@ -681,8 +676,7 @@ pub trait SessionHub: Send + Sync {
     }
     /// Which kind of backend this hub is.
     fn mode(&self) -> HubMode;
-    /// The connected Gateway's version from `GET /api/meta`, or `None` for
-    /// standalone in-process hubs.
+    /// The connected Gateway's version from `GET /api/meta`, when known.
     fn gateway_version(&self) -> HubFuture<'_, Option<String>> {
         Box::pin(async { Ok(None) })
     }
@@ -1366,8 +1360,6 @@ pub enum HubError {
     SessionNotFound(String),
     /// The agent refused or failed; the gateway's error, for display.
     Agent(AgentError),
-    /// A file was not accepted as an attachment (the gateway's own words).
-    Upload(muqun_gateway::platform::UploadRefusal),
 }
 
 impl From<AgentError> for HubError {
@@ -1388,7 +1380,6 @@ impl std::fmt::Display for HubError {
             }
             Self::SessionNotFound(asid) => write!(f, "Agent session not found: {asid}"),
             Self::Agent(err) => err.fmt(f),
-            Self::Upload(refusal) => f.write_str(&refusal.message()),
         }
     }
 }

@@ -60,7 +60,7 @@ pub enum GatewayStatus {
     #[default]
     Idle,
     Checking,
-    Standalone,
+    NotInstalled,
     Current {
         installed: String,
     },
@@ -255,7 +255,7 @@ async fn check_gateway_endpoint(
     force_refresh: bool,
 ) -> GatewayStatus {
     let Some(raw_installed) = installed else {
-        return GatewayStatus::Standalone;
+        return GatewayStatus::NotInstalled;
     };
     let installed = raw_installed.trim().trim_start_matches('v').to_owned();
     let Ok(current) = ReleaseVersion::parse(&installed) else {
@@ -854,7 +854,7 @@ echo 1.1.0 > "$PREFIX/share/muqun-desktop/installers/VERSION"
     async fn gateway_release_check_compares_versions_and_respects_local_vs_remote() {
         assert_eq!(
             check_gateway_endpoint("http://127.0.0.1:1", None, true, false, true, true).await,
-            GatewayStatus::Standalone
+            GatewayStatus::NotInstalled
         );
         assert_eq!(
             check_gateway_endpoint(

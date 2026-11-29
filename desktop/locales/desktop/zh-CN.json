@@ -362,7 +362,6 @@
   "This activity has no result attached.": "此活动记录未附带结果",
   "Shell": "终端",
   "Local gateway": "本机 Gateway",
-  "Standalone": "独立运行",
   "Version": "版本",
   "This window": "当前窗口",
   "Connection": "连接",
@@ -812,7 +811,6 @@
   "Frees the cache now. Sessions, attachments and settings stay.": "立即清理缓存，保留会话、附件与设置。",
   "Coding agents on this computer, at your desk.": "本机上的编程智能体，尽在桌面。",
   "Sessions come from the Muqun gateway on this computer; your phone sees the same ones.": "会话来自本机的 Muqun 网关，手机上也能看到相同会话。",
-  "No gateway is running; this window talks to the agents directly.": "网关未运行，此窗口直接连接智能体。",
   "Tell us what went wrong, or what you'd like.": "告诉我们遇到的问题或希望增加的功能。",
   "This app, and the gateway it embeds.": "此应用及其内嵌的网关。",
   "The UI framework, components and GPU effects.": "界面框架、组件与 GPU 特效。",
@@ -1247,7 +1245,6 @@
   "New remote terminal": "新建远程终端",
   "New local terminal": "新建本地终端",
   "+ Local": "+ 本地",
-  "Standalone mode (embedded)": "独立模式（内置）",
   "available": "可用",
   "Remote host — update on that computer": "远程主机 — 请在该电脑上更新",
   "Update manually via installer": "请通过安装脚本手动更新",
@@ -1475,5 +1472,8 @@
   "config.json syntax is valid again.": "config.json 语法已恢复有效。",
   "Share this code with another Gateway to link it.": "将此配对码分享给另一台 Gateway 以建立关联。",
   "Expires in ~1 minute.": "约 1 分钟后过期。",
-  "Expires in ~{min} minutes.": "约 {min} 分钟后过期。"
+  "Expires in ~{min} minutes.": "约 {min} 分钟后过期。",
+  "Muqun Gateway is required": "需要 Muqun Gateway",
+  "Not installed on this computer": "此电脑未安装",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers.": "Desktop 的智能体和终端都运行在 Muqun Gateway 中，而此电脑上的 Gateway 没有运行。请用 `muqun-gateway service start` 启动，或用 `curl -fsSL https://muqun.dev/gateway.sh | sh` 安装。Gateway 一响应，Desktop 就会连接。"
 }

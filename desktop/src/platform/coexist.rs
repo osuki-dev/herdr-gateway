@@ -1,13 +1,7 @@
-//! Sharing OpenCode with a gateway service on the same machine.
+//! Whether a gateway service is running on this machine, for first-run
+//! Gateway setup (`gateway_bootstrap`).
 //!
-//! There is one OpenCode service per user (`~/.local/state/opencode/
-//! service.json`), and whoever starts it decides its environment -- the
-//! gateway starts it with its `muqun` MCP tools wired in. So the rule
-//! (architecture §4): when a gateway is running here, Muqun Desktop only
-//! adopts an OpenCode that is already up and never starts one; with no
-//! gateway it honours its own `opencode.autostart`.
-//!
-//! "A gateway is running" is answered by the gateway's own state lock
+//! It is answered by the gateway's own state lock
 //! (`platform/state_lock.rs` in the gateway): a running gateway holds an
 //! exclusive `flock` on `<its state dir>/gateway.lock` for its whole life,
 //! and the kernel drops it whatever way the process ends. The probe here
@@ -30,12 +24,6 @@ pub enum GatewayPresence {
     NotRunning,
     /// The lock could not be inspected; treated as running, the safe side.
     Unknown { lock: PathBuf, error: String },
-}
-
-impl GatewayPresence {
-    pub fn blocks_autostart(&self) -> bool {
-        !matches!(self, Self::NotRunning)
-    }
 }
 
 /// The state directories a gateway for this user may be using, most specific
@@ -107,32 +95,6 @@ pub fn probe(_lock: &Path) -> GatewayPresence {
     GatewayPresence::NotRunning
 }
 
-/// Apply the ownership rule to `opencode` for this run. Returns why
-/// autostart was turned off, when it was.
-pub fn apply(
-    opencode: &mut muqun_gateway::agents::OpencodeConfig,
-    presence: &GatewayPresence,
-) -> Option<String> {
-    if !opencode.autostart || !presence.blocks_autostart() {
-        return None;
-    }
-    opencode.autostart = false;
-    Some(match presence {
-        GatewayPresence::Running { lock, pid } => format!(
-            "a gateway service is running (lock {}{}); OpenCode will only be adopted, \
-             never started, so the gateway keeps its OpenCode environment",
-            lock.display(),
-            pid.map(|pid| format!(", pid {pid}")).unwrap_or_default()
-        ),
-        GatewayPresence::Unknown { lock, error } => format!(
-            "cannot tell whether a gateway service is running ({}: {error}); \
-             OpenCode will only be adopted, never started",
-            lock.display()
-        ),
-        GatewayPresence::NotRunning => unreachable!("checked above"),
-    })
-}
-
 #[cfg(all(test, unix))]
 mod tests {
     use super::*;
@@ -171,7 +133,7 @@ mod tests {
     }
 
     #[test]
-    fn a_held_lock_means_a_gateway_and_turns_autostart_off() {
+    fn a_held_lock_means_a_gateway() {
         let dir = scratch("held");
         let path = dir.join(GATEWAY_LOCK_FILE);
         std::fs::write(&path, "4242\n").unwrap();
@@ -193,10 +155,6 @@ mod tests {
                 pid: Some(4242)
             }
         );
-        let mut opencode = muqun_gateway::agents::OpencodeConfig::default();
-        let why = apply(&mut opencode, &presence).expect("autostart turned off");
-        assert!(!opencode.autostart);
-        assert!(why.contains("pid 4242"), "{why}");
         // The probe must not have stolen or broken the holder's lock.
         let second = std::fs::File::open(&path).unwrap();
         assert_ne!(
@@ -210,18 +168,5 @@ mod tests {
         drop(holder);
         assert_eq!(probe(&path), GatewayPresence::NotRunning);
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn without_a_gateway_the_configured_autostart_is_kept() {
-        let mut opencode = muqun_gateway::agents::OpencodeConfig::default();
-        assert!(apply(&mut opencode, &GatewayPresence::NotRunning).is_none());
-        assert!(opencode.autostart);
-        opencode.autostart = false;
-        let running = GatewayPresence::Running {
-            lock: PathBuf::from("/x"),
-            pid: None,
-        };
-        assert!(apply(&mut opencode, &running).is_none(), "already off");
     }
 }

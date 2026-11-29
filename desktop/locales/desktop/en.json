@@ -362,7 +362,6 @@
   "This activity has no result attached.": "This activity has no result attached.",
   "Shell": "Shell",
   "Local gateway": "Local gateway",
-  "Standalone": "Standalone",
   "Version": "Version",
   "This window": "This window",
   "Connection": "Connection",
@@ -812,7 +811,6 @@
   "Frees the cache now. Sessions, attachments and settings stay.": "Frees the cache now. Sessions, attachments and settings stay.",
   "Coding agents on this computer, at your desk.": "Coding agents on this computer, at your desk.",
   "Sessions come from the Muqun gateway on this computer; your phone sees the same ones.": "Sessions come from the Muqun gateway on this computer; your phone sees the same ones.",
-  "No gateway is running; this window talks to the agents directly.": "No gateway is running; this window talks to the agents directly.",
   "Tell us what went wrong, or what you'd like.": "Tell us what went wrong, or what you'd like.",
   "This app, and the gateway it embeds.": "This app, and the gateway it embeds.",
   "The UI framework, components and GPU effects.": "The UI framework, components and GPU effects.",
@@ -1247,7 +1245,6 @@
   "New remote terminal": "New remote terminal",
   "New local terminal": "New local terminal",
   "+ Local": "+ Local",
-  "Standalone mode (embedded)": "Standalone mode (embedded)",
   "available": "available",
   "Remote host — update on that computer": "Remote host — update on that computer",
   "Update manually via installer": "Update manually via installer",
@@ -1475,5 +1472,8 @@
   "config.json syntax is valid again.": "config.json syntax is valid again.",
   "Share this code with another Gateway to link it.": "Share this code with another Gateway to link it.",
   "Expires in ~1 minute.": "Expires in ~1 minute.",
-  "Expires in ~{min} minutes.": "Expires in ~{min} minutes."
+  "Expires in ~{min} minutes.": "Expires in ~{min} minutes.",
+  "Muqun Gateway is required": "Muqun Gateway is required",
+  "Not installed on this computer": "Not installed on this computer",
+  "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers.": "Desktop runs your agents and terminals in Muqun Gateway, which is not running on this computer. Start it with `muqun-gateway service start`, or install it with `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it answers."
 }

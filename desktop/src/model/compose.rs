@@ -847,9 +847,6 @@ async fn stage(hub: &dyn SessionHub, name: &str, source: Source) -> Result<Stage
             size: stored.size,
             image: stored.mime.starts_with("image/"),
         }),
-        Err(HubError::Upload(muqun_gateway::platform::UploadRefusal::TooLarge { max_mib })) => {
-            Err(too_large(max_mib))
-        }
         Err(err) => Err(err.to_string()),
     }
 }

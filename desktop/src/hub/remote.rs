@@ -25,7 +25,6 @@ use serde::de::DeserializeOwned;
 use serde_json::{json, Value};
 use tokio::sync::broadcast;
 
-use super::local::enrich_local_media;
 use super::{
     CatalogView, HubError, HubFuture, HubMode, PeerMention, SavedPermission, SearchPage,
     SearchQuery, SessionHub, ShellRow, TaskDefaults, TaskHubEvent, TaskRow, TaskStep,
@@ -53,6 +52,33 @@ const VCS_GIT_OPS_CAPABILITY: &str = "vcs_git_ops_v1";
 const VCS_PRS_CAPABILITY: &str = "vcs_prs_v1";
 /// The capability `POST /api/agent-sessions/{asid}/prompt` `computer_ids` comes with.
 const COMPUTER_CONTEXT_CAPABILITY: &str = "agent_computer_context_v1";
+
+/// Fill `image_assets` the HTTP routes would attach — Desktop never hits those.
+fn enrich_local_media(snapshot: &mut AgentSessionSnapshot) {
+    muqun_gateway::agents::message_images::enrich_timeline(
+        &snapshot.info.asid.0,
+        snapshot.info.directory.as_deref(),
+        &mut snapshot.timeline,
+    );
+}
+
+fn computer_name() -> String {
+    if let Ok(value) = std::env::var("HOSTNAME") {
+        let trimmed = value.trim();
+        if !trimmed.is_empty() {
+            return trimmed.to_string();
+        }
+    }
+    if let Ok(output) = std::process::Command::new("hostname").output() {
+        if let Ok(name) = String::from_utf8(output.stdout) {
+            let name = name.trim().trim_end_matches(".local").trim();
+            if !name.is_empty() {
+                return name.to_string();
+            }
+        }
+    }
+    "This computer".into()
+}
 
 fn now_unix_ms() -> u128 {
     std::time::SystemTime::now()
@@ -2345,7 +2371,7 @@ impl SessionHub for RemoteHub {
                 .map(str::to_string);
             let self_name = meta_label.unwrap_or_else(|| {
                 if self.targets_local_machine() {
-                    super::local::computer_name()
+                    computer_name()
                 } else {
                     self.base.host_str().unwrap_or("remote").to_string()
                 }

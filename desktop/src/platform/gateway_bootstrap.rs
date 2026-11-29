@@ -24,13 +24,19 @@ pub enum Status {
     Existing,
     NeedsConsent,
     Installing,
-    Downloading { received: u64, total: u64 },
+    Downloading {
+        received: u64,
+        total: u64,
+    },
     Verifying,
     Activating,
     Starting,
     Ready,
     Failed,
     Interrupted,
+    /// No Gateway answers on this computer, and Desktop does nothing
+    /// without one: it waits for one to be started or installed.
+    Missing,
 }
 
 impl Status {
@@ -49,6 +55,12 @@ impl Status {
             Self::Failed => "Gateway setup failed or timed out. Retry to continue.",
             Self::Interrupted => {
                 "A previous Gateway setup did not finish. It will only run again when you retry."
+            }
+            Self::Missing => {
+                "Desktop runs your agents and terminals in Muqun Gateway, which is not running on \
+                 this computer. Start it with `muqun-gateway service start`, or install it with \
+                 `curl -fsSL https://muqun.dev/gateway.sh | sh`. Desktop connects as soon as it \
+                 answers."
             }
         }
     }

@@ -266,7 +266,7 @@ fn populate_remote_computer_scene(s: &mut UiState) {
 
 fn base(s: &mut UiState) {
     scene_pack(s);
-    s.hub_label = "standalone".into();
+    s.hub_label = "local gateway".into();
     s.agents_seen = true;
     s.splash = None;
     s.cfg.general.welcomed = true;

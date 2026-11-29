@@ -456,7 +456,6 @@ struct ConnectionState {
 struct Core {
     connection: Mutex<crate::hub::ConnectionContext>,
     local_hub: Option<Arc<dyn SessionHub>>,
-    local_state_dir: Option<PathBuf>,
     fleet: Arc<super::fleet_attention::Fleet>,
     connection_generation: AtomicU64,
     connected: std::sync::atomic::AtomicBool,
@@ -480,7 +479,6 @@ pub fn spawn(
     config: Arc<ConfigStore>,
     commands: CommandReceiver,
     initial_connected: bool,
-    local_state_dir: PathBuf,
 ) {
     let (completions, completion_rx) = watch::channel(None);
     let (edits, edits_rx) = watch::channel(0);
@@ -515,7 +513,6 @@ pub fn spawn(
     }
     let core = Arc::new(Core {
         fleet,
-        local_state_dir: Some(local_state_dir),
         local_hub: (connection.computer == "local" || !initial_connected)
             .then(|| connection.hub.clone()),
         connection: Mutex::new(connection),
@@ -1960,8 +1957,7 @@ impl Core {
                 });
             }
             Command::MaoCaptureBaseline { run_id, cwd, goal } => {
-                let allow_local_git = self.hub.mode() == crate::hub::HubMode::Standalone
-                    || crate::hub::is_local_connection();
+                let allow_local_git = crate::hub::is_local_connection();
                 if !allow_local_git {
                     self.inbox.push(Update::MaoBaselineCaptured {
                         run_id,
@@ -1995,9 +1991,8 @@ impl Core {
                 crate::hub::spawn_connected(async move {
                     let mut summary = String::new();
                     let mut changed_files: Vec<(String, usize, usize)> = Vec::new();
-                    let allow_local_git = hub.mode() == crate::hub::HubMode::Standalone
-                        || crate::hub::connection_origin()
-                            .is_none_or(|(c, _)| c == "local" || c == "self");
+                    let allow_local_git = crate::hub::connection_origin()
+                        .is_none_or(|(c, _)| c == "local" || c == "self");
                     let repos = if allow_local_git {
                         muqun_gateway::orchestration::discover_git_repos(&cwd, &goal)
                     } else {
@@ -2380,7 +2375,6 @@ impl Core {
         }
         if self.connected.load(Ordering::Acquire)
             && self.connection.lock().unwrap().computer == target
-            && !(target == "local" && self.hub.mode() == crate::hub::HubMode::Standalone)
         {
             return;
         }
@@ -2402,14 +2396,9 @@ impl Core {
                 crate::hub::RemoteHub::start(gw)
                     .ok()
                     .map(|h| h as Arc<dyn SessionHub>)
-            } else if let Some(local) = &self.local_hub {
-                Some(local.clone())
-            } else if let Some(dir) = &self.local_state_dir {
-                // Startup restored a remote login and never created an in-process
-                // hub. The first switch home must initialize the same local store.
-                Some(crate::standalone_hub(crate::runtime_settings(&cfg), dir).await)
             } else {
-                None
+                // A Gateway that went away keeps its hub, which reconnects.
+                self.local_hub.clone()
             }
         } else if let Some(profile) = cfg.computers.get(&target) {
             if let (Some(url), Some(token)) = (&profile.url, &profile.token) {
@@ -3579,7 +3568,6 @@ mod tests {
         Arc::new(Core {
             connection: Mutex::new(hub.connection("local".into(), 0)),
             local_hub: None,
-            local_state_dir: None,
             fleet: Arc::new(super::super::fleet_attention::Fleet::default()),
             connection_generation: AtomicU64::new(0),
             connected: std::sync::atomic::AtomicBool::new(true),

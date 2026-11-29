@@ -850,7 +850,7 @@ fn lifecycle_refuses_a_foreign_or_task_killing_service_unit() {
         let mut reply = original_properties.clone();
         let properties = &mut reply["data"][0];
         match field {
-            "KillMode" => properties["KillMode"]["data"] = "mixed".into(),
+            "KillMode" => properties["KillMode"]["data"] = "bogus".into(),
             "config" => properties["ExecStart"]["data"][0][1][3] = "/foreign/config.json".into(),
             "state" => {
                 properties["Environment"]["data"][2] =

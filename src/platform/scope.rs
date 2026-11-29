@@ -1,8 +1,8 @@
 //! Placing a process outside the gateway's own service cgroup.
 //!
-//! The installed user unit is `KillMode=control-group`: a restart, a stop or a
-//! crash ends every process left in the gateway's cgroup. That is what cleans
-//! up ACP adapters, MCP stdio servers and probes. A few processes must outlive
+//! The installed user unit is `KillMode=mixed`: after the gateway's own
+//! shutdown, a restart, a stop or a crash ends every process left in its
+//! cgroup. That is what cleans up ACP adapters, MCP stdio servers and probes. A few processes must outlive
 //! the gateway instead -- the detached `restart`/`update` child that is busy
 //! restarting it, and the shared agent servers the next gateway adopts (DeepSeek
 //! Harness, the OpenCode service, the Codex shared daemon). [`detached_unit`]
@@ -201,7 +201,7 @@ pub(crate) async fn launcher_unit(stable: &str, placement: &Placement) -> String
 
 /// Log a warning when `pid` (named `what`) shares this gateway's own service
 /// cgroup. Such a process would be killed with the gateway under
-/// `KillMode=control-group`; herdr-core is expected to place itself in its own
+/// `KillMode=mixed`; herdr-core is expected to place itself in its own
 /// `hc-serve-*` unit.
 pub(crate) fn warn_if_in_own_cgroup(pid: u32, what: &str) {
     #[cfg(target_os = "linux")]

@@ -30,7 +30,8 @@ async fn fake_computer(answers_as: &str, capable: bool, files: &[(&str, Vec<u8>)
 }
 
 /// [`fake_computer`], and how many times a file's bytes were read from it.
-/// A file whose bytes are `HUGE` says it weighs 26 MiB.
+/// Special contents: `HUGE` says it weighs 26 MiB; `ENDLESS` gives no size
+/// and sends 26 MiB; `LINK` answers that the path resolved elsewhere.
 async fn fake_computer_counted(
     answers_as: &str,
     capable: bool,
@@ -41,7 +42,7 @@ async fn fake_computer_counted(
     let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
     let url = format!("http://{}", listener.local_addr().unwrap());
     let answers_as = answers_as.to_string();
-    let files: Arc<HashMap<String, Vec<u8>>> = Arc::new(
+    let files: Arc<Vec<(String, Vec<u8>)>> = Arc::new(
         files
             .iter()
             .map(|(path, bytes)| (path.to_string(), bytes.clone()))
@@ -87,16 +88,24 @@ async fn fake_computer_counted(
                     ("POST", "/api/mcp/files/present") if capable => {
                         let asked: Value = serde_json::from_slice(&body).unwrap_or_default();
                         let path = asked["path"].as_str().unwrap_or_default();
-                        match files.get(path) {
-                            Some(bytes) => (
-                                200,
-                                json!({"state": "done", "server_id": answers_as, "machine": "m",
-                                    "files": [{"id": "as_1", "path": path,
-                                        "size": if bytes == b"HUGE" { 26 << 20 } else { bytes.len() },
-                                        "name": path.rsplit('/').next(), "mime": "image/png"}]})
-                                .to_string()
-                                .into(),
-                            ),
+                        match files.iter().position(|(p, _)| p == path) {
+                            Some(at) => {
+                                let bytes = &files[at].1;
+                                let mut file = json!({"id": format!("as_{at}"),
+                                    "path": if bytes == b"LINK" { "/etc/elsewhere.png" } else { path },
+                                    "size": if bytes == b"HUGE" { 26 << 20 } else { bytes.len() },
+                                    "name": path.rsplit('/').next(), "mime": "image/png"});
+                                if bytes == b"ENDLESS" {
+                                    file.as_object_mut().unwrap().remove("size");
+                                }
+                                (
+                                    200,
+                                    json!({"state": "done", "server_id": answers_as, "machine": "m",
+                                        "files": [file]})
+                                    .to_string()
+                                    .into(),
+                                )
+                            }
                             None => (
                                 404,
                                 json!({"error": {"code": "file_not_found"}})
@@ -105,9 +114,19 @@ async fn fake_computer_counted(
                             ),
                         }
                     }
-                    ("GET", "/api/assets/as_1/content") => {
+                    ("GET", asset) if asset.starts_with("/api/assets/as_") => {
                         counted.fetch_add(1, std::sync::atomic::Ordering::SeqCst);
-                        (200, files.values().next().cloned().unwrap_or_default())
+                        let at: usize = asset
+                            .trim_start_matches("/api/assets/as_")
+                            .trim_end_matches("/content")
+                            .parse()
+                            .unwrap_or(0);
+                        let bytes = files.get(at).map(|f| f.1.clone()).unwrap_or_default();
+                        if bytes == b"ENDLESS" {
+                            (200, vec![0u8; 26 << 20])
+                        } else {
+                            (200, bytes)
+                        }
                     }
                     _ => (404, b"{}".to_vec()),
                 };
@@ -693,11 +712,12 @@ fn shown_pictures(
         .into_iter()
         .map(|p| {
             let computers = ui.picture_sources("here", &p.path, p.origin.as_deref())?;
+            let budget = (!p.presented).then_some("here");
             let key = crate::model::media::PictureKey {
                 path: p.path,
                 computers,
             };
-            let state = ui.picture(&key);
+            let state = ui.picture(&key, budget).ok_or(false)?;
             Ok((key, state))
         })
         .collect()
@@ -792,7 +812,7 @@ async fn a_picture_answer_from_a_computer_not_asked_is_ignored() {
         path,
         computers: vec!["mini-id".into()],
     };
-    assert_eq!(ui.picture(&key), Picture::Loading);
+    assert_eq!(ui.picture(&key, None), Some(Picture::Loading));
     ui.apply_updates(vec![crate::model::inbox::Update::ComputerPicture {
         key: key.clone(),
         picture: Picture::Ready {
@@ -800,7 +820,7 @@ async fn a_picture_answer_from_a_computer_not_asked_is_ignored() {
             file: "/tmp/x.png".into(),
         },
     }]);
-    assert_eq!(ui.picture(&key), Picture::Loading);
+    assert_eq!(ui.picture(&key, None), Some(Picture::Loading));
 }
 
 #[tokio::test]
@@ -821,4 +841,120 @@ async fn an_unreachable_computers_picture_can_be_asked_again() {
     ));
     let ran = settle(&mut ui, &core, &mut rx).await;
     assert!(matches!(ran.as_slice(), [Command::LoadComputerPicture(_)]));
+}
+
+#[tokio::test]
+async fn what_is_not_the_picture_its_name_says_is_dropped_unseen_and_not_asked_again() {
+    use crate::model::media::Picture;
+    let text = unique("notes.png");
+    let link = unique("link.png");
+    let (mini, reads) = fake_computer_counted(
+        "mini-id",
+        true,
+        &[
+            (&text, b"#!/bin/sh\necho not a picture\n".to_vec()),
+            (&link, b"LINK".to_vec()),
+        ],
+    )
+    .await;
+    let rows = [
+        presented("p1", &text, "mini-id"),
+        presented("p2", &link, "mini-id"),
+    ];
+    let (mut ui, core, mut rx) = desktop(&[("mini-id", profile("mini", &mini))], rows.to_vec());
+
+    for row in &rows {
+        shown_pictures(&ui, row);
+    }
+    settle(&mut ui, &core, &mut rx).await;
+    for row in &rows {
+        assert!(matches!(
+            &shown_pictures(&ui, row)[0],
+            Ok((_, Picture::Refused))
+        ));
+    }
+    // Shown again: nothing is asked; the text was read once and never kept,
+    // the file a link led to never read.
+    assert!(settle(&mut ui, &core, &mut rx).await.is_empty());
+    assert_eq!(reads.load(std::sync::atomic::Ordering::SeqCst), 1);
+    for size in [30, 4] {
+        assert!(crate::model::media::cached_computer_picture("mini-id", &text, size).is_none());
+    }
+}
+
+#[tokio::test]
+async fn a_picture_without_a_size_stops_at_the_limit_while_it_arrives() {
+    use crate::model::media::Picture;
+    let path = unique("endless.png");
+    let mini = fake_computer("mini-id", true, &[(&path, b"ENDLESS".to_vec())]).await;
+    let item = presented("p1", &path, "mini-id");
+    let (mut ui, core, mut rx) =
+        desktop(&[("mini-id", profile("mini", &mini))], vec![item.clone()]);
+    shown_pictures(&ui, &item);
+    settle(&mut ui, &core, &mut rx).await;
+    assert!(matches!(
+        &shown_pictures(&ui, &item)[0],
+        Ok((_, Picture::TooLarge { computer })) if computer == "mini-id"
+    ));
+}
+
+#[tokio::test]
+async fn a_session_s_words_fetch_only_so_many_pictures_before_the_owner_asks() {
+    use crate::ui::file_lookup::AUTO_PICTURES;
+    let mini = fake_computer("mini-id", true, &[]).await;
+    let mut rows = vec![ran_on("t1", "mini", "mini-id")];
+    for n in 0..4 {
+        let text = (0..7)
+            .map(|i| {
+                format!(
+                    "![p](/Users/okk/{}/{n}-{i}.png)",
+                    uuid::Uuid::new_v4().simple()
+                )
+            })
+            .collect::<Vec<_>>()
+            .join(" ");
+        rows.push(TimelineItem {
+            part: AgentPart::Text { text },
+            ..ran_on(&format!("a{n}"), "x", "x")
+        });
+    }
+    let (mut ui, _core, mut rx) = desktop(&[("mini-id", profile("mini", &mini))], rows.clone());
+    let shown: Vec<_> = rows
+        .iter()
+        .flat_map(|row| shown_pictures(&ui, row))
+        .collect();
+    let asked = shown.iter().filter(|s| s.is_ok()).count();
+    assert_eq!((shown.len(), asked), (28, AUTO_PICTURES as usize));
+    let sent = std::iter::from_fn(|| rx.try_recv().ok())
+        .filter(|c| matches!(c, Command::LoadComputerPicture(_)))
+        .count();
+    assert_eq!(sent, AUTO_PICTURES as usize);
+
+    // The owner presses "Load picture" on one past the budget.
+    let path = crate::ui::parts::images::elsewhere(&ui, "here", rows.last().unwrap(), None)
+        .pop()
+        .unwrap()
+        .path;
+    let key = crate::model::media::PictureKey {
+        path,
+        computers: vec!["mini-id".into()],
+    };
+    ui.load_picture(&key);
+    assert!(matches!(rx.try_recv(), Ok(Command::LoadComputerPicture(k)) if k == key));
+}
+
+#[test]
+fn a_cached_picture_is_used_only_for_exactly_its_computer_path_and_size() {
+    use crate::model::media::{cached_computer_picture, store_computer_picture};
+    let path = unique("shot.png");
+    let file = store_computer_picture("mini-id", &path, 10, &png()).unwrap();
+    assert_eq!(
+        cached_computer_picture("mini-id", &path, 10),
+        Some(file.clone())
+    );
+    assert_eq!(cached_computer_picture("studio-id", &path, 10), None);
+    assert_eq!(cached_computer_picture("mini-id", &path, 11), None);
+    // A name shared with another identity (a collision) is not trusted.
+    std::fs::write(file.with_extension("key"), "computer 6:studio\n").unwrap();
+    assert_eq!(cached_computer_picture("mini-id", &path, 10), None);
 }

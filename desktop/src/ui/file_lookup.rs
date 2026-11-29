@@ -28,6 +28,12 @@ use crate::model::tool_view as tv;
 /// How many pictures from other computers are remembered before the
 /// settled failures are forgotten (and asked again when shown).
 const PICTURES_REMEMBERED: usize = 512;
+/// Pictures named only in a session's words fetched for it without the
+/// owner asking, and their bytes: text an agent was fed cannot make the
+/// desktop pull an unbounded number of files. Past either, a row offers
+/// "Load picture".
+pub(crate) const AUTO_PICTURES: u32 = 24;
+pub(crate) const AUTO_PICTURE_BYTES: u64 = 96 * 1024 * 1024;
 
 /// One lookup: the path and each asked computer's answer (`None` while it
 /// is still being asked), in the order they are preferred.
@@ -535,18 +541,42 @@ impl UiState {
     pub(crate) fn picture(
         &self,
         key: &crate::model::media::PictureKey,
-    ) -> crate::model::media::Picture {
+        budget: Option<&str>,
+    ) -> Option<crate::model::media::Picture> {
         use crate::model::media::Picture;
         let mut pictures = self.pictures.borrow_mut();
         if let Some(known) = pictures.get(key) {
-            return known.clone();
+            return Some(known.clone());
+        }
+        // `budget`: the session whose automatic fetches this one counts
+        // against (a picture its words name, not one a gateway presented).
+        if let Some(asid) = budget {
+            let mut spent = self.picture_budget.borrow_mut();
+            let (count, bytes) = spent.entry(asid.to_string()).or_default();
+            if *count >= AUTO_PICTURES || *bytes >= AUTO_PICTURE_BYTES {
+                return None;
+            }
+            *count += 1;
+            self.picture_owner
+                .borrow_mut()
+                .insert(key.clone(), asid.to_string());
         }
         if pictures.len() >= PICTURES_REMEMBERED {
-            pictures.retain(|_, p| matches!(p, Picture::Loading | Picture::Ready { .. }));
+            pictures.retain(|_, p| {
+                matches!(
+                    p,
+                    Picture::Loading | Picture::Ready { .. } | Picture::Refused
+                )
+            });
         }
         pictures.insert(key.clone(), Picture::Loading);
         self.send(Command::LoadComputerPicture(key.clone()));
-        Picture::Loading
+        Some(Picture::Loading)
+    }
+
+    /// The owner asked for a picture past the session's automatic budget.
+    pub(crate) fn load_picture(&mut self, key: &crate::model::media::PictureKey) {
+        self.picture(key, None);
     }
 
     /// Ask again for a picture that could not be fetched.
@@ -568,6 +598,12 @@ impl UiState {
         };
         if from.is_some_and(|c| !key.computers.contains(c)) {
             return;
+        }
+        if let (Picture::Ready { file, .. }, Some(asid)) =
+            (&picture, self.picture_owner.borrow_mut().remove(&key))
+        {
+            let size = std::fs::metadata(file).map_or(0, |m| m.len());
+            self.picture_budget.borrow_mut().entry(asid).or_default().1 += size;
         }
         let mut pictures = self.pictures.borrow_mut();
         if pictures.contains_key(&key) {

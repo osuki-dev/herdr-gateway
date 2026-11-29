@@ -188,7 +188,7 @@ fn inline_pictures_scene(s: &mut UiState) {
                 continue;
             };
             let key = PictureKey { path: p.path.clone(), computers };
-            s.picture(&key);
+            s.picture(&key, None);
             let picture = if p.path.ends_with("after.png") {
                 Some(Picture::Ready { computer: "mini-id".into(), file: SCENE_PICTURE.into() })
             } else if p.path.ends_with("recording-frames.png") {

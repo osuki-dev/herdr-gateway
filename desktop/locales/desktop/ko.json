@@ -1485,5 +1485,6 @@
   "Look on other computers": "다른 컴퓨터에서 찾기",
   "Loading from {computers}…": "{computers}에서 불러오는 중…",
   "Too large to show here": "너무 커서 여기에 표시할 수 없음",
-  "Open in viewer": "뷰어에서 열기"
+  "Open in viewer": "뷰어에서 열기",
+  "Load picture": "그림 불러오기"
 }

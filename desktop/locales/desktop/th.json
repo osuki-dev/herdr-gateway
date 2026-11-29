@@ -1485,5 +1485,6 @@
   "Look on other computers": "ค้นหาบนคอมพิวเตอร์เครื่องอื่น",
   "Loading from {computers}…": "กำลังโหลดจาก {computers}…",
   "Too large to show here": "ใหญ่เกินกว่าจะแสดงที่นี่",
-  "Open in viewer": "เปิดในตัวดู"
+  "Open in viewer": "เปิดในตัวดู",
+  "Load picture": "โหลดรูปภาพ"
 }

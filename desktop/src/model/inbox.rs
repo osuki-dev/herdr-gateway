@@ -301,7 +301,7 @@ pub enum Update {
     FleetAttentionUnavailable(String),
     /// Dictation's progress (`model/voice.rs`).
     Voice(super::voice::VoiceEvent),
-    /// Probed status of external runtimes (`bun`, `herdr`).
+    /// Probed status of the plugin runtime (`bun`).
     Runtimes(Vec<muqun_gateway::platform::runtimes::RuntimeStatus>),
     PluginPackageProgress(uuid::Uuid, crate::plugin::packages::PackageStage),
     PluginPackage(uuid::Uuid, uuid::Uuid, Result<String, String>),

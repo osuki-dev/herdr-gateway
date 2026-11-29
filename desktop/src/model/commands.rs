@@ -391,10 +391,10 @@ pub enum Command {
         worktree_dir: Option<String>,
         branch: Option<String>,
     },
-    /// Probe managed & system runtimes (Bun & Herdr) on the background worker.
+    /// Probe the managed or system plugin runtime (Bun) on the background worker.
     ProbeRuntimes,
     PluginPackage(uuid::Uuid, crate::plugin::packages::Operation, Vec<String>),
-    /// Download and install a managed runtime (Bun or Herdr) on the background worker.
+    /// Download and install the managed plugin runtime (Bun) on the background worker.
     InstallManagedRuntime(muqun_gateway::platform::runtimes::RuntimeKind),
     /// Best-effort pre-warm of an ACP agent runtime while the user composes on Home.
     WarmAgent {

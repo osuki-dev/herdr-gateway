@@ -1,4 +1,4 @@
-//! Settings → Plugins: built-in and loaded plugins, plus Bun / Herdr runtimes.
+//! Settings → Plugins: built-in and loaded plugins, plus the Bun runtime.
 
 use muqun_gateway::platform::runtimes::{RuntimeKind, RuntimeSource};
 use rune::{col, row as hrow, text, El};
@@ -98,7 +98,7 @@ pub(super) fn actions(s: &UiState, k: &Kit) -> Vec<El> {
     let language = s.cfg.general.language;
     vec![super::button(tr_ref(language, "Refresh"))
         .icon(&crate::ui::icons::REFRESH)
-        .help(tr_ref(language, "Probe Bun and Herdr again"))
+        .help(tr_ref(language, "Probe Bun again"))
         .on_press(|s: &mut UiState| s.refresh_runtimes())
         .build(k)
         .key("plugins-refresh")]
@@ -195,10 +195,7 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         k,
         "plugins-runtimes",
         tr_ref(language, "Runtimes"),
-        RuntimeKind::ALL
-            .into_iter()
-            .map(|kind| runtime_row(s, k, kind))
-            .collect(),
+        vec![runtime_row(s, k, RuntimeKind::Bun)],
     ));
     out
 }

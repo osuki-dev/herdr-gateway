@@ -1,6 +1,6 @@
-//! A pseudo-terminal running the owner's own shell, for the terminal panel
-//! (`term/`). Unix only for now: Windows (ConPTY) answers with an error the
-//! panel shows.
+//! The terminal's size and exit words, and (for tests of the emulator with
+//! real programs) a local pseudo-terminal. The owner's shells run in Muqun
+//! Gateway (`term/gateway_pty.rs`), never on a pty of Desktop's own.
 
 /// The size the shell is told about (TIOCSWINSZ), in cells and pixels.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -21,45 +21,18 @@ pub enum Exit {
 }
 
 /// Told, on a thread of its own, how the shell ended once it has.
+#[cfg(all(unix, test))]
 pub type OnExit = Box<dyn FnOnce(Exit) + Send>;
 
 #[cfg(all(unix, test))]
-pub use unix::spawn_command;
-#[cfg(unix)]
-pub use unix::{spawn_shell, Child, Pty};
+pub use unix::{spawn_command, Child, Pty};
 
-#[cfg(not(unix))]
-pub use other::{spawn_shell, Child, Pty};
-
-/// The shell to run: `$SHELL`, else the passwd entry's, else `/bin/sh`.
-#[cfg(unix)]
-fn user_shell() -> std::path::PathBuf {
-    if let Some(shell) = std::env::var_os("SHELL").filter(|s| !s.is_empty()) {
-        return shell.into();
-    }
-    // SAFETY: getpwuid returns a pointer into static storage or null; it is
-    // read at once, on this thread, before anything else calls it.
-    unsafe {
-        let pw = libc::getpwuid(libc::getuid());
-        if !pw.is_null() && !(*pw).pw_shell.is_null() {
-            let shell = std::ffi::CStr::from_ptr((*pw).pw_shell);
-            if let Ok(shell) = shell.to_str() {
-                if !shell.is_empty() {
-                    return shell.into();
-                }
-            }
-        }
-    }
-    "/bin/sh".into()
-}
-
-#[cfg(unix)]
+#[cfg(all(unix, test))]
 mod unix {
     use std::fs::File;
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd};
     use std::os::unix::process::CommandExt;
-    use std::path::Path;
     use std::process::{Command, Stdio};
     use std::sync::{Arc, Mutex};
 
@@ -174,11 +147,6 @@ mod unix {
     }
 
     impl Child {
-        /// The process ID of this child.
-        pub fn pid(&self) -> libc::pid_t {
-            self.pid
-        }
-
         /// Wait for `pid` on a thread; `on_exit` hears how it ended.
         fn watch(pid: libc::pid_t, on_exit: super::OnExit) -> io::Result<Self> {
             let reaped = Arc::new(Mutex::new(false));
@@ -226,26 +194,7 @@ mod unix {
         }
     }
 
-    /// Open a pty of `size` and start the owner's login shell in `cwd`, with
-    /// `TERM=xterm-256color` and truecolor advertised.
-    pub fn spawn_shell(
-        cwd: &Path,
-        size: WinSize,
-        on_exit: super::OnExit,
-    ) -> io::Result<(Pty, Child)> {
-        let shell = super::user_shell();
-        let name = shell
-            .file_name()
-            .map(|n| n.to_string_lossy().into_owned())
-            .unwrap_or_else(|| "sh".into());
-        let mut cmd = Command::new(&shell);
-        // A login shell, as a terminal emulator starts one: `-zsh` as argv[0].
-        cmd.arg0(format!("-{name}")).current_dir(cwd);
-        spawn(cmd, size, on_exit)
-    }
-
-    /// `cmd` on a pty, as [`spawn_shell`] runs the shell.
-    #[cfg(test)]
+    /// `cmd` on a pty, with `TERM=xterm-256color` and truecolor advertised.
     pub fn spawn_command(
         cmd: Command,
         size: WinSize,
@@ -387,39 +336,5 @@ mod tests {
             drop((pty, child));
             assert!(read_rx.recv_timeout(Duration::from_secs(1)).is_ok());
         }
-    }
-}
-
-#[cfg(not(unix))]
-mod other {
-    use std::io;
-    use std::path::Path;
-
-    use super::WinSize;
-
-    pub struct Pty;
-    pub struct Child;
-
-    impl Child {
-        pub fn pid(&self) -> u32 {
-            0
-        }
-    }
-
-    impl Pty {
-        pub fn reader(&self) -> io::Result<io::Empty> {
-            Ok(io::empty())
-        }
-        pub fn write_all(&mut self, _: &[u8]) -> io::Result<()> {
-            Ok(())
-        }
-        pub fn resize(&self, _: WinSize) {}
-    }
-
-    pub fn spawn_shell(_: &Path, _: WinSize, _: super::OnExit) -> io::Result<(Pty, Child)> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "the terminal panel needs a Unix pty (ConPTY is not wired yet)",
-        ))
     }
 }

@@ -760,7 +760,7 @@ pub struct UiState {
     pub quick_notes_edit: TextEdit,
     /// Persistent or active notes per quick notes tile.
     pub quick_notes: HashMap<String, String>,
-    /// Probed status of external runtimes (`bun`, `herdr`) for System & Diagnostics.
+    /// Probed status of the plugin runtime (`bun`) for System & Diagnostics.
     pub runtime_statuses: Vec<muqun_gateway::platform::runtimes::RuntimeStatus>,
     /// Runtimes currently being installed or updated in the background.
     pub runtime_installing: HashSet<muqun_gateway::platform::runtimes::RuntimeKind>,
@@ -2272,9 +2272,9 @@ impl UiState {
         self.quick_notes.clear();
     }
 
-    /// Probe external runtimes (`bun`, `herdr`) and refresh `runtime_statuses`.
+    /// Probe the plugin runtime (`bun`) and refresh `runtime_statuses`.
     pub fn refresh_runtimes(&mut self) {
-        self.runtime_statuses = muqun_gateway::platform::runtimes::probe_all();
+        self.runtime_statuses = crate::platform::plugin_runtimes();
         self.send(Command::ProbeRuntimes);
     }
 
@@ -2304,7 +2304,7 @@ impl UiState {
         self.send(Command::PluginPackage(request, op, reserved));
     }
 
-    /// Trigger background installation or update of a managed runtime (`bun` or `herdr`).
+    /// Trigger background installation or update of the managed plugin runtime (`bun`).
     pub fn install_managed_runtime(
         &mut self,
         kind: muqun_gateway::platform::runtimes::RuntimeKind,

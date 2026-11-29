@@ -120,7 +120,7 @@ impl SettingsTab {
             Self::Shortcuts => tr_ref(language, "Every key the window answers to."),
             Self::Plugins => tr_ref(
                 language,
-                "Built-in and loaded plugins, and the Bun and Herdr runtimes.",
+                "Built-in and loaded plugins, and the Bun runtime.",
             ),
             Self::Diagnostics => tr_ref(language, "Recent Desktop and plugin events."),
             Self::Storage => tr_ref(language, "What Muqun keeps on this computer."),

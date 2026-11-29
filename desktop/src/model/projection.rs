@@ -1914,7 +1914,7 @@ impl Core {
             Command::ProbeRuntimes => {
                 let inbox = self.inbox.clone();
                 tokio::task::spawn_blocking(move || {
-                    let statuses = muqun_gateway::platform::runtimes::probe_all();
+                    let statuses = crate::platform::plugin_runtimes();
                     inbox.push(Update::Runtimes(statuses));
                 });
             }
@@ -1940,7 +1940,7 @@ impl Core {
                         result,
                         event,
                     });
-                    let statuses = muqun_gateway::platform::runtimes::probe_all();
+                    let statuses = crate::platform::plugin_runtimes();
                     inbox.push(Update::Runtimes(statuses));
                 });
             }

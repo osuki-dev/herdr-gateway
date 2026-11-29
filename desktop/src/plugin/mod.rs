@@ -631,7 +631,7 @@ impl DesktopPlugin for SysInfoPlugin {
         Some(
             tr_ref(
                 lang,
-                "Gateway connectivity, agent health, managed runtimes (Bun & Herdr), and workspace metrics",
+                "Gateway connectivity, agent health, the managed Bun runtime, and workspace metrics",
             )
             .to_string(),
         )
@@ -649,17 +649,12 @@ impl DesktopPlugin for SysInfoPlugin {
         vec![
             PluginCommand {
                 id: "sysinfo.refresh_runtimes",
-                title: "Refresh Runtime Status (Bun & Herdr)".to_string(),
+                title: "Refresh Runtime Status (Bun)".to_string(),
                 shortcut: None,
             },
             PluginCommand {
                 id: "sysinfo.install_bun",
                 title: "Install / Update Managed Bun Runtime".to_string(),
-                shortcut: None,
-            },
-            PluginCommand {
-                id: "sysinfo.install_herdr",
-                title: "Install / Update Managed Herdr Runtime".to_string(),
                 shortcut: None,
             },
         ]
@@ -672,16 +667,12 @@ impl DesktopPlugin for SysInfoPlugin {
                 s.notify(
                     ToastLevel::Info,
                     "Refreshed runtime status",
-                    Some("Probed Bun and Herdr runtimes".to_string()),
+                    Some("Probed the Bun runtime".to_string()),
                 );
                 true
             }
             "sysinfo.install_bun" => {
                 s.install_managed_runtime(RuntimeKind::Bun);
-                true
-            }
-            "sysinfo.install_herdr" => {
-                s.install_managed_runtime(RuntimeKind::Herdr);
                 true
             }
             _ => false,
@@ -775,7 +766,7 @@ impl DesktopPlugin for SysInfoPlugin {
                     ),
             );
 
-        // Managed Runtimes (Bun & Herdr) section
+        // Managed runtime (Bun) section
         let runtimes_section = {
             let mut rt_col = col()
                 .key(format!("sysinfo-runtimes-{tile_id}"))
@@ -793,7 +784,7 @@ impl DesktopPlugin for SysInfoPlugin {
                 .center_y()
                 .child(icon(&icons::STORAGE, 13.0).color(k.c.text_accent))
                 .child(
-                    text(tr_ref(lang, "Managed Runtimes (Bun & Herdr)"))
+                    text(tr_ref(lang, "Managed Runtimes"))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base),
                 )
@@ -1976,24 +1967,14 @@ mod tests {
     fn sysinfo_plugin_displays_runtime_probing_and_handles_managed_install() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
-        s.runtime_statuses = vec![
-            RuntimeStatus {
-                kind: RuntimeKind::Bun,
-                available: true,
-                source: Some(RuntimeSource::System(PathBuf::from("/usr/local/bin/bun"))),
-                binary_path: Some(PathBuf::from("/usr/local/bin/bun")),
-                version: Some("1.2.4".to_string()),
-                managed_dir: PathBuf::from("/tmp/muqun/runtimes/bun"),
-            },
-            RuntimeStatus {
-                kind: RuntimeKind::Herdr,
-                available: false,
-                source: None,
-                binary_path: None,
-                version: None,
-                managed_dir: PathBuf::from("/tmp/muqun/runtimes/herdr"),
-            },
-        ];
+        s.runtime_statuses = vec![RuntimeStatus {
+            kind: RuntimeKind::Bun,
+            available: false,
+            source: None,
+            binary_path: None,
+            version: None,
+            managed_dir: PathBuf::from("/tmp/muqun/runtimes/bun"),
+        }];
 
         let sysinfo = s.plugins.get("sysinfo").expect("sysinfo registered");
         let k = Kit::neutral(s.dark);
@@ -2002,39 +1983,39 @@ mod tests {
         let ctx = PluginViewContext::new(&s, &k, &look, "sysinfo-1", 1.0, PluginSlot::Page);
         assert!(sysinfo.render_surface(&ctx, &mut layer).is_some());
 
-        // Trigger managed Herdr install command
+        // Trigger managed Bun install command
         while rx.try_recv().is_ok() {}
-        assert!(sysinfo.on_command(&mut s, "sysinfo.install_herdr"));
-        assert!(s.runtime_installing.contains(&RuntimeKind::Herdr));
+        assert!(sysinfo.on_command(&mut s, "sysinfo.install_bun"));
+        assert!(s.runtime_installing.contains(&RuntimeKind::Bun));
         let sent_cmd = rx
             .try_recv()
             .expect("expected InstallManagedRuntime command");
         assert!(matches!(
             sent_cmd,
-            Command::InstallManagedRuntime(RuntimeKind::Herdr)
+            Command::InstallManagedRuntime(RuntimeKind::Bun)
         ));
 
         // Simulate completion update -> clears installing flag, updates status, shows success toast
         s.toasts.clear();
         let installed_status = RuntimeStatus {
-            kind: RuntimeKind::Herdr,
+            kind: RuntimeKind::Bun,
             available: true,
             source: Some(RuntimeSource::Managed(PathBuf::from(
-                "/tmp/muqun/runtimes/herdr/current/herdr",
+                "/tmp/muqun/runtimes/bun/current/bun",
             ))),
-            binary_path: Some(PathBuf::from("/tmp/muqun/runtimes/herdr/current/herdr")),
-            version: Some("0.15.0".to_string()),
-            managed_dir: PathBuf::from("/tmp/muqun/runtimes/herdr"),
+            binary_path: Some(PathBuf::from("/tmp/muqun/runtimes/bun/current/bun")),
+            version: Some("1.2.4".to_string()),
+            managed_dir: PathBuf::from("/tmp/muqun/runtimes/bun"),
         };
         s.apply_updates(vec![Update::RuntimeInstalled {
             event: uuid::Uuid::new_v4(),
-            kind: RuntimeKind::Herdr,
+            kind: RuntimeKind::Bun,
             result: Ok(installed_status),
         }]);
-        assert!(!s.runtime_installing.contains(&RuntimeKind::Herdr));
+        assert!(!s.runtime_installing.contains(&RuntimeKind::Bun));
         assert_eq!(s.toasts.len(), 1);
         assert_eq!(s.toasts[0].level, ToastLevel::Success);
-        assert!(s.toasts[0].title.contains("Herdr"));
+        assert!(s.toasts[0].title.contains("Bun"));
     }
 
     #[test]

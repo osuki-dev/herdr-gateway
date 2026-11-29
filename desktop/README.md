@@ -6,14 +6,14 @@ tabs and plugins with web content can embed a Wry surface in the same window. Ev
 agent's sessions in one window: Codex, OpenCode, Claude Code, Cursor, Qoder, Pi, FX, Antigravity,
 DeepSeek and T3.
 
-When a Muqun gateway service runs on this computer the desktop attaches to it (the token in its
-`local-client.json`), so the phone and the desktop see the same sessions. Without one it runs the
-gateway's agents plane in-process — no HTTP server, nothing listening.
+The desktop runs no agents or terminals itself: it attaches to the Muqun Gateway service on this
+computer (the token in its `local-client.json`), or to a paired computer's, so the phone and the
+desktop see the same sessions. Without a Gateway it says that one is required and waits for one.
 
 On first launch with a missing local Gateway, packaged Desktop shows a setup
 screen. Choose the install action to download and verify the Gateway from
-Desktop's release channel. A new installation can use the built-in Desktop
-terminal. The workspace opens after setup succeeds. If setup fails, retry or
+Desktop's release channel. The Gateway carries its own terminal server
+(herdr-core). The workspace opens after setup succeeds. If setup fails, retry or
 exit and return to setup on the next launch. Existing Gateway installations and
 remote-computer selections are preserved.
 
@@ -163,7 +163,7 @@ launch is its own (`src/platform/instance.rs`).
   every tab and pane with its agent and status, a live view of a pane's screen (colours follow
   the theme), a key row (Esc, Tab, arrows, Ctrl+C, Backspace, Enter) and a field that types into
   the pane, as the App's terminal workspace does. It never focuses, closes or rearranges a pane.
-  Needs the gateway service (the in-process hub has no terminal plane).
+  Needs the gateway service.
 * **Inbox** — every waiting approval and question across sessions. **Tasks** — delegated tasks,
   new ones, cancel and complete.
 * **File viewer** — highlighted text and code with line numbers, rendered Markdown (source a
@@ -264,7 +264,7 @@ Where things go:
 | change how a page looks | `src/ui/<page>.rs` (`home`, `sessions`, `timeline`, `composer`, `inspector`, `inbox`, `tasks`, `settings`, `viewer`) |
 | add a command the UI sends to the core | `model/commands.rs` → handle in `model/projection.rs` |
 | react to a new gateway event | `model/projection.rs` (filter) → `ui/mod.rs` `apply_updates` |
-| talk to the gateway | `hub/` (via `SessionHub` only: `local.rs` in-process, `remote.rs` the local service) |
+| talk to the gateway | `hub/` (via `SessionHub` only: `remote.rs`, this computer's or a paired one) |
 | platform-specific behaviour | `src/platform/*.rs` (the only place `cfg(target_os)` is allowed) |
 | colours, materials, artwork | theme tokens and pack slots (`src/theme/`); never literals in UI code |
 | a new icon | `assets/glyphs/` via `scripts/sync-glyphs.sh` (the App is the source) |

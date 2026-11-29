@@ -1060,24 +1060,14 @@ fn base_scenes() -> &'static [Scene] {
                     allow_remote_auto_approve: true,
                     agent_trust_folders: true,
                     rich_agent_pushes: false,
-                    backends: vec![
-                        muqun_gateway::gateway_control::GatewayBackendInfo {
-                            id: "tmux".into(),
-                            label: "tmux".into(),
-                            kind: "tmux".into(),
-                            endpoint: "default".into(),
-                            is_default: true,
-                            autostart: true,
-                        },
-                        muqun_gateway::gateway_control::GatewayBackendInfo {
-                            id: "desktop-terminal".into(),
-                            label: "Muqun Terminal".into(),
-                            kind: "desktop-terminal".into(),
-                            endpoint: "~/.local/state/muqun-desktop/term.sock".into(),
-                            is_default: false,
-                            autostart: false,
-                        },
-                    ],
+                    backends: vec![muqun_gateway::gateway_control::GatewayBackendInfo {
+                        id: "herdr-core".into(),
+                        label: "Herdr Core".into(),
+                        kind: "herdr-core".into(),
+                        endpoint: "built in".into(),
+                        is_default: true,
+                        autostart: true,
+                    }],
                     config_path: "~/.config/muqun-gateway/config.json".into(),
                 },
             ));

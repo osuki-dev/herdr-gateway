@@ -9,7 +9,7 @@ Usage: sh install-desktop.sh [--channel stable|preview] [--tag desktop-vVERSION]
 
 Install a released Linux x86_64 or macOS arm64 Desktop package. The default
 channel is stable. A release download uses curl and the system archive and checksum tools. Gateway
-provisioning uses the packaged shell installer and the Desktop terminal backend.
+provisioning uses the packaged shell installer; the Gateway carries its own terminal server.
 USAGE
     exit 0 ;;
   --gateway-only)
@@ -62,23 +62,13 @@ USAGE
     [ -f "$0" ] || { echo "Run --gateway-only from the installed Desktop package." >&2; exit 1; }
     helper=$(dirname "$0")/install.sh
     [ -f "$helper" ] || { echo 'Gateway installer missing; use https://muqun.dev/gateway.sh' >&2; exit 1; }
-    if ! command -v tmux >/dev/null 2>&1 && ! command -v herdr >/dev/null 2>&1; then
-      installers=$(dirname "$helper")
-      case "$(uname -s)" in
-        Linux)
-          desktop="$installers/../../../bin/muqun-desktop"
-          [ ! -x "$installers/bin/muqun-desktop" ] || desktop="$installers/bin/muqun-desktop" ;;
-        Darwin) desktop="$installers/../../MacOS/muqun-desktop" ;;
-      esac
-      "$desktop" --ensure-term-daemon
-    fi
     channel=stable
     if [ -f "$(dirname "$helper")/VERSION" ]; then
       IFS= read -r version < "$(dirname "$helper")/VERSION"
       case "$version" in *-preview.*) channel=preview ;; esac
     fi
     echo "Installing $channel Gateway using its official installer."
-    exec sh "$helper" --channel "$channel" --desktop-terminal ;;
+    exec sh "$helper" --channel "$channel" ;;
 esac
 die() { printf 'Muqun installer: %s\n' "$*" >&2; exit 1; }
 api=https://muqun.dev/api/releases/desktop

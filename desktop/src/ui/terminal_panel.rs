@@ -774,8 +774,8 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Deterministic per-workspace Neovim RPC socket path so surviving `--term-daemon`
-/// tabs can be rediscovered and reused even after `muqun-desktop` restarts.
+/// Deterministic per-workspace Neovim RPC socket path so kept terminal tabs
+/// can be rediscovered and reused even after `muqun-desktop` restarts.
 fn nvim_workspace_socket(workspace: &std::path::Path) -> String {
     let hash = fnv1a_64(workspace.to_string_lossy().as_bytes());
     std::env::temp_dir()
@@ -958,8 +958,8 @@ impl UiState {
     }
 
     /// Open a file in the embedded terminal using a terminal editor (e.g. nvim).
-    /// Reuses one editor tab/instance per working directory (including surviving
-    /// `--term-daemon` tabs after Desktop restarts) instead of spawning multiple
+    /// Reuses one editor tab/instance per working directory (including kept
+    /// terminal tabs reattached after Desktop restarts) instead of spawning multiple
     /// editor tabs for files inside the same workspace.
     pub fn open_file_in_terminal(&mut self, path: &std::path::Path, editor: &str) {
         self.close_viewer();
@@ -983,8 +983,8 @@ impl UiState {
             alive.then_some(idx)
         });
 
-        // 2. If Desktop restarted while `--term-daemon` kept a workspace Neovim
-        //    alive, rediscover that tab via the deterministic workspace socket.
+        // 2. If Desktop restarted while a kept terminal held a workspace Neovim,
+        //    rediscover that tab via the deterministic workspace socket.
         if existing_idx.is_none() {
             if let Some(sock) = workspace_sock.as_deref().filter(|s| nvim_socket_alive(s)) {
                 let rediscovered = self

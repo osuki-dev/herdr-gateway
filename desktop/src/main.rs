@@ -51,18 +51,6 @@ fn main() -> anyhow::Result<()> {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--plugin-pick-path")) {
         return platform::dialogs::plugin_pick_path(std::env::args_os().skip(2));
     }
-    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--ensure-term-daemon")) {
-        println!("{}", term::daemon::ensure_daemon_running()?.display());
-        return Ok(());
-    }
-    if let Some(pos) = std::env::args().position(|a| a == "--term-daemon") {
-        let socket_path = std::env::args()
-            .nth(pos + 1)
-            .filter(|s| !s.starts_with("--"))
-            .map(PathBuf::from);
-        term::daemon::run_daemon(socket_path)?;
-        return Ok(());
-    }
     let started = Instant::now();
     let (config_dir, state_dir) = platform::directories()?;
     muqun_gateway::set_directories(config_dir.clone(), state_dir.clone())?;
@@ -133,6 +121,7 @@ fn main() -> anyhow::Result<()> {
         projection::watch_user_config(inbox.clone(), store.clone());
         if !tooling {
             platform::gateway_bootstrap::initialize(state_dir.clone(), inbox.clone());
+            term::legacy::notice_once(state_dir.clone(), inbox.clone());
         }
         start_core(inbox.clone(), store.clone(), rx)?;
     }

@@ -487,123 +487,6 @@ pub(super) fn groups(s: &UiState, k: &Kit) -> Vec<El> {
         ),
     ];
 
-    let has_herdr_core = snap.backends.iter().any(|b| b.kind == "herdr-core");
-    let has_tmux = snap.backends.iter().any(|b| b.kind == "tmux");
-    let has_herdr = snap.backends.iter().any(|b| b.kind == "herdr");
-    let mut backend_actions = hrow().gap(8.0).flex_wrap();
-    if !has_herdr_core {
-        backend_actions = backend_actions.child(
-            button(tr_s("Add Herdr Core"))
-                .disabled(busy)
-                .on_press(|s: &mut UiState| {
-                    s.run_local_gateway_action(GatewayControlAction::AddBackend(
-                        "herdr-core".into(),
-                    ));
-                })
-                .build(k)
-                .key("gw-backend-add-herdr-core"),
-        );
-    }
-    if !has_tmux {
-        backend_actions = backend_actions.child(
-            button(tr_s("Add tmux"))
-                .disabled(busy)
-                .on_press(|s: &mut UiState| {
-                    s.run_local_gateway_action(GatewayControlAction::AddBackend("tmux".into()));
-                })
-                .build(k)
-                .key("gw-backend-add-tmux"),
-        );
-    }
-    if !has_herdr {
-        backend_actions = backend_actions.child(
-            button(tr_s("Add Herdr"))
-                .disabled(busy)
-                .on_press(|s: &mut UiState| {
-                    s.run_local_gateway_action(GatewayControlAction::AddBackend("herdr".into()));
-                })
-                .build(k)
-                .key("gw-backend-add-herdr"),
-        );
-    }
-
-    let can_remove = snap.backends.len() > 1;
-    let backend_rows: Vec<El> = if snap.backends.is_empty() {
-        vec![text(tr_s("No terminal backends configured"))
-            .font(k.ty.ui)
-            .color(k.c.text_muted)]
-    } else {
-        snap.backends
-            .iter()
-            .map(|b| {
-                let id_def = b.id.clone();
-                let id_auto = b.id.clone();
-                let id_rm = b.id.clone();
-                let autostart = b.autostart;
-                let mut controls = hrow().gap(8.0).flex_wrap().center_y();
-                if b.is_default {
-                    controls = controls.child(status_badge(k, tr_s("Default"), k.c.bg_accent));
-                } else {
-                    controls = controls.child(
-                        button(tr_s("Set default"))
-                            .disabled(busy)
-                            .on_press(move |s: &mut UiState| {
-                                s.run_local_gateway_action(
-                                    GatewayControlAction::SetDefaultBackend(id_def.clone()),
-                                );
-                            })
-                            .build(k),
-                    );
-                }
-                controls = controls.child(
-                    hrow()
-                        .gap(6.0)
-                        .center_y()
-                        .child(
-                            text(tr_s("Autostart"))
-                                .font(k.ty.small)
-                                .color(k.c.text_muted),
-                        )
-                        .child(flag(
-                            k,
-                            &format!("gw-backend-auto-{}", b.id),
-                            autostart,
-                            tr_s("Autostart"),
-                            move |s: &mut UiState| {
-                                s.run_local_gateway_action(
-                                    GatewayControlAction::SetBackendAutostart {
-                                        id: id_auto.clone(),
-                                        enabled: !autostart,
-                                    },
-                                );
-                            },
-                        )),
-                );
-                if can_remove {
-                    controls = controls.child(
-                        button(tr_s("Remove"))
-                            .variant(ButtonVariant::Danger)
-                            .disabled(busy)
-                            .on_press(move |s: &mut UiState| {
-                                s.run_local_gateway_action(GatewayControlAction::RemoveBackend(
-                                    id_rm.clone(),
-                                ));
-                            })
-                            .build(k),
-                    );
-                }
-                let detail = format!("{} · {}", b.kind, b.endpoint);
-                row(
-                    k,
-                    &format!("gw-backend-{}", b.id),
-                    &b.label,
-                    &detail,
-                    controls,
-                )
-            })
-            .collect()
-    };
-
     vec![
         group_action(
             k,
@@ -617,13 +500,6 @@ pub(super) fn groups(s: &UiState, k: &Kit) -> Vec<El> {
             "local-gateway-security",
             tr_s("Gateway security & notifications"),
             security_rows,
-        ),
-        group_action(
-            k,
-            "local-gateway-backends",
-            tr_s("Terminal backends"),
-            backend_actions,
-            backend_rows,
         ),
     ]
 }

@@ -195,12 +195,12 @@ cp "$FIXTURES/$name" "$out"''',
         self.assertFalse((self.home / "desktop-starts").exists())
         self.assertFalse((self.home / "gateway-invocations").exists())
         self.confirm_gateway_setup()
-        self.assertEqual((self.home / "desktop-starts").read_text(), "--ensure-term-daemon\n")
-        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel preview --desktop-terminal\n")
+        self.assertFalse((self.home / "desktop-starts").exists(), "Desktop starts no terminal service")
+        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel preview\n")
         self.command("muqun-gateway", "exit 99")
         self.run_installer("--tag", PREVIEW)
         self.confirm_gateway_setup()
-        self.assertEqual((self.home / "desktop-starts").read_text(), "--ensure-term-daemon\n")
+        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel preview\n")
 
     def test_tagged_gui_update_reports_measured_download_and_activation(self):
         asset = self.fixture(PREVIEW)
@@ -329,7 +329,7 @@ cp "$FIXTURES/$name" "$out"''',
         (directory / "install.sh").write_bytes(self.helper)
         subprocess.run(["sh", directory / "install-desktop.sh", "--gateway-only"], env=self.env,
                        check=True, capture_output=True)
-        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel stable --desktop-terminal\n")
+        self.assertEqual((self.home / "gateway-invocations").read_text(), "--channel stable\n")
 
     def test_incomplete_gateway_keeps_desktop_and_allows_manual_retry(self):
         self.fixture(STABLE)

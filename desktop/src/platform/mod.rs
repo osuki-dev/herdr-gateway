@@ -167,6 +167,13 @@ pub fn see_through_window() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// The external runtimes Desktop manages itself: Bun, for plugins. (Its
+/// terminals run in Muqun Gateway, which carries its own.)
+pub fn plugin_runtimes() -> Vec<muqun_gateway::platform::runtimes::RuntimeStatus> {
+    use muqun_gateway::platform::runtimes;
+    vec![runtimes::probe(runtimes::RuntimeKind::Bun, None)]
+}
+
 /// Whether this build is running on macOS.
 pub fn is_macos() -> bool {
     cfg!(target_os = "macos")

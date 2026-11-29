@@ -546,10 +546,12 @@ fn known_kill_mode(policy: &str) -> bool {
 /// SIGKILLed at once. `TimeoutStopSec` bounds that shutdown.
 const STOP_POLICY: &str = "KillMode=mixed\nTimeoutStopSec=30\n";
 
+#[cfg(target_os = "linux")]
 fn earlier_stop_policy(directive: &str) -> bool {
     matches!(directive, "KillMode=process" | "KillMode=none")
 }
 
+#[cfg(target_os = "linux")]
 /// The directives `systemd_unit` writes, in any version. A unit file with
 /// anything else was edited by its owner.
 const TEMPLATE_DIRECTIVES: &[&str] = &[
@@ -566,6 +568,7 @@ const TEMPLATE_DIRECTIVES: &[&str] = &[
     "WantedBy",
 ];
 
+#[cfg(target_os = "linux")]
 /// Why an earlier unit file must not be rewritten in place, if it must not:
 /// a directive the gateway never writes, or more than one stop policy.
 fn customisation(contents: &str) -> Option<String> {
@@ -588,6 +591,7 @@ fn customisation(contents: &str) -> Option<String> {
     (policies != 1).then(|| format!("it sets KillMode {policies} times"))
 }
 
+#[cfg(target_os = "linux")]
 /// Rewrite an earlier install's unit file at `unit` to this version's stop
 /// policy (`KillMode=process` or `none` becomes [`STOP_POLICY`]). Returns
 /// whether the file changed. Nothing else in the file is touched: the paths
@@ -616,6 +620,7 @@ pub(crate) fn upgrade_unit_file(unit: &Path) -> Result<bool> {
     Ok(true)
 }
 
+#[cfg(target_os = "linux")]
 fn replace_file(unit: &Path, contents: &str) -> Result<()> {
     let staged = unit.with_extension("service.upgrade");
     std::fs::write(&staged, contents)
@@ -659,6 +664,7 @@ impl UnitIdentity {
     }
 }
 
+#[cfg(target_os = "linux")]
 /// What one attempt to bring the gateway's own unit up to date did.
 #[derive(Debug, PartialEq, Eq)]
 pub(crate) enum UnitUpgrade {
@@ -1468,6 +1474,7 @@ mod tests {
         }
     }
 
+    #[cfg(target_os = "linux")]
     /// The unit file an install before mixed wrote: today's template
     /// with the old stop policy.
     fn earlier_unit(paths: &ServicePaths) -> String {
@@ -1476,6 +1483,7 @@ mod tests {
         current.replace(STOP_POLICY, "KillMode=process\n")
     }
 
+    #[cfg(target_os = "linux")]
     #[test]
     fn an_earlier_process_unit_upgrades_in_place_to_exactly_a_fresh_install() {
         let dir = crate::test_state_dir().join(format!("unit-upgrade-{}", uuid::Uuid::new_v4()));

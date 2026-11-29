@@ -645,6 +645,8 @@ pub struct UiState {
     pub mcp_hub: settings::mcp_hub::McpHubState,
     /// Settings → Agents: the connected gateway's agent settings.
     pub agent_settings: settings::agents::AgentSettingsView,
+    /// Settings → Agents: the connected gateway's agent configuration.
+    pub agent_config: settings::agent_config::AgentConfigView,
     pub cwd_input: TextEdit,
     /// Themes: the library, the gallery, running installs, the link field.
     pub theme_library: Arc<Vec<ThemeEntry>>,
@@ -937,6 +939,7 @@ impl UiState {
             agent_errors: HashMap::new(),
             mcp_hub: Default::default(),
             agent_settings: Default::default(),
+            agent_config: Default::default(),
             cwd_input,
             theme_library: Arc::new(Vec::new()),
             theme_gallery: Arc::new(GalleryView::default()),
@@ -4302,6 +4305,10 @@ impl UiState {
                 Update::AgentSettingsLoaded(result) => self.agent_settings.apply_loaded(result),
                 Update::AgentSettingWritten { kind, result } => {
                     self.agent_settings.apply_written(kind, result)
+                }
+                Update::AgentConfigLoaded(result) => self.agent_config.apply_loaded(result),
+                Update::AgentConfigWritten { kind, result } => {
+                    self.agent_config_written(kind, result)
                 }
                 Update::McpUpstreamsLoaded { result } => self.mcp_hub.apply_loaded(result),
                 Update::McpUpstreamSaved { id, result } => self.mcp_hub.apply_saved(id, result),

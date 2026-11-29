@@ -426,6 +426,14 @@ pub enum Command {
         kind: String,
         hidden: bool,
     },
+    /// Read every agent's configuration from the connected gateway.
+    LoadAgentConfig,
+    /// Change some of one agent's configuration fields on the gateway.
+    SetAgentConfig {
+        kind: String,
+        changes: serde_json::Map<String, serde_json::Value>,
+        revision: Option<String>,
+    },
     /// Ask the gateway to forget an agent's failed sign-in.
     RecheckAgentSignIn {
         kind: String,

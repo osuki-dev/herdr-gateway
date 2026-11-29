@@ -16,6 +16,7 @@ pub(crate) mod local_gateway;
 pub(crate) mod remote_computer;
 pub(super) mod revoke_device;
 pub use diagnostics::DiagnosticFilter;
+pub(super) mod agent_config;
 pub(super) mod agents;
 mod appearance;
 mod general;
@@ -144,6 +145,7 @@ pub(super) fn open(s: &mut UiState, tab: SettingsTab) {
         SettingsTab::Agents => {
             s.refresh_account_limits(false);
             s.refresh_agent_settings();
+            s.refresh_agent_config();
         }
         SettingsTab::McpHub => s.refresh_mcp_upstreams(),
         SettingsTab::Themes => s.send(Command::ThemeRefresh),

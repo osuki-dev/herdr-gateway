@@ -1,6 +1,6 @@
 //! Settings → Agents: each agent the Gateway found, as a group with its
-//! standing, account limits and usage. (Agent configuration is the
-//! Gateway's own `config.json`.)
+//! standing, account limits, usage, and its configuration as the
+//! connected Gateway stores it ([`super::agent_config`]).
 
 use rune::{col, el, row as hrow, text, El};
 use rune_kit::Kit;
@@ -316,6 +316,7 @@ pub(super) fn actions(s: &UiState, k: &Kit) -> Vec<El> {
             s.send(Command::Refresh);
             s.refresh_account_limits(true);
             s.refresh_agent_settings();
+            s.refresh_agent_config();
         })
         .build(k)
         .key("agents-refresh")]
@@ -358,6 +359,7 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                     }
                 }
                 rows.extend(gateway_rows(s, k, &a.id));
+                rows.extend(super::agent_config::rows(s, k, layer, &kind_of(s, &a.id)));
                 let expanded = s.agent_details.contains(&a.id);
                 let id = a.id.clone();
                 rows.push(
@@ -402,7 +404,43 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             });
 
     elements.extend(agent_groups);
+    // Configured agents this computer does not list (a disabled one), so
+    // they can be turned on again.
+    let listed: std::collections::HashSet<String> =
+        s.agents.iter().map(|a| kind_of(s, &a.id)).collect();
+    let unlisted: Vec<String> = s
+        .agent_config
+        .loaded
+        .iter()
+        .flat_map(|c| c.agents.keys())
+        .filter(|kind| !listed.contains(*kind))
+        .cloned()
+        .collect();
+    for kind in unlisted {
+        elements.push(
+            col()
+                .key(format!("agent-config-only-{kind}"))
+                .w_full()
+                .gap(12.0)
+                .px(18.0)
+                .py(16.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.65))
+                .border(1.0, k.c.border_weak.alpha(0.6))
+                .child(text(kind.clone()).font(k.ty.ui_medium).color(k.c.text_base))
+                .children(super::agent_config::rows(s, k, layer, &kind)),
+        );
+    }
     elements
+}
+
+/// The kind the gateway's settings and configuration address agent `id` by.
+fn kind_of(s: &UiState, id: &str) -> String {
+    s.agent_settings
+        .loaded
+        .as_ref()
+        .and_then(|settings| settings.agents.iter().find(|a| a.id == id))
+        .map_or_else(|| id.to_owned(), |a| a.kind.clone())
 }
 
 #[cfg(test)]

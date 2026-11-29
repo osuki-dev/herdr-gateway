@@ -414,6 +414,7 @@ fn ensure_own(socket: &Path, root: &Path) -> anyhow::Result<()> {
         // A test's in-process stand-in for herdr-core.
         return Ok(());
     }
+    crate::platform::scope::warn_if_in_own_cgroup(pid, "the herdr-core server");
     let exe = process_executable(pid).with_context(|| {
         format!(
             "cannot tell which executable runs herdr-core pid {pid} on {}",

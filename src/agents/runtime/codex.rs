@@ -88,8 +88,23 @@ pub(super) struct CodexState {
 #[cfg(not(test))]
 async fn ensure_shared_daemon(config: &CodexConfig) -> Result<(), AgentError> {
     let mut command = tokio::process::Command::new(config.resolve_binary()?);
+    command.args(["app-server", "daemon", "start"]);
+    // The daemon is shared with the user's own Codex CLI. Under systemd it
+    // starts in its own scope, outside the gateway unit a restart kills.
+    let placement = crate::platform::scope::Placement::detect();
+    if placement.is_scope() {
+        let unit = crate::platform::scope::launcher_unit(
+            &crate::platform::scope::agent_unit("codex"),
+            &placement,
+        )
+        .await;
+        command = tokio::process::Command::from(crate::platform::scope::detached_unit(
+            command.as_std(),
+            &unit,
+            &placement,
+        ));
+    }
     command
-        .args(["app-server", "daemon", "start"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -541,7 +556,10 @@ async fn start_child_with_tracking(
         failure: Mutex::new(None),
     });
     let finished = exit.clone();
+    let recorded = crate::platform::helpers::Recorded::new(child.id());
     tokio::spawn(async move {
+        // Recorded until this task has stopped and reaped the app-server.
+        let _recorded = recorded;
         let mut observations = tokio::time::interval(Duration::from_millis(25));
         let mut stop_deadline = None;
         let exited = loop {

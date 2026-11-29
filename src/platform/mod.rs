@@ -8,6 +8,7 @@ pub(crate) mod file_ranges;
 pub mod gateway_control;
 pub mod git;
 pub mod git_prs;
+pub(crate) mod helpers;
 pub(crate) mod http;
 pub mod i18n;
 #[cfg(any(target_os = "macos", test))]
@@ -20,6 +21,7 @@ pub(crate) mod openapi;
 pub(crate) mod parts;
 pub(crate) mod routes;
 pub mod runtimes;
+pub(crate) mod scope;
 pub(crate) mod server;
 pub(crate) mod service;
 pub(crate) mod setup;

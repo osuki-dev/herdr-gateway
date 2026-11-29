@@ -2,10 +2,11 @@
 //!
 //! Adoption wins: a healthy endpoint is used as it is. Otherwise, when
 //! DeepSeek is enabled and `autostart` is on, one detached `web --no-open`
-//! is started. The process is its own session, so a gateway restart does
-//! not deliver SIGHUP to it, and the user systemd unit's `KillMode=process`
-//! does not signal it either. The next start adopts the live port. Nothing
-//! here stops the harness when the gateway stops.
+//! is started. Under systemd it runs in its own transient scope
+//! (`muqun-agent-deepseek-<hash>.scope`, see `platform::scope`), outside the
+//! gateway unit's control group that a restart kills; elsewhere it is its own
+//! session, so a gateway restart does not deliver SIGHUP to it. The next start
+//! adopts the live port. Nothing here stops the harness when the gateway stops.
 //!
 //! Discovery and status never spawn a process. A missing runner is
 //! reported and left alone; the rest of the gateway keeps running.
@@ -497,38 +498,35 @@ pub(crate) fn environment_endpoint(lookup: impl Fn(&str) -> Option<String>) -> O
 
 fn command_for(launch: &Launch) -> Command {
     let mut command = Command::new(&launch.program);
-    command
-        .args(&launch.args)
-        .stdin(std::process::Stdio::null())
-        .stdout(std::process::Stdio::null())
-        .stderr(std::process::Stdio::null())
-        // Dropping the handle must not signal the harness.
-        .kill_on_drop(false);
-    detach_session(&mut command);
+    command.args(&launch.args);
     command
 }
 
-/// New session, so the harness is not in the gateway's process group.
-/// A terminal restart sends SIGHUP to that group; systemd `KillMode=process`
-/// signals only the gateway main PID. Either way the live port stays up
-/// for the next gateway to adopt.
-fn detach_session(command: &mut Command) {
-    #[cfg(unix)]
-    // SAFETY: `setsid` is async-signal-safe and runs only in the forked child,
-    // before exec. The closure does not touch memory shared with the parent.
-    unsafe {
-        command.pre_exec(|| {
-            if libc::setsid() == -1 {
-                Err(std::io::Error::last_os_error())
-            } else {
-                Ok(())
-            }
-        });
-    }
-    #[cfg(not(unix))]
-    {
-        let _ = command;
-    }
+/// `command`, in its own scope or session (see the module documentation),
+/// with no standard streams. Dropping the handle must not signal the harness.
+#[cfg(not(test))]
+fn detached(
+    command: &Command,
+    unit: &str,
+    placement: &crate::platform::scope::Placement,
+) -> Command {
+    let mut command = Command::from(crate::platform::scope::detached_unit(
+        command.as_std(),
+        unit,
+        placement,
+    ));
+    command
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .kill_on_drop(false);
+    command
+}
+
+/// The harness this gateway starts, under systemd. One per installation.
+#[cfg(not(test))]
+fn unit() -> String {
+    crate::platform::scope::agent_unit("deepseek")
 }
 
 /// Spawn `launch` and return a flag that becomes false when the child exits.
@@ -559,7 +557,18 @@ async fn spawn_detached_with_mcp(
     }
     #[cfg(not(test))]
     {
-        let mut child = command.spawn()?;
+        let placement = crate::platform::scope::Placement::detect();
+        let unit = unit();
+        // A harness this installation started earlier may still be coming up
+        // (or be wedged) under the same scope. A second one would only lose
+        // the port race; wait for the first to answer, or for its owner.
+        if placement.is_scope() && crate::platform::scope::scope_active(&unit).await {
+            return Err(std::io::Error::other(format!(
+                "{unit}.scope is still running but not answering; waiting for it \
+                 (stop it with `systemctl --user stop {unit}.scope` to start a new one)"
+            )));
+        }
+        let mut child = detached(&command, &unit, &placement).spawn()?;
         let running = Arc::new(AtomicBool::new(true));
         let flag = Arc::clone(&running);
         tokio::spawn(async move {

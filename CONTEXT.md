@@ -546,7 +546,8 @@ herdr-core state only moves forward. Old version directories are never
 deleted, since old holders run from them. Failures are logged as errors (once
 per reason), retried with backoff up to 60 s, and turn the herdr-core
 capabilities off. Gateway restart or shutdown never stops herdr-core or its
-terminals (`KillMode=process`).
+terminals: they run in herdr-core's own units (below), outside the gateway
+unit's cgroup.
 
 The backend maps terminals onto workspaces/tabs/panes through `muqun.*`
 labels. It runs no gateway-driven agents (`list_agents` is empty, discovery
@@ -662,7 +663,9 @@ set) or from a plain shell, and also after `update --from`:
 | core after `update --from` | a new `hc-serve-<hash>.service` |
 
 So gateway restarts and its `KillMode` do not reach terminals, and the
-gateway needs no `systemd-run` wrapper of its own.
+gateway wraps none of them. When it adopts a server it logs a warning if that
+server is nevertheless in the gateway's own cgroup
+(`scope::warn_if_in_own_cgroup`).
 
 `update --from` restarts the core with the *invoking* process's environment
 (`HOME`, `XDG_STATE_HOME`, and what herdr-core's login-shell capture adds),
@@ -679,30 +682,70 @@ started (`HC_SESSION=muqun HC_SOCKET=<socket> XDG_STATE_HOME=<its state>
 herdr-core server stop`, which ends the programs in its terminals), after
 which the supervisor starts the gateway's own.
 
-### Processes that outlive the gateway
+### Process lifetimes and the user service
 
-Under systemd (`INVOCATION_ID` set and `systemd-run` on `PATH`),
-`platform::scope::detached_unit` runs a command through `systemd-run --user
---scope --collect --unit=<name>`, outside the gateway unit's cgroup. A scope,
-not a transient service: `systemd-run` execs the command in place, so the
-gateway keeps the same pid, exit status, environment (MCP credentials stay off
-command lines), working directory and log descriptors.
+Processes are classed by who owns their lifetime.
 
-| Process | Scope |
-|---|---|
-| `POST /api/system/restart` / `/update` child | `muqun-gateway-<action>-<pid>-<ms>-<n>.scope` |
-| DeepSeek Harness (`dsh web`) | `muqun-agent-deepseek-<hash of state dir>.scope` |
-| `opencode service start` and the server it leaves | `muqun-agent-opencode-<hash>.scope` |
-| `codex app-server daemon start` and the daemon | `muqun-agent-codex-<hash>.scope` |
+| Class | Examples | Linux user service | macOS LaunchAgent, Linux without systemd |
+|---|---|---|---|
+| Gateway-owned helpers | ACP adapters and their agent CLIs, Pi, private Codex app-server (each its own process group); MCP stdio servers, probes | in the unit's cgroup: stopped by the gateway's shutdown, the rest SIGKILLed when it exits; a crash kills the cgroup | the gateway's shutdown kills each helper group; after a crash the next gateway kills the recorded groups (`helpers`) |
+| Agent-started background programs | a dev server or daemon an agent's shell tool left running | in the cgroup: **gone** after a restart | in the agent's helper group: gone with it, unless the program left the group itself (`setsid`, `nohup ... &` in its own group) |
+| Terminals | herdr-core core, holders, shells, `exec.run` commands | herdr-core's `hc-serve-*` / `hc-hold-*` units: keep running | herdr-core's own process group/session: keep running |
+| Shared agent servers | DeepSeek Harness (`dsh web`), the OpenCode service, the Codex shared daemon | `muqun-agent-<name>-<hash of state dir>.scope`: keep running, adopted by the next gateway | own session (dsh `setsid`; OpenCode and Codex detach themselves): keep running, adopted |
+| Restart/update child | `POST /api/system/restart`, `/update` | `muqun-gateway-<action>-<pid>-<ms>-<n>.scope` | own session (`setsid`) |
 
-The next gateway adopts these servers as before. A launcher whose scope name
-is still active runs under a suffixed name; dsh is not started a second time
-while its scope is active (the gateway waits and logs how to stop it).
-Everything else the gateway or its agents start (ACP adapters, MCP servers,
-agent-started background programs) stays in the gateway unit. Without systemd,
-dsh and the restart/update child run in a new session (`setsid`) as before and
-the OpenCode/Codex launchers are unchanged; macOS is unchanged. The unit is
-still `KillMode=process`; switching it to `control-group` is pending.
+Long-lived work belongs in `exec.run`, not in an agent's background shell.
+
+**Linux unit.** `KillMode=mixed`, `TimeoutStopSec=30`: systemd sends SIGTERM to
+the gateway alone; its shutdown (`serve_until_shutdown`) stops admission and
+kills every ACP/Pi/private-Codex process group it owns (in-flight turns end
+there, as on any restart; the store is SQLite with per-transaction commits)
+and exits; systemd then SIGKILLs whatever is still in the cgroup at once. A
+shutdown that takes longer than 30 s is SIGKILLed too. Lifecycle commands
+accept any systemd `KillMode` (`mixed` from this version, `process`/`none` from
+earlier installs, `control-group`, which keeps everything that must survive
+just as safe) and refuse a value systemd does not define.
+
+`platform::scope::detached_unit` does the placement with `systemd-run --user
+--scope --collect --unit=<name>` when the gateway runs as a systemd service
+(`INVOCATION_ID`) and `systemd-run` is on `PATH`, and runs the command directly
+in a new session otherwise. A scope, not a transient service: `systemd-run`
+execs the command in place, so the gateway keeps the same pid (dsh's exit
+watch revokes its MCP token), exit status, environment (MCP credentials stay
+off command lines), working directory and log descriptors. A launcher whose
+stable scope is still active runs under a suffixed name; dsh is not started a
+second time while its scope is active (the gateway waits and logs how to stop
+it). The OpenCode and Codex launchers are wrapped only under systemd and are
+otherwise unchanged.
+
+**Upgrade.** `service install` writes the `mixed` unit, reloads, validates and
+restarts. The first self-update *to* this version is applied by the previous
+binary's updater, so the new gateway updates its own unit
+(`service::spawn_unit_upgrade`) once it is the unit's `MainPID`: while a
+lifecycle command holds the `lifecycle` lock it retries every 15 s for
+10 min; it rewrites `KillMode=process`/`none` in place (adding
+`TimeoutStopSec=30`) only when the unit validates as this installation, has
+no drop-ins, is writable and contains only directives a gateway writes, and
+otherwise logs why it left the unit alone. After writing it reloads and
+validates again and requires an effective `mixed`; if that fails it restores
+the previous file and reloads. The policy applies from the next stop. Debug
+builds can point this at a scratch unit with
+`MUQUN_GATEWAY_DEBUG_SERVICE_UNIT=<unit file>`; release builds ignore it.
+
+**Rollback.** An older binary's validators accept only `process`/`none`: with
+the `mixed` unit, its `restart`, `stop`, `update`, `service` and the App's
+restart/update refuse (the gateway itself runs). Restore the binary *and* the
+unit file (`KillMode=process`, no `TimeoutStopSec`), `systemctl --user
+daemon-reload`, restart. The database needs no restore.
+
+**macOS.** The LaunchAgent is unchanged (`AbandonProcessGroup` true,
+`ExitTimeOut` launchd's default): launchd signals only the gateway, so
+terminals, the shared agent servers and the restart/update child, each in its
+own group or session, survive any restart. Helper groups are recorded in
+`<state>/helper-groups` with their leader's start time while they run; the
+gateway's shutdown kills them, and after a crash the next gateway kills what
+is left before it starts anything, never a group whose id was recycled. The
+same applies to Linux without systemd.
 
 ## Verification
 

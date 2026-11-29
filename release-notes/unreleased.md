@@ -33,9 +33,15 @@ Terminals opened through the remote PTY can now be kept: a client that sends `pe
 
 When a Gateway upgrade carries a newer herdr-core, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer herdr-core running. Restarting or stopping Gateway never closes terminals.
 
-## Background agent servers (Linux)
+## Restarts clean up after agents
 
-On Linux with the user service, DeepSeek Harness, the OpenCode service and the Codex shared daemon, when Gateway starts them, now run on their own (as `muqun-agent-*` scopes under your user's systemd) instead of inside Gateway's service, and the next Gateway uses them again after a restart. In-app restart and update also run on their own, so they can finish checking the new Gateway. No migration or restart step is needed; macOS and Linux without systemd behave as before.
+On Linux with the user service, a Gateway restart, stop, update or crash now ends every process Gateway and its agents left behind, after Gateway has shut its own agent sessions down. **Programs an agent started in the background with its own shell tool -- a dev server, a watcher, a daemon -- no longer survive a Gateway restart.** To keep something running, start it in a terminal: open one in the App or Desktop, or have the agent use `exec.run`, which runs the command in a Gateway terminal. Terminals and the programs in them keep running across restarts as before.
+
+DeepSeek Harness, the OpenCode service and the Codex shared daemon, when Gateway starts them, now run on their own (as `muqun-agent-*` scopes under your user's systemd), so they keep running across a Gateway restart and the next Gateway uses them again. In-app restart and update run on their own too, so they can confirm the new Gateway is up and roll back if not.
+
+The service now stops with `KillMode=mixed` and a 30-second stop timeout. Existing installs switch over by themselves: `muqun-gateway service install` writes the new unit, and after a self-update the running Gateway updates its own unit file (effective from the next restart). A unit you edited yourself (extra settings, drop-ins, a read-only file) is left alone and Gateway logs why; run `muqun-gateway service install` to replace it. **Rolling back** to an earlier Gateway requires restoring the unit file as well (`KillMode=process`, without `TimeoutStopSec`), then `systemctl --user daemon-reload`; otherwise the older Gateway runs but refuses `restart`, `stop`, `update` and `service` commands.
+
+On macOS and on Linux without systemd, the LaunchAgent and the processes that survive a restart are unchanged. New: agent helper processes a crashed Gateway left behind are now stopped when Gateway starts again.
 
 ## Agents, messages and history
 

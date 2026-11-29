@@ -76,6 +76,11 @@ jobs:
         if: matrix.builder == 'cross'
         run: cargo install cross --locked
 
+      # The embedded herdr-core (build.rs) for the target being built, fetched
+      # and verified on the host: the cross container needs no network.
+      - name: Fetch herdr-core
+        run: scripts/fetch-herdr-core.sh ${{ matrix.target }}
+
       - name: Build (cargo)
         if: matrix.builder == 'cargo'
         run: cargo build --release --locked --target ${{ matrix.target }}

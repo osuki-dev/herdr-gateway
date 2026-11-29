@@ -82,6 +82,10 @@ toml = "1.1.8"
 # Bounded metadata-only recognition of legacy Word/Excel/PowerPoint uploads.
 cfb = { version = "0.16.0", default-features = false }
 
+[build-dependencies]
+# build.rs verifies the pinned herdr-core archive (herdr-core.pin) it embeds.
+sha2 = "0.11.1"
+
 [dev-dependencies]
 tokio = { version = "1.53.3", features = ["test-util"] }
 

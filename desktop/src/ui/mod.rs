@@ -738,6 +738,10 @@ pub struct UiState {
     /// (`ui/file_lookup.rs`); asked for while a row is built.
     pub pictures:
         std::cell::RefCell<HashMap<crate::model::media::PictureKey, crate::model::media::Picture>>,
+    /// Per session, the pictures fetched for it without the owner asking and
+    /// their bytes; and which session each such fetch counts against.
+    pub picture_budget: std::cell::RefCell<HashMap<String, (u32, u64)>>,
+    pub picture_owner: std::cell::RefCell<HashMap<crate::model::media::PictureKey, String>>,
     /// Sessions open side by side (empty when one session fills the pane).
     pub tiles: Vec<Tile>,
     /// The tile the keyboard and the composer belong to.
@@ -998,6 +1002,8 @@ impl UiState {
             file_lookup: None,
             file_lookup_attempts: 0,
             pictures: Default::default(),
+            picture_budget: Default::default(),
+            picture_owner: Default::default(),
             voice: None,
             palette: None,
             tile_pick_query: TextEdit::new(""),

@@ -322,6 +322,9 @@ pub fn gallery_with(
 pub struct Elsewhere {
     pub path: String,
     pub origin: Option<String>,
+    /// A gateway presented it (a Muqun call's result named the file and
+    /// its computer), rather than the session's words naming a path.
+    pub presented: bool,
 }
 
 /// `src` as a picture path that is not here.
@@ -406,10 +409,16 @@ pub fn elsewhere(
         let Some(path) = elsewhere_path(&src) else {
             continue;
         };
+        let presented = origin.is_some();
         if let Some(seen) = out.iter_mut().find(|e| e.path == path) {
             seen.origin = seen.origin.take().or(origin);
+            seen.presented |= presented;
         } else if out.len() < MAX_IMAGES {
-            out.push(Elsewhere { path, origin });
+            out.push(Elsewhere {
+                path,
+                origin,
+                presented,
+            });
         }
     }
     out
@@ -458,7 +467,23 @@ fn elsewhere_tile(cx: &Tcx, picture: &Elsewhere, key: String, height: f32) -> Op
         computers: computers.clone(),
     };
     let lang = cx.lang;
-    Some(match s.picture(&picture_key) {
+    let budget = (!picture.presented).then_some(cx.asid);
+    let Some(state) = s.picture(&picture_key, budget) else {
+        return Some(notice_tile(
+            cx,
+            key,
+            height,
+            &file_name,
+            String::new(),
+            names(&computers),
+            Some((
+                cx.t("Load picture"),
+                Box::new(move |s: &mut UiState| s.load_picture(&picture_key)),
+            )),
+        ));
+    };
+    Some(match state {
+        Picture::Refused => return None,
         Picture::Ready { computer, file } => {
             let name = s.computer_name(&computer);
             let open = path.clone();

@@ -52,6 +52,20 @@ fn picture_slots(computer: &str) -> Arc<tokio::sync::Semaphore> {
         .clone()
 }
 
+/// Whether the file a gateway resolved `reference` to is that file in that
+/// folder: the resolved path ends with the reference (or, for `~/…`, with
+/// what follows `~`), and the reference has no `.`/`..` step.
+fn resolves_in_place(reference: &str, resolved: &str) -> bool {
+    let tail = reference.strip_prefix('~').unwrap_or(reference);
+    let stepped = std::path::Path::new(tail).components().any(|c| {
+        matches!(
+            c,
+            std::path::Component::ParentDir | std::path::Component::CurDir
+        )
+    });
+    !stepped && tail.starts_with('/') && resolved.ends_with(tail)
+}
+
 /// The picture at `path` from the first of `hubs` that has it, into the
 /// media cache. Each computer is asked in turn, one fetch slot at a time.
 async fn load_computer_picture(
@@ -73,21 +87,33 @@ async fn load_computer_picture(
         };
         let fetched = tokio::time::timeout(PICTURE_TIMEOUT, async {
             let asset = hub.present_file(&computer, path).await?;
-            let size = asset.size.unwrap_or(0);
-            if size > super::media::COMPUTER_PICTURE_MAX {
+            // The gateway names the file it resolved: it must be the one
+            // referred to, not somewhere a link or `..` led.
+            if asset
+                .path
+                .as_deref()
+                .is_some_and(|resolved| !resolves_in_place(path, resolved))
+            {
+                return Err(FileProbe::Refused);
+            }
+            let max = super::media::COMPUTER_PICTURE_MAX;
+            if asset.size.is_some_and(|size| size > max) {
                 return Err(FileProbe::TooLarge);
             }
-            let target = super::media::computer_picture_target(&computer, path, size)
-                .ok_or(FileProbe::Busy)?;
-            if target.is_file() {
-                return Ok(target);
+            if let Some(file) = asset
+                .size
+                .and_then(|size| super::media::cached_computer_picture(&computer, path, size))
+            {
+                return Ok(file);
             }
-            let bytes = hub.asset_bytes(&asset.id).await?;
-            if bytes.len() as u64 > super::media::COMPUTER_PICTURE_MAX {
-                return Err(FileProbe::TooLarge);
+            // A size the gateway did not give is unknown: the read itself
+            // stops at the limit.
+            let bytes = hub.asset_bytes_within(&asset.id, Some(max)).await?;
+            if !super::media::sniffs_as_named(path, &bytes) {
+                return Err(FileProbe::Refused);
             }
-            super::media::write(&target, &bytes)
-                .then_some(target)
+            let size = asset.size.unwrap_or(bytes.len() as u64);
+            super::media::store_computer_picture(&computer, path, size, &bytes)
                 .ok_or(FileProbe::Busy)
         })
         .await
@@ -95,6 +121,8 @@ async fn load_computer_picture(
         match fetched {
             Ok(file) => return Picture::Ready { computer, file },
             Err(FileProbe::TooLarge) => return Picture::TooLarge { computer },
+            // Not a picture, or not the file referred to: dropped unseen.
+            Err(FileProbe::Refused) => return Picture::Refused,
             Err(FileProbe::Missing) => {}
             Err(FileProbe::Unreachable | FileProbe::Busy) => unreachable = true,
             Err(other) => {

@@ -1485,5 +1485,6 @@
   "Look on other computers": "他のコンピュータで探す",
   "Loading from {computers}…": "{computers} から読み込み中…",
   "Too large to show here": "大きすぎてここに表示できません",
-  "Open in viewer": "ビューアで開く"
+  "Open in viewer": "ビューアで開く",
+  "Load picture": "画像を読み込む"
 }

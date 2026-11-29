@@ -297,21 +297,68 @@ pub enum Picture {
     Unreachable,
     /// A computer refused, or cannot hand files over (the reason).
     Unavailable(crate::hub::FileProbe),
+    /// What came back is not the picture its name says, or not from where
+    /// it was asked: dropped unseen and not asked for again.
+    Refused,
 }
 
-/// Where a picture from `computer` goes in the media cache: one file per
-/// (computer, path, size), so a changed file is fetched again and an
-/// unchanged one never is.
-pub(crate) fn computer_picture_target(computer: &str, path: &str, size: u64) -> Option<PathBuf> {
+/// What a cached picture from another computer is: computer, path and size,
+/// each length-delimited, so no two differ only in where one ends.
+fn picture_identity(computer: &str, path: &str, size: u64) -> String {
+    format!(
+        "computer {}:{computer}\npath {}:{path}\nsize {size}\n",
+        computer.len(),
+        path.len()
+    )
+}
+
+/// Where a picture from `computer` goes in the media cache: named by the
+/// SHA-256 of its identity, with the identity beside it (`.key`), so a file
+/// is used only for exactly that computer, path and size; a changed file
+/// is fetched again and an unchanged one never is.
+fn computer_picture_target(computer: &str, path: &str, size: u64) -> Option<(PathBuf, String)> {
+    use sha2::Digest as _;
     let ext = Path::new(path)
         .extension()
         .and_then(|e| e.to_str())
         .filter(|e| e.len() <= 5 && e.bytes().all(|b| b.is_ascii_alphanumeric()))
         .map(str::to_ascii_lowercase)
         .unwrap_or_else(|| "img".into());
-    let mut hash = std::collections::hash_map::DefaultHasher::new();
-    (computer, path, size).hash(&mut hash);
-    Some(dir()?.join(format!("computer-{:016x}.{ext}", hash.finish())))
+    let identity = picture_identity(computer, path, size);
+    let name = hex::encode(sha2::Sha256::digest(identity.as_bytes()));
+    Some((dir()?.join(format!("picture-{name}.{ext}")), identity))
+}
+
+/// The cached copy of `computer`'s picture at `path` of `size` bytes.
+pub(crate) fn cached_computer_picture(computer: &str, path: &str, size: u64) -> Option<PathBuf> {
+    let (file, identity) = computer_picture_target(computer, path, size)?;
+    let recorded = std::fs::read_to_string(file.with_extension("key")).ok()?;
+    (recorded == identity && file.is_file()).then_some(file)
+}
+
+/// Keep `computer`'s picture at `path` in the media cache.
+pub(crate) fn store_computer_picture(
+    computer: &str,
+    path: &str,
+    size: u64,
+    bytes: &[u8],
+) -> Option<PathBuf> {
+    let (file, identity) = computer_picture_target(computer, path, size)?;
+    (write(&file, bytes) && write(&file.with_extension("key"), identity.as_bytes())).then_some(file)
+}
+
+/// Whether `bytes` are a picture of the kind `path`'s extension names, by
+/// their first bytes: what is drawn from another computer must be one.
+pub(crate) fn sniffs_as_named(path: &str, bytes: &[u8]) -> bool {
+    let named = Path::new(path)
+        .extension()
+        .and_then(|e| e.to_str())
+        .and_then(image::ImageFormat::from_extension);
+    let found = image::guess_format(bytes).ok();
+    matches!(
+        (named, found),
+        (Some(named), Some(found)) if named == found
+    )
 }
 
 /// Keep a tool's inline base64 picture as a file; its path, for the row to

@@ -418,6 +418,24 @@ impl RemoteHub {
         content_type: Option<&str>,
         body: Option<Vec<u8>>,
     ) -> Result<(u16, Vec<u8>), HubError> {
+        self.call_bytes_within(method, segments, query, content_type, body, None)
+            .await
+    }
+
+    /// [`Self::call_bytes`], refusing an answer whose body (once opened and
+    /// unpacked) would pass `limit` bytes: it is read a piece at a time and
+    /// dropped the moment it does, never held whole.
+    async fn call_bytes_within(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        content_type: Option<&str>,
+        body: Option<Vec<u8>>,
+        limit: Option<u64>,
+    ) -> Result<(u16, Vec<u8>), HubError> {
+        // A sealed answer carries the body base64-encoded inside JSON.
+        let sealed_limit = limit.map(|l| l.saturating_mul(4) / 3 + 64 * 1024);
         let url = self.url(segments, query);
         if let (Some(material), Some(device_id)) = (&self.material, &self.device_id) {
             let path_and_query = match url.query() {
@@ -472,7 +490,7 @@ impl RemoteHub {
                 )))
             })?;
             let outer_status = answer.status().as_u16();
-            let outer_bytes = answer.bytes().await.unwrap_or_default().to_vec();
+            let outer_bytes = read_within(answer, sealed_limit).await?;
 
             if let Ok(sealed) = serde_json::from_slice::<
                 muqun_gateway::connectivity::transport::Envelope,
@@ -503,8 +521,14 @@ impl RemoteHub {
                         base64::engine::general_purpose::STANDARD.decode(&resp_payload.body)
                     })
                     .unwrap_or_default();
-                let inner_body =
-                    decode_envelope_body(raw_body, resp_payload.content_encoding.as_deref())?;
+                let inner_body = decode_envelope_body(
+                    raw_body,
+                    resp_payload.content_encoding.as_deref(),
+                    limit,
+                )?;
+                if limit.is_some_and(|l| inner_body.len() as u64 > l) {
+                    return Err(too_large());
+                }
                 Ok((resp_payload.status, inner_body))
             } else {
                 Ok((outer_status, outer_bytes))
@@ -533,7 +557,7 @@ impl RemoteHub {
                     refreshed = true;
                     continue;
                 }
-                let bytes = answer.bytes().await.unwrap_or_default().to_vec();
+                let bytes = read_within(answer, limit).await?;
                 return Ok((status, bytes));
             }
         }
@@ -1711,7 +1735,14 @@ impl SessionHub for RemoteHub {
                 return Err(HubError::Agent(AgentError::Unsupported("media".into())));
             }
             let (status, bytes) = self
-                .call_bytes(Method::GET, &segments, &[], None, None)
+                .call_bytes_within(
+                    Method::GET,
+                    &segments,
+                    &[],
+                    None,
+                    None,
+                    Some(crate::model::media::COMPUTER_PICTURE_MAX),
+                )
                 .await?;
             if (200..300).contains(&status) {
                 Ok(bytes)
@@ -2790,6 +2821,8 @@ impl SessionHub for RemoteHub {
 /// The file a `files.present` answer offers.
 pub(crate) struct PresentedAsset {
     pub(crate) id: String,
+    /// The file the gateway resolved the path to (canonical), when it says.
+    pub(crate) path: Option<String>,
     pub(crate) name: String,
     pub(crate) mime: Option<String>,
     pub(crate) size: Option<u64>,
@@ -2868,6 +2901,7 @@ impl RemoteHub {
             });
         Ok(PresentedAsset {
             id: id.to_owned(),
+            path: file.get("path").and_then(Value::as_str).map(str::to_owned),
             name,
             mime: file
                 .get("mime")
@@ -2880,16 +2914,31 @@ impl RemoteHub {
 
     /// The bytes of an asset [`Self::present_file`] offered.
     pub(crate) async fn asset_bytes(&self, id: &str) -> Result<Vec<u8>, super::FileProbe> {
+        self.asset_bytes_within(id, None).await
+    }
+
+    /// [`Self::asset_bytes`], given up on once past `limit` bytes.
+    pub(crate) async fn asset_bytes_within(
+        &self,
+        id: &str,
+        limit: Option<u64>,
+    ) -> Result<Vec<u8>, super::FileProbe> {
         let (status, bytes) = self
-            .call_bytes(
+            .call_bytes_within(
                 Method::GET,
                 &["api", "assets", id, "content"],
                 &[],
                 None,
                 None,
+                limit,
             )
             .await
-            .map_err(|_| super::FileProbe::Unreachable)?;
+            .map_err(|err| match err {
+                HubError::Agent(AgentError::Network(m)) if m == TOO_LARGE => {
+                    super::FileProbe::TooLarge
+                }
+                _ => super::FileProbe::Unreachable,
+            })?;
         if !(200..300).contains(&status) {
             return Err(probe_of_status(status));
         }
@@ -3890,9 +3939,36 @@ fn parse_task_frame(frame: &Value) -> Option<TaskHubEvent> {
 
 const MAX_DECOMPRESSED_ENVELOPE_BYTES: u64 = 64 * 1024 * 1024;
 
+/// What an answer too large for its asker fails with.
+const TOO_LARGE: &str = "the answer is larger than allowed";
+
+fn too_large() -> HubError {
+    HubError::Agent(AgentError::Network(TOO_LARGE.into()))
+}
+
+/// An answer's body, read a piece at a time and given up on once it passes
+/// `limit` bytes. A body that breaks off reads as empty, as it always did.
+async fn read_within(
+    mut answer: reqwest::Response,
+    limit: Option<u64>,
+) -> Result<Vec<u8>, HubError> {
+    let mut out = Vec::new();
+    loop {
+        match answer.chunk().await {
+            Ok(Some(chunk)) => out.extend_from_slice(&chunk),
+            Ok(None) => return Ok(out),
+            Err(_) => return Ok(Vec::new()),
+        }
+        if limit.is_some_and(|l| out.len() as u64 > l) {
+            return Err(too_large());
+        }
+    }
+}
+
 fn decode_envelope_body(
     raw_body: Vec<u8>,
     content_encoding: Option<&str>,
+    limit: Option<u64>,
 ) -> Result<Vec<u8>, HubError> {
     if !content_encoding.is_some_and(|enc| enc.eq_ignore_ascii_case("gzip")) {
         return Ok(raw_body);
@@ -3900,16 +3976,17 @@ fn decode_envelope_body(
     use std::io::Read as _;
     let mut decoder = flate2::read::GzDecoder::new(raw_body.as_slice());
     let mut out = Vec::new();
-    let mut limited = (&mut decoder).take(MAX_DECOMPRESSED_ENVELOPE_BYTES + 1);
+    let cap = limit.map_or(MAX_DECOMPRESSED_ENVELOPE_BYTES, |l| {
+        l.min(MAX_DECOMPRESSED_ENVELOPE_BYTES)
+    });
+    let mut limited = (&mut decoder).take(cap + 1);
     limited.read_to_end(&mut out).map_err(|err| {
         HubError::Agent(AgentError::Network(format!(
             "failed to decompress remote response: {err}"
         )))
     })?;
-    if out.len() as u64 > MAX_DECOMPRESSED_ENVELOPE_BYTES {
-        return Err(HubError::Agent(AgentError::Network(
-            "decompressed remote response exceeded 64 MiB limit".into(),
-        )));
+    if out.len() as u64 > cap {
+        return Err(too_large());
     }
     Ok(out)
 }
@@ -4439,14 +4516,17 @@ mod tests {
         use std::io::Write as _;
 
         let plain = br#"{"ok":true,"data":{"timeline":[1,2,3]}}"#.to_vec();
-        assert_eq!(decode_envelope_body(plain.clone(), None).unwrap(), plain);
+        assert_eq!(
+            decode_envelope_body(plain.clone(), None, None).unwrap(),
+            plain
+        );
 
         let mut enc = GzEncoder::new(Vec::new(), Compression::default());
         enc.write_all(&plain).unwrap();
         let gz = enc.finish().unwrap();
-        assert_eq!(decode_envelope_body(gz, Some("gzip")).unwrap(), plain);
+        assert_eq!(decode_envelope_body(gz, Some("gzip"), None).unwrap(), plain);
 
-        assert!(decode_envelope_body(b"not-gzip".to_vec(), Some("gzip")).is_err());
+        assert!(decode_envelope_body(b"not-gzip".to_vec(), Some("gzip"), None).is_err());
     }
 
     #[test]

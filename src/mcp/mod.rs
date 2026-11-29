@@ -1375,6 +1375,29 @@ mod tests {
             "nothing reached the other task"
         );
 
+        // Nor through the protocol's own task methods.
+        for method in ["tasks/get", "tasks/cancel"] {
+            let request = rpc(
+                "127.0.0.1:5",
+                Some(&token),
+                &[],
+                method,
+                json!({ "taskId": other.task_id }),
+            );
+            let (_, body) = send(&state, request).await;
+            assert!(body["error"].is_object(), "{method}: {body}");
+        }
+        assert_eq!(
+            state
+                .tasks
+                .task(&crate::tasks::domain::TaskId(other.task_id.clone()))
+                .await
+                .unwrap()
+                .unwrap()
+                .state,
+            crate::tasks::domain::TaskState::Working,
+            "the other task was not touched"
+        );
         // It completes its own task, and then it is dead and revoked.
         let (_, body) = send(
             &state,

@@ -260,6 +260,16 @@ fn task_error(error: TaskError) -> CallToolResult {
     }
 }
 
+/// What a session started for another computer's task is told: its own
+/// task and how to end it, since nothing else is open to it.
+const TASK_SESSION_INSTRUCTIONS: &str = "Muqun Gateway on this computer. This session was \
+     started for one Muqun task that another computer sent: tasks.read without a task_id \
+     shows it. When the whole task is finished, call tasks.complete with a one-line summary; \
+     when blocked on the user, call it with outcome \"blocked\" and the reason (fallback: end \
+     with MUQUN_TASK_DONE: <summary> or MUQUN_TASK_BLOCKED: <reason>). This session cannot \
+     start commands or tasks through Muqun, here or on another computer; do the work with \
+     your own tools.";
+
 /// The reminder a delegating agent reads with its child's result.
 pub(crate) const CHILD_REMINDER: &str =
     "If this result finishes your own task, call tasks.complete with a one-line summary.";
@@ -1661,11 +1671,20 @@ impl ServerHandler for MuqunMcp {
                 "muqun-gateway",
                 env!("CARGO_PKG_VERSION"),
             ))
-            .with_instructions(instructions_for(
-                self.in_task,
-                self.fleet.as_deref(),
-                self.underscore_tool_names,
-            ))
+            .with_instructions(if self.task_session {
+                let text = TASK_SESSION_INSTRUCTIONS.to_owned();
+                if self.underscore_tool_names {
+                    rewrite_tool_names_to_underscore(&text)
+                } else {
+                    text
+                }
+            } else {
+                instructions_for(
+                    self.in_task,
+                    self.fleet.as_deref(),
+                    self.underscore_tool_names,
+                )
+            })
     }
 
     async fn call_tool(
@@ -1800,6 +1819,13 @@ impl ServerHandler for MuqunMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<GetTaskResult, ErrorData> {
         let id = TaskId(request.task_id);
+        // A task-session token owns no task (it cannot start one).
+        if self.task_session {
+            return Err(ErrorData::resource_not_found(
+                format!("task not found: {}", id.0),
+                None,
+            ));
+        }
         let task = self.state.tasks.owned(&self.by(), &id).await.map_err(|_| {
             ErrorData::resource_not_found(format!("task not found: {}", id.0), None)
         })?;
@@ -1812,6 +1838,12 @@ impl ServerHandler for MuqunMcp {
         _context: RequestContext<RoleServer>,
     ) -> Result<(), ErrorData> {
         let id = TaskId(request.task_id);
+        if self.task_session {
+            return Err(ErrorData::resource_not_found(
+                format!("task not found: {}", id.0),
+                None,
+            ));
+        }
         self.state
             .tasks
             .cancel(&self.state, &self.by(), &id)

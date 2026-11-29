@@ -519,3 +519,88 @@ async fn real_modes_instruction_question_steer_rename_and_owned_delete() {
     restarted.shutdown().await;
     let _ = std::fs::remove_file(store);
 }
+
+const RESUMING: &str = r#"#!/usr/bin/env python3
+import json, sys, uuid
+def send(value): print(json.dumps(value), flush=True)
+def log(value):
+    with open('methods.log', 'a') as f: f.write(json.dumps(value) + '\n')
+for line in sys.stdin:
+    message = json.loads(line)
+    method, params = message.get('method'), message.get('params', {})
+    log([method, params])
+    if method == 'initialize':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': {'protocolVersion': 1, 'agentCapabilities': {'loadSession': True, 'sessionCapabilities': {'resume': {}}}, 'authMethods': []}})
+    elif method == 'session/new':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': {'sessionId': str(uuid.uuid4())}})
+    elif method == 'session/resume':
+        send({'jsonrpc': '2.0', 'id': message['id'], 'result': {}})
+    elif 'id' in message:
+        send({'jsonrpc': '2.0', 'id': message['id'], 'error': {'code': -32601, 'message': 'unsupported'}})
+"#;
+
+/// The credential each session is (re)started with, through the driver's
+/// real session start and resume: a session created with its own servers
+/// keeps them when it restarts, and only an ordinary one gets the shared.
+#[tokio::test]
+async fn a_scoped_session_restarts_with_its_own_servers_and_an_ordinary_one_with_the_shared() {
+    use std::os::unix::fs::PermissionsExt;
+    let directory =
+        std::env::temp_dir().join(format!("muqun-claude-scoped-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&directory).unwrap();
+    let fake = directory.join("fake-claude-agent-acp");
+    std::fs::write(&fake, RESUMING).unwrap();
+    std::fs::set_permissions(&fake, std::fs::Permissions::from_mode(0o755)).unwrap();
+    let cwd = directory.to_str().unwrap().to_owned();
+    let driver: Arc<ClaudeDriver> = ClaudeDriver::new(
+        fake.to_string_lossy().into_owned(),
+        cwd.clone(),
+        Arc::new(MemoryMirror::for_agent("claude")),
+        tokio::sync::broadcast::channel(64).0,
+    );
+    let db = crate::platform::store::sqlite::SqliteStore::open(
+        &directory.join("store.sqlite3"),
+        None,
+        crate::platform::store::sqlite::ALL_MIGRATIONS,
+    )
+    .unwrap();
+    driver.attach_store(db).await;
+    let shared = json!([{"type":"http","name":"muqun","url":"http://127.0.0.1:1/mcp",
+                         "headers":[{"name":"Authorization","value":"Bearer shared"}]}]);
+    let own = json!([{"type":"http","name":"muqun","url":"http://127.0.0.1:1/mcp",
+                      "headers":[{"name":"Authorization","value":"Bearer task"}]}]);
+    driver.set_mcp_servers(shared.clone());
+    let scoped = driver
+        .create_scoped_session(Some(&cwd), None, None, false, &own)
+        .await
+        .unwrap();
+    let ordinary = driver.create_session(Some(&cwd), None, None).await.unwrap();
+    for info in [&scoped, &ordinary] {
+        driver
+            .set_session_instruction(&info.asid.0, "muqun-task", "report the end")
+            .await
+            .unwrap();
+    }
+    let methods = lines(&directory.join("methods.log"));
+    let sent = |method: &str| -> Vec<Value> {
+        methods
+            .iter()
+            .filter(|m| m[0] == method)
+            .map(|m| m[1]["mcpServers"].clone())
+            .collect()
+    };
+    assert_eq!(sent("session/new"), [own.clone(), shared.clone()]);
+    let resumed: Vec<(Value, Value)> = methods
+        .iter()
+        .filter(|m| m[0] == "session/resume")
+        .map(|m| (m[1]["sessionId"].clone(), m[1]["mcpServers"].clone()))
+        .collect();
+    assert_eq!(
+        resumed,
+        [
+            (json!(scoped.asid.0), own),
+            (json!(ordinary.asid.0), shared)
+        ]
+    );
+    driver.shutdown().await;
+}

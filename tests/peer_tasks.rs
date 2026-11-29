@@ -441,15 +441,15 @@ async fn an_agent_goal_runs_on_a_linked_computer_with_a_task_bound_credential() 
         .find(|task| task["origin"] == "peer")
         .unwrap();
     assert_eq!(b_task["state"], "done");
-    // Not the credential B's own sessions get.
-    let own_token = |entry: &Value| entry["servers"][0]["headers"][0]["value"].clone();
-    let b_sessions: Vec<&Value> = log.iter().filter(|e| e["event"] == "new").collect();
-    let a_sessions: Vec<Value> = a
-        .acp_log()
-        .into_iter()
-        .filter(|e| e["event"] == "new")
-        .collect();
-    assert_ne!(own_token(b_sessions[0]), own_token(&a_sessions[0]));
+    // Not the credential B's own sessions get: B's owner opens one there.
+    b.open("ok").await;
+    let token = |entry: &Value| entry["servers"][0]["headers"][0]["value"].clone();
+    let log = b.acp_log();
+    let sessions: Vec<&Value> = log.iter().filter(|e| e["event"] == "new").collect();
+    let (task_session, owner_session) = (sessions[0], sessions.last().unwrap());
+    assert_eq!(task_session["sid"], child["sid"]);
+    assert!(token(owner_session).is_string(), "{owner_session}");
+    assert_ne!(token(task_session), token(owner_session));
 
     // Cancelling on A stops the session on B.
     a.open("PARENT HOLD").await;

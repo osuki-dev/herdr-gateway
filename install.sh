@@ -3,15 +3,11 @@
 #
 #   curl -fsSL https://muqun.dev/gateway.sh | sh
 #
-# tmux is the primary backend and needs nothing beyond tmux itself. Herdr is
-# also supported. The two are not an either/or choice -- the gateway happily
-# drives both backends from one config at once (see `manage`'s "Terminal
-# backends" list) -- so this installer configures whichever of them is
-# actually present, independently:
-#
-# Every detected backend is configured in one standalone gateway, so optional
-# backend startup does not depend on Herdr already running. tmux is the default
-# on a fresh install when present; existing defaults and pairings are retained.
+# The gateway carries its own terminal server (herdr-core) on macOS and Linux,
+# so nothing else needs to be installed: a fresh install uses it by default.
+# tmux and Herdr, when present, are configured beside it -- the gateway drives
+# several backends from one config at once (see `manage`'s "Terminal
+# backends" list). Existing defaults and pairings are retained.
 #
 # On a first install it also configures, starts, and opens the pairing QR for
 # you. Re-running delegates to the installed protected updater, preserving
@@ -121,25 +117,25 @@ command -v herdr >/dev/null 2>&1 && have_herdr=1
 have_tmux=0
 command -v tmux >/dev/null 2>&1 && have_tmux=1
 
-if [ "$have_herdr" = 0 ] && [ "$have_tmux" = 0 ] && [ "$desktop_terminal" = 0 ]; then
-  die "Neither Herdr (https://herdr.dev) nor tmux was found. Install one of them, then retry."
-fi
-
-# All detected backends use one standalone gateway, including Herdr-only hosts.
-# A plugin-owned gateway cannot start Herdr after reboot: it depends on Herdr
-# already running. Existing plugin pairings are imported below.
-if [ "$have_herdr" = 0 ] && [ "$have_tmux" = 0 ]; then
-  setup_backend=desktop
-elif [ "$have_tmux" = 1 ]; then
-  setup_backend=tmux
-else
-  setup_backend=herdr
+if [ "$have_herdr" = 1 ]; then
   herdr_version="$(herdr --version 2>/dev/null | awk 'NR == 1 && $1 == "herdr" { print $2 }')"
   if [ -z "$herdr_version" ] || ! version_at_least "$herdr_version" "$MIN_HERDR_VERSION"; then
-    die "Herdr $MIN_HERDR_VERSION or newer is required. Update Herdr, then retry."
+    warn "Herdr $MIN_HERDR_VERSION or newer is required for its backend; skipping Herdr."
+    have_herdr=0
   fi
 fi
-info "Installing standalone with every detected terminal backend."
+
+# All backends use one standalone gateway. A plugin-owned gateway cannot start
+# Herdr after reboot: it depends on Herdr already running. Existing plugin
+# pairings are imported below. Without --desktop-terminal the backend is the
+# one setup picks itself: an existing install's, else the herdr-core this
+# release carries (a release without it falls back to tmux and says so).
+if [ "$desktop_terminal" = 1 ] && [ "$have_herdr" = 0 ] && [ "$have_tmux" = 0 ]; then
+  setup_backend=desktop
+else
+  setup_backend=default
+fi
+info "Installing standalone with the built-in terminal server and every detected backend."
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -201,7 +197,7 @@ if [ -z "$target" ]; then
   git clone https://github.com/$REPO.git
   cd $(basename "$REPO")
   cargo build --release
-  ./target/release/muqun-gateway setup --backend $setup_backend
+  ./target/release/muqun-gateway setup
   ./target/release/muqun-gateway start
   ./target/release/muqun-gateway manage"
 fi
@@ -477,19 +473,16 @@ fi
 # setup is idempotent -- it keeps an existing server id, token, and URL, so
 # running it on every install/update is safe and also repairs an install
 # whose earlier setup never completed.
-info "Configuring the $setup_backend backend..."
+info "Configuring the terminal backend..."
 # POSIX positional parameters preserve exact argument boundaries. Never build a
 # shell command string: socket paths may contain spaces, quotes or glob syntax.
 if [ "$setup_backend" = desktop ]; then
   set -- setup --desktop-terminal
 else
-  set -- setup --backend "$setup_backend"
+  set -- setup
 fi
 if [ -n "${MUQUN_GATEWAY_PORT:-}" ]; then
   set -- "$@" --port "$MUQUN_GATEWAY_PORT"
-fi
-if [ "$have_tmux" = 1 ] && [ -n "${MUQUN_GATEWAY_TMUX_SOCKET:-}" ]; then
-  set -- "$@" --socket-path "$MUQUN_GATEWAY_TMUX_SOCKET"
 fi
 "$binary" "$@"
 
@@ -499,24 +492,26 @@ if ! "$binary" commands update --if-missing; then
   warn "Command catalog unavailable. Retry later with: $binary commands update"
 fi
 
-if [ "$have_herdr" = 1 ] && [ "$have_tmux" = 1 ]; then
+# tmux and Herdr, when present, are configured beside the setup backend
+# (adding one already configured changes nothing).
+if [ "$setup_backend" != desktop ] && [ "$have_tmux" = 1 ]; then
+  info "Configuring the tmux backend..."
+  set -- backend add tmux
+  if [ -n "${MUQUN_GATEWAY_TMUX_SOCKET:-}" ]; then
+    set -- "$@" --socket-path "$MUQUN_GATEWAY_TMUX_SOCKET"
+  fi
+  "$binary" "$@" >/dev/null
+fi
+if [ "$have_herdr" = 1 ]; then
   info "Configuring the Herdr backend..."
   "$binary" backend add herdr >/dev/null
 fi
 
-# tmux is the default whenever it is configured -- the one remaining role of
-# "which backend is primary" -- except an update must never flip a default an
-# earlier install already chose. A fresh install (nothing configured before
-# this run) always gets tmux as the default; an update keeps whatever was
-# already the default.
-if [ "$config_existed" = 1 ]; then
-  if [ -n "$previous_default" ] && [ "$previous_default" != "tmux" ]; then
-    restore_id="$("$binary" backend list | awk -F'\t' -v want="$previous_default" '$2 == want { print $1; exit }')"
-    [ -n "$restore_id" ] && "$binary" backend default "$restore_id" >/dev/null
-  fi
-elif [ "$have_tmux" = 1 ]; then
-  tmux_id="$("$binary" backend list | awk -F'\t' '$2 == "tmux" { print $1; exit }')"
-  [ -n "$tmux_id" ] && "$binary" backend default "$tmux_id" >/dev/null
+# Adding a backend never moves the default: a fresh install keeps the one
+# setup chose (herdr-core), and an update restores whatever was the default.
+if [ "$config_existed" = 1 ] && [ -n "$previous_default" ]; then
+  restore_id="$("$binary" backend list | awk -F'\t' -v want="$previous_default" '$2 == want { print $1; exit }')"
+  [ -n "$restore_id" ] && "$binary" backend default "$restore_id" >/dev/null
 fi
 
 if [ "$setup_backend" = desktop ]; then
@@ -526,6 +521,7 @@ else
   # empty answer or a noninteractive install preserves the existing preference.
   echo
   echo "Start configured terminal backends when the gateway starts?"
+  echo "  (The built-in herdr-core always starts with the gateway.)"
   echo "  Existing tmux/Herdr sessions are reused, never replaced."
   echo "  If stopped, tmux opens a detached shell and Herdr starts headless."
   echo "  Herdr may restore its saved workspace; no agent prompts or trust"

@@ -325,6 +325,9 @@ if [ "${1:-}" = setup ] && [ "${2:-}" != --help ]; then
   printf '%s\000' "$@" > "$MOCK_SETUP_LOG"
   [ "$MOCK_FAULT" != setup ] || exit 1
 fi
+if [ "${1:-}" = backend ] && [ "${2:-}" = add ]; then
+  printf '%s\000' "$@" >> "$MOCK_SETUP_LOG"
+fi
 case "$*" in
 '--version')
   case "$MOCK_FAULT" in
@@ -625,7 +628,7 @@ esac
         );
     } else if case.fault == Some("publish-symlink") {
         assert_eq!(fs::read_link(&destination).unwrap(), fake);
-    } else if !status.success() && !calls.contains("setup --backend") {
+    } else if !status.success() && !ran_setup(&calls) {
         assert!(!destination.exists(), "unverified binary was installed");
         assert!(
             calls.is_empty() || calls == "--version\n" || calls == "--version\nsetup --help\n",
@@ -662,18 +665,25 @@ esac
     // Unlike the human-readable call log, NUL boundaries prove argv remains
     // intact when a path contains whitespace or shell metacharacters.
     let arguments = fs::read(&setup_log).unwrap();
-    let mut expected = if case.desktop_terminal && !tmux && !herdr {
+    // setup picks its own backend (the embedded herdr-core on a fresh
+    // install); tmux and Herdr are added beside it.
+    let desktop_only = case.desktop_terminal && !tmux && !herdr;
+    let mut expected = if desktop_only {
         vec!["setup", "--desktop-terminal"]
     } else {
-        vec!["setup", "--backend", if tmux { "tmux" } else { "herdr" }]
+        vec!["setup"]
     };
     if let Some(port) = port {
         expected.extend(["--port", port]);
     }
-    if let Some(socket) = &socket {
-        if tmux {
+    if tmux {
+        expected.extend(["backend", "add", "tmux"]);
+        if let Some(socket) = &socket {
             expected.extend(["--socket-path", socket.to_str().unwrap()]);
         }
+    }
+    if herdr {
+        expected.extend(["backend", "add", "herdr"]);
     }
     let expected: Vec<u8> = expected
         .iter()
@@ -686,6 +696,13 @@ esac
         "installer changed setup argument boundaries"
     );
     Ok(if case.transcript { transcript } else { calls })
+}
+
+/// Whether the installer ran `setup` itself (not just `setup --help`).
+fn ran_setup(calls: &str) -> bool {
+    calls
+        .lines()
+        .any(|line| (line == "setup" || line.starts_with("setup ")) && line != "setup --help")
 }
 
 #[test]
@@ -726,8 +743,12 @@ fn desktop_install_without_external_terminals_starts_the_gateway() {
     )
     .unwrap_err();
     assert!(incompatible.contains("predates built-in Desktop terminal support"));
-    let standalone = run_installer(false, false, None, false, None, None, "running").unwrap_err();
-    assert!(standalone.contains("Neither Herdr"));
+    // Nothing but the gateway itself: it carries its own terminal server.
+    let standalone = run_installer(false, false, None, false, None, None, "running").unwrap();
+    assert!(
+        standalone.lines().any(|line| line == "setup"),
+        "{standalone}"
+    );
 }
 
 #[test]
@@ -949,7 +970,7 @@ fn installer_delegates_modern_updates_without_shell_restart_or_replacement() {
     assert!(failure.starts_with("update --help\nupdate\n"), "{failure}");
     assert!(failure.contains("Protected update failed"), "{failure}");
     assert!(!failure.contains("service install"), "{failure}");
-    assert!(!failure.contains("setup --backend"), "{failure}");
+    assert!(!ran_setup(&failure), "{failure}");
 }
 
 #[test]
@@ -980,7 +1001,7 @@ fn preview_installer_pins_channel_version_and_requires_capable_updater() {
             ..Default::default()
         })
         .unwrap_err();
-        assert!(!failure.contains("setup --backend"), "{fault}: {failure}");
+        assert!(!ran_setup(&failure), "{fault}: {failure}");
         assert!(!failure.contains("\nstart\n"), "{fault}: {failure}");
         assert!(!failure.contains("\nstop\n"), "{fault}: {failure}");
         if fault != "bootstrap-failed" {
@@ -1047,7 +1068,7 @@ fn installer_retains_older_images_and_refuses_unsafe_destinations() {
                     existing != "nonexecutable"
                 );
             }
-            assert!(!failure.contains("setup --backend"), "{failure}");
+            assert!(!ran_setup(&failure), "{failure}");
         }
     }
 }
@@ -1241,7 +1262,7 @@ fn installer_publication_refuses_destinations_created_at_the_atomic_boundary() {
             assert!(failure.contains("Cannot publish binary"), "{failure}");
             assert!(failure.contains("[6] FAILED"), "{failure}");
             assert!(!failure.contains("Installed verified"), "{failure}");
-            assert!(!failure.contains("setup --backend"), "{failure}");
+            assert!(!ran_setup(&failure), "{failure}");
         }
     }
     // Also prove the direct Perl link() succeeds when the destination remains

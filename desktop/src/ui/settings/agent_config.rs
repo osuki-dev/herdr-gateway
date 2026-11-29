@@ -49,7 +49,8 @@ impl AgentConfigView {
         }
     }
 
-    /// Records the gateway's answer; `true` when the change was stored.
+    /// Records the gateway's answer; `true` when what is typed should give
+    /// way to what the gateway stores (it stored the change, or another).
     pub fn apply_written(&mut self, kind: &str, result: Result<AgentConfigSave, String>) -> bool {
         self.pending.remove(kind);
         self.refused.remove(kind);
@@ -74,6 +75,7 @@ impl AgentConfigView {
             }
             Ok(AgentConfigSave::Changed) => {
                 self.superseded.insert(kind.to_owned());
+                return true;
             }
             Err(err) => {
                 self.refused.insert(kind.to_owned(), err);
@@ -489,7 +491,7 @@ mod tests {
             Some(&("session_dir".into(), "must be an absolute directory".into()))
         );
         // A change that lost to another replaces the field complaint.
-        assert!(!view.apply_written("pi", Ok(AgentConfigSave::Changed)));
+        assert!(view.apply_written("pi", Ok(AgentConfigSave::Changed)));
         assert!(view.invalid.is_empty() && view.superseded.contains("pi"));
         assert!(!view.apply_written("pi", Err("only the owner".into())));
         assert_eq!(

@@ -236,7 +236,7 @@ pub trait AcpProvider: Send + Sync + 'static {
     fn transcript_model<'a>(
         _directory: &'a str,
         _id: &'a str,
-    ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+    ) -> AgentFuture<'a, Option<TranscriptModel>> {
         Box::pin(async { Ok(None) })
     }
     /// The session's cumulative token usage as the native store records it,
@@ -853,6 +853,15 @@ pub(crate) const LAUNCH_BYPASS_MIGRATION: crate::platform::store::sqlite::Migrat
             PRIMARY KEY (agent_id, asid)
         );"],
     };
+
+/// The model a session's last reply ran with, from its native store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptModel {
+    pub model: String,
+    pub effort: Option<String>,
+    /// When that reply was written, when the store says.
+    pub at_ms: Option<u64>,
+}
 
 fn unsupported<'a, T: Send + 'a>(feature: &'static str) -> AgentFuture<'a, T> {
     Box::pin(async move { Err(AgentError::Unsupported(feature.into())) })
@@ -2846,14 +2855,30 @@ impl<P: AcpProvider> AcpDriver<P> {
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
         // The model to come back on: the one this run held the session with,
-        // else the one last selected in it (kept across restarts), else what
-        // its transcript says it last ran with.
+        // else the newer of the one last selected in it (kept across
+        // restarts) and the one its transcript's last reply ran with -- a
+        // switch made where the Gateway cannot see it (a terminal) shows
+        // only as a later reply.
         let held = dormant
             .as_ref()
             .is_some_and(|entry| entry.info.model.is_some());
-        let selected = match self.store.get().filter(|_| !held) {
-            Some(db) => session_models::load(db, P::KIND, id).await,
-            None => None,
+        let (selected, recorded) = if held {
+            (None, None)
+        } else {
+            let selected = match self.store.get() {
+                Some(db) => session_models::load(db, P::KIND, id).await,
+                None => None,
+            };
+            let recorded = P::transcript_model(&directory, id).await.ok().flatten();
+            match (selected, recorded) {
+                (Some((_, selected_ms)), Some(recorded))
+                    if recorded.at_ms.is_some_and(|at| at > selected_ms) =>
+                {
+                    (None, Some(recorded))
+                }
+                (Some((model, _)), _) => (Some(model), None),
+                (None, recorded) => (None, recorded),
+            }
         };
         let session = self.open(&directory, Some(info)).await?;
         if let Some(model) = selected {
@@ -2875,11 +2900,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             self.restore_recorded_model(&session, id, &model.model_id, model.variant.as_deref())
                 .await;
-        } else if !held {
-            if let Ok(Some((model, effort))) = P::transcript_model(&directory, id).await {
-                self.restore_recorded_model(&session, id, &model, effort.as_deref())
-                    .await;
-            }
+        } else if let Some(recorded) = recorded {
+            self.restore_recorded_model(&session, id, &recorded.model, recorded.effort.as_deref())
+                .await;
         }
         if let Some(entry) = dormant {
             session.state.lock().await.owned_mutations = entry.owned_mutations || self.owns(id);
@@ -7184,9 +7207,9 @@ mod session_model_tests {
     use crate::agents::adapters::fx::tests::integration::Fixture;
     use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
 
-    /// A provider whose transcript names a model other than the one the
-    /// user last selected, as Claude Code's does after a switch with no
-    /// reply since.
+    /// What the provider's transcript says the last reply ran with.
+    static TRANSCRIPT: StdMutex<Option<TranscriptModel>> = StdMutex::new(None);
+
     struct TranscriptProvider;
     impl AcpProvider for TranscriptProvider {
         const KIND: &'static str = "fx";
@@ -7197,9 +7220,53 @@ mod session_model_tests {
         fn transcript_model<'a>(
             _directory: &'a str,
             _id: &'a str,
-        ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
-            Box::pin(async { Ok(Some(("mock-model".into(), Some("low".into())))) })
+        ) -> AgentFuture<'a, Option<TranscriptModel>> {
+            let recorded = TRANSCRIPT.lock().unwrap().clone();
+            Box::pin(async move { Ok(recorded) })
         }
+    }
+
+    fn model(id: &str, effort: &str) -> ModelRef {
+        ModelRef {
+            provider_id: "mock-provider".into(),
+            model_id: id.into(),
+            variant: Some(effort.into()),
+        }
+    }
+
+    /// Select `chosen` in a new session, then load it again as after a
+    /// restart (a new driver, the store file reopened, a new agent process
+    /// that starts on its default) and say which model it came back on.
+    async fn restored_after_restart(
+        fixture: &Fixture,
+        chosen: &ModelRef,
+        reply_after_choice: Option<(&str, &str)>,
+    ) -> Option<ModelRef> {
+        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
+        let first = driver(fixture, open());
+        let id = first.create_session(None, None, None).await.unwrap().asid.0;
+        first.switch_model(&id, chosen).await.unwrap();
+        first.shutdown().await;
+        *TRANSCRIPT.lock().unwrap() = Some(match reply_after_choice {
+            // A reply after the choice, on a model switched to in a terminal.
+            Some((model, effort)) => TranscriptModel {
+                model: model.into(),
+                effort: Some(effort.into()),
+                at_ms: Some(crate::tasks::domain::now_ms() + 60_000),
+            },
+            // The last reply, before the choice.
+            None => TranscriptModel {
+                model: "mock-model".into(),
+                effort: Some("low".into()),
+                at_ms: Some(1),
+            },
+        });
+        let second = driver(fixture, open());
+        second.prepare_selected_session(&id).await.unwrap();
+        let model = second.get_session(&id).await.unwrap().model;
+        second.shutdown().await;
+        model
     }
 
     fn driver(fixture: &Fixture, db: Arc<SqliteStore>) -> Arc<AcpDriver<TranscriptProvider>> {
@@ -7220,29 +7287,29 @@ mod session_model_tests {
     }
 
     /// The model selected in a session comes back after a Gateway restart
-    /// (a new driver, the store file reopened, a new agent process that
-    /// starts on its default) ahead of the transcript's last model.
+    /// ahead of the transcript's last reply, which ran before the choice.
     #[tokio::test]
     async fn the_selected_model_survives_a_restart_ahead_of_the_transcript() {
         let fixture = Fixture::new().await;
-        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
-        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
-        let chosen = ModelRef {
-            provider_id: "mock-provider".into(),
-            model_id: "other-model".into(),
-            variant: Some("high".into()),
-        };
-        let id = {
-            let first = driver(&fixture, open());
-            let id = first.create_session(None, None, None).await.unwrap().asid.0;
-            first.switch_model(&id, &chosen).await.unwrap();
-            first.shutdown().await;
-            id
-        };
-        let second = driver(&fixture, open());
-        second.prepare_selected_session(&id).await.unwrap();
-        assert_eq!(second.get_session(&id).await.unwrap().model, Some(chosen));
-        second.shutdown().await;
+        let chosen = model("other-model", "high");
+        assert_eq!(
+            restored_after_restart(&fixture, &chosen, None).await,
+            Some(chosen)
+        );
+    }
+
+    /// A reply after the stored choice ran on another model (switched where
+    /// the Gateway cannot see, a terminal): that newer model comes back.
+    #[tokio::test]
+    async fn a_reply_after_the_stored_choice_wins_over_it() {
+        let fixture = Fixture::new().await;
+        let restored = restored_after_restart(
+            &fixture,
+            &model("mock-model", "low"),
+            Some(("other-model", "high")),
+        )
+        .await;
+        assert_eq!(restored, Some(model("other-model", "high")));
     }
 }
 

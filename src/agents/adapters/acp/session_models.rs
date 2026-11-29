@@ -57,20 +57,28 @@ pub(crate) async fn save(db: &SqliteStore, agent: &'static str, asid: &str, mode
     }
 }
 
-pub(crate) async fn load(db: &SqliteStore, agent: &'static str, asid: &str) -> Option<ModelRef> {
+/// The stored choice and when it was made (ms since the epoch).
+pub(crate) async fn load(
+    db: &SqliteStore,
+    agent: &'static str,
+    asid: &str,
+) -> Option<(ModelRef, u64)> {
     let asid = asid.to_owned();
     db.call(move |db| {
         Ok(db
             .query_row(
-                "SELECT provider_id, model_id, variant FROM acp_session_models
+                "SELECT provider_id, model_id, variant, updated_ms FROM acp_session_models
                  WHERE agent_id = ?1 AND asid = ?2",
                 rusqlite::params![agent, asid],
                 |row| {
-                    Ok(ModelRef {
-                        provider_id: row.get(0)?,
-                        model_id: row.get(1)?,
-                        variant: row.get(2)?,
-                    })
+                    Ok((
+                        ModelRef {
+                            provider_id: row.get(0)?,
+                            model_id: row.get(1)?,
+                            variant: row.get(2)?,
+                        },
+                        row.get::<_, i64>(3)?.max(0) as u64,
+                    ))
                 },
             )
             .optional()?)

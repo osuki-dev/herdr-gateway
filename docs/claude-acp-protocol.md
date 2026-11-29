@@ -93,10 +93,11 @@ has been opened in this Gateway run (no static catalog is guessed).
 On `session/load` the session comes back on the model and effort last selected
 in it (through the Gateway, or a `/model` typed into the session, which the
 adapter reports as `config_option_update`), kept per session in the shared
-store's `acp_session_models` across restarts. A session with no such choice
-falls back to the transcript's final assistant record (`requestedModel` or
-`message.model`, `effort`), skipping the `<synthetic>` record Claude Code
-writes for an interrupted turn. Either is set with `session/set_config_option`
+store's `acp_session_models` across restarts, unless the transcript's final
+assistant record (`requestedModel` or `message.model`, `effort`, skipping the
+`<synthetic>` record Claude Code writes for an interrupted turn) is newer than
+that choice -- a switch made in a terminal shows only there. A session with no
+stored choice uses that record. Either is set with `session/set_config_option`
 before any prompt: the exact offered value, else its family alias
 (`claude-haiku-5-5` → `haiku`, logged).
 A model that is not offered leaves the adapter's choice, which the session

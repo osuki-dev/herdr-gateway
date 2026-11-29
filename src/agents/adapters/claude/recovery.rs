@@ -16,6 +16,7 @@ use tokio_util::sync::CancellationToken;
 
 use super::native_sessions::{metadata_type, project_dirs, projects_root, valid_session_id};
 use crate::agents::adapters::acp::recovery::NativeSnapshot;
+use crate::agents::adapters::acp::session::TranscriptModel;
 use crate::agents::domain::TokensUsage;
 use crate::agents::ports::agent::AgentError;
 
@@ -604,6 +605,7 @@ struct Ran {
     kind: Option<String>,
     requested_model: Option<String>,
     effort: Option<String>,
+    timestamp: Option<String>,
     message: Option<RanMessage>,
 }
 
@@ -616,7 +618,7 @@ struct RanMessage {
 /// its final megabyte; Claude Code records them on every response. The
 /// records it writes itself for an interrupted turn ("No response
 /// requested.") name the model `<synthetic>`, which no session runs.
-fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<(String, Option<String>)> {
+fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<TranscriptModel> {
     let mut lines = bytes.split(|byte| *byte == b'\n');
     if skip_first {
         lines.next();
@@ -637,7 +639,13 @@ fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<(String, Option<Strin
             .or_else(|| ran.message.and_then(|message| message.model))
             .filter(|model| !model.is_empty() && model.len() <= 128 && model != "<synthetic>");
         if let Some(model) = model {
-            found = Some((model, ran.effort.filter(|effort| effort.len() <= 32)));
+            found = Some(TranscriptModel {
+                model,
+                effort: ran.effort.filter(|effort| effort.len() <= 32),
+                at_ms: ran.timestamp.as_deref().and_then(
+                    crate::agents::adapters::antigravity::account_limits::parse_rfc3339_ms,
+                ),
+            });
         }
     }
     found
@@ -646,7 +654,7 @@ fn last_model_in(bytes: &[u8], skip_first: bool) -> Option<(String, Option<Strin
 pub(super) async fn transcript_model(
     directory: &str,
     id: &str,
-) -> Result<Option<(String, Option<String>)>, AgentError> {
+) -> Result<Option<TranscriptModel>, AgentError> {
     if !valid_session_id(id) || !Path::new(directory).is_absolute() {
         return Ok(None);
     }
@@ -1018,13 +1026,14 @@ mod tests {
             json!({"type":"ai-title","aiTitle":"t"}),
         ];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let found = last_model_in(text.as_bytes(), false).unwrap();
         assert_eq!(
-            last_model_in(text.as_bytes(), false),
-            Some(("claude-haiku-5-5".into(), Some("low".into())))
+            (found.model.as_str(), found.effort.as_deref()),
+            ("claude-haiku-5-5", Some("low"))
         );
         // A tail that starts mid-record never yields its partial first line.
         let cut = &text.as_bytes()[5..];
-        assert_eq!(last_model_in(cut, true).unwrap().0, "claude-haiku-5-5");
+        assert_eq!(last_model_in(cut, true).unwrap().model, "claude-haiku-5-5");
         assert_eq!(last_model_in(b"{\"type\":\"user\"}\n", false), None);
     }
 
@@ -1033,15 +1042,20 @@ mod tests {
     #[test]
     fn an_interrupted_turn_s_synthetic_record_is_not_the_model_to_restore() {
         let lines = [
-            json!({"type":"assistant","message":{"model":"claude-opus-5-5"},"effort":"high"}),
+            json!({"type":"assistant","message":{"model":"claude-opus-5-5"},"effort":"high",
+                   "timestamp":"2026-11-29T08:34:52.766Z"}),
             json!({"type":"user","message":{"content":"next"}}),
-            json!({"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]}}),
+            json!({"type":"assistant","message":{"model":"<synthetic>","content":[{"type":"text","text":"No response requested."}]},
+                   "timestamp":"2026-11-29T08:40:00.000Z"}),
         ];
         let text: String = lines.iter().map(|l| format!("{l}\n")).collect();
+        let found = last_model_in(text.as_bytes(), false).unwrap();
         assert_eq!(
-            last_model_in(text.as_bytes(), false),
-            Some(("claude-opus-5-5".into(), Some("high".into())))
+            (found.model.as_str(), found.effort.as_deref()),
+            ("claude-opus-5-5", Some("high"))
         );
+        // The time of the real reply, not of the synthetic one.
+        assert_eq!(found.at_ms, Some(1_795_941_292_766));
     }
 
     #[test]

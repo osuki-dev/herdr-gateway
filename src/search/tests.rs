@@ -380,7 +380,7 @@ async fn the_route_needs_a_device_and_answers_in_its_envelope() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt as _;
 
-    let herdr = crate::test_support::FakeHerdr::start(vec!["x"], None);
+    let herdr = crate::test_support::FakeHerdr::start(vec!["x"]);
     let mut state = crate::test_support::output_state(&herdr);
     let get = |state: &crate::AppState, bearer: Option<&str>| {
         let mut request = Request::builder().uri("/api/search?q=billing");

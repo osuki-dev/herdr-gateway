@@ -17,17 +17,9 @@ verbatim, so their keys stay camelCase.
 
 ## Conventions
 
-Terminal `/agents` and `/snapshot` responses advertise the optional
-`terminal_pending_user_input` capability when they can relay Herdr's native
-`pending_user_input` boolean. An exact `true` means an ordinary native question
-is pending; it can coexist with `working`, `idle`, or a focused input dialog.
-An approval overlay or temporarily unknown screen preserves previously known
-pending attention without permitting `agent.prompt`; it is independent of
-permission approval. Older Herdr versions omit the fact and are represented as
-unknown (`null`); this must not be confused with an observed `false`. Clients
-must not infer a question from `blocked`, titles, or versions.
-The fact identifies pending attention, not a question form or request ID.
-Sending an ordinary follow-up does not constitute answering the native question.
+Terminal `/agents` and the `agents` array of `/snapshot` are always empty:
+herdr-core runs no agents of its own. A pane's `agent` is null and its
+`agent_status` is `unknown`.
 The notification watcher remembers this boolean per opaque agent instance and
 raises `agent.input_required` on a newly observed pending boundary. Continued
 work-state changes or entering/leaving native answer/approval controls while
@@ -1740,13 +1732,11 @@ own words (an approval's prompt, a form's title) are never sent, unless the
 owner turned `rich_agent_pushes` on: then they are the body and travel as
 `question`.
 
-A terminal pane whose agent drives a native session -- a Codex delegation's
-TUI on the shared daemon's session, recorded on the task's pane binding as
-`agent_session_id` -- pushes nothing of its own while that task's launched
-agent holds the pane: the session's pushes cover it. A pane showing a
-permission menu pushes `approval.pending` and not also `agent.blocked` or
-`agent.input_required`. A push whose data has `categoryId` (a pane approval)
-carries it on the Expo message too, so the lock screen offers its actions.
+Terminal panes raise no pushes: herdr-core reports no agents in its
+terminals, so there is no pane status to watch. A menu an agent run by hand
+draws is still read and answered on demand (`GET`/`POST
+.../panes/{id}/approval`), but no `approval.pending` event or push is sent for
+it.
 
 ---
 

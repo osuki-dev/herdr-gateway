@@ -21,7 +21,7 @@ pub(crate) mod tasks;
 pub(crate) mod terminal;
 
 // Backward-compatible re-exports at crate root
-pub(crate) use agents::{agent_events, approvals};
+pub(crate) use agents::approvals;
 pub(crate) use cli::*;
 pub(crate) use connectivity::push::*;
 pub(crate) use connectivity::{authority, gateway_listener, transport};
@@ -87,11 +87,6 @@ pub(crate) struct AppState {
     /// Selected captured-history storage adapter. Current composition is memory
     /// only; future persistence belongs here, not in HTTP or live frame folding.
     pub(crate) history: Arc<dyn terminal::history::HistoryRepository>,
-    /// The agent status transitions this gateway saw, so a phone coming back
-    /// after a while can be told what happened. Memory only; see
-    /// `agent_events`.
-    pub(crate) agent_events: Arc<Mutex<agent_events::AgentEventLog>>,
-    pub(crate) approval_events: tokio::sync::broadcast::Sender<ApprovalEvent>,
     /// One activity stream per session, shared by everyone who wants it. See
     /// [`subscribe_activity`].
     pub(crate) activity:

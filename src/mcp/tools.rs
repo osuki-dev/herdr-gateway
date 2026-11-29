@@ -2039,7 +2039,7 @@ mod tests {
 
     #[tokio::test]
     async fn exec_run_returns_a_handle_after_timeout() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mcp = MuqunMcp::new(output_state(&herdr), session("%1"));
         let args = ExecRunArgs {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -2060,7 +2060,7 @@ mod tests {
 
     #[tokio::test]
     async fn the_timeline_of_a_command_is_an_invalid_argument() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mcp = MuqunMcp::new(output_state(&herdr), session("%1"));
         let args = ExecRunArgs {
             cwd: std::env::temp_dir().to_string_lossy().into_owned(),
@@ -2203,7 +2203,7 @@ mod tests {
         use crate::fleet::peers::Peer;
         use crate::tasks::domain::{PrincipalKind, Task, TaskKind, TaskOrigin, TaskState};
 
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         let now = crate::tasks::domain::now_ms();
         let manifest = json!({

@@ -54,7 +54,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // computer; ACP agents list their last session's models before one opens.
     "agent_session_defaults",
     "agent_account_limits_v1",
-    "agent_events",
     "multi_agent",
     "agent_forms",
     "agent_attention_v1",
@@ -137,7 +136,6 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "pane_shortcuts",
     // The same three Changes routes on a terminal pane, in its cwd.
     "pane_vcs_files",
-    "configurable_agent_profiles",
     "per_device_tokens",
     "push_notifications",
     "push_token_revocation",
@@ -815,7 +813,6 @@ mod tests {
             revision: None,
             foreground_command: None,
             agent: None,
-            agent_status: BackendAgentStatus::Unknown,
             max_offset_from_bottom: None,
             viewport_rows: None,
             alternate_on: None,

@@ -356,7 +356,7 @@ mod tests {
     /// A terminal whose panes report each one's cwd; any other id is not
     /// found. Registered for the life of the test process.
     fn fake_terminal(panes: HashMap<&str, Option<PathBuf>>) -> String {
-        let fake = FakeHerdr::start(Vec::new(), None);
+        let fake = FakeHerdr::start(Vec::new());
         fake.set_panes(Value::Array(
             panes
                 .into_iter()

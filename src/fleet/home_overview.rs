@@ -56,27 +56,16 @@ fn session_row(row: AgentSessionInfo) -> Value {
     result
 }
 
-fn pane_rows(panes: Vec<crate::backend::Pane>, agents: &[crate::backend::Agent]) -> Vec<Value> {
+/// One row per terminal. herdr-core runs no agents of its own, so no row
+/// has one; the fields stay for the clients that read them.
+fn pane_rows(panes: Vec<crate::backend::Pane>) -> Vec<Value> {
     panes.into_iter().map(|pane| {
-        let agent = agents.iter().find(|agent| agent.pane_id == pane.id);
-        let label = agent.and_then(|a| a.display_agent.as_ref().or(a.kind.as_ref()));
         let name = pane.label.as_deref().filter(|s| !s.trim().is_empty())
             .or(pane.terminal_title.as_deref().filter(|s| !s.trim().is_empty()))
-            .or(label.map(String::as_str)).unwrap_or(pane.id.as_str());
-        let status = match agent.map(|a| &a.status) {
-            Some(crate::backend::AgentStatus::Working) => "working",
-            Some(crate::backend::AgentStatus::Idle) => "idle",
-            Some(crate::backend::AgentStatus::Blocked) => "blocked",
-            _ => "unknown",
-        };
+            .unwrap_or(pane.id.as_str());
         let mut row = json!({"id":pane.id.as_str(), "paneId":pane.id.as_str(), "name":bounded(name),
-            "status":status, "hasAgent":agent.is_some()});
-        if let Some(agent) = agent {
-            if let Some(id) = &agent.instance_id { row["instanceId"] = json!(id); }
-            if let Some(pid) = agent.shell_pid { row["shellPid"] = json!(pid); }
-            if let Some(pending) = agent.pending_user_input { row["pendingUserInput"] = json!(pending); }
-            if let Some(label) = label { row["agentLabel"] = json!(bounded(label)); }
-        } else if let Some(cwd) = pane.cwd { row["cwd"] = json!(cwd); }
+            "status":"unknown", "hasAgent":false});
+        if let Some(cwd) = pane.cwd { row["cwd"] = json!(cwd); }
         row
     }).collect()
 }
@@ -131,24 +120,21 @@ async fn collect(state: &AppState) -> Value {
     let mut workspaces = Vec::new();
     let results = futures::future::join_all(state.config.sessions.iter().map(|session| async {
         let backend = crate::terminal_backend(session);
-        tokio::time::timeout(Duration::from_secs(5), async {
-            tokio::join!(backend.list_panes(), crate::backend_agents(session))
-        })
-        .await
+        tokio::time::timeout(Duration::from_secs(5), backend.list_panes()).await
     }))
     .await;
     for (session, result) in state.config.sessions.iter().zip(results) {
-        let Ok((Ok(panes), Ok(agents))) = result else {
+        let Ok(Ok(panes)) = result else {
             unavailable_workspaces.push(session.id.clone());
             continue;
         };
-        if panes.len() > MAX_PANES || agents.len() > MAX_PANES {
+        if panes.len() > MAX_PANES {
             unavailable_workspaces.push(session.id.clone());
             continue;
         }
         workspaces.push(json!({
             "sessionId": session.id,
-            "agents": pane_rows(panes, &agents),
+            "agents": pane_rows(panes),
         }));
     }
     json!({"workspaces": workspaces, "sessions": sessions, "unavailableProviders": unavailable_providers, "unavailableWorkspaces": unavailable_workspaces})

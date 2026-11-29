@@ -1,7 +1,6 @@
 #![allow(dead_code)] // the port and adapter surface for capabilities not yet routed
 
 pub mod adapters;
-pub mod agent_events;
 pub mod approvals;
 pub(crate) mod attachment_images;
 pub(crate) mod auto_approve;

@@ -1433,7 +1433,7 @@ mod tests {
     async fn a_peer_reads_cancels_and_follows_its_tasks_in_either_transport() {
         for version in [Some(1), Some(2), None] {
             let sealed = version.is_some();
-            let herdr = FakeHerdr::start(vec!["$ "], None);
+            let herdr = FakeHerdr::start(vec!["$ "]);
             let mut mini = named(output_state(&herdr), "srv-mini", "mini");
             let mut device = test_peer_device("coding-1", "peer-token");
             if sealed {
@@ -1665,7 +1665,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let coding = named(output_state(&herdr), "srv-coding", "coding");
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         let mut device = test_peer_device("coding-1", "peer-token");
@@ -1795,7 +1795,7 @@ mod tests {
             .capabilities()
             .await
             .is_err());
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer.clone()).await.unwrap();
@@ -1862,7 +1862,7 @@ mod tests {
             manifest: None,
             unauthorized: false,
         };
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer).await.unwrap();

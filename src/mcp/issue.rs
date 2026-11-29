@@ -305,7 +305,7 @@ pub(crate) fn spawn_sweeper(state: AppState) {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::backend::{AgentStatus, PaneId, TabId, WorkspaceId};
+    use crate::backend::{PaneId, TabId, WorkspaceId};
 
     #[test]
     fn service_authority_is_exclusive_and_not_an_arbitrary_agent_selector() {
@@ -373,7 +373,6 @@ mod tests {
             revision: None,
             foreground_command: None,
             agent: None,
-            agent_status: AgentStatus::Unknown,
             max_offset_from_bottom: None,
             viewport_rows: None,
             alternate_on: None,

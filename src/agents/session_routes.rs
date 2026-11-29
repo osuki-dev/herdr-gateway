@@ -13,7 +13,6 @@ use axum::{
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use super::agent_events;
 use super::approvals;
 use crate::{
     api_error, approval_data, content_envelope, find_session, interrupt_pane, native,
@@ -129,17 +128,10 @@ pub(crate) async fn agents_catalog(
     })))
 }
 
-/// What the agents in this session did recently, oldest first.
-///
-/// For the app's "while you were away" digest: a phone that was off the network
-/// for an hour has, at best, a stack of notifications it cannot order and, at
-/// worst, none at all. This answers with the transitions themselves, so the
-/// digest is built from what happened rather than from what was delivered.
-///
-/// Memory only and bounded, so `missed` is a real answer rather than an
-/// embarrassment: it says the ring rolled past the caller's `since`, and a
-/// client that knows its digest is partial can say so instead of implying a
-/// complete account.
+/// The legacy "while you were away" digest of pane agent status changes.
+/// herdr-core runs no agents of its own, so there are none to tell; the
+/// `agent_events` capability is no longer declared and this answers an empty
+/// digest for a client that calls it anyway.
 pub(crate) async fn session_agent_events(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
@@ -148,41 +140,27 @@ pub(crate) async fn session_agent_events(
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
     find_session(&state.config, &session_id)?;
-    let log = state.agent_events.lock().map_err(|_| {
-        api_error(
-            StatusCode::INTERNAL_SERVER_ERROR,
-            "agent_events_lock_failed",
-            "failed to read recent agent activity",
-        )
-    })?;
-    let events = log.since(&session_id, query.since);
     Ok(Json(json!({
         "session_id": session_id,
         "since": query.since,
-        "events": events.iter().map(agent_events::AgentEvent::to_json).collect::<Vec<_>>(),
-        // What to send as `since` next time, whether or not this answer was
-        // empty, so a client polling an idle session does not walk backwards.
-        "next_since": log.latest_seq(&session_id),
-        "missed": log.missed(&session_id, query.since),
-        "capacity": agent_events::RING_CAPACITY,
+        "events": [],
+        "next_since": query.since.unwrap_or(0),
+        "missed": false,
+        "capacity": 0,
     })))
 }
 
-/// The agents running in this session's panes, as the terminal backend
-/// reports them: none on herdr-core, which runs terminals only. Kept so an
-/// older App's list reads succeed and show no agent rows.
+/// The agents running in this session's panes: none on herdr-core, which
+/// runs terminals only. Kept so an older App's list reads succeed and show no
+/// agent rows.
 pub(crate) async fn agents(
     State(state): State<AppState>,
     Path(session_id): Path<String>,
     headers: HeaderMap,
 ) -> ApiResult<Json<Value>> {
     require_device(&state, &headers)?;
-    let session = find_session(&state.config, &session_id)?;
-    Ok(Json(
-        crate::backend_agent_list(session)
-            .await
-            .map_err(crate::backend_api_error)?,
-    ))
+    find_session(&state.config, &session_id)?;
+    Ok(Json(crate::backend_agent_list()))
 }
 
 /// Whether the pane is blocked on a permission menu, and what it is asking.
@@ -522,259 +500,6 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn blocked_agent_event_creates_one_notification() {
-        let event = json!({
-            "event": "pane.agent_status_changed",
-            "data": {
-                "type": "pane.agent_status_changed",
-                "pane_id": "w1:p2",
-                "workspace_id": "w1",
-                "display_agent": "Codex",
-                "agent_status": "blocked"
-            }
-        });
-        let mut statuses = HashMap::new();
-        let notice = notification_for_agent_status_event(
-            &event,
-            &mut statuses,
-            "server-1",
-            "Studio",
-            "default",
-        )
-        .unwrap();
-        let notification = notice.render(Locale::En);
-        assert_eq!(notification.title, "Agent blocked · Studio");
-        assert_eq!(notification.body, "Codex needs your input.");
-        assert_eq!(notification.data["type"], "agent.blocked");
-        assert_eq!(notification.data["url"], "/servers/server-1");
-        // The same transition, said to a phone that reads Chinese. The name the
-        // agent goes by is not translated -- it is a name.
-        let chinese = notice.render(Locale::ZhTw);
-        assert_eq!(chinese.title, "代理程式等待中 · Studio");
-        assert_eq!(chinese.body, "Codex 需要你的輸入。");
-        assert_eq!(chinese.data["type"], "agent.blocked");
-        assert_eq!(chinese.data["url"], "/servers/server-1");
-        assert!(notification_for_agent_status_event(
-            &event,
-            &mut statuses,
-            "server-1",
-            "Studio",
-            "default",
-        )
-        .is_none());
-    }
-
-    #[test]
-    fn working_to_idle_creates_completion_notification() {
-        let mut statuses = HashMap::from([("w1:p2".into(), "working".into())]);
-        let event = json!({
-            "event": "pane.agent_status_changed",
-            "data": {
-                "pane_id": "w1:p2",
-                "agent": "codex",
-                "agent_status": "idle"
-            }
-        });
-        let notice = notification_for_agent_status_event(
-            &event,
-            &mut statuses,
-            "server-1",
-            "Studio",
-            "default",
-        )
-        .unwrap();
-        let notification = notice.render(Locale::En);
-        assert_eq!(notification.title, "Agent done · Studio");
-        assert_eq!(notification.body, "codex finished running.");
-        assert_eq!(notification.data["type"], "agent.completed");
-        assert_eq!(notification.data["pane_id"], "w1:p2");
-        let chinese = notice.render(Locale::ZhTw);
-        assert_eq!(chinese.title, "代理程式已完成 · Studio");
-        assert_eq!(chinese.body, "codex 已執行完畢。");
-    }
-
-    #[test]
-    fn a_temporary_idle_does_not_send_a_completion_push() {
-        let pane = "w1:p2";
-        let now = Instant::now();
-        let mut gate = CompletionGate::default();
-        let mut statuses = HashMap::from([(pane.to_owned(), "idle".to_owned())]);
-        let present = std::collections::HashSet::from([pane.to_owned()]);
-        let notice = notification_for_transition(
-            &AgentTransition {
-                pane_id: pane.to_owned(),
-                agent: Some("codex".to_owned()),
-                from: Some("working".to_owned()),
-                to: "idle".to_owned(),
-            },
-            "server-1",
-            "Studio",
-            "default",
-        );
-        assert!(gate.observe(pane, "idle", notice, now).is_none());
-        assert!(gate
-            .ready(&statuses, &present, now + COMPLETION_GRACE / 2)
-            .is_empty());
-
-        statuses.insert(pane.to_owned(), "working".to_owned());
-        gate.observe(pane, "working", None, now + COMPLETION_GRACE / 2);
-        assert!(gate
-            .ready(&statuses, &present, now + COMPLETION_GRACE)
-            .is_empty());
-    }
-
-    #[test]
-    fn stable_idle_is_confirmed_once_and_a_quick_second_cycle_is_suppressed() {
-        let pane = "w1:p2";
-        let now = Instant::now();
-        let mut gate = CompletionGate::default();
-        let mut statuses = HashMap::from([(pane.to_owned(), "idle".to_owned())]);
-        let present = std::collections::HashSet::from([pane.to_owned()]);
-        let transition = AgentTransition {
-            pane_id: pane.to_owned(),
-            agent: Some("codex".to_owned()),
-            from: Some("working".to_owned()),
-            to: "idle".to_owned(),
-        };
-        let notice = || notification_for_transition(&transition, "server-1", "Studio", "default");
-        gate.observe(pane, "idle", notice(), now);
-        assert!(gate
-            .ready(
-                &statuses,
-                &present,
-                now + COMPLETION_GRACE - Duration::from_secs(1)
-            )
-            .is_empty());
-        assert_eq!(
-            gate.ready(&statuses, &present, now + COMPLETION_GRACE)
-                .len(),
-            1
-        );
-        assert!(gate
-            .ready(&statuses, &present, now + COMPLETION_GRACE)
-            .is_empty());
-
-        statuses.insert(pane.to_owned(), "working".to_owned());
-        gate.observe(
-            pane,
-            "working",
-            None,
-            now + COMPLETION_GRACE + Duration::from_secs(1),
-        );
-        statuses.insert(pane.to_owned(), "idle".to_owned());
-        gate.observe(
-            pane,
-            "idle",
-            notice(),
-            now + COMPLETION_GRACE + Duration::from_secs(2),
-        );
-        assert!(gate
-            .ready(
-                &statuses,
-                &present,
-                now + COMPLETION_GRACE * 2 + Duration::from_secs(2)
-            )
-            .is_empty());
-    }
-
-    #[test]
-    fn missing_pane_cancels_a_pending_completion() {
-        let pane = "w1:p2";
-        let now = Instant::now();
-        let mut gate = CompletionGate::default();
-        let statuses = HashMap::from([(pane.to_owned(), "idle".to_owned())]);
-        let notice = notification_for_transition(
-            &AgentTransition {
-                pane_id: pane.to_owned(),
-                agent: None,
-                from: Some("working".to_owned()),
-                to: "idle".to_owned(),
-            },
-            "server-1",
-            "Studio",
-            "default",
-        );
-        gate.observe(pane, "idle", notice, now);
-        assert!(gate
-            .ready(
-                &statuses,
-                &std::collections::HashSet::new(),
-                now + COMPLETION_GRACE
-            )
-            .is_empty());
-        assert!(gate.pending.is_empty());
-    }
-
-    /// The agent's name goes where the sentence wants it, not where the English
-    /// happened to put it.
-    ///
-    /// The old body was `format!("{name} {tail}")` over fragments like "needs
-    /// your input.", which fixes the name to the front of the sentence in every
-    /// language there will ever be. A whole format string per locale is what
-    /// makes the slot movable, and an agent that reports no name at all gets the
-    /// reader's own word for one rather than the English "Agent".
-    #[test]
-    fn a_push_names_the_agent_from_a_slot_and_not_from_a_concatenation() {
-        let event = json!({
-            "event": "pane.agent_status_changed",
-            "data": { "pane_id": "w1:p9", "agent": "   ", "agent_status": "blocked" }
-        });
-        let mut statuses = HashMap::new();
-        let notice =
-            notification_for_agent_status_event(&event, &mut statuses, "s", "", "default").unwrap();
-        assert_eq!(notice.agent_name, None);
-        // No server label, so the title is the heading on its own.
-        assert_eq!(notice.render(Locale::En).title, "Agent blocked");
-        assert_eq!(notice.render(Locale::En).body, "Agent needs your input.");
-        assert_eq!(notice.render(Locale::ZhTw).title, "代理程式等待中");
-        assert!(notice.render(Locale::ZhTw).body.ends_with("需要你的輸入。"));
-        assert!(notice.render(Locale::ZhTw).body.starts_with("代理程式"));
-    }
-
-    #[test]
-    fn an_approval_push_says_that_something_needs_answering_and_never_what() {
-        // The whole privacy rule for notifications, asserted end to end on a
-        // real menu: the agent quoted the command in its own option label, and
-        // none of it may reach Expo.
-        let approval = approvals::detect(include_str!(
-            "../../tests/fixtures/approval-claude-bash.txt"
-        ))
-        .expect("the fixture is a pending approval");
-        let notice = approval_notification(
-            "server-1", "Studio", "default", "wM:p1", "claude", &approval,
-        );
-        let notification = notice.render(Locale::En);
-        assert_eq!(notification.title, "Approval needed · Studio");
-        assert_eq!(notification.body, "claude is waiting for your approval.");
-        assert_eq!(notification.data["type"], "approval.pending");
-        assert_eq!(notification.data["pane_id"], "wM:p1");
-        // The category the client registered its approve/deny actions under,
-        // and which of them this menu offers.
-        assert_eq!(notification.data["categoryId"], "approval");
-        assert_eq!(notification.data["options"][0]["decision"], "allow");
-        assert_eq!(notification.data["options"][2]["decision"], "deny");
-        assert_eq!(notification.data["fingerprint"], approval.fingerprint);
-        let rendered = Value::Object(notification.data).to_string();
-        assert!(!rendered.contains("npm"), "the command must not travel");
-        assert!(!rendered.contains("Do you want"), "nor the question");
-
-        // Translating the four labels the gateway wrote for itself cannot
-        // weaken any of that: the words changed, whose words they are did not.
-        let chinese = notice.render(Locale::ZhTw);
-        assert_eq!(chinese.title, "需要核准 · Studio");
-        assert_eq!(chinese.body, "claude 正在等待你的核准。");
-        assert_eq!(chinese.data["options"][0]["label"], "核准");
-        assert_eq!(chinese.data["options"][2]["label"], "拒絕");
-        assert_eq!(
-            chinese.data["options"][0]["decision"], "allow",
-            "the decision is wire vocabulary and has no language"
-        );
-        let rendered = Value::Object(chinese.data).to_string();
-        assert!(!rendered.contains("npm"), "the command must not travel");
-        assert!(!rendered.contains("Do you want"), "nor the question");
-    }
-
-    #[test]
     fn the_approval_payload_carries_the_pane_and_answers_in_the_content_envelope() {
         let approval = approvals::detect(include_str!(
             "../../tests/fixtures/approval-claude-bash.txt"
@@ -802,95 +527,96 @@ mod tests {
         assert_eq!(idle["data"]["pane"]["approvals"], "menu");
     }
 
-    #[test]
-    fn first_idle_event_does_not_create_false_completion() {
-        let mut statuses = HashMap::new();
-        let event = json!({
-            "event": "pane.agent_status_changed",
-            "data": { "pane_id": "w1:p2", "agent_status": "idle" }
-        });
-        assert!(notification_for_agent_status_event(
-            &event,
-            &mut statuses,
-            "server-1",
-            "Studio",
-            "default",
-        )
-        .is_none());
-        assert_eq!(statuses.get("w1:p2").map(String::as_str), Some("idle"));
-    }
-
-    #[test]
-    fn a_blocked_push_says_nothing_the_agent_wrote_until_the_owner_asks_it_to() {
-        let approval = approvals::detect(concat!(
-            "Bash command\n",
-            "\n",
-            "  rm -rf build/\n",
-            "\n",
-            "Do you want to proceed?\n",
-            "❯ 1. Yes\n",
-            "  2. Yes, and don't ask again for rm commands\n",
-            "  3. No, and tell Claude what to do differently (esc)\n",
-        ))
-        .expect("the fixture draws a menu");
-
-        let mut statuses = HashMap::new();
-        let notice = notification_for_agent_status_event(
-            &status_event("w1:p1", "claude", "blocked"),
-            &mut statuses,
-            "server-1",
-            "Studio",
-            "default",
+    /// A menu an agent run by hand draws in a herdr-core terminal is read off
+    /// the screen and answered by decision: the drawn-menu path does not need
+    /// the backend to name the agent.
+    #[cfg(herdr_core_embedded)]
+    #[tokio::test]
+    async fn a_hand_run_agents_menu_on_herdr_core_is_read_and_answered() {
+        use crate::terminal::backend::herdr_core::test_core::TestCore;
+        let core = TestCore::start();
+        let mut state = test_state("admin", vec![test_device("d1", "token")]);
+        state.config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        let session = state.config.sessions[0].clone();
+        let backend = crate::terminal_backend(&session);
+        let tab = backend
+            .create_tab(&crate::backend::CreateTab {
+                workspace_id: None,
+                cwd: None,
+                label: None,
+                focus: false,
+                env: None,
+            })
+            .await
+            .unwrap();
+        let pane = backend
+            .list_panes()
+            .await
+            .unwrap()
+            .into_iter()
+            .find(|pane| pane.tab_id == tab.id)
+            .unwrap()
+            .id;
+        let dir = tempfile::tempdir().unwrap();
+        let script = dir.path().join("menu.sh");
+        std::fs::write(
+            &script,
+            "printf 'Bash command\\n\\n  npm install -D vitest\\n\\nDo you want to proceed?\\n'\n\
+             printf '\\342\\235\\257 1. Yes\\n  2. Yes, and do not ask again\\n  3. No\\n'\n\
+             stty raw -echo; k=$(dd bs=1 count=1 2>/dev/null); stty sane\n\
+             clear; echo answered-$k\n",
         )
         .unwrap();
+        backend
+            .send_text(
+                &pane,
+                &format!("sh {}\r", script.display()),
+                crate::backend::SendTextMode::Keys,
+            )
+            .await
+            .unwrap();
+        let path = || Path((session.id.clone(), pane.as_str().to_owned()));
+        let mut pending = Value::Null;
+        for _ in 0..50 {
+            pending = pane_approval(State(state.clone()), path(), bearer_headers("token"))
+                .await
+                .unwrap()
+                .0;
+            if pending["data"]["state"] == "pending" {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert_eq!(pending["data"]["state"], "pending", "{pending}");
+        assert_eq!(pending["data"]["pane"]["approvals"], "menu");
 
-        // The default, and what every gateway sends until someone changes it:
-        // that something needs answering, and never what.
-        let plain = notice.render(Locale::En);
-        assert_eq!(plain.title, "Agent blocked · Studio");
-        assert_eq!(plain.body, "claude needs your input.");
-        assert!(plain.data.get("question").is_none());
-        assert!(!plain.body.contains("rm -rf"));
-
-        // Opted in: the agent's own question, verbatim, plus the answers it is
-        // offering. Not translated, because it is a quotation.
-        let mut rich = notice.clone();
-        rich.detail = Some(PushDetail::from_approval(&approval));
-        let opted_in = rich.render(Locale::ZhTw);
-        assert_eq!(opted_in.title, "代理程式等待中 · Studio");
-        assert_eq!(opted_in.body, "Do you want to proceed?");
-        assert_eq!(opted_in.data["question"], "Do you want to proceed?");
-        let labels = opted_in.data["option_labels"].as_array().unwrap();
-        assert_eq!(labels.len(), 3);
-        assert_eq!(labels[0], "Yes");
-
-        // A question longer than a glance is cut, and a menu with more answers
-        // than a notification row shows is cut too.
-        let long = approvals::Approval {
-            prompt: "x".repeat(400),
-            options: (1..=6)
-                .map(|index| approvals::ApprovalOption {
-                    index,
-                    label: "y".repeat(80),
-                    selected: false,
-                    decision: approvals::Decision::Allow,
-                })
-                .collect(),
-            ..approval
-        };
-        let detail = PushDetail::from_approval(&long);
-        // Cut, and visibly cut: the ellipsis is how a reader knows there is
-        // more rather than believing they have read the whole question.
-        assert!(detail
-            .question
-            .starts_with(&"x".repeat(MAX_PUSH_QUESTION_CHARS)));
-        assert!(detail.question.ends_with("..."));
-        assert_eq!(detail.question.chars().count(), MAX_PUSH_QUESTION_CHARS + 3);
-        assert_eq!(detail.option_labels.len(), MAX_PUSH_OPTIONS);
-        assert_eq!(
-            detail.option_labels[0].chars().count(),
-            MAX_PUSH_OPTION_CHARS + 3
-        );
+        let answered = answer_pane_approval(
+            State(state.clone()),
+            path(),
+            bearer_headers("token"),
+            Json(AnswerApprovalBody {
+                option: None,
+                decision: Some("deny".into()),
+                fingerprint: pending["data"]["approval"]["fingerprint"]
+                    .as_str()
+                    .map(str::to_owned),
+            }),
+        )
+        .await
+        .unwrap();
+        assert_eq!(answered.0["data"]["sent_keys"][0], "3", "{}", answered.0);
+        assert_eq!(answered.0["data"]["resolved"], true, "{}", answered.0);
+        let mut screen = String::new();
+        for _ in 0..50 {
+            screen = crate::read_pane_visible_text(&session, pane.as_str())
+                .await
+                .unwrap();
+            if screen.contains("answered-") {
+                break;
+            }
+            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
+        }
+        assert!(screen.contains("answered-3"), "{screen}");
     }
 
     #[test]

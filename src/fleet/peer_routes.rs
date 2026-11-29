@@ -408,7 +408,7 @@ mod tests {
     /// unlinks it, which revokes coding's token on mini.
     #[tokio::test]
     async fn a_gateway_links_to_another_through_a_pairing_code_and_unlinks() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         crate::test_support::test_pairing_transport_key();
         let mut mini = named(output_state(&herdr), "srv-mini", "mini");
         // The introducer is the admin token here: mini's phone device holds no
@@ -947,7 +947,7 @@ mod tests {
     /// tasks and its own revocation, nothing an owner's phone does.
     #[tokio::test]
     async fn another_computer_s_token_reaches_only_the_peer_routes() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state
             .devices

@@ -1,7 +1,7 @@
 //! Shared test fixtures and fakes, compiled only for test builds.
 
 // The test prelude: names every test module sees through `use crate::*`.
-pub(crate) use crate::backend::{AgentStatus as BackendAgentStatus, BackendKind, TerminalBackend};
+pub(crate) use crate::backend::{BackendKind, TerminalBackend};
 pub(crate) use crate::i18n::Locale;
 pub(crate) use axum::body::Body;
 pub(crate) use axum::extract::{Path, Query, State};
@@ -200,8 +200,6 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
             scrollback.clone(),
         )),
         scrollback,
-        agent_events: Arc::new(Mutex::new(agent_events::AgentEventLog::default())),
-        approval_events: tokio::sync::broadcast::channel(APPROVAL_EVENT_CAPACITY).0,
         activity: Arc::new(Mutex::new(HashMap::new())),
         session_liveness: Arc::new(Mutex::new(SessionLivenessCache::default())),
         agent_runtime: agents::AgentRuntime::disabled(),
@@ -627,13 +625,6 @@ pub(crate) async fn read_output_range(state: &AppState, start: u32, end: u32) ->
     pane_read_text(&response.0).unwrap_or_default()
 }
 
-pub(crate) fn status_event(pane_id: &str, agent: &str, status: &str) -> Value {
-    json!({
-        "event": "pane.agent_status_changed",
-        "data": { "pane_id": pane_id, "agent": agent, "agent_status": status }
-    })
-}
-
 /// The drawn-menu spelling, which is what every existing assertion means.
 pub(crate) fn approval_data_menu(
     session_id: &str,
@@ -659,9 +650,7 @@ pub(crate) fn fake_terminal(socket_path: &str) -> Option<Box<dyn TerminalBackend
 #[derive(Default)]
 struct FakeTerminalState {
     screens: Vec<String>,
-    advance_after: Option<usize>,
     reads: Mutex<usize>,
-    enters: Mutex<usize>,
     calls: Arc<Mutex<Vec<Value>>>,
     panes: Arc<Mutex<Option<Value>>>,
     process_shells: Arc<Mutex<VecDeque<Option<u32>>>>,
@@ -683,9 +672,6 @@ type HeldRead = Mutex<
 /// forever, which is what lets a test say "and from here on the pane holds
 /// still". Every call is recorded in `calls` as `{"method", "params"}`, named
 /// as the pane operations are (`pane.read`, `pane.send_keys`, ...).
-///
-/// The agent list is scripted by how many key sends have arrived rather than
-/// by call count: an agent's state sequence moves when a keystroke is taken.
 pub(crate) struct FakeHerdr {
     state: Arc<FakeTerminalState>,
     pub(crate) socket_path: PathBuf,
@@ -696,12 +682,9 @@ pub(crate) struct FakeHerdr {
 }
 
 impl FakeHerdr {
-    /// `advance_after` is the number of key sends it takes for the agent's
-    /// state sequence to move; `None` makes the agent list come back empty.
-    pub(crate) fn start(screens: Vec<&str>, advance_after: Option<usize>) -> Self {
+    pub(crate) fn start(screens: Vec<&str>) -> Self {
         let state = Arc::new(FakeTerminalState {
             screens: screens.into_iter().map(str::to_owned).collect(),
-            advance_after,
             ..Default::default()
         });
         // Under root-owned /tmp: should a session outlive its fake, herdr-core
@@ -815,9 +798,6 @@ fn fake_pane(value: &Value) -> crate::backend::Pane {
         revision: value.get("revision").and_then(Value::as_u64),
         foreground_command: text("foreground_command"),
         agent: text("agent"),
-        agent_status: crate::backend::AgentStatus::parse(
-            value.get("agent_status").and_then(Value::as_str),
-        ),
         max_offset_from_bottom: number("/scroll/max_offset_from_bottom"),
         viewport_rows: number("/scroll/viewport_rows"),
         alternate_on: None,
@@ -886,52 +866,6 @@ impl TerminalBackend for FakeTerminalBackend {
     fn list_panes(&self) -> crate::backend::BackendFuture<'_, Vec<crate::backend::Pane>> {
         self.record("pane.list", json!({}));
         ok(self.panes())
-    }
-    fn list_agents(&self) -> crate::backend::BackendFuture<'_, Vec<crate::backend::Agent>> {
-        self.record("agent.list", json!({}));
-        let agents = match self.0.advance_after {
-            None => json!([]),
-            Some(threshold) => {
-                let enters = *self.0.enters.lock().unwrap();
-                let seq = FAKE_AGENT_SEQ + u64::from(enters >= threshold);
-                json!([
-                    { "pane_id": "wZ:p9", "state_change_seq": 1 },
-                    { "pane_id": "w1:p1", "agent": "claude", "agent_status": "idle",
-                      "state_change_seq": seq }
-                ])
-            }
-        };
-        let text =
-            |agent: &Value, key: &str| agent.get(key).and_then(Value::as_str).map(str::to_owned);
-        ok(agents
-            .as_array()
-            .into_iter()
-            .flatten()
-            .map(|agent| crate::backend::Agent {
-                conversation_id: agent
-                    .pointer("/agent_session/value")
-                    .and_then(Value::as_str)
-                    .map(str::to_owned),
-                instance_id: text(agent, "terminal_id"),
-                target: text(agent, "terminal_id")
-                    .or_else(|| text(agent, "pane_id"))
-                    .unwrap_or_default(),
-                pane_id: crate::backend::PaneId::new(text(agent, "pane_id").unwrap_or_default()),
-                workspace_id: None,
-                tab_id: None,
-                kind: text(agent, "agent"),
-                display_agent: text(agent, "agent"),
-                status: crate::backend::AgentStatus::parse(
-                    agent.get("agent_status").and_then(Value::as_str),
-                ),
-                state_change_seq: agent.get("state_change_seq").and_then(Value::as_u64),
-                shell_pid: agent
-                    .get("shell_pid")
-                    .and_then(Value::as_u64)
-                    .and_then(|v| u32::try_from(v).ok()),
-                pending_user_input: None,
-            })
-            .collect())
     }
     fn get_pane<'a>(
         &'a self,
@@ -1102,7 +1036,6 @@ impl TerminalBackend for FakeTerminalBackend {
         id: &'a crate::backend::PaneId,
         keys: &'a [String],
     ) -> crate::backend::BackendFuture<'a, ()> {
-        *self.0.enters.lock().unwrap() += 1;
         self.record(
             "pane.send_keys",
             json!({ "pane_id": id.as_str(), "keys": keys }),
@@ -1130,7 +1063,7 @@ pub(crate) struct FakePaneListHerdr(FakeHerdr);
 
 impl FakePaneListHerdr {
     pub(crate) fn start(panes: Value) -> Self {
-        let fake = FakeHerdr::start(Vec::new(), None);
+        let fake = FakeHerdr::start(Vec::new());
         fake.set_panes(panes);
         Self(fake)
     }
@@ -1220,10 +1153,6 @@ pub(crate) fn write_test_install(dir: &std::path::Path, server_id: &str, token: 
     )
     .unwrap();
 }
-
-/// Seq the fake agent sits on until it accepts an Enter. Arbitrary, but not
-/// zero, so "advanced past the baseline" cannot pass by accident.
-pub(crate) const FAKE_AGENT_SEQ: u64 = 100;
 
 #[cfg(test)]
 mod tests {

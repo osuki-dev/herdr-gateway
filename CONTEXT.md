@@ -68,19 +68,20 @@ identifier remains only for migration compatibility.
     to ask for a session) are kept in the shared store's
     `agent_session_routes` namespace across restarts, the newest 4,096; a
     route is a hint of whom to ask, never an authorisation.
-  - `session_routes.rs`: agent routes on terminal sessions -- the agent event
-    history and a pane's drawn approval menu -- and the `501
+  - `session_routes.rs`: agent routes on terminal sessions -- a pane's drawn
+    approval menu, read and answered on demand -- and the `501
     feature_unsupported` refusals of the removed pane-agent routes (spawn,
-    session tasks, agent get/focus/send/skill). The agent catalog answers an
-    empty list.
-  - `tasks.rs`, `agent_events.rs`, `approvals.rs`: task step logs, the agent
-    status transition ring, and approval classification.
+    session tasks, agent get/focus/send/skill). The agent catalog, the
+    `/agents` list, the snapshot's `agents` and the legacy `agent-events`
+    digest answer empty (the `agent_events` capability is no longer declared).
+    No pane is watched for status or menus, so terminals raise no pushes.
+  - `tasks.rs`, `approvals.rs`: task step logs and approval classification.
 - `src/terminal/`: terminal control plane.
   - `backend/model.rs`: backend-neutral entities, commands, errors, and the
     `TerminalBackend` port. The port is the test surface for synchronous terminal
     use cases (topology and terminal I/O); `test_support::FakeHerdr` is an
     in-process implementation tests register by socket path. `BackendKind` has
-    one variant, `herdr-core`.
+    one variant, `herdr-core`; it stays as the config and wire spelling.
   - `backend/herdr_core/`: the built-in herdr-core backend, terminals only
     (`mod.rs`), the gateway-owned server (`server.rs`: embedded executable,
     private socket, start, generation check, upgrade), the framed attach with
@@ -93,7 +94,9 @@ identifier remains only for migration compatibility.
   - `backend/compat.rs`: maps neutral models into the legacy Herdr-shaped API
     older Apps read.
   - `routes.rs`: session/workspace/tab/pane HTTP routes, pane views
-    (output/parts/files/context/git), and the terminal SSE hub.
+    (output/parts/files/context/git), the terminal SSE hub, the pane listing
+    the scrollback store is fed from (every 1.5 s), and the native-session
+    pushes.
   - `factory.rs`: the one call site that turns a session config into a live
     herdr-core backend; on a build without herdr-core every terminal call
     answers `501 terminals_unavailable`.
@@ -549,7 +552,7 @@ capabilities off. Gateway restart or shutdown never stops herdr-core or its
 terminals (`KillMode=process`).
 
 The backend maps terminals onto workspaces/tabs/panes through `muqun.*`
-labels. It runs no gateway-driven agents (`list_agents` is empty, discovery
+labels. It runs no gateway-driven agents (no agent list; discovery
 `features.terminalsOnly: true`); a person can run any agent CLI by hand in
 one. Input goes
 through a `resumed` attach at the terminal's current size (an observer may

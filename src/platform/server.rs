@@ -29,14 +29,11 @@ use super::uploads::{spawn_upload_gc, MAX_VIDEO_UPLOAD_BYTES, UPLOADS_PATH};
 use crate::platform;
 use crate::platform::i18n::Locale;
 use crate::terminal;
-use crate::terminal::routes::{
-    spawn_agent_notification_watchers, spawn_agent_permission_watchers, spawn_approval_watchers,
-};
+use crate::terminal::routes::{spawn_agent_permission_watchers, spawn_pane_listing_watchers};
 use crate::{
-    agent_events, agents, api_error, clock_skew, connectivity, device_repair_required,
-    gateway_listener, hash_token, i18n, load_config, lock_devices, now_unix_ms,
-    require_device_or_peer, scrollback, state_dir, state_lock, transport,
-    unreachable_listen_warning, ApiResult, AppState, Config, APPROVAL_EVENT_CAPACITY,
+    agents, api_error, clock_skew, connectivity, device_repair_required, gateway_listener,
+    hash_token, i18n, load_config, lock_devices, now_unix_ms, require_device_or_peer, scrollback,
+    state_dir, state_lock, transport, unreachable_listen_warning, ApiResult, AppState, Config,
     MAX_REQUEST_BODY_BYTES,
 };
 
@@ -233,8 +230,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         assets: Arc::new(Mutex::new(AssetIndex::default())),
         scrollback,
         history,
-        agent_events: Arc::new(Mutex::new(agent_events::AgentEventLog::default())),
-        approval_events: tokio::sync::broadcast::channel(APPROVAL_EVENT_CAPACITY).0,
         activity: Arc::new(Mutex::new(HashMap::new())),
         session_liveness: Arc::new(Mutex::new(SessionLivenessCache::default())),
         agent_runtime: agent_runtime.clone(),
@@ -271,9 +266,8 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             crate::mcp::local_url(&state.config.listen),
         );
     }
-    spawn_agent_notification_watchers(state.clone());
     spawn_agent_permission_watchers(state.clone());
-    spawn_approval_watchers(state.clone());
+    spawn_pane_listing_watchers(state.clone());
     spawn_upload_gc();
     spawn_memory_watchdog();
     if state.config.mcp.enabled {

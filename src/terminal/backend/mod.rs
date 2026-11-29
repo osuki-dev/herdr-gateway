@@ -16,10 +16,10 @@ pub use keys::KeyboardVocabulary;
 #[cfg(test)]
 pub use keys::NamedKey;
 pub use model::{
-    Agent, AgentStatus, BackendActivity, BackendActivityStream, BackendError, BackendFuture,
-    BackendKind, BackendMetadata, CreateTab, CreateWorkspace, OutputFormat, OutputSource, Pane,
-    PaneId, PaneOutput, ReadPane, SendTextMode, SplitDirection, SplitPane, Tab, TabId,
-    TerminalBackend, Workspace, WorkspaceId,
+    BackendActivity, BackendActivityStream, BackendError, BackendFuture, BackendKind,
+    BackendMetadata, CreateTab, CreateWorkspace, OutputFormat, OutputSource, Pane, PaneId,
+    PaneOutput, ReadPane, SendTextMode, SplitDirection, SplitPane, Tab, TabId, TerminalBackend,
+    Workspace, WorkspaceId,
 };
 pub(crate) use process_identity::SUPPORTED as PROCESS_IDENTITY_SUPPORTED;
 pub(crate) use process_identity::{descends_from, parent_of as process_parent};

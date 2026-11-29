@@ -82,7 +82,6 @@ pub struct Workspace {
     pub active_tab_id: Option<TabId>,
     pub tab_count: Option<u32>,
     pub pane_count: Option<u32>,
-    pub agent_status: AgentStatus,
     pub repo_root: Option<PathBuf>,
     pub checkout_path: Option<PathBuf>,
 }
@@ -95,28 +94,6 @@ pub struct Tab {
     pub focused: bool,
     pub active_pane_id: Option<PaneId>,
     pub pane_count: Option<u32>,
-}
-
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub enum AgentStatus {
-    Working,
-    Idle,
-    Blocked,
-    #[default]
-    Unknown,
-}
-
-impl AgentStatus {
-    /// The status a test fixture names.
-    #[cfg(test)]
-    pub fn parse(value: Option<&str>) -> Self {
-        match value.map(str::to_ascii_lowercase).as_deref() {
-            Some("working") => Self::Working,
-            Some("idle") => Self::Idle,
-            Some("blocked") => Self::Blocked,
-            _ => Self::Unknown,
-        }
-    }
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -142,7 +119,6 @@ pub struct Pane {
     /// Herdr and tmux.
     pub foreground_command: Option<String>,
     pub agent: Option<String>,
-    pub agent_status: AgentStatus,
     /// Display rows available above the current viewport.
     pub max_offset_from_bottom: Option<u32>,
     pub viewport_rows: Option<u32>,
@@ -180,28 +156,6 @@ pub struct Pane {
     /// Gateway-internal: assistant tokens are issued to the pane whose shell
     /// is an ancestor of the calling process. Never serialised to clients.
     pub shell_pid: Option<u32>,
-}
-
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub struct Agent {
-    /// Producer conversation identity. Internal only: never serialized by
-    /// the compatibility API and never inferred from the working directory.
-    pub conversation_id: Option<String>,
-    /// Opaque identity of this process/conversation, never a reusable pane id.
-    pub instance_id: Option<String>,
-    pub target: String,
-    pub pane_id: PaneId,
-    pub workspace_id: Option<WorkspaceId>,
-    pub tab_id: Option<TabId>,
-    pub kind: Option<String>,
-    pub display_agent: Option<String>,
-    pub status: AgentStatus,
-    pub state_change_seq: Option<u64>,
-    /// Shell incarnation supplied with the native agent observation.
-    pub shell_pid: Option<u32>,
-    /// Native ordinary-question fact, independent of status. None means the
-    /// backend did not provide an observation, rather than an observed end.
-    pub pending_user_input: Option<bool>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -375,7 +329,6 @@ pub trait TerminalBackend: Send + Sync {
     fn list_panes_for_liveness(&self) -> BackendFuture<'_, Vec<Pane>> {
         self.list_panes()
     }
-    fn list_agents(&self) -> BackendFuture<'_, Vec<Agent>>;
     fn get_pane<'a>(&'a self, id: &'a PaneId) -> BackendFuture<'a, Pane>;
     fn read_pane<'a>(&'a self, request: &'a ReadPane) -> BackendFuture<'a, PaneOutput>;
     fn create_workspace<'a>(&'a self, request: &'a CreateWorkspace)
@@ -420,40 +373,5 @@ pub trait TerminalBackend: Send + Sync {
     /// omits the field.
     fn pane_extended_keys<'a>(&'a self, _id: &'a PaneId) -> BackendFuture<'a, Option<bool>> {
         Box::pin(async { Ok(None) })
-    }
-    /// The visible text of several panes at once.
-    ///
-    /// One caller needs this and it is a hot one: the approvals watcher reads
-    /// every agent pane in the session every 1.5 seconds, looking for a
-    /// permission menu. On a socket backend that is a handful of messages and
-    /// the default below -- read them one at a time -- is exactly right. On
-    /// tmux each read is a process, so the adapter overrides this to ask for
-    /// all of them in a single invocation.
-    ///
-    /// Panes that cannot be read are dropped rather than failing the batch: a
-    /// pane closing between the listing and the read is ordinary, and it must
-    /// not cost the other panes their turn.
-    fn read_visible_batch<'a>(
-        &'a self,
-        panes: &'a [PaneId],
-        lines: u32,
-    ) -> BackendFuture<'a, Vec<(PaneId, String)>> {
-        Box::pin(async move {
-            let mut read = Vec::with_capacity(panes.len());
-            for pane in panes {
-                let request = ReadPane {
-                    pane_id: pane.clone(),
-                    source: OutputSource::Visible,
-                    format: OutputFormat::Text,
-                    lines,
-                    start: None,
-                    end: None,
-                };
-                if let Ok(output) = self.read_pane(&request).await {
-                    read.push((pane.clone(), output.text));
-                }
-            }
-            Ok(read)
-        })
     }
 }

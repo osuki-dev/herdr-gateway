@@ -644,23 +644,6 @@ mod tests {
     }
 
     #[test]
-    fn the_digest_endpoint_is_documented_and_announced() {
-        let spec = openapi_spec();
-        let events = &spec["paths"]["/api/sessions/{sessionId}/agent-events"]["get"];
-        assert!(events.is_object());
-        let names: Vec<&str> = events["parameters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|parameter| parameter["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, vec!["sessionId", "since"]);
-        // A client must be able to tell a gateway that keeps this from one old
-        // enough to answer 404, without probing for the 404.
-        assert!(API_CAPABILITIES.contains(&"agent_events"));
-    }
-
-    #[test]
     fn approvals_are_announced_as_a_capability_and_documented() {
         // Additive: the routes and events are new, so a client gates on the
         // capability rather than probing for a 404.

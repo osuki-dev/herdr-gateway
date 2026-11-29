@@ -558,7 +558,7 @@ mod tests {
         command: &str,
         timeout: Duration,
     ) -> (FakeHerdr, SqliteTaskStore, RunHandle) {
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
         let handle = launch(
@@ -769,7 +769,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_command_finishes_after_create_returned_without_another_wait() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
         let mut by = principal();
@@ -805,7 +805,7 @@ mod tests {
     #[tokio::test]
     async fn an_observation_failure_after_dispatch_preserves_the_handle_and_recovers() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         herdr.set_panes(new_pane(100));
         herdr.set_process_shells([Some(100), None, None, None, Some(100)]);
         let state = output_state(&herdr);
@@ -869,7 +869,7 @@ mod tests {
     async fn peer_observers_release_ownership_when_the_task_ends_or_disappears() {
         for outcome in ["cancelled", "deleted", "pane gone"] {
             let echo = format!("$ {}\n", command_line("sleep 60", ID));
-            let herdr = FakeHerdr::start(vec![&echo], None);
+            let herdr = FakeHerdr::start(vec![&echo]);
             herdr.set_panes(new_pane(100));
             let state = output_state(&herdr);
             let store = SqliteTaskStore::new(state.db.clone());
@@ -941,7 +941,7 @@ mod tests {
 
     #[tokio::test]
     async fn pane_authority_is_targeted_and_refuses_unknown_changed_or_missing_proof() {
-        let herdr = FakeHerdr::start(vec![], None);
+        let herdr = FakeHerdr::start(vec![]);
         herdr.set_panes(new_pane(100));
         let backend = terminal_backend(&herdr.session());
         let pane = PaneId::new("w1:p9");
@@ -964,7 +964,7 @@ mod tests {
     #[tokio::test]
     async fn a_stale_command_poll_returns_the_observers_persisted_result() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         herdr.set_panes(new_pane(100));
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
@@ -1077,7 +1077,7 @@ mod tests {
     #[tokio::test]
     async fn a_pane_now_running_another_shell_is_gone() {
         let echo = format!("$ {}\n", command_line("sleep 60", ID));
-        let herdr = FakeHerdr::start(vec!["$ ", &echo], None);
+        let herdr = FakeHerdr::start(vec!["$ ", &echo]);
         herdr.set_panes(new_pane(100));
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
@@ -1132,7 +1132,7 @@ mod tests {
             (&*exited, Working, Some(true), Done, Some("exit 0\n")),
             ("$ ", Queued, Some(true), Failed, Some(NEVER_DISPATCHED)),
         ] {
-            let herdr = FakeHerdr::start(vec![screen], None);
+            let herdr = FakeHerdr::start(vec![screen]);
             let state = output_state(&herdr);
             let now = now_ms();
             let task = Task {

@@ -632,19 +632,11 @@ pub(crate) const MAX_SEND_KEYS: usize = 32;
 
 pub(crate) const MAX_WORKSPACE_LABEL_CHARS: usize = 120;
 
-/// How often each agent pane is checked for a permission menu. An approval
-/// blocks the agent outright, so the phone should hear about one in about the
-/// time it takes to glance at the screen; the cost is one `pane.read` per agent
-/// pane per tick.
-pub(crate) const APPROVAL_POLL_INTERVAL: Duration = Duration::from_millis(1500);
+/// How often each session's pane listing is read for the scrollback store.
+pub(crate) const PANE_LISTING_INTERVAL: Duration = Duration::from_millis(1500);
 
 /// A permission menu is a screenful. Reading more only slows the poll down.
 pub(crate) const APPROVAL_READ_LINES: u32 = 60;
-
-/// Approval events are published from a background watcher and fanned out to
-/// whatever event streams happen to be open. A slow client falls behind rather
-/// than holding the watcher up.
-pub(crate) const APPROVAL_EVENT_CAPACITY: usize = 64;
 
 /// How many activity events one session's hub buffers for a slow subscriber.
 ///

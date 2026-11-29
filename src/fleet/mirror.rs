@@ -1047,7 +1047,7 @@ mod tests {
     /// is down, and a cancel on the mirror reaches mini.
     #[tokio::test]
     async fn a_delegation_to_another_computer_follows_its_task_there() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         mini.agent_runtime
             .attach_for_test(
@@ -1235,7 +1235,7 @@ mod tests {
     /// What the calling agent is told when the computer it names cannot take the work.
     #[tokio::test]
     async fn a_delegation_that_cannot_start_says_why_and_leaves_no_open_mirror() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         mini.devices
             .lock()
@@ -1369,7 +1369,7 @@ mod tests {
     /// with a command mirror here; its exit code and output tail come back.
     #[tokio::test]
     async fn a_command_on_another_computer_runs_there_without_an_agent() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         mini.devices
             .lock()
@@ -1451,7 +1451,7 @@ mod tests {
     /// unknown, and the mirror here ends with it instead of staying working.
     #[tokio::test]
     async fn a_command_that_ended_unseen_there_ends_here_too() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         mini.devices
             .lock()
@@ -1608,7 +1608,7 @@ mod tests {
     /// or not.
     #[tokio::test]
     async fn a_mirror_whose_create_got_no_answer_finds_its_task_there() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         mini.devices
             .lock()

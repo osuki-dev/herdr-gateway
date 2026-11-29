@@ -57,7 +57,7 @@ mod tests {
 
     #[tokio::test]
     async fn a_device_reads_the_manifest_and_a_stranger_gets_401() {
-        let herdr = FakeHerdr::start(vec!["x"], None);
+        let herdr = FakeHerdr::start(vec!["x"]);
         let state = output_state(&herdr);
         let (status, body) = get_self(&state, Some("token")).await;
         assert_eq!(status, StatusCode::OK, "{body}");

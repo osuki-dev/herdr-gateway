@@ -47,10 +47,9 @@ use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 use super::keys::{unknown_key, KeyBase, KeyChord, KeyboardVocabulary, NamedKey};
 use super::{
-    Agent, AgentStatus, BackendActivity, BackendActivityStream, BackendError, BackendFuture,
-    BackendKind, BackendMetadata, CreateTab, CreateWorkspace, OutputSource, Pane, PaneId,
-    PaneOutput, ReadPane, SendTextMode, SplitPane, Tab, TabId, TerminalBackend, Workspace,
-    WorkspaceId,
+    BackendActivity, BackendActivityStream, BackendError, BackendFuture, BackendKind,
+    BackendMetadata, CreateTab, CreateWorkspace, OutputSource, Pane, PaneId, PaneOutput, ReadPane,
+    SendTextMode, SplitPane, Tab, TabId, TerminalBackend, Workspace, WorkspaceId,
 };
 
 /// The protocol generation this client speaks. A server reporting another is
@@ -516,7 +515,6 @@ impl HerdrCoreBackend {
             revision: Some(term.turn),
             foreground_command: term.foreground_command(),
             agent: None,
-            agent_status: AgentStatus::Unknown,
             max_offset_from_bottom: None,
             viewport_rows: Some(u32::from(term.rows)),
             alternate_on: Some(term.full_screen),
@@ -722,7 +720,6 @@ impl TerminalBackend for HerdrCoreBackend {
                     active_tab_id: None,
                     tab_count: Some(0),
                     pane_count: Some(0),
-                    agent_status: AgentStatus::Unknown,
                     repo_root: None,
                     checkout_path: None,
                 }]);
@@ -751,7 +748,6 @@ impl TerminalBackend for HerdrCoreBackend {
                         active_tab_id: Some(TabId::new(members[0].tab_id())),
                         tab_count: Some(u32::try_from(tabs.len()).unwrap_or(u32::MAX)),
                         pane_count: Some(u32::try_from(members.len()).unwrap_or(u32::MAX)),
-                        agent_status: AgentStatus::Unknown,
                         repo_root: None,
                         checkout_path: members[0].effective_cwd(),
                         id: WorkspaceId::new(ws_id),
@@ -800,12 +796,6 @@ impl TerminalBackend for HerdrCoreBackend {
 
     fn list_panes_for_liveness(&self) -> BackendFuture<'_, Vec<Pane>> {
         Box::pin(self.panes(None))
-    }
-
-    fn list_agents(&self) -> BackendFuture<'_, Vec<Agent>> {
-        // No agent detection on this backend: an honest empty list, so the
-        // snapshot and the agents plane carry on with the other backends.
-        Box::pin(async { Ok(Vec::new()) })
     }
 
     fn get_pane<'a>(&'a self, id: &'a PaneId) -> BackendFuture<'a, Pane> {
@@ -884,7 +874,6 @@ impl TerminalBackend for HerdrCoreBackend {
                 active_tab_id: Some(TabId::new(term.tab_id())),
                 tab_count: Some(1),
                 pane_count: Some(1),
-                agent_status: AgentStatus::Unknown,
                 repo_root: None,
                 checkout_path: term.effective_cwd(),
             })

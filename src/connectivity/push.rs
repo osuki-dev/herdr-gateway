@@ -149,7 +149,6 @@ pub(crate) struct AgentPushNotification {
 pub(crate) enum AgentNotice {
     ApprovalPending,
     AgentBlocked,
-    AgentInputRequired,
     AgentCompleted,
 }
 
@@ -204,25 +203,7 @@ pub(crate) struct PushDetail {
 /// A glance's worth of the agent's question.
 pub(crate) const MAX_PUSH_QUESTION_CHARS: usize = 120;
 
-/// Three answers is what a notification's action row shows; a menu with more
-/// is one the user opens the app for.
-pub(crate) const MAX_PUSH_OPTIONS: usize = 3;
-
-pub(crate) const MAX_PUSH_OPTION_CHARS: usize = 40;
-
 impl PushDetail {
-    pub(crate) fn from_approval(approval: &approvals::Approval) -> Self {
-        Self {
-            question: truncate(approval.prompt.trim(), MAX_PUSH_QUESTION_CHARS),
-            option_labels: approval
-                .options
-                .iter()
-                .take(MAX_PUSH_OPTIONS)
-                .map(|option| truncate(option.label.trim(), MAX_PUSH_OPTION_CHARS))
-                .collect(),
-        }
-    }
-
     /// A question with no answers to offer, such as a form's title; `None`
     /// when there is no question to quote.
     pub(crate) fn from_question(question: &str) -> Option<Self> {
@@ -291,7 +272,6 @@ impl AgentPushNotice {
                 ("Approval needed", "{name} is waiting for your approval.")
             }
             AgentNotice::AgentBlocked => ("Agent blocked", "{name} needs your input."),
-            AgentNotice::AgentInputRequired => ("Needs your input", "{name} needs your input."),
             AgentNotice::AgentCompleted => ("Agent done", "{name} finished running."),
         };
         // Title carries which server so a multi-server user knows where to

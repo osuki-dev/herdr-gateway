@@ -36,6 +36,7 @@ pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
     // \"editor_command\": \"code\",
     // \"files_in_editor\": false,
     // \"close_to_tray\": false,
+    // \"flat_tool_calls\": false, // true: every tool call its own timeline row
     // \"gateway_local_only\": false,
     // \"terminal_open_mode\": \"docked\" // \"docked\" | \"split\" | \"floating\"
   },
@@ -290,6 +291,9 @@ pub struct General {
     /// Closing the window keeps Muqun running behind its status icon
     /// (where there is one); off quits.
     pub close_to_tray: bool,
+    /// Every tool call its own timeline row; off (the default) folds each
+    /// run of calls between two messages into one line.
+    pub flat_tool_calls: bool,
     /// The first-run welcome was seen (or skipped).
     pub welcomed: bool,
     /// Use Desktop without automatically provisioning a local Gateway.
@@ -932,6 +936,7 @@ pub enum ConfigEdit {
     WindowOpacity(Option<f32>),
     Notifications(bool),
     CloseToTray(bool),
+    FlatToolCalls(bool),
     /// The command palette's recent commands, newest first.
     RecentCommands(Vec<String>),
     RememberSubagent(SubagentContext),
@@ -1085,6 +1090,7 @@ impl ConfigEdit {
             | Self::WindowOpacity(_)
             | Self::Notifications(_)
             | Self::CloseToTray(_)
+            | Self::FlatToolCalls(_)
             | Self::Voice(_)
             | Self::EditorCommand(_)
             | Self::DefaultCwd(_)
@@ -1141,6 +1147,7 @@ impl DesktopConfig {
             }
             ConfigEdit::Notifications(on) => self.notifications.enabled = on,
             ConfigEdit::CloseToTray(on) => self.general.close_to_tray = on,
+            ConfigEdit::FlatToolCalls(on) => self.general.flat_tool_calls = on,
             ConfigEdit::RecentCommands(list) => self.ui.recent_commands = list,
             ConfigEdit::RememberSubagent(context) => {
                 if context.asid.trim().is_empty()
@@ -1437,6 +1444,7 @@ pub struct UserGeneral {
     pub editor: crate::platform::editors::Editor,
     pub files_in_editor: bool,
     pub close_to_tray: bool,
+    pub flat_tool_calls: bool,
     pub gateway_local_only: bool,
     pub terminal_open_mode: TerminalOpenMode,
 }
@@ -1939,6 +1947,7 @@ impl DesktopConfig {
                 editor: user.general.editor,
                 files_in_editor: user.general.files_in_editor,
                 close_to_tray: user.general.close_to_tray,
+                flat_tool_calls: user.general.flat_tool_calls,
                 welcomed: ui_state.welcomed,
                 gateway_local_only: user.general.gateway_local_only,
                 announced_desktop_update: ui_state.announced_desktop_update,
@@ -2001,6 +2010,7 @@ impl DesktopConfig {
                 editor: self.general.editor,
                 files_in_editor: self.general.files_in_editor,
                 close_to_tray: self.general.close_to_tray,
+                flat_tool_calls: self.general.flat_tool_calls,
                 gateway_local_only: self.general.gateway_local_only,
                 terminal_open_mode: self.ui.terminal_open_mode,
             },
@@ -2055,6 +2065,7 @@ impl DesktopConfig {
         self.general.editor = user.general.editor;
         self.general.files_in_editor = user.general.files_in_editor;
         self.general.close_to_tray = user.general.close_to_tray;
+        self.general.flat_tool_calls = user.general.flat_tool_calls;
         self.general.gateway_local_only = user.general.gateway_local_only;
         self.ui.terminal_open_mode = user.general.terminal_open_mode;
         self.appearance = user.appearance;

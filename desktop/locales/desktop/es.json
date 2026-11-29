@@ -1002,12 +1002,12 @@
   "Changed files": "Changed files",
   "View diff": "View diff",
   "No changed files captured yet.": "No changed files captured yet.",
-  "Waiting for approval": "Waiting for approval",
+  "Waiting for approval": "Esperando aprobación",
   "Pending start": "Pending start",
   "Waiting for session assignment…": "Waiting for session assignment…",
   "Active tool": "Active tool",
   "changed files": "changed files",
-  "tool calls": "tool calls",
+  "tool calls": "llamadas a herramientas",
   "Enter session": "Enter session",
   "Review action": "Review action",
   "Gate: Coding": "Gate: Coding",
@@ -1470,5 +1470,9 @@
   "config.json syntax is valid again.": "config.json syntax is valid again.",
   "Share this code with another Gateway to link it.": "Share this code with another Gateway to link it.",
   "Expires in ~1 minute.": "Expires in ~1 minute.",
-  "Expires in ~{min} minutes.": "Expires in ~{min} minutes."
+  "Expires in ~{min} minutes.": "Expires in ~{min} minutes.",
+  "tool call": "llamada a herramienta",
+  "Group tool calls": "Agrupar llamadas a herramientas",
+  "Tool calls between two messages fold into one line that shows the latest call; click it for the full list.": "Las llamadas a herramientas entre dos mensajes se agrupan en una línea que muestra la última; haz clic para ver la lista completa.",
+  "Show the first failed call": "Mostrar la primera llamada fallida"
 }

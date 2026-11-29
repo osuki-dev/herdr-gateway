@@ -13,7 +13,7 @@ use rune_kit::{context_menu, Kit, MenuItem, ScrollBar};
 use super::Tcx;
 use crate::model::activity::{self, Block};
 use crate::model::tool_view as tv;
-use crate::ui::timeline::{group_key, SessionTimeline};
+use crate::ui::timeline::SessionTimeline;
 use crate::ui::UiState;
 
 /// The row open in the pane.
@@ -60,10 +60,14 @@ fn walkable(tl: &SessionTimeline) -> Vec<(String, usize)> {
                 }
             }
             Block::Group { start, end } => {
-                let key = group_key(&tl.items[start]);
-                let open = tl.is_open(&key, false);
-                out.push((key, b));
-                if open {
+                let key = tl.block_key(b).unwrap_or_default().to_string();
+                // A group of one is that call's plain row.
+                let folded = tl.group_stats(&key, start, end).members > 1;
+                let open = folded && tl.is_open(&key, false);
+                if folded {
+                    out.push((key, b));
+                }
+                if open || !folded {
                     for item in &tl.items[start..end] {
                         if !activity::invisible(item) {
                             out.push((item.id.clone(), b));
@@ -78,10 +82,7 @@ fn walkable(tl: &SessionTimeline) -> Vec<(String, usize)> {
 
 /// The virtual list's key of block `b` (what scrolling reveals).
 fn block_key(tl: &SessionTimeline, b: usize) -> Option<String> {
-    match *tl.blocks.get(b)? {
-        Block::Item(i) => Some(tl.items[i].id.clone()),
-        Block::Group { start, .. } => Some(group_key(&tl.items[start])),
-    }
+    tl.block_key(b).map(str::to_string)
 }
 
 fn item<'a>(tl: &'a SessionTimeline, id: &str) -> Option<&'a TimelineItem> {
@@ -227,13 +228,16 @@ impl UiState {
             return true;
         }
         let here = tl.selected.as_ref().and_then(|sel| {
-            tl.blocks.iter().position(|block| match *block {
-                Block::Item(i) => &tl.items[i].id == sel,
-                Block::Group { start, end } => {
-                    &group_key(&tl.items[start]) == sel
-                        || tl.items[start..end].iter().any(|i| &i.id == sel)
-                }
-            })
+            tl.blocks
+                .iter()
+                .enumerate()
+                .position(|(b, block)| match *block {
+                    Block::Item(i) => &tl.items[i].id == sel,
+                    Block::Group { start, end } => {
+                        tl.block_key(b) == Some(sel.as_str())
+                            || tl.items[start..end].iter().any(|i| &i.id == sel)
+                    }
+                })
         });
         let target = match (here, forward) {
             (None, _) => *words.last().unwrap_or(&0),
@@ -290,13 +294,18 @@ impl UiState {
         let Some(sel) = tl.selected.clone() else {
             return false;
         };
-        let key = tl.blocks.iter().find_map(|block| match *block {
-            Block::Group { start, end } => {
-                let key = group_key(&tl.items[start]);
-                (key == sel || tl.items[start..end].iter().any(|i| i.id == sel)).then_some(key)
-            }
-            _ => None,
-        });
+        let key = tl
+            .blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| match *block {
+                Block::Group { start, end } => {
+                    let key = tl.block_key(b)?.to_string();
+                    let held = key == sel || tl.items[start..end].iter().any(|i| i.id == sel);
+                    (held && tl.group_stats(&key, start, end).members > 1).then_some(key)
+                }
+                _ => None,
+            });
         match key {
             Some(key) => {
                 self.toggle_group(&asid, &key, tx);

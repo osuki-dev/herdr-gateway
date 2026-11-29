@@ -425,8 +425,7 @@ impl UiState {
             }
             // Not found: the oldest row loaded when more is upstream, else
             // the row nearest in time.
-            None if !tl.earlier_exhausted => match tl.blocks.first().and_then(|b| block_key(tl, b))
-            {
+            None if !tl.earlier_exhausted => match tl.block_key(0).map(str::to_string) {
                 Some(key) => key,
                 None => {
                     self.jump = None;
@@ -462,14 +461,18 @@ pub(super) fn locate(
     message_id: &str,
 ) -> Option<String> {
     let find = |hit: &dyn Fn(&muqun_gateway::agents::TimelineItem) -> bool| {
-        tl.blocks.iter().find_map(|b| match *b {
-            Block::Item(i) => tl.items.get(i).filter(|it| hit(it)).map(|it| it.id.clone()),
-            Block::Group { start, end } => tl
-                .items
-                .get(start..end)
-                .filter(|run| run.iter().any(hit))
-                .map(|run| super::timeline::group_key(&run[0])),
-        })
+        tl.blocks
+            .iter()
+            .enumerate()
+            .find_map(|(b, block)| match *block {
+                Block::Item(i) => tl.items.get(i).filter(|it| hit(it)).map(|it| it.id.clone()),
+                Block::Group { start, end } => tl
+                    .items
+                    .get(start..end)
+                    .filter(|run| run.iter().any(hit))
+                    .and_then(|_| tl.block_key(b))
+                    .map(str::to_string),
+            })
     };
     (!item_id.is_empty())
         .then(|| find(&|it| it.id == item_id))
@@ -481,24 +484,18 @@ pub(super) fn locate(
         })
 }
 
-fn block_key(tl: &super::timeline::SessionTimeline, b: &Block) -> Option<String> {
-    match *b {
-        Block::Item(i) => tl.items.get(i).map(|it| it.id.clone()),
-        Block::Group { start, .. } => tl.items.get(start).map(super::timeline::group_key),
-    }
-}
-
 /// The row whose time is closest to `time_ms`.
 fn nearest(tl: &super::timeline::SessionTimeline, time_ms: u64) -> Option<String> {
     let first = |b: &Block| match *b {
         Block::Item(i) | Block::Group { start: i, .. } => tl.items.get(i),
     };
-    let b = tl
+    let (at, _) = tl
         .blocks
         .iter()
-        .filter(|b| first(b).is_some())
-        .min_by_key(|b| first(b).map_or(u64::MAX, |it| it.updated_ms.abs_diff(time_ms)))?;
-    block_key(tl, b)
+        .enumerate()
+        .filter(|(_, b)| first(b).is_some())
+        .min_by_key(|(_, b)| first(b).map_or(u64::MAX, |it| it.updated_ms.abs_diff(time_ms)))?;
+    tl.block_key(at).map(str::to_string)
 }
 
 fn row_key(row: &Cursor) -> String {

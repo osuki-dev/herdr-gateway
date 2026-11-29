@@ -74,6 +74,11 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
             tr_ref(language, "Text and code use the editor below; images keep the built-in preview."),
             flag(k, "files-in-editor", s.cfg.general.files_in_editor, tr_ref(language, "Enabled"),
                 |s| s.edit(ConfigEdit::FilesInEditor(!s.cfg.general.files_in_editor))))]),
+        group(k, "general-timeline", tr_ref(language, "Timeline"), vec![row(k, "group-tool-calls",
+            tr_ref(language, "Group tool calls"),
+            tr_ref(language, "Tool calls between two messages fold into one line that shows the latest call; click it for the full list."),
+            flag(k, "group-tool-calls", !s.cfg.general.flat_tool_calls, tr_ref(language, "Enabled"),
+                |s| s.edit(ConfigEdit::FlatToolCalls(!s.cfg.general.flat_tool_calls))))]),
         group(k, "general-terminal", tr_ref(language, "Terminal"), vec![row(
             k, "terminal-open-mode",
             tr_ref(language, "Default terminal placement"),

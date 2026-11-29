@@ -180,6 +180,14 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// `AgentSessionManager`'s 30s `AccountLimitsCache` invalidates immediately.
     const USES_LIVE_LIMITS_EPOCH: bool = false;
     fn observe_authenticate(_store: &ObservedLimitsStore, _result: &Value) {}
+    /// An opaque key of the account the agent's single stored login names
+    /// now, which a child started now runs as. A child started as another
+    /// account than the limits read last saw ([`ObservedLimitsStore::account`])
+    /// is retired once idle (`retire_idle`): `agy` writes the login it holds
+    /// back to the shared slot, so a kept child would bring an old login back.
+    fn signed_in_account<'a>(_stop: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
     fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
     fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
@@ -600,6 +608,23 @@ impl ObservedLimitsStore {
         self.epoch.load(Ordering::Acquire)
     }
 
+    /// The account the stored login named at the last limits read.
+    pub fn account(&self) -> Option<u64> {
+        self.read(|state| state.get("account").and_then(Value::as_u64))
+    }
+
+    pub fn record_account(&self, account: u64) {
+        self.update(|state| {
+            if !state.is_object() {
+                *state = json!({});
+            }
+            let Some(root) = state.as_object_mut() else {
+                return false;
+            };
+            root.insert("account".into(), json!(account)) != Some(json!(account))
+        });
+    }
+
     pub fn update(&self, f: impl FnOnce(&mut Value) -> bool) {
         let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
         if f(&mut guard) {
@@ -622,6 +647,8 @@ struct Session {
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
     limits_store: Arc<ObservedLimitsStore>,
+    /// The account the child was started as (`P::signed_in_account`).
+    account: Option<u64>,
     /// Where the model selected in this session is remembered.
     store: Option<Arc<crate::platform::store::sqlite::SqliteStore>>,
     prompt_capabilities: PromptCapabilities,
@@ -3257,6 +3284,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.commands_observed.store(true, Ordering::Release);
         }
         state.last_activity = tokio::time::Instant::now();
+        let account = P::signed_in_account(&self.stop).await.ok().flatten();
         let session = Arc::new(Session {
             client,
             state: Mutex::new(state),
@@ -3276,6 +3304,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             native_capabilities: capabilities,
             commands_observed: self.commands_observed.clone(),
             limits_store: self.limits_store.clone(),
+            account,
             store: self.store.get().cloned(),
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
@@ -4637,7 +4666,18 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        let window = Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire));
+        // A child started as an account the login no longer names is let go
+        // as soon as it is idle, not after the warm window.
+        let signed_out = session.account.is_some()
+            && session
+                .limits_store
+                .account()
+                .is_some_and(|now| Some(now) != session.account);
+        let window = if signed_out {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
+        };
         let (id, acp_id, directory, evidence, baseline) = {
             let state = session.state.lock().await;
             let warm = Warm {

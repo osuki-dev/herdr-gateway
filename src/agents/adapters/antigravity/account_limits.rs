@@ -56,6 +56,41 @@ pub(crate) struct ResolvedCredential {
     pub access_token: String,
     pub has_refresh_token: bool,
     pub project_id: Option<String>,
+    /// Which account the login is (`account_key`), never the address.
+    pub account: Option<u64>,
+}
+
+/// An opaque key of the account a stored login names (its
+/// `id_token_email`), to compare logins without keeping the address.
+fn account_key(root: &serde_json::Map<String, Value>) -> Option<u64> {
+    use std::hash::{Hash as _, Hasher as _};
+    let email = root
+        .get("id_token_email")
+        .or_else(|| root.get("token")?.get("id_token_email"))?
+        .as_str()?
+        .trim()
+        .to_ascii_lowercase();
+    if email.is_empty() {
+        return None;
+    }
+    let mut hasher = std::collections::hash_map::DefaultHasher::new();
+    email.hash(&mut hasher);
+    Some(hasher.finish())
+}
+
+/// The account `agy` signs in as when started now: the login it reads at
+/// start, resolved as for limits.
+pub(crate) async fn signed_in_account(stop: &CancellationToken) -> Option<u64> {
+    match resolve_credential(
+        &TestOverrides::default(),
+        crate::tasks::domain::now_ms(),
+        stop,
+    )
+    .await
+    {
+        CredentialState::Ready(credential) => credential.account,
+        _ => None,
+    }
 }
 
 #[derive(Debug, Clone)]
@@ -298,6 +333,7 @@ pub(crate) fn parse_stored_token(
         access_token,
         has_refresh_token,
         project_id,
+        account: account_key(root),
     })
 }
 
@@ -1046,7 +1082,13 @@ pub(crate) async fn read_account_limits(
     }
 
     let cred = match resolve_credential(ov, now_ms, stop).await {
-        CredentialState::Ready(c) => c,
+        CredentialState::Ready(c) => {
+            // Children started as another account retire once idle.
+            if let Some(account) = c.account {
+                store.record_account(account);
+            }
+            c
+        }
         CredentialState::Expired { has_refresh_token } => {
             let live = account_limits_at(store, None, now_ms);
             if live.status == "available" {

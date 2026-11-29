@@ -1283,3 +1283,69 @@ async fn launch_bypass_auto_approve_persists_across_driver_restart() {
     );
     drv3.shutdown().await;
 }
+
+/// The account the fake stored login names now (`signed_in_account`).
+static SIGNED_IN: AtomicU64 = AtomicU64::new(1);
+
+struct AccountFixture;
+impl AcpProvider for AccountFixture {
+    const KIND: &'static str = "fx";
+    const LABEL: &'static str = "Account fixture";
+    const ARGS: &'static [&'static str] = &["acp"];
+    const REQUIRE_MESSAGE_ID: bool = true;
+    const MODEL_SELECTION: bool = true;
+    const IDLE_RETIREMENT: bool = true;
+    fn recovery_snapshot<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        id: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, NativeSnapshot> {
+        RecoverableFixture::recovery_snapshot(binary, directory, id, stop)
+    }
+    fn signed_in_account<'a>(_: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(Some(SIGNED_IN.load(Ordering::Acquire))) })
+    }
+}
+
+/// A child started before the user signed in as someone else is let go as
+/// soon as it is idle, well inside its warm window, so it cannot write the
+/// old login back; the session's next child starts as the new account.
+#[tokio::test]
+async fn an_idle_child_of_a_replaced_login_is_retired() {
+    let fixture = Fixture::new().await;
+    SIGNED_IN.store(1, Ordering::Release);
+    let driver = AcpDriver::<AccountFixture>::new(
+        fixture.driver.binary.clone(),
+        fixture.driver.default_directory.clone(),
+        Arc::new(MemoryMirror::for_agent("fx")),
+        broadcast::channel(256).0,
+    );
+    driver.set_idle_timeout(Duration::from_secs(3600));
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "hello", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    let sweep = || async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // The limits read sees the same login: the child stays warm.
+    driver.limits_store.record_account(1);
+    sweep().await;
+    assert!(driver.retained(&id).is_some());
+    // The user signed in as another account.
+    SIGNED_IN.store(2, Ordering::Release);
+    driver.limits_store.record_account(2);
+    sweep().await;
+    dormant(&driver, &id).await;
+    driver.prepare_selected_session(&id).await.unwrap();
+    assert_eq!(driver.retained(&id).unwrap().account, Some(2));
+    driver.shutdown().await;
+}

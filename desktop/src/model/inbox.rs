@@ -351,6 +351,7 @@ pub enum Update {
     },
     /// Every agent's configuration, as the gateway stores it now.
     AgentConfigLoaded(Result<crate::hub::AgentConfigs, String>),
+    TerminalAccessLoaded(Result<crate::hub::TerminalAccess, String>),
     /// The gateway answered a configuration change (then it is re-read).
     AgentConfigWritten {
         kind: String,

@@ -1,5 +1,7 @@
 //! Terminal business domain: workspaces, panes, multiplexers, and terminal I/O.
 
+#[cfg(unix)]
+pub(crate) mod access;
 pub mod backend;
 pub mod command_catalog;
 pub mod composer;

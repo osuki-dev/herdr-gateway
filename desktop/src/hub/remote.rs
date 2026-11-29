@@ -48,6 +48,8 @@ const AGENT_VISIBILITY_CAPABILITY: &str = "agent_visibility";
 const AGENT_SIGNIN_CAPABILITY: &str = "agent_signin_state";
 /// The capability `GET /api/agents/config` and `PATCH /api/agents/{kind}/config` come with.
 const AGENT_CONFIG_CAPABILITY: &str = "agent_config_v1";
+/// `GET`/`POST /api/system/terminal-access` (macOS folder access of terminals).
+const TERMINAL_ACCESS_CAPABILITY: &str = "terminal_access_v1";
 /// The capability `GET /api/search` comes with.
 const SEARCH_CAPABILITY: &str = "session_search_v1";
 /// The capability `/api/mcp/upstreams*` comes with.
@@ -1022,6 +1024,33 @@ impl SessionHub for RemoteHub {
                 )
                 .await,
             )
+        })
+    }
+
+    fn terminal_access(&self, check: bool) -> HubFuture<'_, super::TerminalAccess> {
+        Box::pin(async move {
+            if !self.has_capability(TERMINAL_ACCESS_CAPABILITY).await? {
+                return Ok(super::TerminalAccess::default());
+            }
+            let json = if check {
+                self.call(
+                    Method::POST,
+                    &["api", "system", "terminal-access", "check"],
+                    &[],
+                    None,
+                )
+                .await?
+            } else {
+                self.call(
+                    Method::GET,
+                    &["api", "system", "terminal-access"],
+                    &[],
+                    None,
+                )
+                .await?
+            };
+            serde_json::from_value(json)
+                .map_err(|error| HubError::Agent(AgentError::Unsupported(error.to_string())))
         })
     }
 

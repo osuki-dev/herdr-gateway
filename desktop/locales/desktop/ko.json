@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "{computers}에서 불러오는 중…",
   "Too large to show here": "너무 커서 여기에 표시할 수 없음",
   "Open in viewer": "뷰어에서 열기",
-  "Load picture": "그림 불러오기"
+  "Load picture": "그림 불러오기",
+  "Terminal access to your folders": "폴더에 대한 터미널 접근",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "사용자나 에이전트가 Muqun 터미널에서 실행하는 명령은 허용하기 전까지 문서, 데스크탑, 다운로드 폴더와 외장 디스크를 열 수 없습니다. macOS는 장소마다 한 번씩 묻습니다.",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "macOS는 확인 창과 설정에서 이 터미널을 “Muqun Terminal”이라고 부릅니다.",
+  "Allow now…": "지금 허용…",
+  "Open Privacy & Security": "개인정보 보호 및 보안 열기",
+  "Answer the macOS prompts that appear now.": "지금 나타나는 macOS 확인 창에 응답하세요.",
+  "Allowed": "허용됨",
+  "Not allowed": "허용되지 않음",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "시스템 설정 → 개인정보 보호 및 보안 → 파일 및 폴더에서 켜세요.",
+  "Not found": "찾을 수 없음",
+  "Not checked yet": "아직 확인하지 않음",
+  "No answer yet": "아직 응답 없음",
+  "Documents": "문서",
+  "Downloads": "다운로드",
+  "External disk": "외장 디스크",
+  "Desktop folder": "데스크탑"
 }

@@ -1498,5 +1498,21 @@
   "Loading from {computers}…": "Loading from {computers}…",
   "Too large to show here": "Too large to show here",
   "Open in viewer": "Open in viewer",
-  "Load picture": "Load picture"
+  "Load picture": "Load picture",
+  "Terminal access to your folders": "Terminal access to your folders",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "In its prompts and settings macOS calls the terminal “Muqun Terminal”.",
+  "Allow now…": "Allow now…",
+  "Open Privacy & Security": "Open Privacy & Security",
+  "Answer the macOS prompts that appear now.": "Answer the macOS prompts that appear now.",
+  "Allowed": "Allowed",
+  "Not allowed": "Not allowed",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "Turn it on in System Settings → Privacy & Security → Files and Folders.",
+  "Not found": "Not found",
+  "Not checked yet": "Not checked yet",
+  "No answer yet": "No answer yet",
+  "Documents": "Documents",
+  "Downloads": "Downloads",
+  "External disk": "External disk",
+  "Desktop folder": "Desktop"
 }

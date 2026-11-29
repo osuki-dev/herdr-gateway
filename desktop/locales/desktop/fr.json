@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "Chargement depuis {computers}…",
   "Too large to show here": "Trop volumineux pour être affiché ici",
   "Open in viewer": "Ouvrir dans la visionneuse",
-  "Load picture": "Charger l’image"
+  "Load picture": "Charger l’image",
+  "Terminal access to your folders": "Accès du terminal à vos dossiers",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "Les commandes que vous ou vos agents lancez dans les terminaux Muqun ne peuvent ouvrir vos dossiers Documents, Bureau et Téléchargements et les disques externes qu’après votre autorisation. macOS demande une fois pour chaque emplacement.",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "Dans ses demandes et ses réglages, macOS appelle le terminal « Muqun Terminal ».",
+  "Allow now…": "Autoriser maintenant…",
+  "Open Privacy & Security": "Ouvrir Confidentialité et sécurité",
+  "Answer the macOS prompts that appear now.": "Répondez aux demandes de macOS qui apparaissent maintenant.",
+  "Allowed": "Autorisé",
+  "Not allowed": "Non autorisé",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "Activez-le dans Réglages Système → Confidentialité et sécurité → Fichiers et dossiers.",
+  "Not found": "Introuvable",
+  "Not checked yet": "Pas encore vérifié",
+  "No answer yet": "Pas encore de réponse",
+  "Documents": "Documents",
+  "Downloads": "Téléchargements",
+  "External disk": "Disque externe",
+  "Desktop folder": "Bureau"
 }

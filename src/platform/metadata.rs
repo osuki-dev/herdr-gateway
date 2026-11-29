@@ -223,6 +223,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
 /// machine (loopback, assistant token). Also `transports.mcp` in discovery.
 /// Conditional on `mcp.enabled`, because switching it off removes the route.
 pub(crate) const MCP_SERVER_CAPABILITY: &str = "mcp_server";
+/// `GET`/`POST /api/system/terminal-access`: macOS folder access of terminals.
+pub(crate) const TERMINAL_ACCESS_CAPABILITY: &str = "terminal_access_v1";
 
 /// Captured-history checkpoints are kept on disk and recovered after a
 /// restart. Conditional on `history.storage: sqlite`, because with `memory`
@@ -292,6 +294,9 @@ pub(crate) fn gateway_capabilities(
     }
     if mcp_enabled {
         capabilities.push(MCP_SERVER_CAPABILITY);
+    }
+    if cfg!(target_os = "macos") && herdr_core_ready {
+        capabilities.push(TERMINAL_ACCESS_CAPABILITY);
     }
     if history_checkpoints && crate::terminal::backend::PROCESS_IDENTITY_SUPPORTED {
         capabilities.push(HISTORY_CHECKPOINT_CAPABILITY);

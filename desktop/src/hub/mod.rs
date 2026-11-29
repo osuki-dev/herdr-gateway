@@ -695,6 +695,33 @@ pub struct AgentConfigs {
     pub agents: std::collections::BTreeMap<String, serde_json::Map<String, serde_json::Value>>,
 }
 
+/// Which privacy-protected places commands in the gateway's terminals can
+/// open (`GET`/`POST /api/system/terminal-access`, `terminal_access_v1`):
+/// on macOS each one is the user's answer to a system prompt.
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct TerminalAccess {
+    /// The gateway can report it (macOS, `terminal_access_v1`).
+    #[serde(default)]
+    pub supported: bool,
+    /// What macOS calls the terminal service in its prompts and lists.
+    #[serde(default)]
+    pub name: String,
+    /// When the places were last checked; never means not yet asked.
+    #[serde(default)]
+    pub checked_ms: Option<u64>,
+    #[serde(default)]
+    pub locations: Vec<TerminalAccessLocation>,
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Eq, serde::Deserialize)]
+pub struct TerminalAccessLocation {
+    /// `documents`, `desktop`, `downloads` or `volume`.
+    pub id: String,
+    pub path: String,
+    /// `allowed`, `denied`, `missing` or `unknown`.
+    pub state: String,
+}
+
 /// How the gateway answered a configuration change.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum AgentConfigSave {
@@ -839,6 +866,12 @@ pub trait SessionHub: Send + Sync {
                 "agent visibility".into(),
             )))
         })
+    }
+    /// The terminal's folder access; with `check`, the gateway checks each
+    /// place now, which raises the macOS prompts for places not yet
+    /// answered. Unsupported by default.
+    fn terminal_access(&self, _check: bool) -> HubFuture<'_, TerminalAccess> {
+        Box::pin(async { Ok(TerminalAccess::default()) })
     }
     /// Every agent's configuration the gateway stores. Unsupported by default.
     fn agent_config(&self) -> HubFuture<'_, AgentConfigs> {

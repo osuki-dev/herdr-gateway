@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "Загрузка с {computers}…",
   "Too large to show here": "Слишком большой для показа здесь",
   "Open in viewer": "Открыть в просмотрщике",
-  "Load picture": "Загрузить изображение"
+  "Load picture": "Загрузить изображение",
+  "Terminal access to your folders": "Доступ терминала к вашим папкам",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "Команды, которые вы или ваши агенты запускаете в терминалах Muqun, смогут открывать папки «Документы», «Рабочий стол», «Загрузки» и внешние диски только после вашего разрешения. macOS спрашивает один раз для каждого места.",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "В запросах и настройках macOS называет терминал «Muqun Terminal».",
+  "Allow now…": "Разрешить сейчас…",
+  "Open Privacy & Security": "Открыть «Конфиденциальность и безопасность»",
+  "Answer the macOS prompts that appear now.": "Ответьте на запросы macOS, которые появятся сейчас.",
+  "Allowed": "Разрешено",
+  "Not allowed": "Не разрешено",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "Включите в «Системные настройки» → «Конфиденциальность и безопасность» → «Файлы и папки».",
+  "Not found": "Не найдено",
+  "Not checked yet": "Ещё не проверено",
+  "No answer yet": "Ответа пока нет",
+  "Documents": "Документы",
+  "Downloads": "Загрузки",
+  "External disk": "Внешний диск",
+  "Desktop folder": "Рабочий стол"
 }

@@ -15,6 +15,7 @@ pub(crate) mod local_devices;
 pub(crate) mod local_gateway;
 pub(crate) mod remote_computer;
 pub(super) mod revoke_device;
+pub(crate) mod terminal_access;
 pub use diagnostics::DiagnosticFilter;
 pub(super) mod agent_config;
 pub(super) mod agents;
@@ -141,6 +142,7 @@ pub(super) fn open(s: &mut UiState, tab: SettingsTab) {
         SettingsTab::Computers => {
             s.refresh_local_pairings();
             s.refresh_local_gateway_control();
+            s.refresh_terminal_access();
         }
         SettingsTab::Agents => {
             s.refresh_account_limits(false);

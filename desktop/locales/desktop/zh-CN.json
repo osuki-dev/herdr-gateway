@@ -1498,5 +1498,21 @@
   "Loading from {computers}…": "正在从 {computers} 加载…",
   "Too large to show here": "太大，无法在这里显示",
   "Open in viewer": "在查看器中打开",
-  "Load picture": "加载图片"
+  "Load picture": "加载图片",
+  "Terminal access to your folders": "终端对文件夹的访问",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "你或你的代理在 Muqun 终端里运行的命令，需要你允许后才能打开“文稿”“桌面”“下载”文件夹和外置磁盘。macOS 对每个位置只问一次。",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "在提示和设置里，macOS 把这个终端称为“Muqun Terminal”。",
+  "Allow now…": "立即允许…",
+  "Open Privacy & Security": "打开“隐私与安全性”",
+  "Answer the macOS prompts that appear now.": "请回答现在弹出的 macOS 提示。",
+  "Allowed": "已允许",
+  "Not allowed": "未允许",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "请在 系统设置 → 隐私与安全性 → 文件与文件夹 中打开。",
+  "Not found": "未找到",
+  "Not checked yet": "尚未检查",
+  "No answer yet": "尚未回答",
+  "Documents": "文稿",
+  "Downloads": "下载",
+  "External disk": "外置磁盘",
+  "Desktop folder": "桌面"
 }

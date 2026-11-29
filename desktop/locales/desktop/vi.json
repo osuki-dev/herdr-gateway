@@ -1486,5 +1486,21 @@
   "Loading from {computers}…": "Đang tải từ {computers}…",
   "Too large to show here": "Quá lớn để hiển thị ở đây",
   "Open in viewer": "Mở trong trình xem",
-  "Load picture": "Tải ảnh"
+  "Load picture": "Tải ảnh",
+  "Terminal access to your folders": "Quyền truy cập thư mục của terminal",
+  "Commands you or your agents run in Muqun terminals can open your Documents, Desktop and Downloads folders and external disks only after you allow it. macOS asks once for each place.": "Các lệnh bạn hoặc tác tử của bạn chạy trong terminal Muqun chỉ mở được thư mục Tài liệu, Màn hình nền, Tải về và ổ đĩa ngoài sau khi bạn cho phép. macOS hỏi một lần cho mỗi nơi.",
+  "In its prompts and settings macOS calls the terminal “Muqun Terminal”.": "Trong các hộp thoại và cài đặt, macOS gọi terminal này là “Muqun Terminal”.",
+  "Allow now…": "Cho phép ngay…",
+  "Open Privacy & Security": "Mở Quyền riêng tư & Bảo mật",
+  "Answer the macOS prompts that appear now.": "Hãy trả lời các hộp thoại macOS xuất hiện bây giờ.",
+  "Allowed": "Đã cho phép",
+  "Not allowed": "Chưa cho phép",
+  "Turn it on in System Settings → Privacy & Security → Files and Folders.": "Bật trong Cài đặt hệ thống → Quyền riêng tư & Bảo mật → Tệp và thư mục.",
+  "Not found": "Không tìm thấy",
+  "Not checked yet": "Chưa kiểm tra",
+  "No answer yet": "Chưa có câu trả lời",
+  "Documents": "Tài liệu",
+  "Downloads": "Tải về",
+  "External disk": "Ổ đĩa ngoài",
+  "Desktop folder": "Màn hình nền"
 }

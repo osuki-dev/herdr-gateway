@@ -877,6 +877,33 @@ fn server_command(binary: &Path, socket: &Path, env: &[(&str, &Path)]) -> Comman
 /// Run a herdr-core command to completion within `timeout`. Its stderr goes to
 /// an unnamed temporary file, never a pipe: the server it starts may inherit
 /// the descriptor and would hold a pipe open for good.
+/// Run `script` (`sh -c`) as a child of this gateway's terminal server on
+/// `socket` (`herdr-core exec`) and return what it printed. On macOS what it
+/// does is attributed to the terminal service, as a command in a terminal is.
+pub(crate) fn exec_in_server(
+    socket: &Path,
+    root: &Path,
+    script: &str,
+    timeout: Duration,
+) -> anyhow::Result<String> {
+    use std::io::{Read as _, Seek as _};
+    // Never let `exec` start a server of its own.
+    anyhow::ensure!(
+        probe(socket)?.is_some(),
+        "the terminal service is not running"
+    );
+    let binary = materialise(root)?;
+    let mut stdout = tempfile::tempfile()?;
+    let mut cmd = server_command(&binary, socket, &[]);
+    cmd.arg("exec").arg(script).stdout(stdout.try_clone()?);
+    // The script's exit code is its own business; only a failure to run matters.
+    let _ = run(&mut cmd, timeout);
+    let mut text = String::new();
+    stdout.rewind()?;
+    stdout.read_to_string(&mut text)?;
+    Ok(text)
+}
+
 fn run(cmd: &mut Command, timeout: Duration) -> anyhow::Result<()> {
     let mut stderr = tempfile::tempfile()?;
     cmd.stderr(stderr.try_clone()?);

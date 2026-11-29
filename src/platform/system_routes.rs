@@ -3,7 +3,10 @@
 //! Never stops or replaces the running Gateway in-process; validates preflight
 //! conditions first, returns `202 Accepted`, waits 200 ms for the HTTP response
 //! to flush, then spawns a detached CLI child (`update --channel <validated>` or
-//! `restart`) in its own session (`setsid`) with private `0600` log output.
+//! `restart`) with private `0600` log output. Under systemd the child runs in its
+//! own transient scope (`muqun-gateway-<action>-…`), so the control-group kill of
+//! the unit it restarts does not end it before its readiness check and rollback;
+//! elsewhere it runs in its own session (`setsid`). See `scope`.
 
 use std::sync::atomic::Ordering;
 use std::time::Duration;
@@ -129,18 +132,29 @@ fn prepare_detached_command(args: Vec<String>) -> anyhow::Result<PreparedCommand
     })
 }
 
-fn spawn_prepared_command(prepared: PreparedCommand) -> anyhow::Result<tokio::process::Child> {
+fn spawn_prepared_command(
+    prepared: PreparedCommand,
+    placement: &super::scope::Placement,
+) -> anyhow::Result<tokio::process::Child> {
     let err_file = prepared
         .log_file
         .try_clone()
         .context("failed to duplicate log file descriptor")?;
-    let mut command = std::process::Command::new(&prepared.exe);
+    let mut direct = std::process::Command::new(&prepared.exe);
+    direct.args(&prepared.args);
+    let action = prepared.args.first().map_or("action", String::as_str);
+    let unit = super::scope::unique_unit_name(&format!("muqun-gateway-{action}"));
+    let mut command = super::scope::detached_unit(&direct, &unit, placement);
     command
-        .args(&prepared.args)
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::from(prepared.log_file))
         .stderr(std::process::Stdio::from(err_file));
-    super::setup::detach_background_process(&mut command);
+    if placement.is_scope() {
+        tracing::info!(
+            "running detached `{}` as {unit}.scope",
+            prepared.args.join(" ")
+        );
+    }
     tokio::process::Command::from(command)
         .spawn()
         .with_context(|| format!("failed to spawn {}", prepared.exe.display()))
@@ -183,7 +197,7 @@ async fn schedule_detached_command(
         let _claim = claim;
         tokio::time::sleep(DETACHED_SPAWN_DELAY).await;
         let args_desc = prepared.args.join(" ");
-        match spawn_prepared_command(prepared) {
+        match spawn_prepared_command(prepared, &super::scope::Placement::detect()) {
             Ok(mut child) => match child.wait().await {
                 Ok(status) if !status.success() => {
                     tracing::warn!(
@@ -1039,7 +1053,8 @@ mod tests {
             ],
             log_file,
         };
-        let mut child = spawn_prepared_command(prepared).unwrap();
+        let mut child =
+            spawn_prepared_command(prepared, &crate::platform::scope::Placement::Direct).unwrap();
         drop(lock);
         // StateLock must be immediately re-acquirable while the child is still sleeping
         // (proving CLOEXEC prevented fd leakage across exec).

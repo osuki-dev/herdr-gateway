@@ -134,6 +134,33 @@ impl Scratch {
     }
 }
 
+/// A listener on `address` that records every byte it is sent.
+fn squat(address: (&str, u16)) -> std::sync::Arc<std::sync::Mutex<Vec<u8>>> {
+    use std::io::Read as _;
+    let listener = TcpListener::bind(address).unwrap();
+    let received = std::sync::Arc::new(std::sync::Mutex::new(Vec::new()));
+    let sink = received.clone();
+    std::thread::spawn(move || {
+        for stream in listener.incoming().flatten() {
+            let sink = sink.clone();
+            std::thread::spawn(move || {
+                let mut stream = stream;
+                stream
+                    .set_read_timeout(Some(Duration::from_millis(500)))
+                    .unwrap();
+                let mut buffer = [0_u8; 4096];
+                while let Ok(n) = stream.read(&mut buffer) {
+                    if n == 0 {
+                        break;
+                    }
+                    sink.lock().unwrap().extend_from_slice(&buffer[..n]);
+                }
+            });
+        }
+    });
+    received
+}
+
 fn free_port() -> u16 {
     TcpListener::bind("127.0.0.1:0")
         .unwrap()
@@ -190,10 +217,39 @@ fn a_gateway_on_a_non_loopback_address_whose_port_loopback_already_holds_answers
     // Something else on 127.0.0.1 holds the configured port, so the gateway's
     // loopback listener takes another and records it.
     let port = free_port();
-    let _squatter = TcpListener::bind(("127.0.0.1", port)).unwrap();
+    let squatter = squat(("127.0.0.1", port));
     let mut scratch = Scratch::new(&format!("{ip}:{port}"));
     scratch.start();
     scratch.wait_until_answered();
+    scratch.admin_ok().unwrap();
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(
+        squatter.lock().unwrap().is_empty(),
+        "a process squatting the configured port was sent {:?}",
+        String::from_utf8_lossy(&squatter.lock().unwrap())
+    );
+}
+
+/// A record left by a gateway that is gone must not point the admin token at
+/// whatever took its port.
+#[test]
+fn a_stale_record_never_sends_the_admin_token_anywhere() {
+    let Some(ip) = own_address("192.0.2.1:9") else {
+        eprintln!("skipped: this machine has no non-loopback IPv4 address");
+        return;
+    };
+    let port = free_port();
+    let squatter = squat(("127.0.0.1", port));
+    let scratch = Scratch::new(&format!("{ip}:{port}"));
+    fs::write(
+        scratch.root.join("state/local-client.json"),
+        json!({"url": format!("http://127.0.0.1:{port}"), "token": "t", "pid": 999_999})
+            .to_string(),
+    )
+    .unwrap();
+    assert!(scratch.admin_ok().is_err());
+    std::thread::sleep(Duration::from_millis(700));
+    assert!(squatter.lock().unwrap().is_empty());
 }
 
 #[test]

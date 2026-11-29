@@ -590,7 +590,7 @@ pub(crate) fn change_gateway_autostart(enabled: bool) -> anyhow::Result<()> {
         }
         service::install(&service_paths()?)?;
         lifecycle::wait_for(std::time::Duration::from_secs(15), || {
-            Ok(lifecycle::running_pid()?.is_some() && crate::fetch_pending_pairing().is_ok())
+            lifecycle::gateway_ready(None)
         }).context("gateway autostart was installed, but readiness failed; inspect the user service before retrying")?;
         println!("The gateway now starts when you log in, and restarts if it stops.");
     } else {
@@ -720,7 +720,7 @@ pub(crate) fn start_detached_at(exe: &std::path::Path) -> anyhow::Result<()> {
                 state_dir.join(LOG_FILE).display()
             );
         }
-        Ok(lifecycle::running_pid()? == Some(pid) && crate::fetch_pending_pairing().is_ok())
+        lifecycle::gateway_ready(Some(pid))
     });
     if outcome.is_err() {
         // Only the child we just spawned. Never signal a discovered listener or

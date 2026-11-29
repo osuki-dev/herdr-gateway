@@ -3200,21 +3200,19 @@ pub(crate) fn local_management_addr(listen: SocketAddr) -> anyhow::Result<Socket
         return Ok(listen);
     }
     // The loopback listener takes the configured port when it is free, else
-    // another; the gateway publishes the one it got beside the local client
-    // credential, whether or not `/mcp` is enabled.
-    let recorded = super::store::state_dir()
-        .ok()
-        .and_then(|state| std::fs::read_to_string(super::local_client::file_in(&state)).ok())
-        .and_then(|text| serde_json::from_str::<Value>(&text).ok())
-        .and_then(|record| {
-            record["url"]
-                .as_str()?
-                .strip_prefix("http://")?
-                .parse()
-                .ok()
-        })
-        .filter(|address: &SocketAddr| address.ip().is_loopback());
-    Ok(recorded.unwrap_or_else(|| SocketAddr::from(([127, 0, 0, 1], listen.port()))))
+    // another; the running gateway publishes the one it got. The record counts
+    // only for the process that holds the state lock, and nothing is guessed
+    // when there is none: the admin token never goes to an address no gateway
+    // vouched for.
+    let state = super::store::state_dir()?;
+    let Some(owner) = super::lifecycle::running_pid()? else {
+        return Err(crate::cli::local_api::GatewayNotRunning.into());
+    };
+    Some(owner)
+        .and_then(|pid| super::local_client::published_endpoint(&state, pid))
+        .context(format!(
+            "cannot tell where the gateway listening on {listen} answers on this computer: it has not published a loopback address"
+        ))
 }
 
 pub(crate) fn validate_public_url(value: &str) -> anyhow::Result<String> {

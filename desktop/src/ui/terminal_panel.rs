@@ -29,12 +29,23 @@ use super::copy::tr_ref;
 use super::UiState;
 use crate::platform::pty::Exit;
 use crate::term::engine::{Colors, MouseInput, MousePhase, Size};
+use crate::term::gateway_pty::{self, Credentials};
 use crate::term::grid::{CursorShape, Frame, Rgb, Row};
 use crate::term::input::{self, Mods, Route};
+use crate::term::kept_tabs::{self, KeptTab};
 use crate::term::session::{Ended, Msg, Session};
 use crate::theme::color_scheme::ColorScheme;
 
 pub use super::icons::catalog::TERMINAL_WINDOW;
+
+/// What a launch's restore found.
+#[derive(Default)]
+struct Restored {
+    /// Saved tabs their Gateway still runs: reattached.
+    reattach: Vec<KeptTab>,
+    /// Saved tabs whose Gateway could not answer: kept for later.
+    keep: Vec<KeptTab>,
+}
 
 /// One tab within the terminal panel.
 #[derive(Debug, Clone)]
@@ -174,6 +185,18 @@ pub struct TermPanel {
     wheel: f32,
     /// Where the context menu opened, while it is open.
     pub menu_at: Option<rune::PointerPress>,
+    /// This computer's Gateway, read again on every (re)connect. Tests
+    /// never reach one.
+    pub gateway: Credentials,
+    /// The saved tabs being checked against their Gateways, until the
+    /// answer is in (see [`kept_tabs`]).
+    restoring: Option<std::sync::Arc<std::sync::Mutex<Option<Restored>>>>,
+    restore_tried: bool,
+    /// Saved tabs a Gateway could not answer for at launch: kept for the
+    /// next one, never forgotten unseen.
+    unrestored: Vec<KeptTab>,
+    /// The tabs as last written.
+    saved_tabs: Vec<KeptTab>,
     /// What the panel sent the shell, for the routing test.
     #[cfg(test)]
     pub sent_log: std::cell::RefCell<Vec<String>>,
@@ -210,6 +233,15 @@ impl TermPanel {
             sent: None,
             wheel: 0.0,
             menu_at: None,
+            gateway: if cfg!(test) {
+                gateway_pty::nowhere()
+            } else {
+                gateway_pty::this_computer()
+            },
+            restoring: None,
+            restore_tried: false,
+            unrestored: Vec::new(),
+            saved_tabs: Vec::new(),
             #[cfg(test)]
             sent_log: Default::default(),
         }
@@ -335,7 +367,9 @@ fn ended_well(ended: Ended, lived: std::time::Duration) -> bool {
     match ended {
         Ended::Shell(Exit::Code(0)) => true,
         Ended::Shell(Exit::Code(_)) => lived >= EARLY,
-        Ended::Shell(Exit::Signal(_)) | Ended::Broken => false,
+        Ended::Shell(Exit::Signal(_)) | Ended::Broken | Ended::Refused { .. } | Ended::Lost(_) => {
+            false
+        }
     }
 }
 
@@ -1618,129 +1652,213 @@ impl UiState {
     }
 
     pub(crate) fn start_terminal(&mut self) {
+        if self.term.restoring.is_some() {
+            return;
+        }
+        if !self.term.restore_tried
+            && self.term.fixture.is_none()
+            && self.term.session.is_none()
+            && self.term.tabs.is_empty()
+            && self.term.waker.is_some()
+        {
+            self.term.restore_tried = true;
+            if self.begin_restore() {
+                return;
+            }
+        }
         let comp = self.active_session_computer();
         if Self::is_remote_computer_id(&comp) {
             let cwd = self.terminal_cwd();
             self.start_terminal_on(Some(comp), cwd);
             return;
         }
-        #[cfg(unix)]
-        if self.term.fixture.is_none()
-            && self.term.session.is_none()
-            && self.term.tabs.is_empty()
-            && self.term.waker.is_some()
-        {
-            let waker = self.term.waker.clone().unwrap();
-            let fallback_size = self.term.size.unwrap_or(Size {
-                cols: 80,
-                rows: 24,
-                cell_w: 8,
-                cell_h: 17,
-            });
-            let colors = self.term.want.get().unwrap_or_else(|| {
-                colors(
-                    &Kit::neutral(self.dark),
-                    if self.dark {
-                        ColorScheme::Dark
-                    } else {
-                        ColorScheme::Light
-                    },
-                )
-            });
-
-            // 1. Prefer live terminals from Gateway's built-in `herdr-core` server.
-            if let Ok(hc_terms) =
-                muqun_gateway::herdr_core::HcSyncClient::new(None).list_live_terminals()
-            {
-                if !hc_terms.is_empty() {
-                    for term in hc_terms {
-                        let cwd = term.effective_cwd().unwrap_or_else(|| self.terminal_cwd());
-                        let size = Size {
-                            cols: term.cols.max(2),
-                            rows: term.rows.max(2),
-                            cell_w: fallback_size.cell_w,
-                            cell_h: fallback_size.cell_h,
-                        };
-                        if let Ok(session) = Session::start_with_id(
-                            Some(term.address.clone()),
-                            cwd.clone(),
-                            size,
-                            colors,
-                            waker.clone(),
-                        ) {
-                            let id = self.term.next_tab_id;
-                            self.term.next_tab_id += 1;
-                            self.term.tab_sizes.insert(id, size);
-                            self.term.tabs.push(TermTab {
-                                id,
-                                session: Some(session),
-                                frame: None,
-                                cwd,
-                                title: term.display_label(),
-                                pending_command: None,
-                            });
-                        }
-                    }
-                    if !self.term.tabs.is_empty() {
-                        self.term.active_tab = 0;
-                        self.term.session = self.term.tabs[0].session.clone();
-                        self.term.size = None;
-                        self.term.sent = Some(colors);
-                        self.term.error = None;
-                        return;
-                    }
-                }
-            }
-
-            // 2. Legacy fallback: restore sessions from `muqun-desktop --term-daemon` if running.
-            if let Ok(sessions) = crate::term::daemon::SyncDaemonClient::new(None).list_sessions() {
-                let alive: Vec<_> = sessions.into_iter().filter(|s| s.alive).collect();
-                if !alive.is_empty() {
-                    for s_info in alive {
-                        // Replay daemon scrollback at the session's recorded dimensions
-                        // (not a hardcoded 80x24 fallback) so wide TUI statuslines do not
-                        // wrap into garbage before the viewport's real Resize arrives.
-                        let size = Size {
-                            cols: s_info.cols.max(2),
-                            rows: s_info.rows.max(2),
-                            cell_w: fallback_size.cell_w,
-                            cell_h: fallback_size.cell_h,
-                        };
-                        if let Ok(session) = Session::start_with_id(
-                            Some(s_info.id),
-                            s_info.cwd.clone(),
-                            size,
-                            colors,
-                            waker.clone(),
-                        ) {
-                            let id = self.term.next_tab_id;
-                            self.term.next_tab_id += 1;
-                            self.term.tab_sizes.insert(id, size);
-                            self.term.tabs.push(TermTab {
-                                id,
-                                session: Some(session),
-                                frame: None,
-                                cwd: s_info.cwd,
-                                title: None,
-                                pending_command: None,
-                            });
-                        }
-                    }
-                    if !self.term.tabs.is_empty() {
-                        self.term.active_tab = 0;
-                        self.term.session = self.term.tabs[0].session.clone();
-                        // Clear cached viewport size so the very next layout pass reconciles
-                        // the actual pane dimensions against the reattached daemon tab's size.
-                        self.term.size = None;
-                        self.term.sent = Some(colors);
-                        self.term.error = None;
-                        return;
-                    }
-                }
-            }
-        }
         let cwd = self.terminal_cwd();
         self.start_terminal_in(cwd);
+    }
+
+    /// Ask each saved tab's Gateway, off the UI thread, which of them it
+    /// still runs. `false`: nothing was saved.
+    fn begin_restore(&mut self) -> bool {
+        let (Some(file), Some(waker)) = (kept_tabs::file(), self.term.waker.clone()) else {
+            return false;
+        };
+        let saved = kept_tabs::load(&file);
+        if saved.is_empty() {
+            return false;
+        }
+        let mut groups: Vec<(Option<String>, Option<Credentials>, Vec<KeptTab>)> = Vec::new();
+        for tab in saved {
+            if let Some(group) = groups.iter_mut().find(|g| g.0 == tab.computer) {
+                group.2.push(tab);
+                continue;
+            }
+            let credentials = match tab.computer.as_deref() {
+                None => Some(self.term.gateway.clone()),
+                Some(comp) => self.remote_gateway_for(comp).map(gateway_pty::fixed),
+            };
+            groups.push((tab.computer.clone(), credentials, vec![tab]));
+        }
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let answer = slot.clone();
+        std::thread::spawn(move || {
+            let mut restored = Restored::default();
+            if let Ok(rt) = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+            {
+                for (computer, credentials, tabs) in groups {
+                    let Some(credentials) = credentials else {
+                        tracing::info!(
+                            ?computer,
+                            "dropping saved terminals of an unpaired computer"
+                        );
+                        continue;
+                    };
+                    match rt.block_on(kept_tabs::restorable(&credentials, tabs.clone())) {
+                        Ok(found) => restored.reattach.extend(found),
+                        Err(err) => {
+                            tracing::warn!(?computer, "saved terminals not restored now: {err}");
+                            restored.keep.extend(tabs);
+                        }
+                    }
+                }
+            }
+            *answer.lock().unwrap() = Some(restored);
+            waker();
+        });
+        self.term.restoring = Some(slot);
+        true
+    }
+
+    /// Reattach what the restore found, or start a fresh shell.
+    fn finish_restore(&mut self, restored: Restored) {
+        self.term.unrestored = restored.keep;
+        let (Some(waker), true) = (self.term.waker.clone(), self.term.tabs.is_empty()) else {
+            return;
+        };
+        let size = self.term.size.unwrap_or(Size {
+            cols: 80,
+            rows: 24,
+            cell_w: 8,
+            cell_h: 17,
+        });
+        let colors = self.term.want.get().unwrap_or_else(|| {
+            colors(
+                &Kit::neutral(self.dark),
+                if self.dark {
+                    ColorScheme::Dark
+                } else {
+                    ColorScheme::Light
+                },
+            )
+        });
+        for tab in restored.reattach {
+            let started = self
+                .gateway_spec(
+                    tab.computer.as_deref(),
+                    tab.cwd.clone(),
+                    size,
+                    Some(tab.terminal_id.clone()),
+                )
+                .and_then(|spec| {
+                    Session::start_gateway(tab.computer.clone(), spec, colors, waker.clone())
+                });
+            match started {
+                Ok(session) => {
+                    let id = self.term.next_tab_id;
+                    self.term.next_tab_id += 1;
+                    if let Some(comp) = tab.computer {
+                        self.term.remote_tabs.insert(id, comp);
+                    }
+                    self.term.tabs.push(TermTab {
+                        id,
+                        session: Some(session),
+                        frame: None,
+                        cwd: tab.cwd,
+                        title: tab.title,
+                        pending_command: None,
+                    });
+                }
+                Err(err) => tracing::warn!(terminal = tab.terminal_id, "not reattached: {err}"),
+            }
+        }
+        if self.term.tabs.is_empty() {
+            let cwd = self.terminal_cwd();
+            self.start_terminal_in(cwd);
+            return;
+        }
+        self.term.active_tab = 0;
+        self.term.session = self.term.tabs[0].session.clone();
+        // The next layout gives the reattached shells the pane's real size.
+        self.term.size = None;
+        self.term.sent = Some(colors);
+        self.term.error = None;
+    }
+
+    /// Keep the live kept terminals' tabs on disk for the next launch.
+    fn sync_kept_tabs(&mut self) {
+        if self.term.restoring.is_some() {
+            return;
+        }
+        let Some(file) = kept_tabs::file() else {
+            return;
+        };
+        if !self.term.restore_tried {
+            if self.term.tabs.is_empty() {
+                return;
+            }
+            // Tabs opened before any restore: the saved ones wait for the
+            // next launch rather than being overwritten.
+            self.term.restore_tried = true;
+            self.term.unrestored = kept_tabs::load(&file);
+        }
+        let mut now: Vec<KeptTab> = self
+            .term
+            .tabs
+            .iter()
+            .filter_map(|tab| {
+                let session = tab.session.as_ref().filter(|s| s.ended().is_none())?;
+                Some(KeptTab {
+                    terminal_id: session.terminal_id()?,
+                    computer: session.remote_computer.clone(),
+                    cwd: tab.cwd.clone(),
+                    title: tab.title.clone().or_else(|| {
+                        tab.frame
+                            .as_ref()
+                            .map(|f| f.title.clone())
+                            .filter(|t| !t.is_empty())
+                    }),
+                })
+            })
+            .collect();
+        now.extend(self.term.unrestored.iter().cloned());
+        if now != self.term.saved_tabs {
+            kept_tabs::save(file, now.clone());
+            self.term.saved_tabs = now;
+        }
+    }
+
+    /// What to open on this computer's Gateway, or on a paired computer's.
+    fn gateway_spec(
+        &self,
+        remote_computer: Option<&str>,
+        cwd: PathBuf,
+        size: Size,
+        terminal_id: Option<String>,
+    ) -> std::io::Result<gateway_pty::Spec> {
+        let credentials = match remote_computer {
+            Some(comp) => gateway_pty::fixed(self.remote_gateway_for(comp).ok_or_else(|| {
+                std::io::Error::other("This remote computer is not paired or has no saved URL.")
+            })?),
+            None => self.term.gateway.clone(),
+        };
+        Ok(gateway_pty::Spec {
+            credentials,
+            terminal_id,
+            cwd,
+            size,
+            label: None,
+        })
     }
 
     fn start_terminal_in(&mut self, cwd: PathBuf) {
@@ -1772,18 +1890,9 @@ impl UiState {
                 },
             )
         });
-        let started = if let Some(comp) = remote_computer.clone() {
-            match self.remote_gateway_for(&comp) {
-                Some(gateway) => {
-                    Session::start_remote(comp, gateway, cwd.clone(), size, colors, waker)
-                }
-                None => Err(std::io::Error::other(
-                    "This remote computer is not paired or has no saved URL.",
-                )),
-            }
-        } else {
-            Session::start(cwd.clone(), size, colors, waker)
-        };
+        let started = self
+            .gateway_spec(remote_computer.as_deref(), cwd.clone(), size, None)
+            .and_then(|spec| Session::start_gateway(remote_computer.clone(), spec, colors, waker));
         match started {
             Ok(session) => {
                 self.term.session = Some(session.clone());
@@ -1928,7 +2037,8 @@ impl UiState {
         let waker = self.term.waker.clone()?;
         let colors = self.term.want.get()?;
         let cwd = self.terminal_cwd();
-        let session = Session::start(cwd.clone(), size, colors, waker).ok()?;
+        let spec = self.gateway_spec(None, cwd.clone(), size, None).ok()?;
+        let session = Session::start_gateway(None, spec, colors, waker).ok()?;
         self.ensure_term_tabs_seeded(true);
         let id = self.term.next_tab_id;
         self.term.next_tab_id += 1;
@@ -1973,6 +2083,17 @@ impl UiState {
     pub fn poll_terminal(&mut self, now: f64, tx: &mut Tx) -> bool {
         self.term.now = now;
         let mut changed = false;
+        if let Some(restored) = self
+            .term
+            .restoring
+            .as_ref()
+            .and_then(|slot| slot.lock().unwrap().take())
+        {
+            self.term.restoring = None;
+            self.finish_restore(restored);
+            changed = true;
+        }
+        self.sync_kept_tabs();
         // Global Leader / Which-Key stays open until Esc or a chord; it does
         // not share the short Herdr prefix timeout.
         let dragging = self.term.pane.is_resizing() || self.tile_drag.is_some();
@@ -2612,7 +2733,7 @@ pub fn view(
         .session
         .as_ref()
         .and_then(Session::ended)
-        .or(s.term.fixture_ended);
+        .or(s.term.fixture_ended.clone());
 
     let mut header = row()
         .key("terminal-head")
@@ -2899,7 +3020,7 @@ pub fn tile_body_only(
             .session
             .as_ref()
             .and_then(Session::ended)
-            .or(s.term.fixture_ended)
+            .or(s.term.fixture_ended.clone())
     } else {
         bg_tab
             .and_then(|t| t.session.as_ref())
@@ -3109,6 +3230,8 @@ fn ended_notice(
         Ended::Shell(Exit::Code(n)) => tr(language, &format!("Shell exited (code {n})")),
         Ended::Shell(Exit::Signal(n)) => tr(language, &format!("Shell exited (signal {n})")),
         Ended::Broken => tr(language, "The terminal stopped"),
+        Ended::Refused { code, message } => format!("{message} ({code})"),
+        Ended::Lost(why) => why,
     };
     row()
         .key(format!("terminal-ended{sfx}"))

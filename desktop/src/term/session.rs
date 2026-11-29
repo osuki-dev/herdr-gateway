@@ -1,38 +1,47 @@
-//! One live terminal: the shell in a pty, a reader thread, and the emulator
-//! thread that owns the [`Engine`] (libghostty types never leave it).
+//! One live terminal: a shell in a Muqun Gateway ([`super::gateway_pty`]),
+//! and the emulator thread that owns the [`Engine`] (libghostty types never
+//! leave it).
 //!
 //! The UI talks to it with [`Msg`]s and takes frames from a latest-wins slot;
 //! the emulator wakes the window when it publishes one, at most every
 //! [`FRAME_GAP`], so a flood (`yes`, `cat` of a big file) costs the UI one
 //! frame per display refresh however fast the shell writes.
 
-use std::io::Read;
+#[cfg(all(test, unix))]
+use std::io::Read as _;
 use std::path::PathBuf;
 use std::sync::mpsc::{self, RecvTimeoutError};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::{Duration, Instant};
 
 use super::engine::{Colors, Engine, MouseInput, Size};
+use super::gateway_pty::{self, Out, Shared, Spec, ToEmulator};
 use super::grid::Frame;
 use super::input::{KeyInput, Mods};
-use crate::platform::pty::{self, Exit, WinSize};
+use crate::platform::pty::{Exit, WinSize};
 
 /// The shortest time between two published frames.
 const FRAME_GAP: Duration = Duration::from_millis(8);
 /// Bytes read from the shell but not yet parsed, at most: past this the
 /// reader stops reading and the shell blocks on its writes.
+#[cfg(all(test, unix))]
 const MAX_IN_FLIGHT: usize = 4 << 20;
 /// Once the shell has ended, how long its last words may take to arrive
 /// (a job it left behind may hold the terminal open for good).
+#[cfg(all(test, unix))]
 const LAST_WORDS: Duration = Duration::from_millis(150);
 
 /// How a session ended.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub enum Ended {
     /// The shell exited, or a signal killed it.
     Shell(Exit),
     /// The emulator could not start, or the shell stopped taking input.
     Broken,
+    /// Gateway refused the terminal or ended it: its `error` code and words.
+    Refused { code: String, message: String },
+    /// The connection to Gateway went and the terminal cannot come back.
+    Lost(String),
 }
 
 pub enum Msg {
@@ -57,28 +66,24 @@ pub enum Msg {
     ScrollToBottom,
     /// Request full plain text dump of terminal buffer (including scrollback).
     DumpText(std::sync::mpsc::Sender<String>),
+    #[cfg(all(test, unix))]
     Eof,
     /// The shell ended.
     Exited(Exit),
-    /// The panel closed: detach cleanly (or hang up direct PTY) and stop.
+    /// A fresh screen: a reattach repaints the terminal from Gateway.
+    Reset,
+    /// The terminal ended otherwise than by its shell's exit.
+    End(Ended),
+    /// The panel closed: detach (the terminal keeps running) and stop.
     Shutdown,
-    /// Explicitly terminate the underlying remote terminal before disconnecting.
+    /// The owner closed the tab: end the terminal, then stop.
     KillRemote,
-}
-
-/// Which local transport backs this [`Session`].
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum LocalBackend {
-    HerdrCore,
-    LegacyDaemon,
-    DirectPty,
-    RemoteWs,
 }
 
 /// Bytes between the reader and the emulator, for back-pressure.
 #[derive(Default)]
-struct InFlight {
-    bytes: Mutex<usize>,
+pub(super) struct InFlight {
+    pub(super) bytes: Mutex<usize>,
     drained: Condvar,
 }
 
@@ -109,10 +114,11 @@ pub struct Session {
     latest: Arc<Mutex<Option<Frame>>>,
     ended: Arc<Mutex<Option<Ended>>>,
     pub cwd: PathBuf,
-    pub session_id: Option<String>,
-    /// Remote computer ID when backed by `GET /api/pty/ws`, else `None` (local).
+    /// Remote computer ID when the terminal runs on a paired computer's
+    /// Gateway, else `None` (this computer's).
     pub remote_computer: Option<String>,
-    backend: LocalBackend,
+    /// What the gateway driver learned (`None` for a test's direct pty).
+    gateway: Option<Arc<Shared>>,
     /// When the shell started.
     pub started: Instant,
 }
@@ -121,341 +127,68 @@ impl std::fmt::Debug for Session {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         f.debug_struct("Session")
             .field("cwd", &self.cwd)
-            .field("session_id", &self.session_id)
+            .field("terminal_id", &self.terminal_id())
             .field("remote_computer", &self.remote_computer)
-            .field("backend", &self.backend)
             .field("started", &self.started)
             .finish()
     }
 }
 
 impl Session {
-    /// Start the owner's shell in `cwd`; `wake` asks the window for a frame.
-    /// Prefers Gateway's built-in `herdr-core` server when available on Unix,
-    /// falling back to the legacy terminal daemon and finally a direct PTY.
-    pub fn start(
-        cwd: PathBuf,
-        size: Size,
+    /// Open `spec` in its Gateway (`remote_computer` names a paired
+    /// computer's); `wake` asks the window for a frame. Returns at once: the
+    /// connection, and every reconnection, happens on the driver's thread.
+    pub fn start_gateway(
+        remote_computer: Option<String>,
+        spec: Spec,
         colors: Colors,
         wake: rune::Waker,
     ) -> std::io::Result<Self> {
-        Self::start_with_id(None, cwd, size, colors, wake)
-    }
-
-    /// Start a new or reattach to an existing persistent session by id.
-    pub fn start_with_id(
-        session_id: Option<String>,
-        cwd: PathBuf,
-        size: Size,
-        colors: Colors,
-        wake: rune::Waker,
-    ) -> std::io::Result<Self> {
-        #[cfg(unix)]
-        {
-            if let Ok(session) =
-                Self::start_herdr_core(session_id.clone(), cwd.clone(), size, colors, wake.clone())
-            {
-                return Ok(session);
-            }
-            if let Ok(session) =
-                Self::start_daemon(session_id.clone(), cwd.clone(), size, colors, wake.clone())
-            {
-                return Ok(session);
-            }
-        }
-        Self::start_on(cwd, size, colors, wake, |cwd, ws, on_exit| {
-            pty::spawn_shell(cwd, ws, on_exit)
-        })
-    }
-
-    #[cfg(unix)]
-    fn hc_display(colors: Colors, size: Size) -> muqun_gateway::herdr_core::HcDisplay {
-        let hex = |c: super::grid::Rgb| format!("#{:02x}{:02x}{:02x}", c.0, c.1, c.2);
-        muqun_gateway::herdr_core::HcDisplay {
-            fg: Some(hex(colors.fg)),
-            bg: Some(hex(colors.bg)),
-            cursor: Some(hex(colors.cursor)),
-            cell: (size.cell_w > 0 && size.cell_h > 0).then_some([size.cell_w, size.cell_h]),
-        }
-    }
-
-    /// Attach to (or create inside) Gateway's built-in `herdr-core` server over
-    /// its framed Unix socket. Terminals survive Desktop and Gateway restarts,
-    /// and `herdr-core` delivers an exact Ghostty-reconstructed first paint on
-    /// reattach without legacy raw-ring-buffer replay heuristics.
-    #[cfg(unix)]
-    fn start_herdr_core(
-        session_id: Option<String>,
-        cwd: PathBuf,
-        size: Size,
-        colors: Colors,
-        wake: rune::Waker,
-    ) -> std::io::Result<Self> {
-        use muqun_gateway::herdr_core::{
-            ensure_server_running_sync, wire, HcCloseReason, HcSyncClient,
-        };
-
-        let socket_path = ensure_server_running_sync(None)?;
-        let client = HcSyncClient::new(Some(socket_path));
-        let display = Self::hc_display(colors, size);
-        let is_reattach = session_id.is_some();
-        let id = match session_id {
-            Some(existing) => existing,
-            None => {
-                client
-                    .run_shell(
-                        Some(&cwd),
-                        size.cols,
-                        size.rows,
-                        None,
-                        Some(display.clone()),
-                    )?
-                    .address
-            }
-        };
-        let history = if is_reattach { 2000 } else { 0 };
-        let attach = client.attach_framed(&id, size.cols, size.rows, history, Some(display))?;
-        let channel = attach.channel;
-        let early_frames = attach.early_frames;
-        let mut reader = attach.reader;
-        let writer = Arc::new(Mutex::new(attach.writer));
-
         let (tx, rx) = mpsc::channel::<Msg>();
+        let (out_tx, out_rx) = tokio::sync::mpsc::unbounded_channel::<Out>();
         let latest = Arc::new(Mutex::new(None));
         let ended = Arc::new(Mutex::new(None));
         let in_flight = Arc::new(InFlight::default());
-
-        {
-            let tx = tx.clone();
-            let in_flight = in_flight.clone();
-            let writer_credit = writer.clone();
-            std::thread::Builder::new()
-                .name("muqun-hc-read".into())
-                .spawn(move || {
-                    let mut early = early_frames.into_iter();
-                    loop {
-                        {
-                            let mut n = in_flight.bytes.lock().unwrap();
-                            while *n > MAX_IN_FLIGHT {
-                                n = in_flight.drained.wait(n).unwrap();
-                            }
-                        }
-                        let frame = match early.next() {
-                            Some(f) => Some(f),
-                            None => wire::read_frame_sync(&mut reader).unwrap_or_default(),
-                        };
-                        let Some((ch, kind, payload)) = frame else {
-                            let _ = tx.send(Msg::Eof);
-                            return;
-                        };
-                        if ch != channel {
-                            continue;
-                        }
-                        match kind {
-                            wire::DATA => {
-                                if !payload.is_empty() {
-                                    let len = payload.len();
-                                    *in_flight.bytes.lock().unwrap() += len;
-                                    if tx.send(Msg::Bytes(payload)).is_err() {
-                                        return;
-                                    }
-                                    if let Ok(mut w) = writer_credit.lock() {
-                                        let _ = wire::write_frame_sync(
-                                            &mut *w,
-                                            channel,
-                                            wire::CREDIT,
-                                            &(len as u32).to_le_bytes(),
-                                        );
-                                    }
-                                }
-                            }
-                            wire::CLOSE => {
-                                let exit = serde_json::from_slice::<HcCloseReason>(&payload)
-                                    .ok()
-                                    .map(|r| {
-                                        if let Some(sig) = r.signal {
-                                            Exit::Signal(sig)
-                                        } else {
-                                            Exit::Code(r.exit_code.unwrap_or(0))
-                                        }
-                                    })
-                                    .unwrap_or(Exit::Code(0));
-                                let _ = tx.send(Msg::Exited(exit));
-                                return;
-                            }
-                            _ => {}
-                        }
-                    }
-                })?;
-        }
-
+        let shared = Arc::new(Shared::default());
+        let cwd = spec.cwd.clone();
+        let size = spec.size;
+        gateway_pty::spawn(
+            spec,
+            ToEmulator {
+                tx: tx.clone(),
+                in_flight: in_flight.clone(),
+            },
+            out_rx,
+            shared.clone(),
+        )?;
         {
             let latest = latest.clone();
             let ended = ended.clone();
-            let writer_emu = writer.clone();
             std::thread::Builder::new()
-                .name("muqun-hc-term".into())
+                .name("muqun-term".into())
                 .spawn(move || {
-                    let _release = Release(in_flight.clone());
-                    let end = |how: Ended| {
-                        *ended.lock().unwrap() = Some(how);
-                        wake();
-                    };
-                    let mut engine = match Engine::new(size, colors) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            tracing::warn!("terminal: could not start the emulator: {err}");
-                            end(Ended::Broken);
-                            return;
-                        }
-                    };
-                    let mut cur_size = size;
-                    let mut last = Instant::now() - FRAME_GAP;
-                    let mut pending = false;
-                    let mut how: Option<Ended> = None;
-                    let mut eof = false;
-                    let mut until = Instant::now();
-
-                    let send_hc = |kind: u8, payload: &[u8]| -> bool {
-                        if let Ok(mut w) = writer_emu.lock() {
-                            wire::write_frame_sync(&mut *w, channel, kind, payload).is_ok()
-                        } else {
-                            false
-                        }
-                    };
-
-                    loop {
-                        if let Some(how) = how.filter(|_| eof || Instant::now() >= until) {
-                            if pending {
-                                if let Ok(Some(frame)) = engine.frame() {
-                                    *latest.lock().unwrap() = Some(frame);
-                                }
-                            }
-                            end(how);
-                            return;
-                        }
-                        let msg = if pending || how.is_some() {
-                            let mut wait =
-                                (last + FRAME_GAP).saturating_duration_since(Instant::now());
-                            if how.is_some() {
-                                wait = until.saturating_duration_since(Instant::now());
-                                if pending {
-                                    wait = wait.min(
-                                        (last + FRAME_GAP)
-                                            .saturating_duration_since(Instant::now()),
-                                    );
-                                }
-                            }
-                            match rx.recv_timeout(wait) {
-                                Ok(m) => Some(m),
-                                Err(RecvTimeoutError::Timeout) => None,
-                                Err(RecvTimeoutError::Disconnected) => return,
-                            }
-                        } else {
-                            match rx.recv() {
-                                Ok(m) => Some(m),
-                                Err(_) => return,
-                            }
-                        };
-                        let mut batch: Vec<Msg> = msg.into_iter().collect();
-                        let started = Instant::now();
-                        while started.elapsed() < FRAME_GAP {
-                            match rx.try_recv() {
-                                Ok(m) => batch.push(m),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => return,
-                            }
-                        }
-                        for m in batch {
-                            match m {
-                                Msg::Bytes(b) => {
-                                    engine.feed(&b);
-                                    let mut n = in_flight.bytes.lock().unwrap();
-                                    *n = n.saturating_sub(b.len());
-                                    in_flight.drained.notify_one();
-                                }
-                                Msg::Key(k) => log(engine.key(&k)),
-                                Msg::Text(t) => engine.text(&t),
-                                Msg::Paste(t) => log(engine.paste(&t)),
-                                Msg::Mouse(m) => log(engine.mouse(m)),
-                                Msg::Wheel { lines, x, y, mods } => {
-                                    log(engine.wheel(lines, x, y, mods))
-                                }
-                                Msg::Resize(s) => {
-                                    if engine.size() != s {
-                                        log(engine.resize(s));
-                                        cur_size = s;
-                                        let mut payload = [0u8; 4];
-                                        payload[0..2].copy_from_slice(&s.cols.max(1).to_le_bytes());
-                                        payload[2..4].copy_from_slice(&s.rows.max(1).to_le_bytes());
-                                        let _ = send_hc(wire::RESIZE, &payload);
-                                    }
-                                }
-                                Msg::Colors(c) => {
-                                    log(engine.set_colors(c));
-                                    if let Ok(facts) =
-                                        serde_json::to_vec(&Self::hc_display(c, cur_size))
-                                    {
-                                        let _ = send_hc(wire::FACTS, &facts);
-                                    }
-                                }
-                                Msg::Clear => log(engine.clear()),
-                                Msg::ScrollToRow(row) => engine.scroll_to_row(row),
-                                Msg::ScrollToBottom => engine.scroll_to_bottom(),
-                                Msg::DumpText(resp) => {
-                                    let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
-                                }
-                                Msg::Eof => {
-                                    eof = true;
-                                    if how.is_none() {
-                                        how = Some(Ended::Shell(Exit::Code(0)));
-                                        until = Instant::now() + LAST_WORDS;
-                                    }
-                                }
-                                Msg::Exited(exit) => {
-                                    how = Some(Ended::Shell(exit));
-                                    until = Instant::now() + LAST_WORDS;
-                                }
-                                Msg::Shutdown | Msg::KillRemote => {
-                                    let _ = send_hc(wire::CLOSE, &[]);
-                                    return;
-                                }
-                            }
-                            pending = true;
-                        }
-                        let out = engine.take_output();
-                        if !out.is_empty() && how.is_none() && !send_hc(wire::DATA, &out) {
-                            how = Some(Ended::Broken);
-                        }
-                        if pending && last.elapsed() >= FRAME_GAP {
-                            last = Instant::now();
-                            pending = false;
-                            match engine.frame() {
-                                Ok(Some(frame)) => {
-                                    *latest.lock().unwrap() = Some(frame);
-                                    wake();
-                                }
-                                Ok(None) => {}
-                                Err(err) => tracing::warn!("terminal frame: {err}"),
-                            }
-                        }
-                    }
+                    emulate_gateway(rx, out_tx, latest, ended, in_flight, size, colors, wake)
                 })?;
         }
-
         Ok(Self {
             inner: Arc::new(SessionInner { tx }),
             latest,
             ended,
             cwd,
-            session_id: Some(id),
-            remote_computer: None,
-            backend: LocalBackend::HerdrCore,
+            remote_computer,
+            gateway: Some(shared),
             started: Instant::now(),
         })
     }
 
-    /// `cmd` instead of the owner's shell, through the same pty.
+    /// The kept terminal's id in its Gateway, once it has one.
+    pub fn terminal_id(&self) -> Option<String> {
+        self.gateway
+            .as_ref()
+            .and_then(|g| g.terminal_id.lock().unwrap().clone())
+    }
+
+    /// `cmd` instead of the owner's shell, through a local pty.
     #[cfg(all(test, unix))]
     pub fn start_command(
         cmd: std::process::Command,
@@ -464,824 +197,11 @@ impl Session {
         wake: rune::Waker,
     ) -> std::io::Result<Self> {
         Self::start_on(PathBuf::from("/"), size, colors, wake, |_, ws, on_exit| {
-            pty::spawn_command(cmd, ws, on_exit)
+            crate::platform::pty::spawn_command(cmd, ws, on_exit)
         })
     }
 
-    #[cfg(unix)]
-    fn start_daemon(
-        session_id: Option<String>,
-        cwd: PathBuf,
-        size: Size,
-        colors: Colors,
-        wake: rune::Waker,
-    ) -> std::io::Result<Self> {
-        use super::daemon::{ensure_daemon_running, SyncDaemonClient};
-        use std::io::Write;
-
-        let socket_path = ensure_daemon_running()?;
-        let client = SyncDaemonClient::new(Some(socket_path));
-        let is_reattach = session_id.is_some();
-        let id = match session_id {
-            Some(existing) => existing,
-            None => client.create_session_with_size(
-                None,
-                Some(cwd.clone()),
-                size.cols,
-                size.rows,
-                u16::try_from(size.cell_w).ok(),
-                u16::try_from(size.cell_h).ok(),
-            )?,
-        };
-        let (mut stream, declared_scrollback_len) = client.attach_raw_with_len(&id)?;
-        let mut initial_scrollback = Vec::new();
-        if is_reattach {
-            const MAX_INITIAL_REPLAY: usize = super::daemon::DEFAULT_SCROLLBACK_CAPACITY + 4096;
-            if let Some(expected) = declared_scrollback_len {
-                let target = expected.min(MAX_INITIAL_REPLAY);
-                if target > 0 {
-                    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                    initial_scrollback.resize(target, 0);
-                    let mut filled = 0;
-                    while filled < target {
-                        match stream.read(&mut initial_scrollback[filled..]) {
-                            Ok(0) => break,
-                            Ok(n) => filled += n,
-                            Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                            Err(_) => break,
-                        }
-                    }
-                    initial_scrollback.truncate(filled);
-                    let _ = stream.set_read_timeout(None);
-                }
-            } else {
-                let _ = stream.set_read_timeout(Some(Duration::from_millis(25)));
-                let mut sb_buf = [0u8; 64 * 1024];
-                loop {
-                    match stream.read(&mut sb_buf) {
-                        Ok(0) => break,
-                        Ok(n) => {
-                            initial_scrollback.extend_from_slice(&sb_buf[..n]);
-                            if initial_scrollback.len() >= MAX_INITIAL_REPLAY {
-                                break;
-                            }
-                        }
-                        Err(e) if e.kind() == std::io::ErrorKind::Interrupted => continue,
-                        Err(_) => break,
-                    }
-                }
-                let _ = stream.set_read_timeout(None);
-            }
-        }
-        let mut reader_stream = stream.try_clone()?;
-        let mut writer_stream = stream;
-
-        let (tx, rx) = mpsc::channel::<Msg>();
-        let latest = Arc::new(Mutex::new(None));
-        let ended = Arc::new(Mutex::new(None));
-        let in_flight = Arc::new(InFlight::default());
-
-        {
-            let tx = tx.clone();
-            let in_flight = in_flight.clone();
-            std::thread::Builder::new()
-                .name("muqun-term-read".into())
-                .spawn(move || {
-                    let mut buf = vec![0u8; 64 * 1024];
-                    loop {
-                        {
-                            let mut n = in_flight.bytes.lock().unwrap();
-                            while *n > MAX_IN_FLIGHT {
-                                n = in_flight.drained.wait(n).unwrap();
-                            }
-                        }
-                        match reader_stream.read(&mut buf) {
-                            Ok(0) | Err(_) => {
-                                let _ = tx.send(Msg::Eof);
-                                return;
-                            }
-                            Ok(n) => {
-                                *in_flight.bytes.lock().unwrap() += n;
-                                if tx.send(Msg::Bytes(buf[..n].to_vec())).is_err() {
-                                    return;
-                                }
-                            }
-                        }
-                    }
-                })?;
-        }
-
-        {
-            let latest = latest.clone();
-            let ended = ended.clone();
-            let client_clone = client.clone();
-            let id_clone = id.clone();
-            std::thread::Builder::new()
-                .name("muqun-term".into())
-                .spawn(move || {
-                    let _release = Release(in_flight.clone());
-                    let end = |how: Ended| {
-                        *ended.lock().unwrap() = Some(how);
-                        wake();
-                    };
-                    let mut engine = match Engine::new(size, colors) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            tracing::warn!("terminal: could not start the emulator: {err}");
-                            end(Ended::Broken);
-                            return;
-                        }
-                    };
-                    if !initial_scrollback.is_empty() {
-                        // When reattaching to a legacy pre-v2 daemon (no `scrollback_len`),
-                        // a wrapped alt-screen TUI like Neovim 0.10+ emits `?2026h`
-                        // synchronized frames while its initial `?1049h`/`?2048h` were
-                        // evicted. Feeding raw wrapped frames paints mixed-size garbage
-                        // and leaves Mode 2048 off; start on a clean alt screen with
-                        // Mode 2048 enabled so the immediate resize repaints cleanly.
-                        let legacy_wrapped_tui = is_reattach
-                            && declared_scrollback_len.is_none()
-                            && initial_scrollback.len()
-                                >= super::daemon::DEFAULT_SCROLLBACK_CAPACITY
-                            && initial_scrollback
-                                .windows(b"\x1b[?2026h".len())
-                                .any(|w| w == b"\x1b[?2026h");
-                        if legacy_wrapped_tui {
-                            engine.feed(b"\x1b[?1049h\x1b[2J\x1b[H\x1b[?2026l\x1b[0m\x1b[?2048h");
-                        } else {
-                            if initial_scrollback.len() >= 1024 * 1024 {
-                                // Ring buffer wrapped and may begin mid-sequence; reset SGR first.
-                                engine.feed(b"\x1b[0m");
-                            }
-                            engine.feed(&initial_scrollback);
-                        }
-                        // Discard historical terminal query replies (DECRQM, DA1, DSR, Kitty)
-                        // so reattaching never injects escape sequences into the live PTY stdin.
-                        let _ = engine.take_output();
-                        if let Ok(Some(frame)) = engine.frame() {
-                            *latest.lock().unwrap() = Some(frame);
-                            wake();
-                        }
-                    }
-                    // On reattach, schedule a spaced two-step SIGWINCH redraw (cols -> cols-1,
-                    // wait 90ms, -> cols) if no dimension-changing viewport resize arrives first.
-                    // Back-to-back TIOCSWINSZ ioctls get coalesced into a single SIGWINCH where
-                    // full-screen TUIs (nvim, htop) observe unchanged dimensions and skip repainting
-                    // over truncated/wrapped scrollback replay.
-                    let mut reattach_nudge_at =
-                        is_reattach.then(|| Instant::now() + Duration::from_millis(60));
-                    let mut nudge_restore: Option<(Instant, Size)> = None;
-                    let mut last = Instant::now() - FRAME_GAP;
-                    let mut pending = false;
-                    let mut how: Option<Ended> = None;
-                    let mut until = Instant::now();
-
-                    loop {
-                        let now = Instant::now();
-                        let mut nudged = false;
-                        if let Some((restore_at, target)) = nudge_restore {
-                            if now >= restore_at {
-                                nudge_restore = None;
-                                if engine.size() != target {
-                                    log(engine.resize(target));
-                                    let _ = client_clone.resize_session_with_cells(
-                                        &id_clone,
-                                        target.cols,
-                                        target.rows,
-                                        u16::try_from(target.cell_w).ok(),
-                                        u16::try_from(target.cell_h).ok(),
-                                    );
-                                    nudged = true;
-                                    pending = true;
-                                }
-                            }
-                        } else if let Some(nudge_at) = reattach_nudge_at {
-                            if now >= nudge_at {
-                                reattach_nudge_at = None;
-                                let cur = engine.size();
-                                let nudge = Size {
-                                    cols: if cur.cols > 2 {
-                                        cur.cols - 1
-                                    } else {
-                                        cur.cols + 1
-                                    },
-                                    ..cur
-                                };
-                                log(engine.resize(nudge));
-                                let _ = client_clone.resize_session_with_cells(
-                                    &id_clone,
-                                    nudge.cols,
-                                    nudge.rows,
-                                    u16::try_from(nudge.cell_w).ok(),
-                                    u16::try_from(nudge.cell_h).ok(),
-                                );
-                                nudge_restore = Some((now + Duration::from_millis(90), cur));
-                                nudged = true;
-                                pending = true;
-                            }
-                        }
-                        if nudged {
-                            // Flush any in-band resize report (Mode 2048, `\x1b[48;...t`)
-                            // immediately so TUIs like Neovim 0.10+ repaint without waiting
-                            // for the next recv timeout.
-                            let out = engine.take_output();
-                            if !out.is_empty()
-                                && how.is_none()
-                                && writer_stream.write_all(&out).is_err()
-                            {
-                                how = Some(Ended::Broken);
-                            }
-                        }
-
-                        let mut wake_at: Option<Instant> = None;
-                        let mut consider = |t: Instant| {
-                            wake_at = Some(match wake_at {
-                                Some(cur) => cur.min(t),
-                                None => t,
-                            });
-                        };
-                        if pending {
-                            consider(last + FRAME_GAP);
-                        }
-                        if how.is_some() {
-                            consider(until);
-                        }
-                        if let Some(t) = reattach_nudge_at {
-                            consider(t);
-                        }
-                        if let Some((t, _)) = nudge_restore {
-                            consider(t);
-                        }
-
-                        let msg = if let Some(deadline) = wake_at {
-                            let wait = deadline.saturating_duration_since(Instant::now());
-                            match rx.recv_timeout(wait) {
-                                Ok(m) => Some(m),
-                                Err(RecvTimeoutError::Timeout) => None,
-                                Err(RecvTimeoutError::Disconnected) => return,
-                            }
-                        } else {
-                            match rx.recv() {
-                                Ok(m) => Some(m),
-                                Err(_) => return,
-                            }
-                        };
-                        let mut batch: Vec<Msg> = msg.into_iter().collect();
-                        let started = Instant::now();
-                        while started.elapsed() < FRAME_GAP {
-                            match rx.try_recv() {
-                                Ok(m) => batch.push(m),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => return,
-                            }
-                        }
-                        if batch.is_empty() && (pending || how.is_some()) {
-                            if let Some(h) = how {
-                                if Instant::now() >= until {
-                                    end(h);
-                                    return;
-                                }
-                            }
-                        }
-                        for m in batch {
-                            match m {
-                                Msg::Bytes(b) => {
-                                    engine.feed(&b);
-                                    let mut n = in_flight.bytes.lock().unwrap();
-                                    *n = n.saturating_sub(b.len());
-                                    in_flight.drained.notify_one();
-                                }
-                                Msg::Key(k) => log(engine.key(&k)),
-                                Msg::Text(t) => engine.text(&t),
-                                Msg::Paste(p) => log(engine.paste(&p)),
-                                Msg::Mouse(m) => log(engine.mouse(m)),
-                                Msg::Wheel { lines, x, y, mods } => {
-                                    log(engine.wheel(lines, x, y, mods))
-                                }
-                                Msg::Resize(s) => {
-                                    if let Some((restore_at, target)) = nudge_restore {
-                                        if target.cols == s.cols && target.rows == s.rows {
-                                            // Same logical grid target as the in-flight spaced nudge:
-                                            // preserve the 90ms spacing while updating cell pixel metrics.
-                                            nudge_restore = Some((restore_at, s));
-                                            continue;
-                                        }
-                                    }
-                                    let cur = engine.size();
-                                    let grid_changed = cur.cols != s.cols || cur.rows != s.rows;
-                                    if grid_changed {
-                                        // A genuine grid dimension change already triggers a full
-                                        // SIGWINCH / Mode-2048 repaint; cancel any pending same-size nudge.
-                                        reattach_nudge_at = None;
-                                        nudge_restore = None;
-                                        log(engine.resize(s));
-                                        let _ = client_clone.resize_session_with_cells(
-                                            &id_clone,
-                                            s.cols,
-                                            s.rows,
-                                            u16::try_from(s.cell_w).ok(),
-                                            u16::try_from(s.cell_h).ok(),
-                                        );
-                                    } else {
-                                        // Cell pixel metrics (HiDPI scale) may still differ from the
-                                        // daemon attach fallback; update pixel size without cancelling
-                                        // the same-grid reattach redraw.
-                                        if cur != s {
-                                            log(engine.resize(s));
-                                        }
-                                        if reattach_nudge_at.is_some() {
-                                            reattach_nudge_at = Some(Instant::now());
-                                        }
-                                    }
-                                }
-                                Msg::Colors(c) => log(engine.set_colors(c)),
-                                Msg::Clear => log(engine.clear()),
-                                Msg::ScrollToRow(row) => {
-                                    engine.scroll_to_row(row);
-                                }
-                                Msg::ScrollToBottom => {
-                                    engine.scroll_to_bottom();
-                                }
-                                Msg::DumpText(resp) => {
-                                    let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
-                                }
-                                Msg::Eof => {
-                                    how = Some(Ended::Shell(Exit::Code(0)));
-                                    until = Instant::now() + LAST_WORDS;
-                                }
-                                Msg::Exited(exit) => {
-                                    how = Some(Ended::Shell(exit));
-                                    until = Instant::now() + LAST_WORDS;
-                                }
-                                Msg::Shutdown | Msg::KillRemote => return,
-                            }
-                            pending = true;
-                        }
-                        let out = engine.take_output();
-                        if !out.is_empty()
-                            && how.is_none()
-                            && writer_stream.write_all(&out).is_err()
-                        {
-                            how = Some(Ended::Broken);
-                        }
-                        if pending && last.elapsed() >= FRAME_GAP {
-                            last = Instant::now();
-                            pending = false;
-                            match engine.frame() {
-                                Ok(Some(frame)) => {
-                                    *latest.lock().unwrap() = Some(frame);
-                                    wake();
-                                }
-                                Ok(None) => {}
-                                Err(err) => tracing::warn!("terminal frame: {err}"),
-                            }
-                        }
-                    }
-                })?;
-        }
-
-        Ok(Self {
-            inner: Arc::new(SessionInner { tx }),
-            latest,
-            ended,
-            cwd,
-            session_id: Some(id),
-            remote_computer: None,
-            backend: LocalBackend::LegacyDaemon,
-            started: Instant::now(),
-        })
-    }
-
-    /// Connect an interactive terminal session to a remote computer's Gateway
-    /// over `GET /api/pty/ws` (using the same E2EE v2 sealing as `/api/ws`).
-    pub fn start_remote(
-        computer: String,
-        gateway: crate::hub::LocalGateway,
-        cwd: PathBuf,
-        size: Size,
-        colors: Colors,
-        wake: rune::Waker,
-    ) -> std::io::Result<Self> {
-        enum RemoteOut {
-            Input(Vec<u8>),
-            Resize(Size),
-            Close { kill: bool },
-        }
-
-        let (tx, rx) = mpsc::channel::<Msg>();
-        let (ws_out_tx, mut ws_out_rx) = tokio::sync::mpsc::unbounded_channel::<RemoteOut>();
-        let latest = Arc::new(Mutex::new(None));
-        let ended = Arc::new(Mutex::new(None));
-        let in_flight = Arc::new(InFlight::default());
-
-        // Background tokio thread driving the WebSocket connection to /api/pty/ws.
-        {
-            let tx = tx.clone();
-            let in_flight = in_flight.clone();
-            let cwd_str = cwd.to_string_lossy().into_owned();
-            std::thread::Builder::new()
-                .name("muqun-term-remote".into())
-                .spawn(move || {
-                    use base64::Engine as _;
-                    use futures::{SinkExt as _, StreamExt as _};
-                    use serde_json::{json, Value};
-                    use tokio_tungstenite::tungstenite::Message;
-
-                    let rt = match tokio::runtime::Builder::new_current_thread()
-                        .enable_all()
-                        .build()
-                    {
-                        Ok(rt) => rt,
-                        Err(err) => {
-                            let msg = format!("\r\n[Remote terminal runtime error: {err}]\r\n");
-                            let _ = tx.send(Msg::Bytes(msg.into_bytes()));
-                            let _ = tx.send(Msg::Eof);
-                            return;
-                        }
-                    };
-                    rt.block_on(async move {
-                        let feed_notice = |text: &str| {
-                            let bytes = text.as_bytes().to_vec();
-                            *in_flight.bytes.lock().unwrap() += bytes.len();
-                            let _ = tx.send(Msg::Bytes(bytes));
-                        };
-                        let crate::hub::WsUpgradeRequest {
-                            request,
-                            material,
-                            nonce,
-                        } = match crate::hub::build_ws_request(
-                            &gateway,
-                            &["api", "pty", "ws"],
-                            "GET /api/pty/ws",
-                        ) {
-                            Ok(built) => built,
-                            Err(err) => {
-                                feed_notice(&format!("\r\n[Remote terminal config error: {err}]\r\n"));
-                                let _ = tx.send(Msg::Eof);
-                                return;
-                            }
-                        };
-
-                        let (mut socket, _) = match tokio::time::timeout(
-                            Duration::from_secs(10),
-                            tokio_tungstenite::connect_async(request),
-                        )
-                        .await
-                        {
-                            Ok(Ok(pair)) => pair,
-                            Ok(Err(err)) => {
-                                let err_text = err.to_string();
-                                if err_text.contains("404") || err_text.contains("501") {
-                                    feed_notice(
-                                        "\r\n[Remote terminal requires a newer Muqun Gateway on this computer (remote_pty_v1).]\r\n",
-                                    );
-                                } else {
-                                    feed_notice(&format!(
-                                        "\r\n[Could not connect to remote terminal: {err_text}]\r\n"
-                                    ));
-                                }
-                                let _ = tx.send(Msg::Eof);
-                                return;
-                            }
-                            Err(_) => {
-                                feed_notice("\r\n[Remote terminal connection timed out.]\r\n");
-                                let _ = tx.send(Msg::Eof);
-                                return;
-                            }
-                        };
-
-                        // Read hello (and initialize E2EE codec when transport_key is set).
-                        let first_msg = match tokio::time::timeout(
-                            Duration::from_secs(10),
-                            socket.next(),
-                        )
-                        .await
-                        {
-                            Ok(Some(Ok(Message::Text(t)))) => t.to_string(),
-                            _ => {
-                                feed_notice("\r\n[Remote terminal closed during handshake.]\r\n");
-                                let _ = tx.send(Msg::Eof);
-                                return;
-                            }
-                        };
-
-                        let mut codec: Option<crate::hub::WsClientCodec> = None;
-                        if let (Some(material), Some(request_nonce)) = (material.as_deref(), nonce) {
-                            let first_val: Value = match serde_json::from_str(&first_msg) {
-                                Ok(v) => v,
-                                Err(err) => {
-                                    feed_notice(&format!("\r\n[Invalid remote handshake: {err}]\r\n"));
-                                    let _ = tx.send(Msg::Eof);
-                                    return;
-                                }
-                            };
-                            match crate::hub::WsClientCodec::open_first(
-                                &first_val,
-                                material,
-                                "GET /api/pty/ws",
-                                &request_nonce,
-                            ) {
-                                Ok((c, _hello)) => codec = Some(c),
-                                Err(err) => {
-                                    feed_notice(&format!(
-                                        "\r\n[Remote terminal encryption handshake failed: {err}]\r\n"
-                                    ));
-                                    let _ = tx.send(Msg::Eof);
-                                    return;
-                                }
-                            }
-                        }
-
-                        let ws = winsize(size);
-                        let open_plain = json!({
-                            "t": "open",
-                            "cwd": cwd_str,
-                            "cols": ws.cols,
-                            "rows": ws.rows,
-                            "px_w": ws.px_w,
-                            "px_h": ws.px_h,
-                            "persistent": true,
-                        })
-                        .to_string();
-                        let open_wire = match codec.as_mut() {
-                            Some(c) => match c.seal(&open_plain) {
-                                Ok(w) => w,
-                                Err(_) => {
-                                    let _ = tx.send(Msg::Eof);
-                                    return;
-                                }
-                            },
-                            None => open_plain,
-                        };
-                        if socket.send(Message::text(open_wire)).await.is_err() {
-                            let _ = tx.send(Msg::Eof);
-                            return;
-                        }
-
-                        loop {
-                            tokio::select! {
-                                outbound = ws_out_rx.recv() => {
-                                    let Some(cmd) = outbound else {
-                                        break;
-                                    };
-                                    let plain = match cmd {
-                                        RemoteOut::Input(bytes) => json!({
-                                            "t": "input",
-                                            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                                        })
-                                        .to_string(),
-                                        RemoteOut::Resize(s) => {
-                                            let w = winsize(s);
-                                            json!({
-                                                "t": "resize",
-                                                "cols": w.cols,
-                                                "rows": w.rows,
-                                                "px_w": w.px_w,
-                                                "px_h": w.px_h,
-                                            })
-                                            .to_string()
-                                        }
-                                        RemoteOut::Close { kill } => {
-                                            let plain = json!({"t": "close", "kill": kill}).to_string();
-                                            let wire = match codec.as_mut() {
-                                                Some(c) => c.seal(&plain).unwrap_or(plain),
-                                                None => plain,
-                                            };
-                                            let _ = socket.send(Message::text(wire)).await;
-                                            let _ = socket.close(None).await;
-                                            return;
-                                        }
-                                    };
-                                    let wire = match codec.as_mut() {
-                                        Some(c) => match c.seal(&plain) {
-                                            Ok(w) => w,
-                                            Err(_) => break,
-                                        },
-                                        None => plain,
-                                    };
-                                    if socket.send(Message::text(wire)).await.is_err() {
-                                        break;
-                                    }
-                                }
-                                incoming = socket.next() => {
-                                    let Some(Ok(msg)) = incoming else {
-                                        break;
-                                    };
-                                    match msg {
-                                        Message::Text(text) => {
-                                            let plain = match codec.as_mut() {
-                                                Some(c) => {
-                                                    let Ok(v) = serde_json::from_str::<Value>(&text) else {
-                                                        break;
-                                                    };
-                                                    match c.open(&v) {
-                                                        Ok(p) => p,
-                                                        Err(_) => break,
-                                                    }
-                                                }
-                                                None => text.to_string(),
-                                            };
-                                            let Ok(val) = serde_json::from_str::<Value>(&plain) else {
-                                                continue;
-                                            };
-                                            match val.get("t").and_then(Value::as_str) {
-                                                Some("output") => {
-                                                    if let Some(data) = val.get("data").and_then(Value::as_str) {
-                                                        if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
-                                                            if !bytes.is_empty() {
-                                                                *in_flight.bytes.lock().unwrap() += bytes.len();
-                                                                if tx.send(Msg::Bytes(bytes)).is_err() {
-                                                                    return;
-                                                                }
-                                                            }
-                                                        }
-                                                    }
-                                                }
-                                                Some("exit") => {
-                                                    let exit = if let Some(sig) = val.get("signal").and_then(Value::as_i64) {
-                                                        Exit::Signal(sig as i32)
-                                                    } else {
-                                                        Exit::Code(val.get("code").and_then(Value::as_i64).unwrap_or(0) as i32)
-                                                    };
-                                                    let _ = tx.send(Msg::Exited(exit));
-                                                    break;
-                                                }
-                                                Some("error") => {
-                                                    let msg = val.get("message").and_then(Value::as_str).unwrap_or("remote error");
-                                                    feed_notice(&format!("\r\n[Remote terminal error: {msg}]\r\n"));
-                                                    break;
-                                                }
-                                                _ => {}
-                                            }
-                                        }
-                                        Message::Ping(p) => {
-                                            if socket.send(Message::Pong(p)).await.is_err() {
-                                                break;
-                                            }
-                                        }
-                                        Message::Close(_) => break,
-                                        _ => {}
-                                    }
-                                }
-                            }
-                        }
-                        let _ = tx.send(Msg::Eof);
-                    });
-                })?;
-        }
-
-        // Emulator thread (same libghostty-vt loop as local sessions).
-        {
-            let latest = latest.clone();
-            let ended = ended.clone();
-            std::thread::Builder::new()
-                .name("muqun-term".into())
-                .spawn(move || {
-                    let _release = Release(in_flight.clone());
-                    let end = |how: Ended| {
-                        *ended.lock().unwrap() = Some(how);
-                        wake();
-                    };
-                    let mut engine = match Engine::new(size, colors) {
-                        Ok(e) => e,
-                        Err(err) => {
-                            tracing::warn!("terminal: could not start the emulator: {err}");
-                            end(Ended::Broken);
-                            return;
-                        }
-                    };
-                    let mut last = Instant::now() - FRAME_GAP;
-                    let mut pending = false;
-                    let mut how: Option<Ended> = None;
-                    let mut eof = false;
-                    let mut until = Instant::now();
-                    loop {
-                        if let Some(how) = how.filter(|_| eof || Instant::now() >= until) {
-                            if pending {
-                                if let Ok(Some(frame)) = engine.frame() {
-                                    *latest.lock().unwrap() = Some(frame);
-                                }
-                            }
-                            end(how);
-                            return;
-                        }
-                        let msg = if pending || how.is_some() {
-                            let mut wait =
-                                (last + FRAME_GAP).saturating_duration_since(Instant::now());
-                            if how.is_some() {
-                                wait = until.saturating_duration_since(Instant::now());
-                                if pending {
-                                    wait = wait.min(
-                                        (last + FRAME_GAP)
-                                            .saturating_duration_since(Instant::now()),
-                                    );
-                                }
-                            }
-                            match rx.recv_timeout(wait) {
-                                Ok(m) => Some(m),
-                                Err(RecvTimeoutError::Timeout) => None,
-                                Err(RecvTimeoutError::Disconnected) => return,
-                            }
-                        } else {
-                            match rx.recv() {
-                                Ok(m) => Some(m),
-                                Err(_) => return,
-                            }
-                        };
-                        let mut batch: Vec<Msg> = msg.into_iter().collect();
-                        let started = Instant::now();
-                        while started.elapsed() < FRAME_GAP {
-                            match rx.try_recv() {
-                                Ok(m) => batch.push(m),
-                                Err(mpsc::TryRecvError::Empty) => break,
-                                Err(mpsc::TryRecvError::Disconnected) => return,
-                            }
-                        }
-                        for m in batch {
-                            match m {
-                                Msg::Bytes(b) => {
-                                    engine.feed(&b);
-                                    let mut n = in_flight.bytes.lock().unwrap();
-                                    *n = n.saturating_sub(b.len());
-                                    in_flight.drained.notify_one();
-                                }
-                                Msg::Key(k) => log(engine.key(&k)),
-                                Msg::Text(t) => engine.text(&t),
-                                Msg::Paste(t) => log(engine.paste(&t)),
-                                Msg::Mouse(m) => log(engine.mouse(m)),
-                                Msg::Wheel { lines, x, y, mods } => {
-                                    log(engine.wheel(lines, x, y, mods))
-                                }
-                                Msg::Resize(s) => {
-                                    if engine.size() != s {
-                                        log(engine.resize(s));
-                                        let _ = ws_out_tx.send(RemoteOut::Resize(s));
-                                    }
-                                }
-                                Msg::Colors(c) => log(engine.set_colors(c)),
-                                Msg::Clear => log(engine.clear()),
-                                Msg::ScrollToRow(row) => engine.scroll_to_row(row),
-                                Msg::ScrollToBottom => engine.scroll_to_bottom(),
-                                Msg::DumpText(resp) => {
-                                    let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
-                                }
-                                Msg::Eof => {
-                                    eof = true;
-                                    if how.is_none() {
-                                        how = Some(Ended::Shell(Exit::Code(0)));
-                                        until = Instant::now() + LAST_WORDS;
-                                    }
-                                }
-                                Msg::Exited(exit) => {
-                                    how = Some(Ended::Shell(exit));
-                                    until = Instant::now() + LAST_WORDS;
-                                }
-                                Msg::Shutdown => {
-                                    let _ = ws_out_tx.send(RemoteOut::Close { kill: false });
-                                    return;
-                                }
-                                Msg::KillRemote => {
-                                    let _ = ws_out_tx.send(RemoteOut::Close { kill: true });
-                                    return;
-                                }
-                            }
-                            pending = true;
-                        }
-                        let out = engine.take_output();
-                        if !out.is_empty()
-                            && how.is_none()
-                            && ws_out_tx.send(RemoteOut::Input(out)).is_err()
-                        {
-                            how = Some(Ended::Broken);
-                        }
-                        if pending && last.elapsed() >= FRAME_GAP {
-                            last = Instant::now();
-                            pending = false;
-                            match engine.frame() {
-                                Ok(Some(frame)) => {
-                                    *latest.lock().unwrap() = Some(frame);
-                                    wake();
-                                }
-                                Ok(None) => {}
-                                Err(err) => tracing::warn!("terminal frame: {err}"),
-                            }
-                        }
-                    }
-                })?;
-        }
-
-        Ok(Self {
-            inner: Arc::new(SessionInner { tx }),
-            latest,
-            ended,
-            cwd,
-            session_id: None,
-            remote_computer: Some(computer),
-            backend: LocalBackend::RemoteWs,
-            started: Instant::now(),
-        })
-    }
-
+    #[cfg(all(test, unix))]
     fn start_on(
         cwd: PathBuf,
         size: Size,
@@ -1290,11 +210,12 @@ impl Session {
         spawn: impl FnOnce(
             &std::path::Path,
             WinSize,
-            pty::OnExit,
-        ) -> std::io::Result<(pty::Pty, pty::Child)>,
+            crate::platform::pty::OnExit,
+        )
+            -> std::io::Result<(crate::platform::pty::Pty, crate::platform::pty::Child)>,
     ) -> std::io::Result<Self> {
         let (tx, rx) = mpsc::channel::<Msg>();
-        let on_exit: pty::OnExit = {
+        let on_exit: crate::platform::pty::OnExit = {
             let tx = tx.clone();
             Box::new(move |exit| {
                 let _ = tx.send(Msg::Exited(exit));
@@ -1366,7 +287,7 @@ impl Session {
                     let mut eof = false;
                     let mut until = Instant::now();
                     loop {
-                        if let Some(how) = how.filter(|_| eof || Instant::now() >= until) {
+                        if let Some(how) = how.clone().filter(|_| eof || Instant::now() >= until) {
                             // The last frame, then the news.
                             if pending {
                                 if let Ok(Some(frame)) = engine.frame() {
@@ -1446,6 +367,11 @@ impl Session {
                                     how = Some(Ended::Shell(exit));
                                     until = Instant::now() + LAST_WORDS;
                                 }
+                                Msg::Reset => {}
+                                Msg::End(end) => {
+                                    how = Some(end);
+                                    until = Instant::now() + LAST_WORDS;
+                                }
                                 Msg::Shutdown | Msg::KillRemote => return,
                             }
                             pending = true;
@@ -1474,9 +400,8 @@ impl Session {
             latest,
             ended,
             cwd,
-            session_id: None,
             remote_computer: None,
-            backend: LocalBackend::DirectPty,
+            gateway: None,
             started: Instant::now(),
         })
     }
@@ -1502,30 +427,10 @@ impl Session {
         rx.recv_timeout(Duration::from_millis(200)).ok()
     }
 
-    /// Explicitly terminates the backing persistent terminal (`herdr-core`,
-    /// remote `/api/pty/ws`, or legacy daemon) when the user closes the tab.
+    /// The owner closed the tab: end the terminal in its Gateway (over HTTP
+    /// when the socket is down), not just detach from it.
     pub fn close_remote(&self) {
-        match self.backend {
-            LocalBackend::RemoteWs => {
-                self.send(Msg::KillRemote);
-            }
-            LocalBackend::HerdrCore =>
-            {
-                #[cfg(unix)]
-                if let Some(id) = &self.session_id {
-                    let _ = muqun_gateway::herdr_core::HcSyncClient::new(None).kill_terminal(id);
-                }
-            }
-            LocalBackend::LegacyDaemon =>
-            {
-                #[cfg(unix)]
-                if let Some(id) = &self.session_id {
-                    let client = super::daemon::SyncDaemonClient::new(None);
-                    let _ = client.close_session(id);
-                }
-            }
-            LocalBackend::DirectPty => {}
-        }
+        self.send(Msg::KillRemote);
     }
 
     /// The newest frame since the last call.
@@ -1536,11 +441,142 @@ impl Session {
     /// How the session ended, once it has (its last frame is published
     /// before).
     pub fn ended(&self) -> Option<Ended> {
-        *self.ended.lock().unwrap()
+        self.ended.lock().unwrap().clone()
     }
 }
 
-fn winsize(s: Size) -> WinSize {
+/// The emulator side of a gateway terminal: keys out to the driver, the
+/// shell's bytes in, frames to the window.
+#[allow(clippy::too_many_arguments)]
+fn emulate_gateway(
+    rx: mpsc::Receiver<Msg>,
+    out: tokio::sync::mpsc::UnboundedSender<Out>,
+    latest: Arc<Mutex<Option<Frame>>>,
+    ended: Arc<Mutex<Option<Ended>>>,
+    in_flight: Arc<InFlight>,
+    size: Size,
+    colors: Colors,
+    wake: rune::Waker,
+) {
+    let _release = Release(in_flight.clone());
+    let end = |how: Ended| {
+        *ended.lock().unwrap() = Some(how);
+        wake();
+    };
+    let mut engine = match Engine::new(size, colors) {
+        Ok(e) => e,
+        Err(err) => {
+            tracing::warn!("terminal: could not start the emulator: {err}");
+            let _ = out.send(Out::Close { kill: false });
+            end(Ended::Broken);
+            return;
+        }
+    };
+    let mut colors = colors;
+    let mut last = Instant::now() - FRAME_GAP;
+    let mut pending = false;
+    loop {
+        let msg = if pending {
+            match rx.recv_timeout((last + FRAME_GAP).saturating_duration_since(Instant::now())) {
+                Ok(m) => Some(m),
+                Err(RecvTimeoutError::Timeout) => None,
+                Err(RecvTimeoutError::Disconnected) => return,
+            }
+        } else {
+            match rx.recv() {
+                Ok(m) => Some(m),
+                Err(_) => return,
+            }
+        };
+        let mut batch: Vec<Msg> = msg.into_iter().collect();
+        let started = Instant::now();
+        while started.elapsed() < FRAME_GAP {
+            match rx.try_recv() {
+                Ok(m) => batch.push(m),
+                Err(mpsc::TryRecvError::Empty) => break,
+                Err(mpsc::TryRecvError::Disconnected) => return,
+            }
+        }
+        let mut finished: Option<Ended> = None;
+        for m in batch {
+            match m {
+                Msg::Bytes(b) => {
+                    engine.feed(&b);
+                    let mut n = in_flight.bytes.lock().unwrap();
+                    *n = n.saturating_sub(b.len());
+                    in_flight.drained.notify_one();
+                }
+                Msg::Key(k) => log(engine.key(&k)),
+                Msg::Text(t) => engine.text(&t),
+                Msg::Paste(t) => log(engine.paste(&t)),
+                Msg::Mouse(m) => log(engine.mouse(m)),
+                Msg::Wheel { lines, x, y, mods } => log(engine.wheel(lines, x, y, mods)),
+                Msg::Resize(s) => {
+                    if engine.size() != s {
+                        log(engine.resize(s));
+                        let _ = out.send(Out::Resize(s));
+                    }
+                }
+                Msg::Colors(c) => {
+                    colors = c;
+                    log(engine.set_colors(c));
+                }
+                Msg::Clear => log(engine.clear()),
+                Msg::ScrollToRow(row) => engine.scroll_to_row(row),
+                Msg::ScrollToBottom => engine.scroll_to_bottom(),
+                Msg::DumpText(resp) => {
+                    let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
+                }
+                Msg::Reset => match Engine::new(engine.size(), colors) {
+                    // Whatever the screen showed is repainted by the reattach.
+                    Ok(fresh) => engine = fresh,
+                    Err(err) => {
+                        tracing::warn!("terminal: could not reset the emulator: {err}");
+                        finished = Some(Ended::Broken);
+                    }
+                },
+                #[cfg(all(test, unix))]
+                Msg::Eof => {}
+                Msg::Exited(exit) => finished = Some(Ended::Shell(exit)),
+                Msg::End(how) => finished = Some(how),
+                Msg::Shutdown => {
+                    let _ = out.send(Out::Close { kill: false });
+                    return;
+                }
+                Msg::KillRemote => {
+                    let _ = out.send(Out::Close { kill: true });
+                    return;
+                }
+            }
+            pending = true;
+        }
+        let reply = engine.take_output();
+        if !reply.is_empty() && finished.is_none() {
+            let _ = out.send(Out::Input(reply));
+        }
+        if let Some(how) = finished {
+            if let Ok(Some(frame)) = engine.frame() {
+                *latest.lock().unwrap() = Some(frame);
+            }
+            end(how);
+            return;
+        }
+        if pending && last.elapsed() >= FRAME_GAP {
+            last = Instant::now();
+            pending = false;
+            match engine.frame() {
+                Ok(Some(frame)) => {
+                    *latest.lock().unwrap() = Some(frame);
+                    wake();
+                }
+                Ok(None) => {}
+                Err(err) => tracing::warn!("terminal frame: {err}"),
+            }
+        }
+    }
+}
+
+pub(super) fn winsize(s: Size) -> WinSize {
     WinSize {
         cols: s.cols,
         rows: s.rows,
@@ -1561,7 +597,7 @@ mod tests {
 
     #[test]
     #[allow(clippy::result_large_err)]
-    fn start_remote_e2ee_v2_roundtrip_drives_emulator_and_resize() {
+    fn gateway_terminal_e2ee_v2_reattach_drives_emulator_and_resize() {
         use base64::Engine as _;
         use futures::{SinkExt as _, StreamExt as _};
         use muqun_gateway::connectivity::transport;
@@ -1684,12 +720,14 @@ mod tests {
                 let open_msg = socket.next().await.unwrap().unwrap();
                 let open_val = open(open_msg.to_text().unwrap(), &mut recv_seq);
                 assert_eq!(open_val["t"], "open");
-                assert_eq!(open_val["cwd"], "/srv/project");
+                assert_eq!(open_val["terminal_id"], "t7");
+                assert!(open_val["history"].as_u64().is_some_and(|h| h > 0));
+                assert!(open_val.get("persistent").is_none());
 
                 // 3. Send opened + prompt output
                 socket
                     .send(Message::text(seal(
-                        &json!({"t": "opened", "cwd": "/srv/project", "cols": 80, "rows": 24})
+                        &json!({"t": "opened", "cwd": "/srv/project", "terminal_id": "t7", "persistent": true})
                             .to_string(),
                         &mut send_seq,
                     )))
@@ -1761,15 +799,19 @@ mod tests {
             device_id: Some("dev-desktop-test".into()),
             transport_key: Some(transport_key),
         };
-        let session = Session::start_remote(
-            "studio-mac".into(),
-            gateway,
-            PathBuf::from("/srv/project"),
-            Size {
-                cols: 80,
-                rows: 24,
-                cell_w: 8,
-                cell_h: 17,
+        let session = Session::start_gateway(
+            Some("studio-mac".into()),
+            Spec {
+                credentials: gateway_pty::fixed(gateway),
+                terminal_id: Some("t7".into()),
+                cwd: PathBuf::from("/srv/project"),
+                size: Size {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                label: None,
             },
             Colors {
                 fg: crate::term::grid::Rgb(255, 255, 255),
@@ -1883,90 +925,6 @@ mod tests {
         assert!(
             report.contains("\x1b[48;34;110;"),
             "expected Mode 2048 in-band resize report after wrapped reattach, got: {report:?}"
-        );
-    }
-
-    #[test]
-    #[ignore = "requires MUQUN_HERDR_CORE_SOCKET pointing at a live herdr-core server"]
-    fn desktop_session_herdr_core_persists_across_detach_and_kills_on_close() {
-        use super::super::grid::Rgb;
-        let colors = Colors {
-            fg: Rgb(230, 230, 230),
-            bg: Rgb(20, 20, 20),
-            cursor: Rgb(255, 100, 0),
-            selection: Rgb(60, 80, 120),
-            ansi: [Rgb(128, 128, 128); 16],
-        };
-        let size = Size {
-            cols: 90,
-            rows: 26,
-            cell_w: 8,
-            cell_h: 17,
-        };
-
-        // 1. Open Desktop Session backed by real herdr-core
-        let session1 =
-            Session::start_herdr_core(None, PathBuf::from("/tmp"), size, colors, Arc::new(|| {}))
-                .expect("start_herdr_core should create and attach");
-        let term_id = session1.session_id.clone().expect("herdr-core address");
-        assert_eq!(session1.backend, LocalBackend::HerdrCore);
-
-        session1.send(Msg::Text("printf 'DESK_HC_PERSIST_OK\\n'\n".into()));
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if session1
-                .dump_plain_text()
-                .is_some_and(|t| t.contains("DESK_HC_PERSIST_OK"))
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        assert!(session1
-            .dump_plain_text()
-            .unwrap_or_default()
-            .contains("DESK_HC_PERSIST_OK"));
-
-        // 2. Simulate Desktop restart: drop session1 (sends wire::CLOSE detach, NOT kill)
-        drop(session1);
-        std::thread::sleep(Duration::from_millis(150));
-
-        // 3. Reattach to the SAME term_id and verify Ghostty VT screen/history survived
-        let session2 = Session::start_herdr_core(
-            Some(term_id.clone()),
-            PathBuf::from("/tmp"),
-            size,
-            colors,
-            Arc::new(|| {}),
-        )
-        .expect("reattach to herdr-core terminal should succeed");
-        let deadline = Instant::now() + Duration::from_secs(5);
-        while Instant::now() < deadline {
-            if session2
-                .dump_plain_text()
-                .is_some_and(|t| t.contains("DESK_HC_PERSIST_OK"))
-            {
-                break;
-            }
-            std::thread::sleep(Duration::from_millis(30));
-        }
-        assert!(
-            session2
-                .dump_plain_text()
-                .unwrap_or_default()
-                .contains("DESK_HC_PERSIST_OK"),
-            "reattached Desktop session should immediately render persisted output"
-        );
-
-        // 4. Explicit tab close kills the herdr-core terminal
-        session2.close_remote();
-        drop(session2);
-        let live = muqun_gateway::herdr_core::HcSyncClient::new(None)
-            .list_live_terminals()
-            .unwrap();
-        assert!(
-            !live.iter().any(|t| t.address == term_id),
-            "close_remote must terminate herdr-core terminal {term_id}"
         );
     }
 }

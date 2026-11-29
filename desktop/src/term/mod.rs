@@ -4,7 +4,11 @@
 
 pub mod daemon;
 pub mod engine;
+pub mod gateway_pty;
+#[cfg(all(test, unix))]
+mod gateway_tests;
 pub mod grid;
 pub mod input;
+pub mod kept_tabs;
 pub mod link;
 pub mod session;

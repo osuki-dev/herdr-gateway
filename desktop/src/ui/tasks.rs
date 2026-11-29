@@ -261,7 +261,8 @@ fn open_task_terminal(s: &mut UiState, pane_id: Option<&str>, cwd: Option<&str>)
         if let Some(idx) = s.term.tabs.iter().position(|tab| {
             tab.session
                 .as_ref()
-                .and_then(|sess| sess.session_id.as_deref())
+                .and_then(|sess| sess.terminal_id())
+                .as_deref()
                 == Some(pid)
         }) {
             s.reveal_terminal_tab(idx);

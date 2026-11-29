@@ -482,6 +482,19 @@ impl RemoteHub {
         Ok((status, json, text))
     }
 
+    /// One call's HTTP status and JSON body (`Null` when empty), whatever
+    /// the status; `Err` only when the gateway could not be reached.
+    pub(crate) async fn status_json(
+        &self,
+        method: Method,
+        segments: &[&str],
+        query: &[(&str, &str)],
+        body: Option<Value>,
+    ) -> Result<(u16, Value), HubError> {
+        let (status, json, _) = self.call_raw_json(method, segments, query, body).await?;
+        Ok((status, json))
+    }
+
     /// The whole JSON answer of one call.
     async fn call(
         &self,

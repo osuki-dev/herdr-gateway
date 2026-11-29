@@ -22,27 +22,16 @@ use serde_json::Value;
 
 use super::{lifecycle, service, update};
 use crate::authority::{hash_token, DeviceRecord, PendingPairing};
-use crate::backend::BackendKind;
 use crate::cli::AgentRow;
 use crate::{
     auto_public_url, backend_endpoint, config_changed_since_start, config_dir, configured_port,
-    ensure_pairing_transport_key, load_config, make_backend_default, now_unix_ms, read_devices,
-    read_pairing_file, revoke_device_by_id, start_background_inner, stop_background_inner,
-    upsert_backend_session, validate_session_id, write_config, write_secret_file, SessionConfig,
-    TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT, MANAGE_REFRESH_INTERVAL, PAIRING_FILE,
+    ensure_pairing_transport_key, load_config, now_unix_ms, read_devices, read_pairing_file,
+    revoke_device_by_id, start_background_inner, stop_background_inner, validate_session_id,
+    write_config, write_secret_file, TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT,
+    MANAGE_REFRESH_INTERVAL, PAIRING_FILE,
 };
 
-/// What `status` prints after a session's endpoint: tmux's availability,
-/// judged and labelled the way manage's Overview does.
-fn backend_program_state(session: &SessionConfig, service_path: Option<&str>) -> String {
-    if session.backend != BackendKind::Tmux {
-        return String::new();
-    }
-    tmux_availability(&std::env::var("PATH").unwrap_or_default(), service_path)
-}
-
 pub(crate) fn status() -> anyhow::Result<()> {
-    let service_path = service::installed_path_env();
     let config = load_config(None)?;
     println!("server_id: {}", config.server_id);
     println!("label: {}", config.label);
@@ -55,10 +44,9 @@ pub(crate) fn status() -> anyhow::Result<()> {
     for session in config.sessions {
         let endpoint = backend_endpoint(&session);
         println!(
-            "session {}: backend={} endpoint={endpoint} {}",
+            "session {}: backend={} endpoint={endpoint}",
             session.id,
-            session.backend_display_name(),
-            backend_program_state(&session, service_path.as_deref())
+            session.backend.as_str()
         );
     }
     println!("gateway: {}", lifecycle::summary()?);
@@ -336,22 +324,6 @@ pub(crate) fn manage() -> anyhow::Result<()> {
                     ui.scroll = 0;
                     message = String::from("Pairing view closed; paired devices are unchanged.");
                 }
-                (Section::Terminals, "c") => {
-                    message = enable_managed_backend(BackendKind::HerdrCore)?;
-                }
-                (Section::Terminals, "h") => {
-                    message = enable_managed_backend(BackendKind::Herdr)?;
-                }
-                (Section::Terminals, "m") => {
-                    message = enable_managed_backend(BackendKind::Tmux)?;
-                }
-                (Section::Terminals, "enter") => {
-                    message = backend_actions(ui.selected)?;
-                    if message.starts_with("default is now") {
-                        ui.selected = 0;
-                        ui.scroll = 0;
-                    }
-                }
                 (Section::Settings, "enter") => {
                     let setting = Setting::ALL[ui.selected.min(Setting::ALL.len() - 1)];
                     let before = load_config(None)?;
@@ -474,26 +446,6 @@ pub(crate) fn manage() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn enable_managed_backend(backend: BackendKind) -> anyhow::Result<String> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let _writer = crate::platform::store::acquire_config_lock(&path)?;
-    let mut config = load_config(None)?;
-    if let Some(session) = config
-        .sessions
-        .iter()
-        .find(|session| session.backend == backend)
-    {
-        return Ok(format!(
-            "{} backend already configured as {}",
-            backend.as_str(),
-            session.id
-        ));
-    }
-    let id = upsert_backend_session(&mut config, backend, None, None, None)?;
-    write_config(&path, &config)?;
-    Ok(format!("added {id}; restart gateway to apply"))
-}
-
 pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
     let path = config_dir()?.join(CONFIG_FILE);
     let _writer = crate::platform::store::acquire_config_lock(&path)?;
@@ -513,49 +465,6 @@ pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
         "encryption {}{warning}; restart gateway to apply",
         mode.as_str()
     ))
-}
-
-pub(crate) fn remove_managed_backend(id: &str) -> anyhow::Result<String> {
-    validate_session_id(id)?;
-    let path = config_dir()?.join(CONFIG_FILE);
-    let _writer = crate::platform::store::acquire_config_lock(&path)?;
-    let mut config = load_config(None)?;
-    anyhow::ensure!(config.sessions.len() > 1, "cannot remove the only backend");
-    let previous_len = config.sessions.len();
-    config.sessions.retain(|session| session.id != id);
-    config.autostart_backends.retain(|item| item != id);
-    anyhow::ensure!(
-        config.sessions.len() != previous_len,
-        "backend {id} not found"
-    );
-    write_config(&path, &config)?;
-    Ok(format!("removed {id}; restart gateway to apply"))
-}
-
-pub(crate) fn set_managed_default_backend(id: &str) -> anyhow::Result<String> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let _writer = crate::platform::store::acquire_config_lock(&path)?;
-    let mut config = load_config(None)?;
-    make_backend_default(&mut config, id)?;
-    write_config(&path, &config)?;
-    Ok(format!("default is now {id}; restart gateway to apply"))
-}
-
-pub(crate) fn confirm_remove_backend(session: &SessionConfig) -> anyhow::Result<bool> {
-    confirm_action(
-        "Remove terminal backend?",
-        &[
-            format!(
-                "Selected: {} ({})",
-                session.label,
-                session.backend_display_name()
-            ),
-            String::from("Only this Gateway's backend configuration is removed."),
-            String::from("Terminal servers, sessions, and running tasks stay running."),
-            String::from("Restart Gateway after this change."),
-        ],
-        "remove backend",
-    )
 }
 
 pub(crate) fn prompt_public_url(offered: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -1052,7 +961,6 @@ fn spawn_link_poller() -> std::sync::mpsc::Receiver<Connectivity> {
 /// What the footer depends on besides the view.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FooterContext {
-    no_backends: bool,
     no_devices: bool,
     /// `Some` while the pairing flow is shown instead of the device list.
     pairing: Option<PairingStage>,
@@ -1071,21 +979,21 @@ fn footer(section: Section, context: &FooterContext) -> Footer {
     let enter = match (section, context.pairing) {
         (Section::Devices, Some(_)) => "Enter back",
         (Section::Agents, _) => "Enter show/hide in App",
-        (Section::Terminals, _) if context.no_backends => "Enter add tmux",
-        (Section::Terminals, _) => "Enter actions",
         (Section::Devices, None) if context.no_devices => "Enter pair",
         (Section::Devices, None) => "Enter details",
         _ => "Enter change",
     };
     let navigation = if section == Section::Overview {
         String::from("Tab next view · q quit")
+    } else if section == Section::Terminals {
+        String::from("↑↓ select · Tab next view · q quit")
     } else {
         format!("↑↓ select · {enter} · Tab next view · q quit")
     };
     let actions = match (section, context.pairing) {
         (Section::Overview, _) => Some("s start · t stop · r restart"),
         (Section::Agents, _) => Some("e turn off/on · a all · r restart"),
-        (Section::Terminals, _) => Some("h add Herdr · m add tmux"),
+        (Section::Terminals, _) => None,
         (Section::Devices, Some(PairingStage::Done)) => Some("p pair another · Esc back"),
         (Section::Devices, Some(_)) => Some("Esc back"),
         (Section::Devices, None) if context.no_devices => Some("p pair a device"),
@@ -1136,9 +1044,8 @@ fn footer_lines(footer: &Footer, width: usize) -> Vec<ScreenLine> {
 /// them belongs on the key an operator leans on to look around.
 fn enter_action(section: Section, empty_items: bool, pairing_open: bool) -> Option<&'static str> {
     match section {
-        Section::Overview => None,
+        Section::Overview | Section::Terminals => None,
         Section::Agents if empty_items => None,
-        Section::Terminals if empty_items => Some("m"),
         // The pairing view (QR, code, or done) returns to the list on Enter.
         Section::Devices if pairing_open => Some("r"),
         Section::Devices if empty_items => Some("p"),
@@ -1730,54 +1637,6 @@ fn choose(
     }
 }
 
-/// Enter on a terminal backend: its three actions in a chooser.
-fn backend_actions(index: usize) -> anyhow::Result<String> {
-    let config = load_config(None)?;
-    let Some(session) = config.sessions.get(index).cloned() else {
-        return Ok(String::from(IDLE_STATUS));
-    };
-    let starts = config.autostart_backends.contains(&session.id);
-    let options = [
-        (
-            String::from("Make default"),
-            String::from(if index == 0 {
-                "already the default"
-            } else {
-                "the App opens it first"
-            }),
-        ),
-        (
-            String::from("Start with Gateway"),
-            format!("{} → {}", on_off(starts), on_off(!starts)),
-        ),
-        (
-            String::from("Remove backend"),
-            String::from(if config.sessions.len() > 1 {
-                "asks first"
-            } else {
-                "the only backend stays"
-            }),
-        ),
-    ];
-    let pick = choose(
-        &format!("{} · {}", session.id, session.label),
-        &[String::from(
-            "Removing a backend never closes its terminals. Changes apply after a Gateway restart.",
-        )],
-        &options,
-        0,
-        None,
-    )?;
-    Ok(match pick {
-        None => String::from("backend unchanged"),
-        Some(0) if index == 0 => format!("{} is already the default", session.id),
-        Some(0) => set_managed_default_backend(&session.id)?,
-        Some(1) => toggle_backend_autostart(&session.id)?,
-        Some(_) if confirm_remove_backend(&session)? => remove_managed_backend(&session.id)?,
-        Some(_) => String::from("backend unchanged"),
-    })
-}
-
 fn device_kind(device: &DeviceRecord) -> &'static str {
     match device.kind {
         crate::authority::DeviceKind::App => "phone",
@@ -1920,21 +1779,10 @@ fn print_manage_screen(
         Err(error) => format!("Unavailable: {}", first_line(&error.to_string())),
     };
     let autostart = autostart_label(&service::state());
-    let service_path = service::installed_path_env();
     let backend_states = config
         .sessions
         .iter()
-        .map(|session| match session.backend {
-            BackendKind::Tmux => tmux_availability(
-                &std::env::var("PATH").unwrap_or_default(),
-                service_path.as_deref(),
-            ),
-            BackendKind::Herdr if session.is_desktop_terminal() => {
-                String::from("Muqun Desktop terminal configured")
-            }
-            BackendKind::HerdrCore => String::from("Built-in Herdr Core managed by Gateway"),
-            BackendKind::Herdr => String::from("Herdr socket configured"),
-        })
+        .map(|_| String::from("Built-in herdr-core managed by Gateway"))
         .collect::<Vec<_>>();
     let qr_result =
         if ui.section == Section::Devices
@@ -2071,33 +1919,6 @@ fn agent_lines(
         ));
     }
     lines
-}
-
-/// Whether tmux can be found by the gateway that will run it, and on which
-/// PATH that was judged. With a service installed that is the unit's pinned
-/// `PATH`, not this shell's: a Homebrew tmux on the CLI's `PATH` but not the
-/// unit's is what leaves the service's tmux backend unavailable while
-/// `tmux -V` works here. `status` and manage's Overview both print this.
-fn tmux_availability(cli_path: &str, service_path: Option<&str>) -> String {
-    let lookup =
-        |path: &str| crate::terminal::login_env::lookup(crate::backend::TMUX_PROGRAM, path);
-    let cli = lookup(cli_path);
-    let Some(service_path) = service_path else {
-        return match cli {
-            Some(found) => format!("tmux: found on CLI PATH ({})", found.display()),
-            None => format!("tmux: NOT FOUND on CLI PATH ({cli_path})"),
-        };
-    };
-    match (lookup(service_path), cli) {
-        (Some(found), _) => format!("tmux: found on service PATH ({})", found.display()),
-        (None, Some(found)) => format!(
-            "tmux: NOT on service PATH ({service_path}); found on CLI PATH ({}) -- reinstall the service from this shell",
-            found.display()
-        ),
-        (None, None) => format!(
-            "tmux: NOT FOUND on service PATH ({service_path}) or CLI PATH ({cli_path})"
-        ),
-    }
 }
 
 fn safe_text(value: &str) -> String {
@@ -2347,7 +2168,6 @@ fn manage_lines(
     let shape = footer(
         ui.section,
         &FooterContext {
-            no_backends: config.sessions.is_empty(),
             no_devices: data.devices.is_empty(),
             pairing: show_pairing.then_some(pairing_stage),
         },
@@ -2467,47 +2287,32 @@ fn manage_lines(
         }
         Section::Terminals => {
             ui.selected = ui.selected.min(config.sessions.len().saturating_sub(1));
-            body.push(ScreenLine::text("TERMINAL BACKENDS", Tone::Title));
+            body.push(ScreenLine::text("TERMINALS", Tone::Title));
             for (index, session) in config.sessions.iter().enumerate() {
-                let starts = config.autostart_backends.contains(&session.id);
-                let value = match (index == 0, starts) {
-                    (true, true) => "default · starts with Gateway",
-                    (true, false) => "default · on demand",
-                    (false, true) => "starts with Gateway",
-                    (false, false) => "on demand",
-                };
                 let name = format!("{:<12} {}", session.id, session.label);
+                let value = if index == 0 { "default" } else { "" };
                 body.push(value_row(&name, value, index == ui.selected, content));
                 body.push(ScreenLine::text(
                     format!(
                         "   {}",
                         data.backend_states
                             .get(index)
-                            .filter(|state| !state.is_empty())
                             .cloned()
                             .unwrap_or_else(|| backend_endpoint(session))
                     ),
                     Tone::Quiet,
                 ));
             }
-            if config.sessions.is_empty() {
-                body.push(ScreenLine::plain(
-                    "No terminal backends. Enter adds tmux; h adds Herdr.",
-                ));
-            }
             body.push(ScreenLine::plain(""));
             body.extend(
                 word_wrap(
-                    "Enter opens the backend's actions. Removing a backend never closes its terminals.",
+                    "Terminals run in the built-in herdr-core, which keeps them running across \
+                     Gateway restarts. tmux and Herdr are no longer used.",
                     content,
                 )
                 .into_iter()
                 .map(|line| ScreenLine::text(line, Tone::Quiet)),
             );
-            body.push(ScreenLine::text(
-                "Changes apply after a Gateway restart.",
-                Tone::Quiet,
-            ));
         }
         Section::Devices => {
             if show_pairing {
@@ -2800,32 +2605,6 @@ fn write_viewport(lines: &[ScreenLine], width: u16, height: u16) -> anyhow::Resu
     }
     stdout().flush()?;
     Ok(())
-}
-
-fn toggle_backend_autostart(id: &str) -> anyhow::Result<String> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let _writer = crate::platform::store::acquire_config_lock(&path)?;
-    let mut config = load_config(None)?;
-    let session = config
-        .sessions
-        .iter()
-        .find(|session| session.id == id)
-        .context("selected backend disappeared")?;
-    if config.autostart_backends.contains(&session.id) {
-        config.autostart_backends.retain(|item| item != id);
-    } else {
-        crate::backend_startup::validate(session)?;
-        config.autostart_backends.push(id.to_owned());
-    }
-    write_config(&path, &config)?;
-    Ok(format!(
-        "backend {id} autostart {}; applies on next gateway start",
-        if config.autostart_backends.iter().any(|item| item == id) {
-            "on"
-        } else {
-            "off"
-        }
-    ))
 }
 
 /// What `g` may do from what the service reader reports. Uninstalling needs
@@ -3514,47 +3293,6 @@ mod tests {
     };
     use crate::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn tmux_availability_is_judged_on_the_service_path_and_labelled() {
-        use super::tmux_availability;
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = std::env::temp_dir().join(format!("manage-tmux-{}", uuid::Uuid::new_v4()));
-        let with = root.join("brew/bin");
-        let without = root.join("usr/bin");
-        std::fs::create_dir_all(&with).unwrap();
-        std::fs::create_dir_all(&without).unwrap();
-        let tmux = with.join(crate::backend::TMUX_PROGRAM);
-        std::fs::write(&tmux, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (with, without) = (with.display().to_string(), without.display().to_string());
-
-        let tmux = tmux.display().to_string();
-        assert_eq!(
-            tmux_availability(&with, None),
-            format!("tmux: found on CLI PATH ({tmux})")
-        );
-        assert_eq!(
-            tmux_availability(&without, None),
-            format!("tmux: NOT FOUND on CLI PATH ({without})")
-        );
-        assert_eq!(
-            tmux_availability(&without, Some(&with)),
-            format!("tmux: found on service PATH ({tmux})")
-        );
-        // The case the CLI alone cannot see: found here, not by the service.
-        let state = tmux_availability(&with, Some(&without));
-        assert!(
-            state.starts_with(&format!(
-                "tmux: NOT on service PATH ({without}); found on CLI PATH ({tmux})"
-            )),
-            "{state}"
-        );
-        assert!(tmux_availability(&without, Some(&without))
-            .starts_with("tmux: NOT FOUND on service PATH"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn autostart_toggle_never_uninstalls_a_stopped_or_unreadable_service() {
         use super::{autostart_label, autostart_toggle, AutostartToggle};
@@ -3645,21 +3383,6 @@ mod tests {
                 base,
                 "",
                 Some("s start · t stop · r restart"),
-            ),
-            (
-                Section::Terminals,
-                FooterContext {
-                    no_backends: true,
-                    ..base
-                },
-                "Enter add tmux",
-                Some("h add Herdr · m add tmux"),
-            ),
-            (
-                Section::Terminals,
-                base,
-                "Enter actions",
-                Some("h add Herdr · m add tmux"),
             ),
             (
                 Section::Devices,
@@ -3935,8 +3658,7 @@ mod tests {
         // every other view it is the selected row's action.
         for (section, empty, pairing, action) in [
             (Section::Overview, true, false, None),
-            (Section::Terminals, false, false, Some("enter")),
-            (Section::Terminals, true, false, Some("m")),
+            (Section::Terminals, false, false, None),
             (Section::Devices, true, false, Some("p")),
             (Section::Devices, false, false, Some("enter")),
             (Section::Devices, true, true, Some("r")),
@@ -3956,7 +3678,7 @@ mod tests {
             "server_id": "layout", "label": "工作站 e\u{301}\u{1b}[2J", "token_hash": "not-a-token",
             "listen": "127.0.0.1:23100", "public_url": "http://localhost:23100",
             "sessions": (0..40).map(|index| serde_json::json!({"id": format!("qa-{index:02}"),
-                "label": "中文 e\u{301}\u{1b}[2J", "backend": "tmux", "socket_path": "/isolated/absent.sock"})).collect::<Vec<_>>()
+                "label": "中文 e\u{301}\u{1b}[2J", "backend": "herdr-core", "socket_path": "/isolated/absent.sock"})).collect::<Vec<_>>()
         })).unwrap()
     }
 
@@ -4074,14 +3796,10 @@ mod tests {
         assert!(!selected.contains("default"));
         assert!(lines.iter().any(|line| {
             let text = line.render(100);
-            text.contains("qa-00") && text.contains("default · on demand")
+            text.contains("qa-00") && text.contains("default")
         }));
         let mut empty_config = layout_config();
         empty_config.sessions.clear();
-        let lines = manage_lines(&data(&empty_config), &mut ui, 100, 30);
-        assert!(lines
-            .iter()
-            .any(|line| line.render(100).contains("Enter adds tmux; h adds Herdr")));
         ui.section = Section::Devices;
         let lines = manage_lines(&data(&empty_config), &mut ui, 100, 30);
         assert!(lines

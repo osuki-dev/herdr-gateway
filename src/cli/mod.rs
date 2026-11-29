@@ -7,7 +7,7 @@ mod peers;
 
 use std::path::PathBuf;
 
-use clap::{Parser, Subcommand, ValueEnum};
+use clap::{Parser, Subcommand};
 
 pub(crate) use agent::AgentCommand;
 pub(crate) use agent::{
@@ -17,11 +17,11 @@ pub(crate) use mcp::McpCommand;
 pub(crate) use peers::PeersCommand;
 
 use crate::{
-    auto_import_skip_reason, command_catalog, configure_backend, default_herdr_plugin_config_dir,
+    auto_import_skip_reason, command_catalog, default_herdr_plugin_config_dir,
     default_herdr_plugin_state_dir, import_herdr_plugin, list_devices, manage, read_devices_at,
     revoke_device, run, run_service_command, setup, standalone_config_dir, standalone_state_dir,
-    start_background, status, stop_background, SetupBackend, TransportEncryptionMode, CONFIG_FILE,
-    DEFAULT_PORT, DEVICES_FILE, HERDR_PLUGIN_IMPORT_MARKER, PAIRING_FILE,
+    start_background, status, stop_background, TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT,
+    DEVICES_FILE, HERDR_PLUGIN_IMPORT_MARKER, PAIRING_FILE,
 };
 
 #[derive(Parser)]
@@ -42,17 +42,6 @@ pub(crate) enum Command {
         public_url: Option<String>,
         #[arg(long, default_value_t = DEFAULT_PORT)]
         port: u16,
-        #[arg(long)]
-        socket_path: Option<String>,
-        /// Terminal workspace backend to configure. Omit it to leave an
-        /// existing install's backend alone (a bare `setup` never switches
-        /// what an install already runs); a genuinely fresh install with
-        /// nothing configured yet defaults to built-in herdr-core.
-        #[arg(long, value_enum)]
-        backend: Option<SetupBackend>,
-        /// Connect to Muqun Desktop's built-in terminal daemon.
-        #[arg(long, conflicts_with_all = ["backend", "socket_path"])]
-        desktop_terminal: bool,
         /// Application transport encryption for newly paired devices.
         #[arg(long, value_enum)]
         transport_encryption: Option<TransportEncryptionMode>,
@@ -83,11 +72,6 @@ pub(crate) enum Command {
     Service {
         #[command(subcommand)]
         command: ServiceCommand,
-    },
-    /// Add, remove, or inspect terminal backends in this gateway.
-    Backend {
-        #[command(subcommand)]
-        command: BackendCommand,
     },
     /// Refresh the locally cached agent slash-command catalog.
     Commands {
@@ -162,40 +146,6 @@ pub(crate) enum CommandsCommand {
     },
 }
 
-#[derive(Subcommand)]
-pub(crate) enum BackendCommand {
-    List,
-    /// Opt a configured backend in/out of startup with the gateway.
-    Autostart {
-        id: String,
-        #[arg(value_enum)]
-        mode: BackendAutostartMode,
-    },
-    Add {
-        #[arg(value_enum)]
-        backend: SetupBackend,
-        #[arg(long)]
-        id: Option<String>,
-        #[arg(long)]
-        label: Option<String>,
-        #[arg(long)]
-        socket_path: Option<String>,
-    },
-    Remove {
-        id: String,
-    },
-    /// Make one configured backend the first session returned to clients.
-    Default {
-        id: String,
-    },
-}
-
-#[derive(Clone, Copy, ValueEnum)]
-pub(crate) enum BackendAutostartMode {
-    On,
-    Off,
-}
-
 /// Structured logging for the parts of the gateway that run unattended -- the
 /// OpenCode SSE reader, the event mapper and the HTTP client. Everything goes
 /// to stderr, which is the journal under systemd. `MUQUN_LOG` (or `RUST_LOG`)
@@ -223,18 +173,8 @@ pub(crate) async fn dispatch(cli: Cli) -> anyhow::Result<()> {
         Command::Setup {
             public_url,
             port,
-            socket_path,
-            backend,
-            desktop_terminal,
             transport_encryption,
-        } => setup(
-            public_url,
-            port,
-            socket_path,
-            backend.map(Into::into),
-            desktop_terminal,
-            transport_encryption,
-        )?,
+        } => setup(public_url, port, transport_encryption)?,
         Command::Run { config } => run(config).await?,
         Command::Start => start_background()?,
         Command::Stop => stop_background()?,
@@ -254,7 +194,6 @@ pub(crate) async fn dispatch(cli: Cli) -> anyhow::Result<()> {
             }
         }
         Command::Service { command } => run_service_command(command)?,
-        Command::Backend { command } => configure_backend(command)?,
         Command::Commands { command } => match command {
             CommandsCommand::Update { if_missing } => {
                 if if_missing && command_catalog::is_cached() {

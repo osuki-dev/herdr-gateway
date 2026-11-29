@@ -11,14 +11,6 @@ use serde::{Deserialize, Serialize};
 use crate::agents;
 use crate::backend::BackendKind;
 
-#[derive(Debug, Clone, Copy, ValueEnum)]
-pub(crate) enum SetupBackend {
-    Herdr,
-    #[value(name = "herdr-core")]
-    HerdrCore,
-    Tmux,
-}
-
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize, ValueEnum)]
 #[serde(rename_all = "lowercase")]
 pub(crate) enum TransportEncryptionMode {
@@ -32,16 +24,6 @@ impl TransportEncryptionMode {
         match self {
             Self::Required => "required",
             Self::Disabled => "disabled",
-        }
-    }
-}
-
-impl From<SetupBackend> for BackendKind {
-    fn from(value: SetupBackend) -> Self {
-        match value {
-            SetupBackend::Herdr => Self::Herdr,
-            SetupBackend::HerdrCore => Self::HerdrCore,
-            SetupBackend::Tmux => Self::Tmux,
         }
     }
 }
@@ -74,10 +56,12 @@ pub(crate) struct Config {
     /// round-trips untouched.
     #[serde(default, skip_serializing_if = "is_false")]
     pub(crate) dev_unauthenticated: bool,
+    /// The terminal sessions: the built-in herdr-core. A file that names the
+    /// removed tmux, Herdr or Desktop-terminal backends loads with them
+    /// mapped (see [`retired_sessions`]); the next write drops them, as it
+    /// drops `autostart_backends`, which applied only to those.
+    #[serde(deserialize_with = "sessions_on_load")]
     pub(crate) sessions: Vec<SessionConfig>,
-    /// Explicit opt-in by session ID; adding a backend never enables startup.
-    #[serde(default, skip_serializing_if = "Vec::is_empty")]
-    pub(crate) autostart_backends: Vec<String>,
     /// Agent kind -> the executable `GET /api/agents/catalog` looks for on
     /// `PATH`. Only needed when a kind's binary is named something else on this
     /// machine; absent, every kind probes for its own name. Optional and
@@ -466,31 +450,104 @@ impl Config {
 pub(crate) struct SessionConfig {
     pub(crate) id: String,
     pub(crate) label: String,
+    /// The herdr-core socket; empty for the gateway-managed one.
     pub(crate) socket_path: String,
-    /// Omitted for every existing config, where Herdr remains the default.
-    #[serde(default, skip_serializing_if = "BackendKind::is_herdr")]
+    /// Always written, so a rolled-back binary (for which an absent
+    /// `backend` meant Herdr) reads it as herdr-core.
     pub(crate) backend: BackendKind,
 }
 
 impl SessionConfig {
-    pub(crate) const DESKTOP_ID: &'static str = "desktop-terminal";
-
-    // Keep the existing Herdr-compatible wire representation, with a distinct
-    // identity for the native adapter even when its socket has a custom name.
-    pub(crate) fn is_desktop_terminal(&self) -> bool {
-        self.backend == BackendKind::Herdr
-            && self.id == Self::DESKTOP_ID
-            && self.label == crate::backend::muqun_term::MUQUN_WORKSPACE_LABEL
-    }
-
-    pub(crate) fn backend_display_name(&self) -> &'static str {
-        if self.is_desktop_terminal() {
-            "muqun-terminal"
-        } else {
-            self.backend.as_str()
+    /// The built-in herdr-core session named `id`, on the gateway-managed
+    /// socket.
+    pub(crate) fn herdr_core(id: impl Into<String>) -> Self {
+        Self {
+            id: id.into(),
+            label: crate::terminal::factory::DEFAULT_BACKEND_LABEL.to_owned(),
+            socket_path: String::new(),
+            backend: BackendKind::HerdrCore,
         }
     }
 }
+
+/// A session entry as config files have held it: any backend, the
+/// `backend` key absent for Herdr.
+#[derive(Deserialize)]
+struct StoredSession {
+    id: String,
+    label: String,
+    #[serde(default)]
+    socket_path: String,
+    #[serde(default)]
+    backend: Option<String>,
+}
+
+/// The sessions of removed backends this process has read, as
+/// `<id> (<backend>)`, for the one notice that they are no longer managed.
+static RETIRED_SESSIONS: std::sync::Mutex<Vec<String>> = std::sync::Mutex::new(Vec::new());
+
+/// The sessions of removed backends (tmux, Herdr, the Desktop terminal
+/// daemon) found in configs read so far, once: a second call answers what
+/// was read since.
+pub(crate) fn retired_sessions() -> Vec<String> {
+    std::mem::take(&mut *RETIRED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner()))
+}
+
+/// The `sessions` array as loaded. herdr-core entries are kept as written.
+/// Entries of the removed backends are dropped and recorded
+/// ([`retired_sessions`]); their tmux/Herdr servers and terminals are left
+/// running, outside the gateway. When nothing herdr-core is left, one
+/// gateway-managed herdr-core session takes the first entry's id, so a
+/// client that remembered the session keeps it.
+fn sessions_on_load<'de, D: serde::Deserializer<'de>>(
+    deserializer: D,
+) -> Result<Vec<SessionConfig>, D::Error> {
+    let stored = Vec::<StoredSession>::deserialize(deserializer)?;
+    let first_id = stored.first().map(|session| session.id.clone());
+    let mut sessions = Vec::new();
+    let mut retired = Vec::new();
+    for session in stored {
+        match session.backend.as_deref() {
+            Some("herdr-core") => sessions.push(SessionConfig {
+                id: session.id,
+                label: session.label,
+                socket_path: session.socket_path,
+                backend: BackendKind::HerdrCore,
+            }),
+            other => {
+                let kind = match other {
+                    None | Some("herdr") if session.id == DESKTOP_TERMINAL_ID => "Desktop terminal",
+                    None | Some("herdr") => "Herdr",
+                    Some("tmux") => "tmux",
+                    Some(_) => "unknown backend",
+                };
+                retired.push(format!("{} ({kind})", session.id));
+            }
+        }
+    }
+    if sessions.is_empty() {
+        if let Some(id) = first_id.filter(|_| !retired.is_empty()) {
+            let id = if id == DESKTOP_TERMINAL_ID {
+                String::from("default")
+            } else {
+                id
+            };
+            sessions.push(SessionConfig::herdr_core(id));
+        }
+    }
+    if !retired.is_empty() {
+        let mut seen = RETIRED_SESSIONS.lock().unwrap_or_else(|e| e.into_inner());
+        for session in retired {
+            if !seen.contains(&session) {
+                seen.push(session);
+            }
+        }
+    }
+    Ok(sessions)
+}
+
+/// The session id the retired Desktop terminal daemon was configured under.
+const DESKTOP_TERMINAL_ID: &str = "desktop-terminal";
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub(crate) struct PairingPayload {
@@ -689,6 +746,99 @@ pub(crate) const CONTENT_SCHEMA_VERSION: &str = "1.5.0";
 mod tests {
     use crate::*;
 
+    /// A config.json as installs before herdr-core-only wrote it: a tmux
+    /// session first, a Herdr one (no `backend` key), the Desktop terminal
+    /// daemon, and settings that applied only to those. It loads as one
+    /// gateway-managed herdr-core session under the first id, names what it
+    /// dropped, and writes back without any of it -- a file that reloads clean.
+    #[test]
+    fn an_old_tmux_herdr_and_desktop_terminal_config_loads_as_herdr_core() {
+        let old = json!({
+            "server_id": "s1", "label": "mac", "listen": "127.0.0.1:23847",
+            "public_url": "https://example.ts.net", "token_hash": "abc",
+            "sessions": [
+                { "id": "old-tmux-7f1", "label": "tmux", "socket_path": "", "backend": "tmux" },
+                { "id": "old-herdr-7f1", "label": "Herdr", "socket_path": "/run/user/1000/herdr.sock" },
+                { "id": "desktop-terminal", "label": "Muqun Terminal",
+                  "socket_path": "/home/u/.config/muqun-desktop/term.sock" }
+            ],
+            "autostart_backends": ["old-tmux-7f1"],
+            "agent_launch_args": { "codex": [] },
+            "agent_env": { "HTTPS_PROXY": "http://proxy:7890" },
+            "agent_trust_folders": false
+        });
+        let config: Config = serde_json::from_value(old).unwrap();
+        assert_eq!(config.sessions.len(), 1);
+        let session = &config.sessions[0];
+        assert_eq!(session.id, "old-tmux-7f1", "the id a client remembered");
+        assert_eq!(session.backend, BackendKind::HerdrCore);
+        assert_eq!(session.socket_path, "", "the gateway-managed socket");
+        assert!(crate::terminal::kept::session(&config).is_some());
+        let retired = super::retired_sessions();
+        for named in [
+            "old-tmux-7f1 (tmux)",
+            "old-herdr-7f1 (Herdr)",
+            "desktop-terminal (Desktop terminal)",
+        ] {
+            assert!(retired.iter().any(|r| r == named), "{named}: {retired:?}");
+        }
+
+        let written = serde_json::to_value(&config).unwrap();
+        for gone in [
+            "autostart_backends",
+            "agent_launch_args",
+            "agent_env",
+            "agent_trust_folders",
+        ] {
+            assert!(written.get(gone).is_none(), "{gone}");
+        }
+        assert_eq!(written["sessions"][0]["backend"], "herdr-core");
+        let reloaded: Config = serde_json::from_value(written).unwrap();
+        assert_eq!(reloaded.sessions.len(), 1);
+        assert!(!super::retired_sessions()
+            .iter()
+            .any(|r| r.starts_with("old-tmux-7f1")));
+    }
+
+    /// The mapped session serves terminals: its backend is herdr-core, here
+    /// on a scratch server.
+    #[cfg(herdr_core_embedded)]
+    #[tokio::test]
+    async fn the_mapped_session_opens_a_terminal_on_herdr_core() {
+        let core = crate::terminal::backend::herdr_core::test_core::TestCore::start();
+        let mut config: Config = serde_json::from_value(json!({
+            "server_id": "s1", "label": "mac", "listen": "127.0.0.1:23847",
+            "public_url": "https://example.ts.net", "token_hash": "abc",
+            "sessions": [{ "id": "default", "label": "tmux", "socket_path": "", "backend": "tmux" }]
+        }))
+        .unwrap();
+        // Pointed at the scratch server instead of the gateway-managed socket.
+        config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        let backend = crate::terminal_backend(&config.sessions[0]);
+        assert_eq!(
+            backend.metadata().await.unwrap().kind,
+            BackendKind::HerdrCore
+        );
+        let tab = backend
+            .create_tab(&crate::backend::CreateTab {
+                workspace_id: None,
+                cwd: Some(std::env::temp_dir()),
+                label: Some("compat".into()),
+                focus: false,
+                env: None,
+            })
+            .await
+            .unwrap();
+        let pane = tab.active_pane_id.unwrap();
+        assert!(backend
+            .list_panes()
+            .await
+            .unwrap()
+            .iter()
+            .any(|p| p.id == pane));
+        backend.close_tab(&tab.id).await.unwrap();
+    }
+
     #[test]
     fn service_agents_and_master_runtime_default_on_roundtrip_explicit_off_and_reject_secrets() {
         let base = json!({"server_id":"synthetic-server","label":"fixture","listen":"127.0.0.1:23847","public_url":"","token_hash":"synthetic-hash","sessions":[]});
@@ -886,7 +1036,7 @@ mod tests {
             "listen": "127.0.0.1:23847",
             "public_url": "https://example.ts.net",
             "token_hash": "abc",
-            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock" }]
+            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock", "backend": "herdr-core" }]
         });
         let config: Config = serde_json::from_value(existing.clone()).unwrap();
         assert!(config.agent_commands.is_empty());
@@ -898,7 +1048,7 @@ mod tests {
             "listen": "127.0.0.1:23847",
             "public_url": "https://example.ts.net",
             "token_hash": "abc",
-            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock" }],
+            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock", "backend": "herdr-core" }],
             "agent_commands": { "claude": "claude-canary" }
         });
         let config: Config = serde_json::from_value(with_override).unwrap();

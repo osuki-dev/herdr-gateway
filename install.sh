@@ -3,15 +3,14 @@
 #
 #   curl -fsSL https://muqun.dev/gateway.sh | sh
 #
-# The gateway carries its own terminal server (herdr-core) on macOS and Linux,
-# so nothing else needs to be installed: a fresh install uses it by default.
-# tmux and Herdr, when present, are configured beside it -- the gateway drives
-# several backends from one config at once (see `manage`'s "Terminal
-# backends" list). Existing defaults and pairings are retained.
+# The gateway carries its own terminal server (herdr-core) on macOS and Linux
+# and uses it for every terminal, so nothing else needs to be installed. tmux
+# and Herdr are not used; an older install's tmux/Herdr sessions keep running
+# outside the gateway. Existing pairings are retained.
 #
 # On a first install it also configures, starts, and opens the pairing QR for
 # you. Re-running delegates to the installed protected updater, preserving
-# running state, server identity, devices, and backend defaults. Older installs
+# running state, server identity and devices. Older installs
 # without that updater require a manual migration; they are never overwritten.
 # macOS and Linux only.
 set -eu
@@ -19,16 +18,16 @@ set -eu
 REPO="osuki-dev/muqun-gateway"
 channel=stable
 bootstrap=0
-desktop_terminal=0
 while [ "$#" -gt 0 ]; do
   case "$1" in
     --channel) [ "$#" -ge 2 ] || { echo 'Missing channel.' >&2; exit 1; }; channel="$2"; shift 2 ;;
-    --desktop-terminal) desktop_terminal=1; shift ;;
+    # Accepted for older callers (install-desktop.sh); Desktop's terminals
+    # are the gateway's own herdr-core terminals now.
+    --desktop-terminal) shift ;;
     *) echo 'Usage: install.sh [--channel stable|preview] [--desktop-terminal]' >&2; exit 1 ;;
   esac
 done
 case "$channel" in stable|preview) ;; *) echo 'Channel must be stable or preview.' >&2; exit 1 ;; esac
-MIN_HERDR_VERSION="0.7.5"
 # Where the standalone (non-Herdr) binary lands. Overridable for anyone who
 # does not want it on their PATH by default.
 INSTALL_DIR="${MUQUN_GATEWAY_INSTALL_DIR:-$HOME/.local/bin}"
@@ -77,65 +76,15 @@ stop_probe() {
 trap 'finish $?' 0
 trap 'exit 1' HUP INT TERM
 
-version_at_least() {
-  awk -v current="$1" -v required="$2" '
-    BEGIN {
-      sub(/^v/, "", current)
-      sub(/^v/, "", required)
-      split(current, current_parts, ".")
-      split(required, required_parts, ".")
-
-      for (i = 1; i <= 3; i++) {
-        current_number = current_parts[i] + 0
-        required_number = required_parts[i] + 0
-        if (current_number > required_number) exit 0
-        if (current_number < required_number) exit 1
-      }
-
-      # A prerelease of the required stable version does not satisfy it.
-      if (current ~ /-/ && required !~ /-/) exit 1
-      exit 0
-    }
-  '
-}
-
 # 1. Operating system -- Windows is not supported yet.
-stage "Check platform and backends"
+stage "Check platform"
 case "$(uname -s)" in
   Darwin) info "Detected macOS" ;;
   Linux)  info "Detected Linux" ;;
   *)      die "Unsupported OS '$(uname -s)'. macOS and Linux only for now." ;;
 esac
 
-# 2. Detect each backend independently -- this used to be a single if/else
-#    gate on Herdr alone, which meant Herdr won whenever it was installed,
-#    regardless of whether tmux was there too or which one the reader
-#    actually wanted. The two are not mutually exclusive, so neither is this
-#    check.
-have_herdr=0
-command -v herdr >/dev/null 2>&1 && have_herdr=1
-have_tmux=0
-command -v tmux >/dev/null 2>&1 && have_tmux=1
-
-if [ "$have_herdr" = 1 ]; then
-  herdr_version="$(herdr --version 2>/dev/null | awk 'NR == 1 && $1 == "herdr" { print $2 }')"
-  if [ -z "$herdr_version" ] || ! version_at_least "$herdr_version" "$MIN_HERDR_VERSION"; then
-    warn "Herdr $MIN_HERDR_VERSION or newer is required for its backend; skipping Herdr."
-    have_herdr=0
-  fi
-fi
-
-# All backends use one standalone gateway. A plugin-owned gateway cannot start
-# Herdr after reboot: it depends on Herdr already running. Existing plugin
-# pairings are imported below. Without --desktop-terminal the backend is the
-# one setup picks itself: an existing install's, else the herdr-core this
-# release carries (a release without it falls back to tmux and says so).
-if [ "$desktop_terminal" = 1 ] && [ "$have_herdr" = 0 ] && [ "$have_tmux" = 0 ]; then
-  setup_backend=desktop
-else
-  setup_backend=default
-fi
-info "Installing standalone with the built-in terminal server and every detected backend."
+info "Installing standalone with the built-in terminal server."
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -384,12 +333,6 @@ awk -v expected="muqun-gateway ${tag#v}" '
   NR != 1 || $0 != expected { bad = 1 }
   END { exit (NR != 1 || bad) }
 ' "$staging/version" || die "Staged binary version does not match $tag; nothing installed."
-if [ "$setup_backend" = desktop ] && [ "$bootstrap" = 0 ]; then
-  probe_blocks=16
-  probe_staged setup --help &&
-    grep -Eq '^[[:space:]]*--desktop-terminal([[:space:]]|$)' "$staging/version" ||
-    die "Gateway $tag predates built-in Desktop terminal support. Install a newer Gateway release; nothing installed."
-fi
 stage_ok
 if [ "$bootstrap" = 1 ]; then
   stage "Run protected preview bootstrap"
@@ -428,13 +371,10 @@ case ":$PATH:" in
   *) warn "$INSTALL_DIR is not on your PATH. Add it, or call $binary directly." ;;
 esac
 
-# MUQUN_GATEWAY_PORT and MUQUN_GATEWAY_TMUX_SOCKET are not needed for a
-# normal install -- setup's own defaults (the default port, and the tmux
-# backend pointed at the ambient default tmux server) are the whole point --
-# but let this script be exercised end to end (alongside
-# XDG_CONFIG_HOME/XDG_DATA_HOME/INSTALL_DIR) without touching a gateway
-# already bound to the default port, or a tmux backend that would otherwise
-# poll whatever the ambient default tmux server happens to be.
+# MUQUN_GATEWAY_PORT is not needed for a normal install -- setup's default
+# port is the whole point -- but lets this script be exercised end to end
+# (alongside XDG_CONFIG_HOME/XDG_DATA_HOME/INSTALL_DIR) without touching a
+# gateway already bound to the default port.
 
 # Remember who owns an existing gateway before changing its configuration.
 # A supervised process must be reloaded through the same supervisor: calling
@@ -448,39 +388,27 @@ case "$service_state" in
   *) already_installed=0 ;;
 esac
 
-if [ "$have_herdr" = 1 ]; then
-  # A machine that went through step 3 on an earlier run (Herdr-only, back
-  # then) may have real paired devices sitting in that Herdr-plugin config.
-  # Adopt it into the standalone install below instead of leaving it behind.
-  # A no-op, not an error, when there is nothing to adopt -- a fresh machine,
-  # or one already adopted on an earlier run of this script -- and a notice,
-  # not an import, when the standalone install already has devices paired to
-  # its own identity: adopting a leftover plugin pairing would re-point them.
-  "$binary" import-herdr-plugin --if-present
-fi
+# A machine that once ran the gateway as a Herdr plugin may have real paired
+# devices sitting in that plugin's config. Adopt it into the standalone
+# install below instead of leaving it behind. A no-op, not an error, when
+# there is nothing to adopt -- a fresh machine, or one already adopted on an
+# earlier run -- and a notice, not an import, when the standalone install
+# already has devices paired to its own identity.
+"$binary" import-herdr-plugin --if-present
 
-# Snapshot what this install already has -- before adding anything -- so an
-# already-chosen default is restored below rather than silently flipped by
-# adding a new backend, and so "fresh install" vs. "update" is judged on the
-# state that actually existed when this run started.
+# Whether this run updates an existing install (judged before setup runs).
 config_existed=0
-previous_default=""
-if previous_backends="$("$binary" backend list 2>/dev/null)" && [ -n "$previous_backends" ]; then
+if "$binary" status >/dev/null 2>&1; then
   config_existed=1
-  previous_default="$(printf '%s\n' "$previous_backends" | head -n 1 | cut -f2)"
 fi
 
 # setup is idempotent -- it keeps an existing server id, token, and URL, so
 # running it on every install/update is safe and also repairs an install
 # whose earlier setup never completed.
-info "Configuring the terminal backend..."
+info "Configuring the gateway..."
 # POSIX positional parameters preserve exact argument boundaries. Never build a
-# shell command string: socket paths may contain spaces, quotes or glob syntax.
-if [ "$setup_backend" = desktop ]; then
-  set -- setup --desktop-terminal
-else
-  set -- setup
-fi
+# shell command string.
+set -- setup
 if [ -n "${MUQUN_GATEWAY_PORT:-}" ]; then
   set -- "$@" --port "$MUQUN_GATEWAY_PORT"
 fi
@@ -490,61 +418,6 @@ fi
 # break pairing or service setup; suggestions remain empty until retry.
 if ! "$binary" commands update --if-missing; then
   warn "Command catalog unavailable. Retry later with: $binary commands update"
-fi
-
-# tmux and Herdr, when present, are configured beside the setup backend
-# (adding one already configured changes nothing).
-if [ "$setup_backend" != desktop ] && [ "$have_tmux" = 1 ]; then
-  info "Configuring the tmux backend..."
-  set -- backend add tmux
-  if [ -n "${MUQUN_GATEWAY_TMUX_SOCKET:-}" ]; then
-    set -- "$@" --socket-path "$MUQUN_GATEWAY_TMUX_SOCKET"
-  fi
-  "$binary" "$@" >/dev/null
-fi
-if [ "$have_herdr" = 1 ]; then
-  info "Configuring the Herdr backend..."
-  "$binary" backend add herdr >/dev/null
-fi
-
-# Adding a backend never moves the default: a fresh install keeps the one
-# setup chose (herdr-core), and an update restores whatever was the default.
-if [ "$config_existed" = 1 ] && [ -n "$previous_default" ]; then
-  restore_id="$("$binary" backend list | awk -F'\t' -v want="$previous_default" '$2 == want { print $1; exit }')"
-  [ -n "$restore_id" ] && "$binary" backend default "$restore_id" >/dev/null
-fi
-
-if [ "$setup_backend" = desktop ]; then
-  info "Muqun Desktop starts its built-in terminal daemon. Gateway pairing and agent sessions are available independently."
-else
-  # Backend startup is separate from registering the gateway with the OS. An
-  # empty answer or a noninteractive install preserves the existing preference.
-  echo
-  echo "Start configured terminal backends when the gateway starts?"
-  echo "  (The built-in herdr-core always starts with the gateway.)"
-  echo "  Existing tmux/Herdr sessions are reused, never replaced."
-  echo "  If stopped, tmux opens a detached shell and Herdr starts headless."
-  echo "  Herdr may restore its saved workspace; no agent prompts or trust"
-  echo "  approvals are submitted by the gateway."
-  echo "  Default: keep your current settings (new installs: off)."
-  if (exec 3< /dev/tty) 2>/dev/null; then
-    printf "Enable backend startup? [y/N] "
-    backend_answer=n
-    if read -r backend_answer < /dev/tty 2>/dev/null; then :; else backend_answer=n; fi
-    case "$backend_answer" in
-      y|Y|yes|YES|Yes)
-        "$binary" backend list | cut -f1 | while IFS= read -r backend_id; do
-          if ! "$binary" backend autostart "$backend_id" on; then
-            warn "Could not enable startup for $backend_id; it will need manual startup."
-          fi
-        done
-        ;;
-      *) info "Backend startup settings unchanged." ;;
-    esac
-  else
-    info "No terminal to ask on; backend startup settings unchanged."
-  fi
-  echo "  Change later: $binary backend autostart <backend-id> on|off"
 fi
 
 stage_ok
@@ -674,13 +547,7 @@ if [ "$gateway_state" = running ]; then
 else
   echo "Gateway readiness: unconfirmed; check service status."
 fi
-if [ "$setup_backend" = desktop ]; then
-  echo "Terminal backend: Muqun Terminal (provided by Desktop)."
-else
-  echo "Backends configured:"
-  "$binary" backend list | awk -F'\t' '{ printf "  %s %s (%s)\n", (NR == 1 ? "*" : " "), $1, $2 }'
-  echo "(* default)"
-fi
+echo "Terminals: built-in herdr-core."
 echo
 echo "Open the pairing QR any time with:"
 echo "  $binary manage"

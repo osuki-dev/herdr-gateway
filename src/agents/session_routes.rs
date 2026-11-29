@@ -907,7 +907,7 @@ mod tests {
             "listen": "127.0.0.1:23847",
             "public_url": "https://example.ts.net",
             "token_hash": "abc",
-            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock" }]
+            "sessions": [{ "id": "default", "label": "Default", "socket_path": "/tmp/h.sock", "backend": "herdr-core" }]
         });
         let parsed: Config = serde_json::from_value(existing.clone()).unwrap();
         assert!(!parsed.rich_agent_pushes);

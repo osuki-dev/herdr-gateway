@@ -325,9 +325,6 @@ if [ "${1:-}" = setup ] && [ "${2:-}" != --help ]; then
   printf '%s\000' "$@" > "$MOCK_SETUP_LOG"
   [ "$MOCK_FAULT" != setup ] || exit 1
 fi
-if [ "${1:-}" = backend ] && [ "${2:-}" = add ]; then
-  printf '%s\000' "$@" >> "$MOCK_SETUP_LOG"
-fi
 case "$*" in
 '--version')
   case "$MOCK_FAULT" in
@@ -341,8 +338,6 @@ case "$*" in
     hung-version) exec sleep 30;;
     *) printf 'muqun-gateway %s\n' "$MOCK_VERSION";;
   esac;;
-'setup --help')
-  [ "$MOCK_FAULT" = pre-desktop ] || echo '  --desktop-terminal';;
 'update --help')
   case "$MOCK_EXISTING" in
     channel*) printf '%s\n' 'Check or manually install a newer stable official release (never downgrades).' 'Usage: muqun-gateway update [OPTIONS]' '  --check' '  --channel';;
@@ -357,10 +352,10 @@ case "$*" in
   printf '%s\n' 'Usage: muqun-gateway bootstrap-preview';;
 'bootstrap-preview') [ "$MOCK_FAULT" != bootstrap-failed ] || exit 1;;
 'service status') echo "service: $MOCK_SERVICE"; echo "gateway: $MOCK_GATEWAY";;
-'backend list')
-  # A fresh machine has no backends until this run's setup wrote them; an
-  # existing installation already lists its own.
-  if [ -e "$MOCK_SETUP_LOG" ] || [ "$MOCK_SERVICE" = installed ]; then printf '%b' "$MOCK_BACKENDS"; fi;;
+'status')
+  # A fresh machine has no config until this run's setup wrote one; an
+  # existing installation already has its own.
+  [ -e "$MOCK_SETUP_LOG" ] || [ "$MOCK_SERVICE" = installed ] || exit 1;;
 esac
 "#,
     );
@@ -436,19 +431,6 @@ esac
         }
         cmd
     };
-    let backends = format!(
-        "{}{}",
-        if tmux {
-            "tmux\\ttmux\\tShell\\tdefault\\n"
-        } else {
-            ""
-        },
-        if herdr {
-            "herdr\\therdr\\tHerdr\\tdefault\\n"
-        } else {
-            ""
-        }
-    );
     // No ambient installer override, shell startup file, backend context,
     // proxy, or service-manager address may enter this subprocess.
     cmd.env_clear()
@@ -491,7 +473,6 @@ esac
         .env("MOCK_FAULT", case.fault.unwrap_or(""))
         .env("MOCK_POINTER", case.version.unwrap_or("0.13.0"))
         .env("MOCK_SETUP_LOG", &setup_log)
-        .env("MOCK_BACKENDS", backends)
         .env("MOCK_GATEWAY", gateway)
         .env(
             "MOCK_SERVICE",
@@ -531,7 +512,6 @@ esac
         }
     });
     let mut transcript = String::new();
-    let mut backend_answered = false;
     let mut service_answered = false;
     // A gateway that never comes up is waited on for 20 s before the installer
     // gives up, so that case needs the longer budget.
@@ -541,15 +521,9 @@ esac
         for text in rx.try_iter() {
             transcript.push_str(&text);
         }
-        if let Some(answer) = answer {
-            if !backend_answered && transcript.contains("Enable backend startup? [y/N]") {
-                input.write_all(format!("{answer}\n").as_bytes()).unwrap();
-                backend_answered = true;
-            }
-            if !service_answered && transcript.contains("Set it up now? [Y/n]") {
-                input.write_all(b"n\n").unwrap();
-                service_answered = true;
-            }
+        if answer.is_some() && !service_answered && transcript.contains("Set it up now? [Y/n]") {
+            input.write_all(b"n\n").unwrap();
+            service_answered = true;
         }
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -665,25 +639,11 @@ esac
     // Unlike the human-readable call log, NUL boundaries prove argv remains
     // intact when a path contains whitespace or shell metacharacters.
     let arguments = fs::read(&setup_log).unwrap();
-    // setup picks its own backend (the embedded herdr-core on a fresh
-    // install); tmux and Herdr are added beside it.
-    let desktop_only = case.desktop_terminal && !tmux && !herdr;
-    let mut expected = if desktop_only {
-        vec!["setup", "--desktop-terminal"]
-    } else {
-        vec!["setup"]
-    };
+    // setup configures the built-in herdr-core itself; tmux and Herdr on
+    // PATH change nothing.
+    let mut expected = vec!["setup"];
     if let Some(port) = port {
         expected.extend(["--port", port]);
-    }
-    if tmux {
-        expected.extend(["backend", "add", "tmux"]);
-        if let Some(socket) = &socket {
-            expected.extend(["--socket-path", socket.to_str().unwrap()]);
-        }
-    }
-    if herdr {
-        expected.extend(["backend", "add", "herdr"]);
     }
     let expected: Vec<u8> = expected
         .iter()
@@ -723,26 +683,11 @@ fn desktop_install_without_external_terminals_starts_the_gateway() {
             },
         )
         .unwrap();
-        assert!(calls.contains("setup --desktop-terminal\n"));
+        // `--desktop-terminal` is accepted and changes nothing.
+        assert!(calls.lines().any(|line| line == "setup"), "{calls}");
         assert!(calls.contains("\nstart\n"));
         assert!(!calls.contains("autostart "));
     }
-    let incompatible = run_installer_case(
-        false,
-        false,
-        None,
-        false,
-        None,
-        None,
-        "running",
-        DownloadCase {
-            desktop_terminal: true,
-            fault: Some("pre-desktop"),
-            ..Default::default()
-        },
-    )
-    .unwrap_err();
-    assert!(incompatible.contains("predates built-in Desktop terminal support"));
     // Nothing but the gateway itself: it carries its own terminal server.
     let standalone = run_installer(false, false, None, false, None, None, "running").unwrap();
     assert!(
@@ -802,22 +747,11 @@ fn installer_preserves_custom_socket_and_port_argument_boundaries() {
 }
 
 #[test]
-fn installer_requires_explicit_consent_and_supports_each_backend_combination() {
-    for (herdr, tmux) in [(false, true), (true, false), (true, true)] {
-        let calls = install_case(herdr, tmux, Some("y"), false);
-        assert_eq!(
-            calls.contains("backend autostart herdr on"),
-            herdr,
-            "{calls}"
-        );
-        assert_eq!(calls.contains("backend autostart tmux on"), tmux, "{calls}");
-        assert!(!calls.contains("service install"));
-        // A fresh install on a terminal ends on the pairing QR.
-        assert!(calls.lines().any(|line| line == "manage"), "{calls}");
-    }
-    for answer in [None, Some(""), Some("n"), Some("invalid")] {
+fn installer_never_configures_tmux_or_herdr_and_pairs_on_a_terminal() {
+    for answer in [Some("y"), None, Some("n")] {
+        // tmux and Herdr on PATH: nothing configures them.
         let calls = install_case(true, true, answer, false);
-        assert!(!calls.contains("backend autostart"));
+        assert!(!calls.contains("backend "), "{calls}");
         assert!(!calls.contains("service install"));
         // Only a terminal gets the QR; a piped install prints the command.
         assert_eq!(
@@ -833,7 +767,6 @@ fn installer_refreshes_an_existing_service_without_stopping_it_by_pid() {
     let calls = install_case(true, true, Some("n"), true);
     assert!(calls.contains("service install"));
     assert!(!calls.lines().any(|line| line == "stop" || line == "start"));
-    assert!(!calls.contains("backend autostart"));
     // An update keeps its pairings; it never takes over the terminal.
     assert!(!calls.lines().any(|line| line == "manage"), "{calls}");
 }
@@ -1098,7 +1031,7 @@ fn installer_progress_is_plain_and_ordered_in_nonterminal_or_no_color_modes() {
         .unwrap();
         assert!(!transcript.contains('\u{1b}'), "{transcript}");
         let stages = [
-            "Check platform and backends",
+            "Check platform",
             "Check install destination",
             "Resolve stable release",
             "Download binary and checksum",
@@ -1119,7 +1052,6 @@ fn installer_progress_is_plain_and_ordered_in_nonterminal_or_no_color_modes() {
         }
         assert!(transcript.find("Summary:").unwrap() > last, "{transcript}");
         assert!(transcript.contains("Gateway readiness: running."));
-        assert!(transcript.contains("Enable backend startup?") || answer.is_none());
     }
 }
 
@@ -1192,7 +1124,6 @@ fn installer_uses_restrained_terminal_color_and_real_curl_progress_option() {
     )
     .unwrap();
     assert!(transcript.contains("\u{1b}[1;36mMuqun Gateway\u{1b}[0m"));
-    assert!(transcript.contains("Enable backend startup?"));
     assert!(transcript.contains("Set it up now?"));
 }
 

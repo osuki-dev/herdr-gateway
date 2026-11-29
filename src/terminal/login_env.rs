@@ -59,7 +59,6 @@
 //! occasionally interactive, and not this process's business.
 
 use std::io::Read;
-use std::path::PathBuf;
 use std::process::{Command, Stdio};
 use std::time::{Duration, Instant};
 
@@ -154,12 +153,6 @@ pub fn login_path() -> Option<String> {
     LOGIN_PATH
         .get_or_init(|| probe_login_shell().and_then(|env| env.path))
         .clone()
-}
-
-/// The user's login shell as the probes run it: `$SHELL` when it is a
-/// POSIX shell, else `/bin/sh`.
-pub(crate) fn user_shell() -> String {
-    probe_shell_for(std::env::var("SHELL").ok().as_deref())
 }
 
 /// Which shell to ask.
@@ -304,41 +297,6 @@ fn added_entries(before: &str, after: &str) -> String {
         .join(", ")
 }
 
-/// Whether `program` can be found on `path`, and where.
-///
-/// Used to report a missing backend executable in terms the reader can act on,
-/// rather than leaving them with "unavailable" and no idea which of the two
-/// halves -- the program, or this process's view of the filesystem -- is the
-/// one that is wrong.
-pub fn lookup(program: &str, path: &str) -> Option<PathBuf> {
-    // An explicit path is not a `PATH` search at all; honour it as written so a
-    // configured `/opt/tmux/bin/tmux` is never silently replaced by another one.
-    if program.contains('/') {
-        let candidate = PathBuf::from(program);
-        return is_executable(&candidate).then_some(candidate);
-    }
-    path.split(':')
-        .filter(|entry| !entry.is_empty())
-        .map(|entry| PathBuf::from(entry).join(program))
-        .find(|candidate| is_executable(candidate))
-}
-
-fn is_executable(candidate: &std::path::Path) -> bool {
-    let Ok(metadata) = std::fs::metadata(candidate) else {
-        return false;
-    };
-    if !metadata.is_file() {
-        return false;
-    }
-    #[cfg(unix)]
-    {
-        use std::os::unix::fs::PermissionsExt;
-        metadata.permissions().mode() & 0o111 != 0
-    }
-    #[cfg(not(unix))]
-    true
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -443,34 +401,6 @@ mod tests {
         for bad in ["C", "POSIX", "", "en_US.ISO8859-1"] {
             assert!(!is_utf8(bad), "{bad} should not count as UTF-8");
         }
-    }
-
-    #[test]
-    fn lookup_finds_a_program_and_reports_a_missing_one() {
-        let dir = std::env::temp_dir().join(format!("muqun-lookup-{}", std::process::id()));
-        std::fs::create_dir_all(&dir).unwrap();
-        let program = dir.join("tmuxish");
-        std::fs::write(&program, b"#!/bin/sh\n").unwrap();
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::PermissionsExt;
-            std::fs::set_permissions(&program, std::fs::Permissions::from_mode(0o755)).unwrap();
-        }
-        let path = format!("/nonexistent:{}", dir.display());
-        assert_eq!(lookup("tmuxish", &path).as_deref(), Some(program.as_path()));
-        assert_eq!(lookup("tmuxish", "/nonexistent"), None);
-        // A directory named like the program is not the program.
-        assert_eq!(lookup("muqun-lookup-does-not-exist", &path), None);
-        std::fs::remove_dir_all(&dir).ok();
-    }
-
-    #[test]
-    fn lookup_honours_a_path_that_was_written_out_in_full() {
-        assert_eq!(
-            lookup("/bin/sh", "/nowhere").as_deref(),
-            Some(std::path::Path::new("/bin/sh"))
-        );
-        assert_eq!(lookup("/bin/definitely-not-here", "/bin"), None);
     }
 
     #[test]

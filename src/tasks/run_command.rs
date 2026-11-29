@@ -450,7 +450,7 @@ pub(crate) async fn reachable_session(
 ) -> Option<(SessionConfig, Box<dyn TerminalBackend>)> {
     for session in &state.config.sessions {
         let backend = terminal_backend(session);
-        if matches!(backend.probe_reachable().await, Ok(true)) {
+        if backend.metadata().await.is_ok() {
             return Some((session.clone(), backend));
         }
     }
@@ -571,6 +571,104 @@ mod tests {
         .await
         .unwrap();
         (herdr, store, handle)
+    }
+
+    /// `exec.run` on the embedded herdr-core, on a scratch server: a
+    /// command's output and exit code come back, a failing one keeps its
+    /// terminal and a succeeding one closes it, and a long one stops on
+    /// interrupt.
+    #[cfg(herdr_core_embedded)]
+    #[tokio::test]
+    async fn commands_run_on_a_real_herdr_core_terminal() {
+        use crate::terminal::backend::herdr_core::test_core::TestCore;
+        let core = TestCore::start();
+        let mut state = crate::test_support::test_state("admin", Vec::new());
+        state.config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        let store = SqliteTaskStore::new(state.db.clone());
+        let backend = crate::terminal_backend(&state.config.sessions[0]);
+        let live = |pane: String| {
+            let backend = &backend;
+            async move {
+                backend
+                    .list_panes()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.id.as_str() == pane)
+            }
+        };
+        let pane_of = |task: &Task| match &task.binding {
+            TaskBinding::Pane { pane_id, .. } => pane_id.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let failing = launch(
+            &state,
+            &store,
+            principal(),
+            request("echo real-hc-out; exit 3", Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failing.exit_code, Some(3), "{}", failing.stdout_tail);
+        assert!(
+            failing.stdout_tail.contains("real-hc-out"),
+            "{}",
+            failing.stdout_tail
+        );
+        assert_eq!(failing.task.state, TaskState::Failed);
+        assert!(
+            live(pane_of(&failing.task)).await,
+            "a failure keeps its terminal"
+        );
+
+        let passing = launch(
+            &state,
+            &store,
+            principal(),
+            request("echo real-hc-ok", Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(passing.exit_code, Some(0), "{}", passing.stdout_tail);
+        assert!(
+            passing.stdout_tail.contains("real-hc-ok"),
+            "{}",
+            passing.stdout_tail
+        );
+        assert_eq!(passing.task.state, TaskState::Done);
+        assert!(
+            !live(pane_of(&passing.task)).await,
+            "a success closes its terminal"
+        );
+
+        let long = launch(
+            &state,
+            &store,
+            principal(),
+            request("sleep 300", Duration::from_secs(2)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(long.exit_code, None);
+        assert_eq!(long.task.state, TaskState::Working);
+        assert_eq!(shell_in_front(&state, &long.task).await, Some(false));
+        interrupt(&state, &long.task).await;
+        // Ctrl-C ends the command and its wrapper, so no exit marker: the
+        // shell back in front is what ends the task.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while shell_in_front(&state, &long.task).await != Some(true) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the interrupted command ends");
+        assert!(settle_unreported(&state, &long.task, Some(true)).await);
+        let ended = store.get(&long.task.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, TaskState::Failed);
     }
 
     #[tokio::test]
@@ -830,7 +928,7 @@ mod tests {
                 herdr
                     .enters()
                     .iter()
-                    .filter(|call| call["params"]["keys"] == json!(["enter"]))
+                    .filter(|call| call["params"]["keys"] == json!(["Enter"]))
                     .count(),
                 1
             );

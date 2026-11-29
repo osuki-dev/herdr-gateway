@@ -119,10 +119,6 @@ pub fn agent_list(agents: &[Agent]) -> Value {
     })
 }
 
-pub fn agent_get(value: Agent) -> Value {
-    json!({ "result": { "type": "agent", "agent": agent(&value) } })
-}
-
 fn workspace(value: Workspace) -> Value {
     json!({
         "workspace_id": value.id.as_str(),
@@ -209,11 +205,9 @@ fn agent(value: &Agent) -> Value {
 
 fn agent_status(status: AgentStatus) -> &'static str {
     match status {
-        AgentStatus::Starting => "starting",
         AgentStatus::Working => "working",
         AgentStatus::Idle => "idle",
         AgentStatus::Blocked => "blocked",
-        AgentStatus::Completed => "done",
         AgentStatus::Unknown => "unknown",
     }
 }

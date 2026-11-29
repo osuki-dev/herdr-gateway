@@ -64,10 +64,9 @@ fn pane_rows(panes: Vec<crate::backend::Pane>, agents: &[crate::backend::Agent])
             .or(pane.terminal_title.as_deref().filter(|s| !s.trim().is_empty()))
             .or(label.map(String::as_str)).unwrap_or(pane.id.as_str());
         let status = match agent.map(|a| &a.status) {
-            Some(crate::backend::AgentStatus::Working | crate::backend::AgentStatus::Starting) => "working",
+            Some(crate::backend::AgentStatus::Working) => "working",
             Some(crate::backend::AgentStatus::Idle) => "idle",
             Some(crate::backend::AgentStatus::Blocked) => "blocked",
-            Some(crate::backend::AgentStatus::Completed) => "done",
             _ => "unknown",
         };
         let mut row = json!({"id":pane.id.as_str(), "paneId":pane.id.as_str(), "name":bounded(name),

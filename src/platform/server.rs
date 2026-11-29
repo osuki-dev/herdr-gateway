@@ -33,12 +33,35 @@ use crate::terminal::routes::{
     spawn_agent_notification_watchers, spawn_agent_permission_watchers, spawn_approval_watchers,
 };
 use crate::{
-    agent_events, agents, api_error, backend_startup, clock_skew, connectivity,
-    device_repair_required, gateway_listener, hash_token, i18n, load_config, lock_devices,
-    now_unix_ms, require_device_or_peer, scrollback, state_dir, state_lock, transport,
-    unreachable_listen_warning, warn_about_missing_backend_programs, ApiResult, AppState, Config,
-    APPROVAL_EVENT_CAPACITY, MAX_REQUEST_BODY_BYTES,
+    agent_events, agents, api_error, clock_skew, connectivity, device_repair_required,
+    gateway_listener, hash_token, i18n, load_config, lock_devices, now_unix_ms,
+    require_device_or_peer, scrollback, state_dir, state_lock, transport,
+    unreachable_listen_warning, ApiResult, AppState, Config, APPROVAL_EVENT_CAPACITY,
+    MAX_REQUEST_BODY_BYTES,
 };
+
+/// Say once that the sessions of the removed tmux, Herdr and Desktop-terminal
+/// backends a config still named are no longer managed, and write the config
+/// back without them (and without the settings that applied only to them), so
+/// the next start and every single-key writer see the clean file. Their
+/// servers and terminals are left running; nothing is killed or migrated.
+fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
+    let retired = crate::platform::config::retired_sessions();
+    if retired.is_empty() {
+        return;
+    }
+    tracing::warn!(
+        "terminal sessions of removed backends are no longer managed: {}. A tmux or Herdr \
+         session still running keeps running outside the gateway; terminals now use the \
+         built-in herdr-core.",
+        retired.join(", ")
+    );
+    let written = crate::platform::store::acquire_config_lock(config_file)
+        .and_then(|_lock| crate::write_config(config_file, config));
+    if let Err(error) = written {
+        tracing::warn!("could not rewrite {}: {error:#}", config_file.display());
+    }
+}
 
 pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // Register before any owned child can start. File guards below are kept
@@ -58,7 +81,7 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;
     let config = load_config(config_path)?;
-    warn_about_missing_backend_programs(&config);
+    retire_legacy_sessions(&config_file, &config);
     let addr: SocketAddr = config
         .listen
         .parse()
@@ -136,9 +159,6 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             .ok(),
         None => None,
     };
-    // One background attempt per opted-in backend; no restart/logging loop.
-    backend_startup::spawn(&config);
-
     let state_directory = state_dir()?;
     let agent_runtime = agents::compose::build_runtime(
         agents::compose::RuntimeSettings::from_config(&config),

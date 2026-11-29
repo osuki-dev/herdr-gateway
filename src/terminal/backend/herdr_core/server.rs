@@ -184,6 +184,10 @@ pub fn default_socket() -> anyhow::Result<PathBuf> {
     let runtime = std::env::var_os("XDG_RUNTIME_DIR")
         .map(PathBuf::from)
         .filter(|dir| dir.is_absolute());
+    // A test never resolves the user's own runtime socket, where the
+    // installed gateway's herdr-core listens: only the test state directory.
+    #[cfg(test)]
+    let runtime: Option<PathBuf> = runtime.and(None);
     let state = crate::platform::store::state_dir().ok();
     default_socket_in(runtime.as_deref(), state.as_deref())
 }

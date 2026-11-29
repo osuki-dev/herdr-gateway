@@ -217,74 +217,6 @@ impl KeyChord {
             base,
         }
     }
-
-    pub fn has_modifiers(&self) -> bool {
-        self.ctrl || self.alt || self.shift
-    }
-
-    /// Whether this chord works without the pane's extended-key protocol: a
-    /// plain key, `ctrl+<a-z>`, `ctrl+[`, `ctrl+]`, `ctrl+\`, `ctrl+space`, or
-    /// `shift+tab`. Every one of them has a single legacy byte sequence.
-    pub fn is_classic(&self) -> bool {
-        match (self.ctrl, self.alt, self.shift, self.base) {
-            (false, false, false, _) => true,
-            (true, false, false, KeyBase::Char(c)) => {
-                c.is_ascii_lowercase() || matches!(c, '[' | ']' | '\\')
-            }
-            (true, false, false, KeyBase::Named(NamedKey::Space)) => true,
-            (false, false, true, KeyBase::Named(NamedKey::Tab)) => true,
-            _ => false,
-        }
-    }
-
-    /// The vocabulary spelling, `ctrl+alt+shift+<base>`.
-    pub fn name(&self) -> String {
-        let mut name = String::new();
-        for (on, modifier) in [
-            (self.ctrl, "ctrl+"),
-            (self.alt, "alt+"),
-            (self.shift, "shift+"),
-        ] {
-            if on {
-                name.push_str(modifier);
-            }
-        }
-        match self.base {
-            KeyBase::Named(key) => name.push_str(&key.name()),
-            KeyBase::Char(c) => name.push(c),
-        }
-        name
-    }
-
-    /// The bytes a vt220/xterm keyboard sends for a key of the editing block
-    /// (`home`, `end`, `pageup`, `pagedown`, `insert`, `delete`), modifiers
-    /// included; `None` for any other key. For a backend whose own key names
-    /// stop short of this block (herdr), which then types the bytes instead.
-    ///
-    /// Plain keys use the vt220 `CSI n ~` spellings, which readline, nvim,
-    /// less and the agent TUIs read whatever the cursor-key mode. A modifier
-    /// becomes xterm's parameter `m` = 1 + shift 1 + alt 2 + ctrl 4: `CSI 1;m H`
-    /// and `CSI 1;m F` for home and end, `CSI n;m ~` for the rest.
-    pub fn editing_sequence(&self) -> Option<String> {
-        let KeyBase::Named(key) = self.base else {
-            return None;
-        };
-        let (code, final_letter) = match key {
-            NamedKey::Home => (1, Some('H')),
-            NamedKey::End => (4, Some('F')),
-            NamedKey::Insert => (2, None),
-            NamedKey::Delete => (3, None),
-            NamedKey::PageUp => (5, None),
-            NamedKey::PageDown => (6, None),
-            _ => return None,
-        };
-        let modifier = 1 + u8::from(self.shift) + 2 * u8::from(self.alt) + 4 * u8::from(self.ctrl);
-        Some(match (modifier, final_letter) {
-            (1, _) => format!("\x1b[{code}~"),
-            (modifier, Some(letter)) => format!("\x1b[1;{modifier}{letter}"),
-            (modifier, None) => format!("\x1b[{code};{modifier}~"),
-        })
-    }
 }
 
 fn single_printable(value: &str) -> Option<char> {
@@ -302,30 +234,6 @@ pub fn unknown_key(value: &str) -> BackendError {
 mod tests {
     use super::*;
 
-    fn chord(value: &str) -> KeyChord {
-        KeyChord::parse(value).unwrap_or_else(|| panic!("{value:?} should parse"))
-    }
-
-    #[test]
-    fn every_advertised_base_parses_back_to_itself() {
-        for key in NamedKey::ALL {
-            let name = key.name();
-            assert_eq!(chord(&name).base, KeyBase::Named(key), "{name}");
-            assert_eq!(chord(&name).name(), name);
-        }
-    }
-
-    #[test]
-    fn modifiers_parse_in_any_order_but_print_in_the_fixed_one() {
-        assert_eq!(chord("shift+ctrl+enter").name(), "ctrl+shift+enter");
-        assert_eq!(chord("Shift+Alt+Ctrl+Home").name(), "ctrl+alt+shift+home");
-        assert_eq!(chord("ctrl++").base, KeyBase::Char('+'));
-        assert_eq!(chord("+").base, KeyBase::Char('+'));
-        assert_eq!(chord("ctrl+C").name(), "ctrl+c");
-        assert_eq!(chord("alt+X").name(), "alt+X");
-        assert_eq!(chord("ctrl+ ").name(), "ctrl+space");
-    }
-
     #[test]
     fn nonsense_is_not_a_key() {
         for value in [
@@ -342,71 +250,6 @@ mod tests {
             "\n",
         ] {
             assert!(KeyChord::parse(value).is_none(), "{value:?}");
-        }
-    }
-
-    #[test]
-    fn the_classic_set_is_exactly_what_has_a_legacy_byte_sequence() {
-        for value in [
-            "enter",
-            "f5",
-            "home",
-            "a",
-            ";",
-            "ctrl+a",
-            "ctrl+z",
-            "ctrl+[",
-            "ctrl+]",
-            "ctrl+\\",
-            "ctrl+space",
-            "shift+tab",
-        ] {
-            assert!(chord(value).is_classic(), "{value}");
-        }
-        for value in [
-            "ctrl+enter",
-            "shift+enter",
-            "alt+enter",
-            "alt+x",
-            "ctrl+1",
-            "ctrl+up",
-            "shift+f5",
-            "ctrl+shift+home",
-            "ctrl+alt+a",
-            "ctrl+shift+tab",
-            "ctrl+tab",
-        ] {
-            assert!(!chord(value).is_classic(), "{value}");
-        }
-    }
-
-    #[test]
-    fn the_editing_block_has_its_vt220_and_xterm_bytes() {
-        for (value, bytes) in [
-            ("home", "\x1b[1~"),
-            ("end", "\x1b[4~"),
-            ("pageup", "\x1b[5~"),
-            ("pagedown", "\x1b[6~"),
-            ("insert", "\x1b[2~"),
-            ("delete", "\x1b[3~"),
-            ("shift+home", "\x1b[1;2H"),
-            ("alt+end", "\x1b[1;3F"),
-            ("ctrl+home", "\x1b[1;5H"),
-            ("ctrl+shift+end", "\x1b[1;6F"),
-            ("ctrl+alt+shift+home", "\x1b[1;8H"),
-            ("shift+pageup", "\x1b[5;2~"),
-            ("ctrl+pagedown", "\x1b[6;5~"),
-            ("alt+insert", "\x1b[2;3~"),
-            ("ctrl+delete", "\x1b[3;5~"),
-        ] {
-            assert_eq!(
-                chord(value).editing_sequence().as_deref(),
-                Some(bytes),
-                "{value}"
-            );
-        }
-        for value in ["enter", "up", "f5", "a", "ctrl+a", "ctrl+up", "space"] {
-            assert_eq!(chord(value).editing_sequence(), None, "{value}");
         }
     }
 

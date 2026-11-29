@@ -32,13 +32,16 @@ impl Install {
         let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
         let address = listener.local_addr().unwrap();
         let token = "isolated-lifecycle-admin";
+        // A herdr-core socket under a plain file: the supervisor refuses it
+        // and never starts a terminal server for a fixture.
+        fs::write(root.join("not-a-directory"), b"").unwrap();
         let token_hash =
             base64::engine::general_purpose::STANDARD.encode(Sha256::digest(token.as_bytes()));
         fs::write(config.join("config.json"), serde_json::to_vec(&json!({
             "server_id": "isolated-lifecycle", "label": "test", "listen": address.to_string(),
             "public_url": format!("http://{address}"), "token_hash": token_hash,
-            "sessions": [{"id": "qa", "label": "isolated", "backend": "tmux", "socket_path": root.join("no-terminal.sock")}],
-            "autostart_backends": [], "opencode": {"enabled": false, "autostart": false},
+            "sessions": [{"id": "qa", "label": "isolated", "backend": "herdr-core", "socket_path": root.join("not-a-directory/hc.sock")}],
+            "opencode": {"enabled": false, "autostart": false},
             "deepseek": {"enabled": false}, "t3": {"enabled": false},
             "codex": {"enabled": false}, "agent_runtime": {"enabled": false}
         })).unwrap()).unwrap();
@@ -1059,20 +1062,8 @@ fn manager_pty_navigates_scrolls_resizes_and_keeps_start_failures_in_the_ui() {
         output.contains("终端 e\u{301} 39"),
         "wide selected label missing: {output:?}"
     );
-    // Enter opens the backend's actions; its first is "Make default".
+    // The view is read-only: Enter on a terminal session changes nothing.
     manager.send(b"\r");
-    manager.until("Make default");
-    manager.send(b"\r");
-    manager.until("default is now qa-39");
-    let changed: serde_json::Value =
-        serde_json::from_slice(&fs::read(install.config.join("config.json")).unwrap()).unwrap();
-    assert_eq!(changed["sessions"][0]["id"], "qa-39");
-    manager.send(b"\r");
-    manager.until("Remove backend");
-    manager.send(b"\x1b[B\x1b[B\r");
-    manager.until("Remove terminal backend?");
-    manager.send(b"\x1b");
-    manager.until("backend unchanged");
     manager.send(b"4");
     manager.until("No devices paired yet.");
     manager.send(b"\r");

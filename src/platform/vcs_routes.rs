@@ -350,58 +350,22 @@ mod tests {
     use axum::http::StatusCode;
     use serde_json::Value;
     use std::collections::HashMap;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::{VcsDiscardBody, VcsFileQuery, VcsFilesQuery};
 
-    /// A Herdr socket whose `pane.get` reports each known pane's cwd and
-    /// answers `pane_not_found`, as Herdr does, for any other id. Every other
-    /// method is unknown, which the backend treats as "no extra detail".
-    fn fake_herdr(panes: HashMap<&str, Option<PathBuf>>) -> PathBuf {
-        let panes: HashMap<String, Option<String>> = panes
-            .into_iter()
-            .map(|(id, cwd)| (id.to_owned(), cwd.map(|cwd| cwd.to_string_lossy().into())))
-            .collect();
-        let socket_path = std::env::temp_dir().join(format!(
-            "herdr-pane-vcs-{}.sock",
-            uuid::Uuid::new_v4().simple()
+    /// A terminal whose panes report each one's cwd; any other id is not
+    /// found. Registered for the life of the test process.
+    fn fake_terminal(panes: HashMap<&str, Option<PathBuf>>) -> String {
+        let fake = FakeHerdr::start(Vec::new(), None);
+        fake.set_panes(Value::Array(
+            panes
+                .into_iter()
+                .map(|(id, cwd)| json!({ "pane_id": id, "cwd": cwd }))
+                .collect(),
         ));
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap_or_default();
-                let pane_id = request["params"]["pane_id"].as_str().unwrap_or("");
-                let response = match (request["method"].as_str(), panes.get(pane_id)) {
-                    (Some("pane.get"), Some(cwd)) => json!({
-                        "id": request["id"],
-                        "result": { "pane": {
-                            "pane_id": pane_id,
-                            "workspace_id": "w1",
-                            "tab_id": "w1:t1",
-                            "cwd": cwd,
-                        } },
-                    }),
-                    (Some("pane.get"), None) => json!({
-                        "id": request["id"],
-                        "error": { "code": "pane_not_found", "message": "pane not found" },
-                    }),
-                    _ => json!({
-                        "id": request["id"],
-                        "error": { "code": "method_not_found", "message": "unknown method" },
-                    }),
-                };
-                let mut stream = reader.into_inner();
-                let _ = stream.write_all(response.to_string().as_bytes()).await;
-                let _ = stream.write_all(b"\n").await;
-                let _ = stream.flush().await;
-            }
-        });
-        socket_path
+        let socket = fake.socket_path.to_string_lossy().into_owned();
+        std::mem::forget(fake);
+        socket
     }
 
     /// `w1:p1` sits in a subdirectory of a checkout, `w1:p2` in a plain
@@ -410,14 +374,14 @@ mod tests {
         let (root, repo) = git_test_repo(name);
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let socket = fake_herdr(HashMap::from([
+        let socket = fake_terminal(HashMap::from([
             ("w1:p1", Some(repo.join("src"))),
             ("w1:p2", Some(plain)),
             ("w1:p3", None),
             ("w1:p4", Some(root.join("gone"))),
         ]));
         let mut state = test_state("admin", vec![test_device("d1", "token")]);
-        state.config.sessions[0].socket_path = socket.to_string_lossy().into_owned();
+        state.config.sessions[0].socket_path = socket;
         (state, root, repo)
     }
 

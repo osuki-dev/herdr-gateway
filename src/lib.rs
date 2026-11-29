@@ -55,12 +55,26 @@ pub(crate) use platform::uploads::*;
 pub(crate) use platform::{discovery, git, i18n, parts, state_lock};
 pub use tasks::service::{home_relative, untitled_placeholder};
 pub use terminal::backend::herdr_core;
-pub use terminal::backend::muqun_term::default_socket_path as desktop_terminal_socket;
+/// Where Muqun Desktop's retired terminal daemon kept its socket
+/// (`MUQUN_TERM_SOCKET_PATH`, else `<config_dir>/muqun-desktop/term.sock`).
+/// The gateway no longer connects to it; kept for Desktop, which still
+/// names it while it moves to the gateway's own terminals.
+pub fn desktop_terminal_socket() -> std::path::PathBuf {
+    if let Ok(path) = std::env::var("MUQUN_TERM_SOCKET_PATH") {
+        let trimmed = path.trim();
+        if !trimmed.is_empty() {
+            return std::path::PathBuf::from(trimmed);
+        }
+    }
+    dirs::config_dir()
+        .unwrap_or_else(std::env::temp_dir)
+        .join("muqun-desktop")
+        .join("term.sock")
+}
 pub(crate) use terminal::factory::*;
 pub(crate) use terminal::routes::*;
 pub(crate) use terminal::{
-    backend, backend_startup, command_catalog, composer, login_env, native, scrollback, shortcuts,
-    supervision,
+    backend, command_catalog, composer, login_env, native, scrollback, shortcuts, supervision,
 };
 
 use authority::{hash_token, identify_device, DeviceKind, DeviceRecord, PendingPairing};

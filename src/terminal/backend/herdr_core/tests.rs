@@ -161,4 +161,25 @@ mod real_core {
             started.elapsed()
         );
     }
+
+    #[tokio::test]
+    #[ignore = "needs an older herdr-core executable in MUQUN_TEST_OLDER_HERDR_CORE"]
+    async fn an_older_running_core_is_upgraded_and_its_terminals_survive() {
+        let older = std::env::var_os("MUQUN_TEST_OLDER_HERDR_CORE")
+            .expect("set MUQUN_TEST_OLDER_HERDR_CORE to an older herdr-core executable");
+        let core = TestCore::start_from(Some(std::path::Path::new(&older)));
+        let backend = backend(&core);
+        let old_version = backend.hello().await.unwrap().version;
+        assert_ne!(old_version, server::VERSION);
+        let pane = new_tab(&backend).await;
+        let before = backend.get_terminal(pane.as_str()).await.unwrap();
+
+        // Blocking, as on the supervisor's worker; nothing else runs here.
+        let running = core.ensure().unwrap();
+        assert_eq!(running.version, server::VERSION);
+
+        let after = backend.get_terminal(pane.as_str()).await.unwrap();
+        assert!(after.is_live(), "the upgrade ended {pane:?}");
+        assert_eq!(after.pid, before.pid, "the shell was replaced");
+    }
 }

@@ -12,6 +12,12 @@ pub(crate) struct TestCore {
 
 impl TestCore {
     pub(crate) fn start() -> Self {
+        Self::start_from(None)
+    }
+
+    /// With `older`, that executable's server is started instead of the
+    /// embedded one (as an install from before a gateway upgrade would have).
+    pub(crate) fn start_from(older: Option<&Path>) -> Self {
         // Short and under /tmp: a Unix socket path must fit in `sun_path`.
         let dir = PathBuf::from(format!(
             "/tmp/mq-hc-{}",
@@ -26,16 +32,37 @@ impl TestCore {
         std::fs::create_dir(&state).unwrap();
         std::fs::create_dir(&config).unwrap();
         let core = Self { dir, socket };
+        match older {
+            None => {
+                core.ensure()
+                    .expect("the embedded herdr-core starts on a scratch socket");
+            }
+            Some(binary) => {
+                let status = std::process::Command::new(binary)
+                    .args(["--json", "server", "start"])
+                    .env("HC_SESSION", super::server::SESSION)
+                    .env("HC_SOCKET", &core.socket)
+                    .env("XDG_STATE_HOME", core.dir.join("state"))
+                    .env("XDG_CONFIG_HOME", core.dir.join("config"))
+                    .stdout(std::process::Stdio::null())
+                    .status()
+                    .unwrap();
+                assert!(status.success(), "the older herdr-core did not start");
+            }
+        }
+        core
+    }
+
+    /// What the gateway does on each supervisor pass, against this server.
+    pub(crate) fn ensure(&self) -> anyhow::Result<super::server::Running> {
         super::server::ensure_with(
-            &core.socket,
-            &core.dir.join("bin"),
+            &self.socket,
+            &self.dir.join("bin"),
             &[
-                ("XDG_STATE_HOME", state.as_path()),
-                ("XDG_CONFIG_HOME", config.as_path()),
+                ("XDG_STATE_HOME", self.dir.join("state").as_path()),
+                ("XDG_CONFIG_HOME", self.dir.join("config").as_path()),
             ],
         )
-        .expect("the embedded herdr-core starts on a scratch socket");
-        core
     }
 
     pub(crate) fn socket(&self) -> &Path {
@@ -58,8 +85,14 @@ impl Drop for TestCore {
         while self.socket.exists() && Instant::now() < deadline {
             std::thread::sleep(Duration::from_millis(20));
         }
-        // A shell's last writes (its login hooks) can land just after it ends.
-        std::thread::sleep(Duration::from_millis(200));
-        let _ = std::fs::remove_dir_all(&self.dir);
+        // A shell's login hooks can still write into the scratch state just
+        // after the server stops; remove until it stays gone.
+        for _ in 0..10 {
+            let _ = std::fs::remove_dir_all(&self.dir);
+            std::thread::sleep(Duration::from_millis(300));
+            if !self.dir.exists() {
+                break;
+            }
+        }
     }
 }

@@ -84,6 +84,39 @@ def rewrite(data: bytearray) -> dict:
     return plistlib.loads(new.rstrip(b"\0"))
 
 
+FORBIDDEN = {
+    "com.apple.security.get-task-allow",
+    "com.apple.security.cs.debugger",
+    "com.apple.security.cs.disable-library-validation",
+    "com.apple.security.cs.allow-unsigned-executable-memory",
+    "com.apple.security.cs.allow-jit",
+    "com.apple.security.cs.disable-executable-page-protection",
+}
+
+
+def reviewed_entitlements(root: Path, upstream: dict) -> dict:
+    """The entitlements to sign with: upstream's, filtered by the reviewed
+    `herdr-core.entitlements`. Fails on anything unreviewed or forbidden."""
+    keep, drop = set(), set()
+    for line in (root / "herdr-core.entitlements").read_text().splitlines():
+        words = line.split("#", 1)[0].split()
+        if words:
+            if len(words) != 2 or words[0] not in ("keep", "drop"):
+                raise SystemExit(f"herdr-core.entitlements: bad line {line!r}")
+            (keep if words[0] == "keep" else drop).add(words[1])
+    if bad := (keep | set(upstream)) & FORBIDDEN:
+        raise SystemExit(f"refusing debugging/injection entitlements: {sorted(bad)}")
+    if unknown := set(upstream) - keep - drop:
+        raise SystemExit(f"upstream herdr-core asks for unreviewed entitlements {sorted(unknown)}; "
+                         "review them in herdr-core.entitlements")
+    signed = {key: upstream[key] for key in sorted(keep & set(upstream))}
+    if any(value is not True for value in signed.values()):
+        raise SystemExit(f"expected boolean entitlements: {signed}")
+    print("entitlements signed:", ", ".join(signed) or "(none)")
+    print("entitlements dropped:", ", ".join(sorted(set(upstream) - keep)) or "(none)")
+    return signed
+
+
 def run(*args: str) -> str:
     return subprocess.run(args, check=True, capture_output=True, text=True).stdout
 
@@ -100,9 +133,11 @@ def main() -> None:
             member = next(m for m in tar.getmembers() if Path(m.name).name == "herdr-core")
             upstream = Path(scratch) / "herdr-core"
             upstream.write_bytes(tar.extractfile(member).read())
-        # Upstream's entitlements: what programs in its terminals may ask for.
+        # Upstream's entitlements, cut down to the reviewed set.
+        asked = run("codesign", "-d", "--entitlements", "-", "--xml", str(upstream))
+        signed = reviewed_entitlements(root, plistlib.loads(asked.encode()) if asked.strip() else {})
         entitlements = Path(scratch) / "entitlements.plist"
-        entitlements.write_text(run("codesign", "-d", "--entitlements", "-", "--xml", str(upstream)))
+        entitlements.write_bytes(plistlib.dumps(signed))
         data = bytearray(upstream.read_bytes())
         plist = rewrite(data)
         Path(out).write_bytes(data)
@@ -115,6 +150,9 @@ def main() -> None:
             sign += ["--keychain", keychain]
         subprocess.run(sign + [out], check=True)
     subprocess.run(["codesign", "--verify", "--strict", out], check=True)
+    carried = run("codesign", "-d", "--entitlements", "-", "--xml", out)
+    if (plistlib.loads(carried.encode()) if carried.strip() else {}) != signed:
+        raise SystemExit(f"{out} carries other entitlements than the reviewed set")
     details = subprocess.run(["codesign", "-dv", out], capture_output=True, text=True).stderr
     if f"Identifier={IDENTIFIER}" not in details:
         raise SystemExit(f"{out} is not signed as {IDENTIFIER}:\n{details}")

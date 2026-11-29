@@ -5,6 +5,7 @@
 //! not leak through this boundary.
 
 mod herdr;
+pub mod herdr_core;
 mod keys;
 mod model;
 pub mod muqun_term;
@@ -16,6 +17,7 @@ mod tmux_wire;
 pub mod compat;
 
 pub use herdr::HerdrBackend;
+pub use herdr_core::HerdrCoreBackend;
 pub use keys::KeyboardVocabulary;
 #[cfg(test)]
 pub use keys::NamedKey;

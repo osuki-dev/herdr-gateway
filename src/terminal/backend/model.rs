@@ -38,10 +38,11 @@ opaque_id!(TabId);
 opaque_id!(PaneId);
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(rename_all = "lowercase")]
+#[serde(rename_all = "kebab-case")]
 pub enum BackendKind {
     #[default]
     Herdr,
+    HerdrCore,
     Tmux,
 }
 
@@ -75,6 +76,7 @@ impl BackendKind {
     pub fn as_str(self) -> &'static str {
         match self {
             Self::Herdr => "herdr",
+            Self::HerdrCore => "herdr-core",
             Self::Tmux => "tmux",
         }
     }

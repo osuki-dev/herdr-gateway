@@ -159,8 +159,21 @@ enum ClientMsg {
         px_w: u16,
         #[serde(default)]
         px_h: u16,
+        /// Optional existing `herdr-core` terminal id (e.g. `"t1"`) to reattach to.
+        #[serde(default)]
+        terminal_id: Option<String>,
+        /// Request persistent `herdr-core` backing (survives WS disconnect).
+        /// Defaults to `true` when `herdr-core` is available on the host.
+        #[serde(default)]
+        persistent: Option<bool>,
+        /// Scrollback lines to replay on attach (main screen).
+        #[serde(default)]
+        history: Option<usize>,
     },
     Input {
+        data: String,
+    },
+    AutomaticInput {
         data: String,
     },
     Resize {
@@ -171,8 +184,25 @@ enum ClientMsg {
         #[serde(default)]
         px_h: u16,
     },
+    Focus {
+        focused: bool,
+    },
     Ping,
-    Close,
+    Close {
+        /// When true, terminate the underlying persistent terminal instead of
+        /// only detaching this viewer.
+        #[serde(default)]
+        kill: bool,
+    },
+}
+
+#[derive(Debug, Clone)]
+struct OpenRequest {
+    cwd: PathBuf,
+    size: WinSize,
+    terminal_id: Option<String>,
+    persistent: Option<bool>,
+    history: Option<usize>,
 }
 
 fn default_cols() -> u16 {
@@ -310,7 +340,7 @@ async fn run_pty_connection(
     // Wait for the initial `open` frame within a single absolute 15 s deadline
     // so repeated `ping` frames cannot hold a PTY slot open indefinitely.
     let handshake_deadline = tokio::time::Instant::now() + Duration::from_secs(15);
-    let (cwd, initial_size) = loop {
+    let open_req = loop {
         let next = match tokio::time::timeout_at(handshake_deadline, socket.recv()).await {
             Ok(Some(Ok(msg))) => msg,
             _ => return,
@@ -346,11 +376,19 @@ async fn run_pty_connection(
                 rows,
                 px_w,
                 px_h,
+                terminal_id,
+                persistent,
+                history,
             }) => {
-                break (
-                    resolve_cwd(cwd.as_deref()),
-                    WinSize::clamped(cols, rows, px_w, px_h),
-                )
+                break OpenRequest {
+                    cwd: resolve_cwd(cwd.as_deref()),
+                    size: WinSize::clamped(cols, rows, px_w, px_h),
+                    terminal_id: terminal_id
+                        .map(|s| s.trim().to_owned())
+                        .filter(|s| !s.is_empty()),
+                    persistent,
+                    history,
+                }
             }
             Ok(ClientMsg::Ping) => {
                 if send_frame(&mut socket, &mut codec, r#"{"t":"pong"}"#)
@@ -360,7 +398,7 @@ async fn run_pty_connection(
                     return;
                 }
             }
-            Ok(ClientMsg::Close) => {
+            Ok(ClientMsg::Close { .. }) => {
                 close_socket(&mut socket).await;
                 return;
             }
@@ -379,19 +417,41 @@ async fn run_pty_connection(
     };
 
     #[cfg(unix)]
-    run_unix_pty(
-        state,
-        &mut socket,
-        &mut codec,
-        &device_id,
-        cwd,
-        initial_size,
-    )
-    .await;
+    {
+        if let Some(hc_socket) = resolve_pty_herdr_core_socket(&state, &open_req).await {
+            if run_herdr_core_pty(
+                &state,
+                &mut socket,
+                &mut codec,
+                &device_id,
+                &hc_socket,
+                &open_req,
+            )
+            .await
+            {
+                return;
+            }
+            // If an explicit `terminal_id` reattach failed, report the error rather
+            // than silently spawning an unrelated shell.
+            if open_req.terminal_id.is_some() {
+                close_socket(&mut socket).await;
+                return;
+            }
+        }
+        run_unix_pty(
+            state,
+            &mut socket,
+            &mut codec,
+            &device_id,
+            open_req.cwd,
+            open_req.size,
+        )
+        .await;
+    }
 
     #[cfg(not(unix))]
     {
-        let _ = (state, device_id, cwd, initial_size);
+        let _ = (state, device_id, open_req);
         let _ = send_frame(
             &mut socket,
             &mut codec,
@@ -401,6 +461,371 @@ async fn run_pty_connection(
         .await;
         close_socket(&mut socket).await;
     }
+}
+
+#[cfg(unix)]
+async fn resolve_pty_herdr_core_socket(
+    state: &AppState,
+    open_req: &OpenRequest,
+) -> Option<PathBuf> {
+    if open_req.persistent == Some(false) {
+        return None;
+    }
+    let configured = state
+        .config
+        .sessions
+        .iter()
+        .find(|s| s.backend == crate::backend::BackendKind::HerdrCore)
+        .map(|s| {
+            if s.socket_path.is_empty() {
+                crate::backend::herdr_core::default_socket_path()
+            } else {
+                PathBuf::from(&s.socket_path)
+            }
+        });
+
+    if let Some(sock) = configured {
+        if tokio::net::UnixStream::connect(&sock).await.is_ok() {
+            return Some(sock);
+        }
+        if let Ok(ready) =
+            crate::backend::herdr_core::ensure_server_running(Some(&sock), !cfg!(test)).await
+        {
+            return Some(ready);
+        }
+        return None;
+    }
+
+    // In tests without an explicit HerdrCore session, stay on direct openpty
+    // unless the caller explicitly requested persistent mode.
+    if cfg!(test) && open_req.persistent != Some(true) && open_req.terminal_id.is_none() {
+        return None;
+    }
+
+    let default_sock = crate::backend::herdr_core::default_socket_path();
+    if tokio::net::UnixStream::connect(&default_sock).await.is_ok() {
+        return Some(default_sock);
+    }
+    if open_req.persistent == Some(true) || open_req.terminal_id.is_some() {
+        if let Ok(ready) =
+            crate::backend::herdr_core::ensure_server_running(Some(&default_sock), !cfg!(test))
+                .await
+        {
+            return Some(ready);
+        }
+    }
+    None
+}
+
+/// Bridge `/api/pty/ws` to a persistent `herdr-core` terminal over its framed
+/// Unix socket. Returns `true` if the session ran (or reported a terminal-level
+/// error to the client); returns `false` only if `herdr-core` could not open a
+/// fresh shell so the caller can fall back to direct `openpty`.
+#[cfg(unix)]
+async fn run_herdr_core_pty(
+    state: &AppState,
+    socket: &mut WebSocket,
+    codec: &mut FrameCodec,
+    device_id: &str,
+    hc_socket: &std::path::Path,
+    open_req: &OpenRequest,
+) -> bool {
+    use crate::backend::herdr_core::{
+        wire, HcCloseReason, HcDisplay, HcFramedAttach, HerdrCoreBackend,
+    };
+    use tokio::io::AsyncWriteExt as _;
+
+    if !still_paired(state, device_id) {
+        let _ = send_frame(
+            socket,
+            codec,
+            &json!({"t": "error", "code": "device_revoked", "message": "device is no longer paired"})
+                .to_string(),
+        )
+        .await;
+        close_socket(socket).await;
+        return true;
+    }
+
+    let backend = HerdrCoreBackend::new(hc_socket);
+    let (terminal_id, effective_cwd, is_reattach) = match &open_req.terminal_id {
+        Some(existing) => (existing.clone(), open_req.cwd.clone(), true),
+        None => {
+            let created = match backend
+                .run_terminal(
+                    Vec::new(),
+                    Some(&open_req.cwd),
+                    Some(open_req.size.cols),
+                    Some(open_req.size.rows),
+                    None,
+                    std::collections::BTreeMap::new(),
+                )
+                .await
+            {
+                Ok(term) => term,
+                Err(err) => {
+                    tracing::warn!(
+                        "pty_ws: herdr-core terminal.run failed, falling back to openpty: {err}"
+                    );
+                    return false;
+                }
+            };
+            let cwd = created
+                .effective_cwd()
+                .unwrap_or_else(|| open_req.cwd.clone());
+            (created.address, cwd, false)
+        }
+    };
+
+    let cell = if open_req.size.px_w > 0 && open_req.size.px_h > 0 {
+        let cw = (u32::from(open_req.size.px_w) / u32::from(open_req.size.cols.max(1))).max(1);
+        let ch = (u32::from(open_req.size.px_h) / u32::from(open_req.size.rows.max(1))).max(1);
+        Some([cw, ch])
+    } else {
+        None
+    };
+    let display = cell.map(|cell| HcDisplay {
+        cell: Some(cell),
+        ..HcDisplay::default()
+    });
+    let history = open_req
+        .history
+        .unwrap_or(if is_reattach { 2000 } else { 0 });
+
+    let attach = match HcFramedAttach::connect(
+        hc_socket,
+        &terminal_id,
+        open_req.size.cols,
+        open_req.size.rows,
+        history,
+        display,
+    )
+    .await
+    {
+        Ok(attach) => attach,
+        Err(err) => {
+            if is_reattach {
+                let _ = send_frame(
+                    socket,
+                    codec,
+                    &json!({"t": "error", "code": "terminal_not_found", "message": err.to_string()})
+                        .to_string(),
+                )
+                .await;
+                return false;
+            }
+            tracing::warn!("pty_ws: herdr-core terminal.attach failed: {err}");
+            let _ = backend
+                .call("terminal.kill", json!({ "terminal": terminal_id }))
+                .await;
+            return false;
+        }
+    };
+
+    let opened = json!({
+        "t": "opened",
+        "cwd": effective_cwd.to_string_lossy(),
+        "terminal_id": terminal_id,
+        "persistent": true,
+    })
+    .to_string();
+    if send_frame(socket, codec, &opened).await.is_err() {
+        return true;
+    }
+
+    let crate::backend::herdr_core::HcFramedParts {
+        channel,
+        automatic_input,
+        mut early_frames,
+        reader: mut hc_reader,
+        writer: mut hc_writer,
+        ..
+    } = attach.into_split();
+
+    let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
+    heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    heartbeat.tick().await;
+
+    let mut recheck = tokio::time::interval(STREAM_DEVICE_RECHECK_INTERVAL);
+    recheck.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+    recheck.tick().await;
+
+    let mut missed_pongs: u8 = 0;
+    let mut kill_on_close = false;
+
+    loop {
+        if let Some((ch, kind, payload)) = early_frames.pop_front() {
+            if ch == channel && kind == wire::DATA && !payload.is_empty() {
+                let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+                let frame = json!({"t": "output", "data": encoded}).to_string();
+                if send_frame(socket, codec, &frame).await.is_err() {
+                    break;
+                }
+                let credit =
+                    wire::encode(channel, wire::CREDIT, &(payload.len() as u32).to_le_bytes());
+                let _ = hc_writer.write_all(&credit).await;
+                continue;
+            }
+        }
+
+        tokio::select! {
+            _ = heartbeat.tick() => {
+                if missed_pongs >= 2 {
+                    break;
+                }
+                missed_pongs += 1;
+                if tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Ping(Vec::new().into())))
+                    .await
+                    .is_err()
+                {
+                    break;
+                }
+            }
+            _ = recheck.tick() => {
+                if !still_paired(state, device_id) {
+                    let _ = send_frame(
+                        socket,
+                        codec,
+                        &json!({"t": "error", "code": "device_revoked", "message": "device is no longer paired"})
+                            .to_string(),
+                    )
+                    .await;
+                    break;
+                }
+            }
+            hc_frame = wire::read_frame_async(&mut hc_reader) => {
+                match hc_frame {
+                    Ok(Some((ch, wire::DATA, payload))) if ch == channel => {
+                        if !payload.is_empty() {
+                            let encoded = base64::engine::general_purpose::STANDARD.encode(&payload);
+                            let frame = json!({"t": "output", "data": encoded}).to_string();
+                            if send_frame(socket, codec, &frame).await.is_err() {
+                                break;
+                            }
+                            let credit = wire::encode(
+                                channel,
+                                wire::CREDIT,
+                                &(payload.len() as u32).to_le_bytes(),
+                            );
+                            if hc_writer.write_all(&credit).await.is_err() {
+                                break;
+                            }
+                        }
+                    }
+                    Ok(Some((ch, wire::CLOSE, payload))) if ch == channel => {
+                        let exit = serde_json::from_slice::<HcCloseReason>(&payload)
+                            .ok()
+                            .map(|r| {
+                                if let Some(sig) = r.signal {
+                                    PtyExit::Signal(sig)
+                                } else {
+                                    PtyExit::Code(r.exit_code.unwrap_or(0))
+                                }
+                            })
+                            .unwrap_or(PtyExit::Code(0));
+                        let _ = send_exit_frame(socket, codec, exit).await;
+                        break;
+                    }
+                    Ok(Some(_)) => {}
+                    Ok(None) | Err(_) => break,
+                }
+            }
+            incoming = socket.recv() => {
+                let Some(Ok(msg)) = incoming else {
+                    break;
+                };
+                missed_pongs = 0;
+                match msg {
+                    Message::Text(text) => {
+                        let opened = match codec.decode(&text) {
+                            Ok(s) => s,
+                            Err(err) => {
+                                let _ = send_frame(
+                                    socket,
+                                    codec,
+                                    &json!({"t": "error", "code": err.code(), "message": "invalid frame"})
+                                        .to_string(),
+                                )
+                                .await;
+                                break;
+                            }
+                        };
+                        match serde_json::from_str::<ClientMsg>(&opened) {
+                            Ok(ClientMsg::Input { data }) => {
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                                    if !bytes.is_empty() {
+                                        let frame = wire::encode(channel, wire::DATA, &bytes);
+                                        if hc_writer.write_all(&frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientMsg::AutomaticInput { data }) => {
+                                if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
+                                    if !bytes.is_empty() {
+                                        let kind = if automatic_input { wire::AUTOMATIC_INPUT } else { wire::DATA };
+                                        let frame = wire::encode(channel, kind, &bytes);
+                                        if hc_writer.write_all(&frame).await.is_err() {
+                                            break;
+                                        }
+                                    }
+                                }
+                            }
+                            Ok(ClientMsg::Resize { cols, rows, px_w, px_h }) => {
+                                let size = WinSize::clamped(cols, rows, px_w, px_h);
+                                let mut payload = [0u8; 4];
+                                payload[0..2].copy_from_slice(&size.cols.to_le_bytes());
+                                payload[2..4].copy_from_slice(&size.rows.to_le_bytes());
+                                let frame = wire::encode(channel, wire::RESIZE, &payload);
+                                if hc_writer.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientMsg::Focus { focused }) => {
+                                let frame = wire::encode(channel, wire::FOCUS, &[u8::from(focused)]);
+                                if hc_writer.write_all(&frame).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientMsg::Ping) => {
+                                if send_frame(socket, codec, r#"{"t":"pong"}"#).await.is_err() {
+                                    break;
+                                }
+                            }
+                            Ok(ClientMsg::Close { kill }) => {
+                                kill_on_close = kill;
+                                break;
+                            }
+                            Ok(ClientMsg::Open { .. }) | Err(_) => {}
+                        }
+                    }
+                    Message::Ping(p) => {
+                        if tokio::time::timeout(SEND_TIMEOUT, socket.send(Message::Pong(p)))
+                            .await
+                            .is_err()
+                        {
+                            break;
+                        }
+                    }
+                    Message::Pong(_) => {}
+                    Message::Close(_) => break,
+                    Message::Binary(_) => {}
+                }
+            }
+        }
+    }
+
+    let _ = hc_writer
+        .write_all(&wire::encode(channel, wire::CLOSE, &[]))
+        .await;
+    if kill_on_close {
+        let _ = backend
+            .call("terminal.kill", json!({ "terminal": terminal_id }))
+            .await;
+    }
+    close_socket(socket).await;
+    true
 }
 
 #[cfg(unix)]
@@ -601,7 +1026,8 @@ async fn run_unix_pty(
                             }
                         };
                         match serde_json::from_str::<ClientMsg>(&opened) {
-                            Ok(ClientMsg::Input { data }) => {
+                            Ok(ClientMsg::Input { data })
+                            | Ok(ClientMsg::AutomaticInput { data }) => {
                                 if let Ok(bytes) = base64::engine::general_purpose::STANDARD.decode(data) {
                                     if !bytes.is_empty() && in_tx.send(PtyWrite::Bytes(bytes)).await.is_err() {
                                         break;
@@ -619,8 +1045,8 @@ async fn run_unix_pty(
                                     break;
                                 }
                             }
-                            Ok(ClientMsg::Close) => break,
-                            Ok(ClientMsg::Open { .. }) | Err(_) => {}
+                            Ok(ClientMsg::Close { .. }) => break,
+                            Ok(ClientMsg::Open { .. }) | Ok(ClientMsg::Focus { .. }) | Err(_) => {}
                         }
                     }
                     Message::Ping(p) => {
@@ -1194,6 +1620,193 @@ mod tests {
             "expected resized stty size '33 111' in output, got: {output:?}"
         );
         assert_eq!(saw_exit, Some(0));
+    }
+
+    #[tokio::test]
+    async fn pty_ws_bridges_persistent_herdr_core_terminal_and_kills_on_request() {
+        use crate::backend::herdr_core::wire;
+        use std::sync::atomic::{AtomicBool, Ordering};
+        use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
+        use tokio::net::UnixListener;
+
+        let dir = std::env::temp_dir().join(format!("muqun-pty-hc-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let sock = dir.join("hc.sock");
+        let listener = UnixListener::bind(&sock).unwrap();
+        let killed = Arc::new(AtomicBool::new(false));
+        let killed_srv = killed.clone();
+
+        let mock_hc = tokio::spawn(async move {
+            for _ in 0..4 {
+                let Ok((stream, _)) = listener.accept().await else {
+                    break;
+                };
+                let killed_srv = killed_srv.clone();
+                tokio::spawn(async move {
+                    let (r, mut w) = stream.into_split();
+                    let mut reader = BufReader::new(r);
+                    let mut line = String::new();
+                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
+                        return;
+                    }
+                    let req: serde_json::Value = serde_json::from_str(line.trim()).unwrap();
+                    let id = req["id"].clone();
+                    match req["method"].as_str().unwrap_or("") {
+                        "terminal.run" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "terminal": {
+                                        "address": "t9",
+                                        "state": "live",
+                                        "cwd": "/tmp",
+                                        "cols": 80,
+                                        "rows": 24
+                                    }
+                                }
+                            });
+                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                        "terminal.kill" => {
+                            if req["params"]["terminal"] == "t9" {
+                                killed_srv.store(true, Ordering::SeqCst);
+                            }
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": { "address": "t9", "state": "finished" }
+                            });
+                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                        }
+                        "hello" => {
+                            let reply = json!({
+                                "jsonrpc": "2.0",
+                                "id": id,
+                                "result": {
+                                    "generation": 1,
+                                    "version": "0.1.22",
+                                    "framed": true,
+                                    "features": ["framed", "attach", "automatic_input"]
+                                }
+                            });
+                            let _ = w.write_all(format!("{reply}\n").as_bytes()).await;
+                            if let Ok(Some((0, wire::DATA, payload))) =
+                                wire::read_frame_async(&mut reader).await
+                            {
+                                let areq: serde_json::Value =
+                                    serde_json::from_slice(&payload).unwrap();
+                                let areply = json!({
+                                    "jsonrpc": "2.0",
+                                    "id": areq["id"],
+                                    "result": {
+                                        "channel": 2,
+                                        "automatic_input": true,
+                                        "terminal": {
+                                            "address": "t9",
+                                            "state": "live",
+                                            "cwd": "/tmp",
+                                            "cols": 80,
+                                            "rows": 24
+                                        }
+                                    }
+                                });
+                                let _ = w
+                                    .write_all(&wire::encode(
+                                        0,
+                                        wire::DATA,
+                                        areply.to_string().as_bytes(),
+                                    ))
+                                    .await;
+                                let _ = w
+                                    .write_all(&wire::encode(2, wire::DATA, b"HC_FIRST_PAINT "))
+                                    .await;
+                                while let Ok(Some((ch, kind, data))) =
+                                    wire::read_frame_async(&mut reader).await
+                                {
+                                    if ch == 2 && kind == wire::DATA {
+                                        let _ =
+                                            w.write_all(&wire::encode(2, wire::DATA, &data)).await;
+                                    } else if ch == 2 && kind == wire::CLOSE {
+                                        break;
+                                    }
+                                }
+                            }
+                        }
+                        _ => {}
+                    }
+                });
+            }
+        });
+
+        let mut state = test_state("admin", vec![device("pty-hc-token")]);
+        state.config.sessions = vec![crate::SessionConfig {
+            id: "herdr-core".into(),
+            label: "Herdr Core".into(),
+            socket_path: sock.to_string_lossy().into_owned(),
+            backend: crate::backend::BackendKind::HerdrCore,
+        }];
+        let app = mount(Router::new()).with_state(state.clone());
+        let base = serve(app).await;
+        let ws_url = format!("{}{}", base.replace("http://", "ws://"), PTY_WS_PATH);
+
+        let mut req = ws_url.into_client_request().unwrap();
+        req.headers_mut()
+            .insert("authorization", "Bearer pty-hc-token".parse().unwrap());
+        let (mut ws, _) = tokio_tungstenite::connect_async(req).await.unwrap();
+
+        let _hello: serde_json::Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        ws.send(ClientMsgWs::text(
+            json!({"t": "open", "cwd": "/tmp", "cols": 80, "rows": 24, "persistent": true})
+                .to_string(),
+        ))
+        .await
+        .unwrap();
+
+        let opened: serde_json::Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        assert_eq!(opened["t"], "opened");
+        assert_eq!(opened["terminal_id"], "t9");
+        assert_eq!(opened["persistent"], true);
+
+        let first_out: serde_json::Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let decoded = base64::engine::general_purpose::STANDARD
+            .decode(first_out["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(decoded, b"HC_FIRST_PAINT ");
+
+        ws.send(ClientMsgWs::text(
+            json!({
+                "t": "input",
+                "data": base64::engine::general_purpose::STANDARD.encode(b"PING"),
+            })
+            .to_string(),
+        ))
+        .await
+        .unwrap();
+        let echo: serde_json::Value =
+            serde_json::from_str(ws.next().await.unwrap().unwrap().to_text().unwrap()).unwrap();
+        let echo_bytes = base64::engine::general_purpose::STANDARD
+            .decode(echo["data"].as_str().unwrap())
+            .unwrap();
+        assert_eq!(echo_bytes, b"PING");
+
+        ws.send(ClientMsgWs::text(r#"{"t":"close","kill":true}"#))
+            .await
+            .unwrap();
+        let deadline = tokio::time::Instant::now() + Duration::from_secs(3);
+        while !killed.load(Ordering::SeqCst) && tokio::time::Instant::now() < deadline {
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+        assert!(
+            killed.load(Ordering::SeqCst),
+            "close with kill=true must call terminal.kill"
+        );
+
+        mock_hc.abort();
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
 

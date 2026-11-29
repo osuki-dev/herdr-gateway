@@ -51,7 +51,7 @@ pub(crate) fn resolve_setup_backend(
         existing
             .and_then(|config| config.sessions.first())
             .map(|session| session.backend)
-            .unwrap_or(BackendKind::Tmux)
+            .unwrap_or(BackendKind::HerdrCore)
     })
 }
 
@@ -196,7 +196,10 @@ pub(crate) fn setup(
             ),
         )?;
     } else {
-        upsert_backend_session(&mut config, backend, None, None, socket_path)?;
+        let session_id = upsert_backend_session(&mut config, backend, None, None, socket_path)?;
+        if backend == BackendKind::HerdrCore && !config.autostart_backends.contains(&session_id) {
+            config.autostart_backends.push(session_id);
+        }
     }
 
     let path = config_dir.join(CONFIG_FILE);
@@ -341,6 +344,9 @@ pub(crate) fn upsert_backend_session(
         socket_path: socket_path.unwrap_or_else(|| default_backend_socket(backend)),
         backend,
     });
+    if backend == BackendKind::HerdrCore && !config.autostart_backends.contains(&id) {
+        config.autostart_backends.push(id.clone());
+    }
     // Appended, and nothing already in the list is moved.
     //
     // This used to re-sort every entry tmux-first on each add, which was
@@ -1204,11 +1210,11 @@ mod tests {
     }
 
     #[test]
-    fn a_fresh_install_with_no_backend_named_defaults_to_tmux() {
+    fn a_fresh_install_with_no_backend_named_defaults_to_herdr_core() {
         assert_eq!(
             resolve_setup_backend(None, None),
-            BackendKind::Tmux,
-            "nothing configured yet, and nothing asked for -- tmux is primary"
+            BackendKind::HerdrCore,
+            "nothing configured yet, and nothing asked for -- built-in herdr-core is default"
         );
     }
 

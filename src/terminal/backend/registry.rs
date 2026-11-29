@@ -10,7 +10,9 @@ use std::process::Command;
 
 use anyhow::Context as _;
 
-use super::{BackendKind, HerdrBackend, MuqunTermBackend, TerminalBackend, TmuxBackend};
+use super::{
+    BackendKind, HerdrBackend, HerdrCoreBackend, MuqunTermBackend, TerminalBackend, TmuxBackend,
+};
 
 pub struct BackendRegistry {
     herdr_default_socket: String,
@@ -25,6 +27,14 @@ impl BackendRegistry {
 
     pub fn connect(&self, kind: BackendKind, socket_path: &str) -> Box<dyn TerminalBackend> {
         match kind {
+            BackendKind::HerdrCore => {
+                let target = if socket_path.is_empty() {
+                    super::herdr_core::default_socket_path()
+                } else {
+                    PathBuf::from(socket_path)
+                };
+                Box::new(HerdrCoreBackend::new(target))
+            }
             BackendKind::Herdr => {
                 let muqun_socket = super::muqun_term::default_socket_path();
                 if let Some(target) =
@@ -63,6 +73,9 @@ impl BackendRegistry {
     pub fn default_socket(&self, kind: BackendKind) -> String {
         match kind {
             BackendKind::Herdr => self.herdr_default_socket.clone(),
+            BackendKind::HerdrCore => super::herdr_core::default_socket_path()
+                .to_string_lossy()
+                .into_owned(),
             BackendKind::Tmux => String::new(),
         }
     }
@@ -70,6 +83,7 @@ impl BackendRegistry {
     pub fn default_label(&self, kind: BackendKind) -> &'static str {
         match kind {
             BackendKind::Herdr => "Herdr",
+            BackendKind::HerdrCore => "Herdr Core",
             BackendKind::Tmux => "tmux",
         }
     }
@@ -77,13 +91,16 @@ impl BackendRegistry {
     pub fn endpoint<'a>(&self, kind: BackendKind, socket_path: &'a str) -> Cow<'a, str> {
         match kind {
             BackendKind::Tmux if socket_path.is_empty() => Cow::Borrowed("default tmux server"),
+            BackendKind::HerdrCore if socket_path.is_empty() => {
+                Cow::Borrowed("built-in herdr-core")
+            }
             _ => Cow::Borrowed(socket_path),
         }
     }
 
     pub fn ensure_available(&self, kind: BackendKind) -> anyhow::Result<()> {
         match kind {
-            BackendKind::Herdr => Ok(()),
+            BackendKind::Herdr | BackendKind::HerdrCore => Ok(()),
             BackendKind::Tmux => {
                 // Resolved rather than spawned by name, so that a failure here
                 // can say which PATH was searched. This check runs in the

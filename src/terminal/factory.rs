@@ -72,7 +72,7 @@ pub(crate) fn terminal_backend(session: &SessionConfig) -> Box<dyn TerminalBacke
     let backend = backend_registry().connect(session.backend, &session.socket_path);
     match session.backend {
         BackendKind::Tmux => Box::new(TmuxWireIds::new(backend)),
-        BackendKind::Herdr => backend,
+        BackendKind::Herdr | BackendKind::HerdrCore => backend,
     }
 }
 

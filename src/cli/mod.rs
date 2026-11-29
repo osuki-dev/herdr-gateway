@@ -47,7 +47,7 @@ pub(crate) enum Command {
         /// Terminal workspace backend to configure. Omit it to leave an
         /// existing install's backend alone (a bare `setup` never switches
         /// what an install already runs); a genuinely fresh install with
-        /// nothing configured yet defaults to tmux.
+        /// nothing configured yet defaults to built-in herdr-core.
         #[arg(long, value_enum)]
         backend: Option<SetupBackend>,
         /// Connect to Muqun Desktop's built-in terminal daemon.

@@ -295,7 +295,7 @@ pub(crate) async fn build_terminal_plane_discovery(state: &AppState) -> Terminal
         backends.push(TerminalBackendDiscoveryInfo {
             session_id: session.id.clone(),
             label: session.label.clone(),
-            kind: format!("{:?}", session.backend).to_lowercase(),
+            kind: session.backend.as_str().to_owned(),
             connected: is_connected,
             version: metadata
                 .get("version")

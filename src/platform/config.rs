@@ -14,6 +14,8 @@ use crate::backend::BackendKind;
 #[derive(Debug, Clone, Copy, ValueEnum)]
 pub(crate) enum SetupBackend {
     Herdr,
+    #[value(name = "herdr-core")]
+    HerdrCore,
     Tmux,
 }
 
@@ -38,6 +40,7 @@ impl From<SetupBackend> for BackendKind {
     fn from(value: SetupBackend) -> Self {
         match value {
             SetupBackend::Herdr => Self::Herdr,
+            SetupBackend::HerdrCore => Self::HerdrCore,
             SetupBackend::Tmux => Self::Tmux,
         }
     }

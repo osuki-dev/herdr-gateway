@@ -347,6 +347,7 @@ fn apply_config_edit_at(
             let backend = match kind_name.trim().to_ascii_lowercase().as_str() {
                 "tmux" => BackendKind::Tmux,
                 "herdr" => BackendKind::Herdr,
+                "herdr-core" | "herdr_core" | "hc" => BackendKind::HerdrCore,
                 other => anyhow::bail!("Unsupported backend: {other}"),
             };
             let id = upsert_backend_session(&mut config, backend, None, None, None)?;

@@ -336,6 +336,9 @@ pub(crate) fn manage() -> anyhow::Result<()> {
                     ui.scroll = 0;
                     message = String::from("Pairing view closed; paired devices are unchanged.");
                 }
+                (Section::Terminals, "c") => {
+                    message = enable_managed_backend(BackendKind::HerdrCore)?;
+                }
                 (Section::Terminals, "h") => {
                     message = enable_managed_backend(BackendKind::Herdr)?;
                 }
@@ -2051,6 +2054,7 @@ fn print_manage_screen(
             BackendKind::Herdr if session.is_desktop_terminal() => {
                 String::from("Muqun Desktop terminal configured")
             }
+            BackendKind::HerdrCore => String::from("Built-in Herdr Core managed by Gateway"),
             BackendKind::Herdr => String::from("Herdr socket configured"),
         })
         .collect::<Vec<_>>();

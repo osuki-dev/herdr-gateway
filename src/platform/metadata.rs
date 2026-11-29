@@ -231,6 +231,13 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     // Desktop/App devices (Unix hosts only).
     #[cfg(unix)]
     "remote_pty_v1",
+    // Built-in `herdr-core` terminal backend managed directly by Gateway.
+    #[cfg(unix)]
+    "herdr_core_backend_v1",
+    // `GET /api/pty/ws` supports persistent attachable `herdr-core` terminals
+    // (`terminal_id`, `persistent`, `history`, and detach vs kill).
+    #[cfg(unix)]
+    "persistent_pty_v1",
     // `GET/POST /api/system/update`, `POST /api/system/restart`, and
     // `GET /api/fleet/settings`: remote Gateway update, restart, and fleet
     // settings readback.
@@ -544,7 +551,7 @@ pub(crate) async fn backend_metadata(
             // A backend that does not report a protocol at all is taken at the
             // floor rather than refused: absent is not the same as too old.
             let compatibility_protocol = metadata.protocol.unwrap_or(HERDR_PROTOCOL_MIN);
-            let compatible = metadata.kind == BackendKind::Tmux
+            let compatible = matches!(metadata.kind, BackendKind::Tmux | BackendKind::HerdrCore)
                 || herdr_protocol_supported(compatibility_protocol);
             let mut compatibility = json!({
                 "connected": true,

@@ -228,6 +228,19 @@ pub(super) async fn probe_pool(
             });
         }
     }
+    // Prune bare agent entries when a concrete model/variant entry already exists
+    // for the same agent (avoids duplicate "antigravity" + "antigravity (model)" chips).
+    let agents_with_concrete_model: std::collections::HashSet<String> = specs
+        .iter()
+        .filter(|s| s.model.is_some() || s.variant.is_some())
+        .map(|s| s.agent.to_ascii_lowercase())
+        .collect();
+    specs.retain(|s| {
+        s.model.is_some()
+            || s.variant.is_some()
+            || s.machine.is_some()
+            || !agents_with_concrete_model.contains(&s.agent.to_ascii_lowercase())
+    });
 
     let mut out = Vec::with_capacity(specs.len());
     for spec in specs {
@@ -581,12 +594,7 @@ pub fn format_advisor_coordinator_instruction(
         .map(|r| format!(" Designated reviewer: {}.", candidate_display(r)))
         .unwrap_or_default();
     format!(
-        "Lead Advisor mode — Live healthy agents: [{}].{skip_note}{rev_note} \
-         Keep simple/local work in this warm session (0 extra overhead). \
-         You decide when to delegate: call `fleet.describe` for full models/quotas across local & linked computers, \
-         `tasks.delegate` (or pass `reuse_task_id` to continue a warm child session), \
-         and batch `tasks.wait(task_ids=[...])` to collect parallel subtasks in one call \
-         (keep disjoint files in the same workspace; only use a git worktree if parallel edits risk conflicting).",
+        "Lead Advisor mode — Healthy: [{}].{skip_note}{rev_note} Keep simple work local; delegate parallel or remote subtasks via Muqun MCP tools when helpful.",
         healthy.join(", ")
     )
 }
@@ -670,7 +678,10 @@ mod tests {
             },
         ];
         let text = format_advisor_coordinator_instruction(&candidates, None);
-        assert!(text.len() < 700, "must stay compact (<150 tokens): {text}");
+        assert!(
+            text.len() < 300,
+            "must stay ultra-compact (~35-60 tokens): {text}"
+        );
         assert!(text.contains("cursor"));
         assert!(text.contains("claude (sonnet)"));
         assert!(text.contains("Avoid rate-limited: codex"));

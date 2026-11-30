@@ -233,6 +233,27 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
     {
         tasks.extend(ended);
     }
+    // Track the newest dispatched delegation task bound to each agent session so
+    // older turns are never revived or reopened when a newer turn runs on it.
+    let mut latest_by_asid: HashMap<String, (u64, String)> = HashMap::new();
+    for task in &tasks {
+        if task.kind != TaskKind::Delegation
+            || matches!(task.state, TaskState::Queued | TaskState::Dispatching)
+        {
+            continue;
+        }
+        if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+            let candidate = (task.created_ms, task.id.0.clone());
+            latest_by_asid
+                .entry(asid.clone())
+                .and_modify(|best| {
+                    if candidate > *best {
+                        *best = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
     // Each session's panes, listed once per pass; `None` when unreachable.
     let mut panes: PaneCache = HashMap::new();
     let mut moved = 0;
@@ -243,6 +264,12 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
             }
             match &task.binding {
                 TaskBinding::AgentSession { agent_id, asid } => {
+                    if latest_by_asid
+                        .get(asid)
+                        .is_some_and(|(_, latest_id)| latest_id != &task.id.0)
+                    {
+                        continue;
+                    }
                     // Only a session that ran a turn since is read: reading
                     // one loads it, which for an ACP agent starts its process.
                     if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
@@ -265,6 +292,17 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
                 TaskBinding::None => {}
             }
             continue;
+        }
+        if task.kind == TaskKind::Delegation {
+            if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+                if latest_by_asid
+                    .get(asid)
+                    .is_some_and(|(_, latest_id)| latest_id != &task.id.0)
+                {
+                    moved += usize::from(state.tasks.supersede_task(&task).await);
+                    continue;
+                }
+            }
         }
         let outcome = match &task.binding {
             TaskBinding::Pane {
@@ -946,5 +984,84 @@ mod tests {
         let events = state.tasks.events_for_test(&stale).await;
         let sources: Vec<&str> = events[1..].iter().map(|e| e.source.as_str()).collect();
         assert_eq!(sources, ["task_driver", "task_driver"]);
+    }
+
+    #[tokio::test]
+    async fn newer_session_turn_supersedes_older_open_tasks_and_never_reopens_them() {
+        let state = test_state("admin", Vec::new());
+        let mut busy = fake_session("ses_shared", now_ms() + 10_000);
+        busy.status = crate::agents::domain::AgentSessionStatus::Busy;
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![busy];
+        agent.session_timelines.insert(
+            "ses_shared".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "u-new".into(),
+                message_id: "m-new".into(),
+                role: crate::agents::domain::TimelineRole::User,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "follow-up turn".into(),
+                },
+                seq: 1,
+                updated_ms: now_ms() + 5_000,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let now = now_ms();
+        let mut t1 = delegation("ses_shared");
+        t1.created_ms = now - 30_000;
+        let id1 = working(&state, t1).await;
+        state
+            .tasks
+            .move_to(
+                &id1,
+                TaskChange {
+                    to: TaskState::IdleUnconfirmed,
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut t2 = delegation("ses_shared");
+        t2.created_ms = now - 20_000;
+        let id2 = working(&state, t2).await;
+        state
+            .tasks
+            .move_to(
+                &id2,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("earlier turn done".into()),
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut t3 = delegation("ses_shared");
+        t3.created_ms = now - 10_000;
+        let id3 = working(&state, t3).await;
+
+        // First reconcile supersedes the older IdleUnconfirmed task (id1) and NEVER
+        // reopens the older Done task (id2), leaving only id3 Working!
+        assert_eq!(reconcile(&state).await, 1);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
+
+        // Subsequent reconcile stays completely stable (0 moves, no zombie resurrection).
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
     }
 }

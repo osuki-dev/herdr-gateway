@@ -118,6 +118,21 @@ pub(super) async fn read(db: &SqliteStore, id: String) -> anyhow::Result<Option<
     .await
 }
 
+pub(super) async fn session_has_run(db: &SqliteStore, asid: &str) -> anyhow::Result<bool> {
+    let asid = asid.to_owned();
+    db.call(move |db| {
+        let count: i64 = db.query_row(
+            "SELECT COUNT(1) FROM orchestration_runs
+             WHERE json_extract(state_json, '$.coder_asid') = ?1
+                OR json_extract(request, '$.session_id') = ?1",
+            params![asid],
+            |r| r.get(0),
+        )?;
+        Ok(count > 0)
+    })
+    .await
+}
+
 pub(super) async fn list(db: &SqliteStore) -> anyhow::Result<Vec<Run>> {
     db.call(move |db| {
         let mut query = db.prepare(

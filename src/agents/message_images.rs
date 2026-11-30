@@ -516,12 +516,23 @@ pub fn resolve_host_media(src: &str, session_directory: Option<&str>) -> Option<
             }
         }
     }
-    // Same machine as the agent: absolute / file:// paths that still exist.
+    // Same machine as the agent: absolute, `~/`, or `file://` paths that still exist.
     let raw = src.strip_prefix("file://").unwrap_or(src);
     let raw = raw.strip_prefix("localhost").unwrap_or(raw);
-    let path = Path::new(raw);
-    if path.is_absolute() {
-        return std::fs::canonicalize(path).ok().filter(|p| p.is_file());
+    let expanded = if let Some(rest) = raw.strip_prefix("~/") {
+        dirs::home_dir().map(|home| home.join(rest))
+    } else {
+        let path = Path::new(raw);
+        if path.is_absolute() {
+            Some(path.to_path_buf())
+        } else {
+            session_directory
+                .filter(|d| !d.is_empty())
+                .map(|dir| Path::new(dir).join(path))
+        }
+    };
+    if let Some(path) = expanded {
+        return std::fs::canonicalize(&path).ok().filter(|p| p.is_file());
     }
     None
 }

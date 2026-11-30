@@ -795,6 +795,9 @@ impl TaskService {
         let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
             return false;
         };
+        if self.latest_task_id_for_session(asid).await.as_ref() != Some(&task.id) {
+            return false;
+        }
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return false;
         };
@@ -1617,15 +1620,24 @@ impl TaskService {
         let mut unannounced = None;
         // An agent without that channel reads it at the end of the goal.
         let mut prompt_sentence = None;
+        let reuse_briefed_session = existing.is_some() && self.is_task_session(&asid.0).await;
         if crate::mcp::inject::enabled(&state.config) && manager.agent().task_sentence_in_prompt() {
             self.mark_task_session(&asid.0);
-            let fleet = fleet_line(state, &task).await;
-            let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
-            if let Some(extra) = extra_clean {
-                sentence.push_str("\n\n");
-                sentence.push_str(extra);
+            if reuse_briefed_session {
+                // Warm session already carries the Muqun task & fleet briefing
+                // from turn 1; avoid repeating the boilerplate on follow-up replies.
+                if let Some(extra) = extra_clean {
+                    prompt_sentence = Some(extra.to_string());
+                }
+            } else {
+                let fleet = fleet_line(state, &task).await;
+                let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
+                if let Some(extra) = extra_clean {
+                    sentence.push_str("\n\n");
+                    sentence.push_str(extra);
+                }
+                prompt_sentence = Some(sentence);
             }
-            prompt_sentence = Some(sentence);
         } else if crate::mcp::inject::enabled(&state.config)
             && manager.agent().takes_session_instructions()
         {
@@ -1679,6 +1691,9 @@ impl TaskService {
                 ..change(TaskState::Dispatching)
             };
             self.store().transition(&task.id, dispatching).await?;
+            if existing.is_some() {
+                self.supersede_older_session_tasks(&asid.0, &task.id).await;
+            }
             self.bind_session(&asid.0, &task.id);
             if let Some(title) = initial_session_title.as_deref() {
                 self.session_named(&asid.0, title).await;
@@ -2623,19 +2638,83 @@ impl TaskService {
         }
     }
 
-    /// The open task bound to agent session `asid`, if any.
+    /// The newest-created task ever bound to agent session `asid`.
+    pub(crate) async fn latest_task_id_for_session(&self, asid: &str) -> Option<TaskId> {
+        let tasks = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        tasks
+            .into_iter()
+            .filter(|t| {
+                t.kind == TaskKind::Delegation
+                    && !matches!(t.state, TaskState::Queued | TaskState::Dispatching)
+            })
+            .max_by_key(|t| (t.created_ms, t.id.0.clone()))
+            .map(|t| t.id)
+    }
+
+    /// Close one superseded open task bound to a session that now has a newer turn.
+    pub(crate) async fn supersede_task(&self, task: &Task) -> bool {
+        if task.state.is_terminal() {
+            return false;
+        }
+        let to = match task.state {
+            TaskState::Queued | TaskState::Dispatching => TaskState::Cancelled,
+            _ => TaskState::Done,
+        };
+        let mut mv = change(to);
+        mv.source = "superseded".into();
+        mv.note = Some("superseded by a newer turn in the same session".into());
+        self.settle(task, mv).await.is_ok()
+    }
+
+    /// Settle any older open tasks still bound to `asid` when a newer task takes over.
+    pub(crate) async fn supersede_older_session_tasks(&self, asid: &str, keep: &TaskId) -> usize {
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(OPEN_STATES.to_vec()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+        else {
+            return 0;
+        };
+        let mut closed = 0;
+        for older in open {
+            if older.id == *keep || older.kind != TaskKind::Delegation {
+                continue;
+            }
+            if self.supersede_task(&older).await {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// The newest open task bound to agent session `asid`, if any.
     async fn open_task_for(&self, asid: &str) -> Option<Task> {
         let open = self
             .store
             .list(TaskFilter {
                 asid: Some(asid.to_owned()),
                 states: Some(OPEN_STATES.to_vec()),
-                limit: 1,
+                limit: 20,
                 ..Default::default()
             })
             .await;
         match open {
-            Ok(tasks) => tasks.into_iter().next(),
+            Ok(tasks) => tasks
+                .into_iter()
+                .max_by_key(|t| (t.created_ms, t.id.0.clone())),
             Err(error) => {
                 tracing::debug!(%error, "task lookup by session failed");
                 None

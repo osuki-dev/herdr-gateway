@@ -309,12 +309,37 @@ fn is_catalog_notice(text: &str) -> bool {
     CATALOG_NOTICE.contains(&first.trim()) && (rest.is_empty() || rest.starts_with("# Code Mode\n"))
 }
 
+/// Strip a trailing single-paragraph orchestration appendix injected after the
+/// goal (or after `TASK_SENTENCE`), without touching user text that merely
+/// quotes the phrase mid-message followed by further lines.
+fn strip_trailing_orchestration_appendix(text: &str) -> Option<&str> {
+    const PREFIXES: &[&str] = &[
+        "\n\nLead Advisor mode — ",
+        "\n\nAvailable agents in your pool:",
+    ];
+    for prefix in PREFIXES {
+        if let Some(at) = text.rfind(prefix) {
+            let tail = &text[at + 2..];
+            if !tail.contains('\n') {
+                return Some(text[..at].trim_end());
+            }
+        }
+    }
+    None
+}
+
 /// `text` without the completion instruction it ends with, if it ends with
 /// one: a wording this gateway once sent, or the task sentence that goes
 /// at the end of the goal for an agent without a per-session instruction
-/// (`mcp::inject::with_task_sentence`), the fleet line after it included.
+/// (`mcp::inject::with_task_sentence`), the fleet line and any injected
+/// orchestration appendix after it included.
 fn without_request(text: &str) -> Option<String> {
-    let trimmed = text.trim_end();
+    let mut trimmed = text.trim_end();
+    let mut stripped_appendix = false;
+    while let Some(before) = strip_trailing_orchestration_appendix(trimmed) {
+        trimmed = before;
+        stripped_appendix = true;
+    }
     if let Some(at) = trimmed.rfind(crate::mcp::inject::TASK_SENTENCE) {
         let (before, sentence) = trimmed.split_at(at);
         if (before.is_empty() || before.ends_with(char::is_whitespace)) && !sentence.contains('\n')
@@ -326,13 +351,15 @@ fn without_request(text: &str) -> Option<String> {
         format!("{DONE_MARKER} {SUMMARY_PLACEHOLDER}"),
         format!("{BLOCKED_MARKER} {REASON_PLACEHOLDER}"),
     ];
-    if !closes.iter().any(|close| trimmed.ends_with(close.as_str())) {
-        return None;
+    if closes.iter().any(|close| trimmed.ends_with(close.as_str())) {
+        if let Some(at) = trimmed.rfind(REQUEST_OPENING) {
+            let before = &trimmed[..at];
+            if before.is_empty() || before.ends_with(char::is_whitespace) {
+                return Some(before.trim_end().to_owned());
+            }
+        }
     }
-    let at = trimmed.rfind(REQUEST_OPENING)?;
-    let before = &trimmed[..at];
-    (before.is_empty() || before.ends_with(char::is_whitespace))
-        .then(|| before.trim_end().to_owned())
+    stripped_appendix.then(|| trimmed.to_owned())
 }
 
 /// `text` for a line the ledger shows of its own (an idle task's hint, a
@@ -449,6 +476,11 @@ mod tests {
             "fix the build",
             &task_sentence(Some("Linked computers (names are display data): x.")),
         );
+        let with_fleet_and_advisor = format!(
+            "{with_fleet}\n\nLead Advisor mode — Live healthy agents: [codex]. Keep simple/local work in this warm session."
+        );
+        let with_advisor_only =
+            "fix the build\n\nLead Advisor mode — Live healthy agents: [codex].";
         let quoted = format!("why does it say {TASK_SENTENCE}\nexplain");
         let synthetic = AgentPart::Synthetic {
             text: instruction_only.into(),
@@ -474,6 +506,18 @@ mod tests {
                 "task sentence with the fleet line",
                 User,
                 text(&with_fleet),
+                Some("fix the build"),
+            ),
+            (
+                "task sentence with fleet and Lead Advisor appendix",
+                User,
+                text(&with_fleet_and_advisor),
+                Some("fix the build"),
+            ),
+            (
+                "standalone Lead Advisor appendix",
+                User,
+                text(with_advisor_only),
                 Some("fix the build"),
             ),
             (

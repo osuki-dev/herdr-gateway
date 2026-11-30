@@ -2158,6 +2158,12 @@ async fn start(
             }
         }
     }
+    let already_briefed = match effective_asid.as_deref() {
+        Some(asid) => store::session_has_run(&state.db, asid)
+            .await
+            .unwrap_or(false),
+        None => false,
+    };
     let (mut run, fresh) = store::reserve(&state.db, owner.clone(), request.clone())
         .await
         .map_err(internal)?;
@@ -2237,10 +2243,11 @@ async fn start(
     } else {
         run.prompt()
     };
-    // Deliver a compact (<150 token) invisible Advisor/Coordinator hint BEFORE turn 1
-    // via `delegate_in_session` (uses invisible `SESSION_INSTRUCTION_KEY` when supported).
-    let extra_pool_inst = if (run.request.reviewer.is_some()
-        || run.request.auto_review == Some(false))
+    // Deliver a compact (~35 token) invisible Advisor/Coordinator hint ONCE
+    // before turn 1 of a non-trivial session (never re-inject on warm follow-ups or lightweight Q&A).
+    let extra_pool_inst = if !already_briefed
+        && !decision.skip_review
+        && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
         && (!run.request.agent_pool.is_empty() || decision.candidates.len() >= 2)
     {
         let inst = super::router::format_advisor_coordinator_instruction(

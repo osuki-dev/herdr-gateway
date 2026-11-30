@@ -14,7 +14,7 @@ use rune_kit::{
 };
 
 use super::copy::{tr, tr_ref};
-use super::git_panel::{section_card, small_btn, sub_card, target_session_bar};
+use super::git_panel::{join_sections, section_card, small_btn, sub_card, target_session_bar};
 use super::{icons, parts, timeline, UiState};
 use crate::model::commands::Command;
 use crate::model::compose::{ComposeCommand, InboxItem};
@@ -153,7 +153,7 @@ fn render_queue_item(s: &UiState, k: &Kit, asid: &str, q: &InboxItem) -> El {
                 t("Send now")
             },
             if steer {
-                ButtonVariant::Outline
+                ButtonVariant::Ghost
             } else {
                 ButtonVariant::Neutral
             },
@@ -170,7 +170,7 @@ fn render_queue_item(s: &UiState, k: &Kit, asid: &str, q: &InboxItem) -> El {
         .child(small_btn(
             k,
             t("Edit"),
-            ButtonVariant::Outline,
+            ButtonVariant::GhostMuted,
             format!("ed-{asid}-{edit_id}"),
             move |s| {
                 if s.selected.as_deref() != Some(edit_asid.as_str()) {
@@ -281,7 +281,7 @@ fn waiting_and_queue_cards(s: &UiState, k: &Kit, target_asid: &str, inline: bool
                         .child(small_btn(
                             k,
                             t("Focus"),
-                            ButtonVariant::Outline,
+                            ButtonVariant::Ghost,
                             format!("wp-jump-{other_asid}"),
                             move |s| s.focus_tile(tile_idx),
                         )),
@@ -395,15 +395,19 @@ fn tree_card(s: &UiState, k: &Kit, asid: &str) -> El {
         .on_press(move |s: &mut UiState| s.refresh_session_tree_for(&asid_refresh))
         .build(k)
         .key(format!("activity-tree-refresh-{asid}"));
-    let descendants = s.descendants_for_session(asid);
-    let tree_items = super::session_tree::view_for_session(s, k, asid);
+    let (node_count, tile_all, tree_items) = super::session_tree::view_for_session_body(s, k, asid);
+    let mut trailing = Vec::new();
+    if let Some(btn) = tile_all {
+        trailing.push(btn);
+    }
+    trailing.push(refresh_btn);
     section_card(
         k,
         format!("activity-tree-card-{asid}"),
         &icons::FORK,
         t("Session Tree"),
-        (!descendants.is_empty()).then(|| descendants.len().to_string()),
-        vec![refresh_btn],
+        (node_count > 0).then(|| node_count.to_string()),
+        trailing,
         tree_items,
     )
 }
@@ -571,7 +575,7 @@ fn shells_card(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
             body.push(small_btn(
                 k,
                 t("Move turn to background"),
-                ButtonVariant::Outline,
+                ButtonVariant::Ghost,
                 format!("bg-session-{asid}"),
                 move |s| {
                     s.send(Command::BackgroundSession {
@@ -672,8 +676,8 @@ pub(crate) fn view_for_session(
         .min_h(0.0)
         .px(12.0)
         .py(12.0)
-        .gap(10.0)
-        .children(cards)
+        .gap(12.0)
+        .children(join_sections(k, cards))
         .scroll(ScrollSpec {
             stick_bottom: false,
         })

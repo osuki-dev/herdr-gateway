@@ -379,8 +379,14 @@ fn workspace_root_for(path: &Path) -> Option<std::path::PathBuf> {
 }
 
 pub fn try_custom_command(cmd: &str, path: &Path) -> std::io::Result<bool> {
+    try_custom_command_at(cmd, path, None)
+}
+
+pub fn try_custom_command_at(cmd: &str, path: &Path, line: Option<usize>) -> std::io::Result<bool> {
     let path_str = path.to_string_lossy();
-    let full = if cmd.contains("{}") {
+    let line = line.filter(|&n| n > 0);
+    let has_placeholder = cmd.contains("{}");
+    let full = if has_placeholder {
         cmd.replace("{}", &path_str)
     } else {
         format!("{cmd} {path_str}")
@@ -391,15 +397,28 @@ pub fn try_custom_command(cmd: &str, path: &Path) -> std::io::Result<bool> {
     };
     let mut args: Vec<String> = parts[1..].iter().map(|s| s.to_string()).collect();
     // Reuse the existing window for VS Code-family editors unless explicitly overridden.
-    if is_vscode_family(prog)
-        && !args.iter().any(|arg| {
+    if is_vscode_family(prog) {
+        if !has_placeholder {
+            if let Some(n) = line {
+                if let Some(last) = args.last_mut() {
+                    *last = format!("{path_str}:{n}");
+                }
+                if !args
+                    .iter()
+                    .any(|arg| matches!(arg.as_str(), "-g" | "--goto"))
+                {
+                    args.insert(0, "--goto".into());
+                }
+            }
+        }
+        if !args.iter().any(|arg| {
             matches!(
                 arg.as_str(),
                 "-r" | "--reuse-window" | "-n" | "--new-window"
             )
-        })
-    {
-        args.insert(0, "--reuse-window".into());
+        }) {
+            args.insert(0, "--reuse-window".into());
+        }
     }
 
     #[cfg(not(any(target_os = "macos", target_os = "windows")))]
@@ -431,16 +450,41 @@ pub fn try_custom_command(cmd: &str, path: &Path) -> std::io::Result<bool> {
 }
 
 pub fn try_editor_choice(editor: Editor, path: &Path) -> std::io::Result<bool> {
+    try_editor_choice_at(editor, path, None)
+}
+
+pub fn try_editor_choice_at(
+    editor: Editor,
+    path: &Path,
+    line: Option<usize>,
+) -> std::io::Result<bool> {
     let p = path.to_string_lossy().into_owned();
+    let line = line.filter(|&n| n > 0);
+    let p_with_line = match line {
+        Some(n) => format!("{p}:{n}"),
+        None => p.clone(),
+    };
+    let vscode_args: Vec<String> = match line {
+        Some(_) => vec![
+            "--reuse-window".into(),
+            "--goto".into(),
+            p_with_line.clone(),
+        ],
+        None => vec!["--reuse-window".into(), p.clone()],
+    };
+    let nvim_args: Vec<String> = match line {
+        Some(n) => vec![format!("+{n}"), p.clone()],
+        None => vec![p.clone()],
+    };
     let workspace = workspace_root_for(path).map(|w| w.to_string_lossy().into_owned());
     let zed_args: Vec<String> = match &workspace {
-        Some(ws) => vec![ws.clone(), p.clone()],
-        None => vec![p.clone()],
+        Some(ws) => vec![ws.clone(), p_with_line.clone()],
+        None => vec![p_with_line.clone()],
     };
     let cmds: Vec<(&str, Vec<String>)> = if cfg!(target_os = "macos") {
         match editor {
             Editor::VsCode => vec![
-                ("code", vec!["--reuse-window".into(), p.clone()]),
+                ("code", vscode_args.clone()),
                 (
                     "open",
                     vec!["-a".into(), "Visual Studio Code".into(), p.clone()],
@@ -451,26 +495,26 @@ pub fn try_editor_choice(editor: Editor, path: &Path) -> std::io::Result<bool> {
                 ("open", vec!["-a".into(), "Zed".into(), p.clone()]),
             ],
             Editor::Cursor => vec![
-                ("cursor", vec!["--reuse-window".into(), p.clone()]),
+                ("cursor", vscode_args.clone()),
                 ("open", vec!["-a".into(), "Cursor".into(), p.clone()]),
             ],
-            Editor::Neovim => vec![("nvim", vec![p.clone()])],
+            Editor::Neovim => vec![("nvim", nvim_args.clone())],
             _ => Vec::new(),
         }
     } else if cfg!(target_os = "windows") {
         match editor {
-            Editor::VsCode => vec![("code.cmd", vec!["--reuse-window".into(), p.clone()])],
+            Editor::VsCode => vec![("code.cmd", vscode_args.clone())],
             Editor::Zed => vec![("zed", zed_args.clone())],
-            Editor::Cursor => vec![("cursor.cmd", vec!["--reuse-window".into(), p.clone()])],
-            Editor::Neovim => vec![("nvim", vec![p.clone()])],
+            Editor::Cursor => vec![("cursor.cmd", vscode_args.clone())],
+            Editor::Neovim => vec![("nvim", nvim_args.clone())],
             _ => Vec::new(),
         }
     } else {
         match editor {
-            Editor::VsCode => vec![("code", vec!["--reuse-window".into(), p.clone()])],
+            Editor::VsCode => vec![("code", vscode_args.clone())],
             Editor::Zed => vec![("zed", zed_args.clone()), ("zeditor", zed_args.clone())],
-            Editor::Cursor => vec![("cursor", vec!["--reuse-window".into(), p.clone()])],
-            Editor::Neovim => vec![("nvim", vec![p.clone()])],
+            Editor::Cursor => vec![("cursor", vscode_args.clone())],
+            Editor::Neovim => vec![("nvim", nvim_args.clone())],
             _ => Vec::new(),
         }
     };

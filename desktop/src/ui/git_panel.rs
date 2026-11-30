@@ -11,10 +11,10 @@ use std::path::PathBuf;
 use std::time::{Duration, Instant};
 
 use muqun_gateway::agents::AgentSessionId;
-use rune::{col, el, row, text, El, Icon, ScrollSpec, Tx};
+use rune::{col, el, row, text, Color, El, Icon, ScrollSpec, Tx};
 use rune_kit::{
     Badge, BadgeVariant, Button, ButtonVariant, ControlSize, IconButton, IconButtonVariant, Kit,
-    Menu, MenuItem, ScrollBar, TextInput,
+    Menu, MenuItem, Placement, Popover, ScrollBar, TextInput,
 };
 
 use super::copy::{tr, tr_ref};
@@ -26,11 +26,23 @@ use crate::hub::{
 use crate::model::commands::Command;
 use crate::model::compose::{ComposeCommand, GitRemoteHost};
 
-const INITIAL_FILES_LIMIT: usize = 15;
-const FILES_PAGE_STEP: usize = 20;
-const COMMITS_PAGE_SIZE: usize = 10;
-const PRS_PAGE_SIZE: u32 = 10;
-const PR_AUTO_LOAD_COOLDOWN: Duration = Duration::from_millis(900);
+const INITIAL_FILES_LIMIT: usize = 25;
+const FILES_PAGE_STEP: usize = 25;
+const INITIAL_WORKTREES_LIMIT: usize = 20;
+const WORKTREES_PAGE_STEP: usize = 25;
+const COMMITS_PAGE_SIZE: usize = 20;
+const PRS_PAGE_SIZE: u32 = 15;
+const LOCAL_AUTO_LOAD_COOLDOWN: Duration = Duration::from_millis(300);
+const NETWORK_AUTO_LOAD_COOLDOWN: Duration = Duration::from_millis(900);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum GitPanelTab {
+    #[default]
+    Changes,
+    PullRequests,
+    Commits,
+    Worktrees,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum GitDiffMode {
@@ -51,12 +63,14 @@ impl GitDiffMode {
 #[derive(Debug, Clone)]
 pub struct GitPanelState {
     pub target_asid: Option<String>,
+    pub active_tab: GitPanelTab,
     pub diff_mode: GitDiffMode,
     pub overview: Option<GitRepoOverview>,
     pub overview_error: Option<String>,
     pub overview_loading: bool,
     pub files: GitChangedFiles,
     pub files_limit: usize,
+    pub files_last_auto_load: Option<Instant>,
     pub pr_state: &'static str,
     pub pr_author: &'static str,
     pub prs: Vec<GitPrRow>,
@@ -68,12 +82,13 @@ pub struct GitPanelState {
     pub pr_reason: Option<String>,
     pub pr_repo_url: Option<String>,
     pub pr_last_auto_load: Option<Instant>,
-    pub commits_open: bool,
     pub commits: Vec<GitCommitRow>,
     pub commits_offset: usize,
     pub commits_has_more: bool,
     pub commits_loading: bool,
-    pub worktrees_open: bool,
+    pub commits_last_auto_load: Option<Instant>,
+    pub worktrees_limit: usize,
+    pub worktrees_last_auto_load: Option<Instant>,
     pub confirm: Option<String>,
     pub busy_action: Option<String>,
 }
@@ -82,12 +97,14 @@ impl Default for GitPanelState {
     fn default() -> Self {
         Self {
             target_asid: None,
+            active_tab: GitPanelTab::Changes,
             diff_mode: GitDiffMode::Working,
             overview: None,
             overview_error: None,
             overview_loading: false,
             files: GitChangedFiles::default(),
             files_limit: INITIAL_FILES_LIMIT,
+            files_last_auto_load: None,
             pr_state: "open",
             pr_author: "all",
             prs: Vec::new(),
@@ -99,12 +116,13 @@ impl Default for GitPanelState {
             pr_reason: None,
             pr_repo_url: None,
             pr_last_auto_load: None,
-            commits_open: false,
             commits: Vec::new(),
             commits_offset: 0,
             commits_has_more: false,
             commits_loading: false,
-            worktrees_open: false,
+            commits_last_auto_load: None,
+            worktrees_limit: INITIAL_WORKTREES_LIMIT,
+            worktrees_last_auto_load: None,
             confirm: None,
             busy_action: None,
         }
@@ -112,6 +130,67 @@ impl Default for GitPanelState {
 }
 
 impl GitPanelState {
+    pub fn maybe_load_more_files(&mut self, total: usize, now: Instant) -> bool {
+        if self.files_limit >= total {
+            return false;
+        }
+        if self
+            .files_last_auto_load
+            .is_some_and(|t| now.saturating_duration_since(t) < LOCAL_AUTO_LOAD_COOLDOWN)
+        {
+            return false;
+        }
+        self.files_limit = self.files_limit.saturating_add(FILES_PAGE_STEP).min(total);
+        self.files_last_auto_load = Some(now);
+        true
+    }
+
+    pub fn maybe_load_more_worktrees(&mut self, total: usize, now: Instant) -> bool {
+        if self.worktrees_limit >= total {
+            return false;
+        }
+        if self
+            .worktrees_last_auto_load
+            .is_some_and(|t| now.saturating_duration_since(t) < LOCAL_AUTO_LOAD_COOLDOWN)
+        {
+            return false;
+        }
+        self.worktrees_limit = self
+            .worktrees_limit
+            .saturating_add(WORKTREES_PAGE_STEP)
+            .min(total);
+        self.worktrees_last_auto_load = Some(now);
+        true
+    }
+
+    pub fn next_pr_auto_load_page(&mut self, now: Instant) -> Option<u32> {
+        if !self.pr_has_more || self.pr_loading || self.prs.is_empty() {
+            return None;
+        }
+        if self
+            .pr_last_auto_load
+            .is_some_and(|t| now.saturating_duration_since(t) < NETWORK_AUTO_LOAD_COOLDOWN)
+        {
+            return None;
+        }
+        self.pr_last_auto_load = Some(now);
+        Some(self.pr_page.saturating_add(1).max(2))
+    }
+
+    pub fn next_commits_auto_load_offset(&mut self, now: Instant) -> Option<usize> {
+        if !self.commits_has_more || self.commits_loading || self.commits.is_empty() {
+            return None;
+        }
+        if self
+            .commits_last_auto_load
+            .is_some_and(|t| now.saturating_duration_since(t) < NETWORK_AUTO_LOAD_COOLDOWN)
+        {
+            return None;
+        }
+        self.commits_last_auto_load = Some(now);
+        Some(self.commits_offset)
+    }
+
     pub fn apply_overview(
         &mut self,
         asid: &str,
@@ -125,9 +204,6 @@ impl GitPanelState {
         self.overview_loading = false;
         match overview {
             Ok(ov) => {
-                if ov.worktrees.len() > 1 {
-                    self.worktrees_open = true;
-                }
                 self.overview = Some(ov);
                 self.overview_error = None;
             }
@@ -235,9 +311,9 @@ pub(crate) fn section_card(
         .w_full()
         .center_y()
         .gap(6.0)
-        .px(12.0)
-        .py(9.0)
-        .child(rune::icon(glyph, 14.0).color(k.c.icon_muted).a11y_hidden())
+        .px(2.0)
+        .py(2.0)
+        .child(rune::icon(glyph, 13.5).color(k.c.icon_muted).a11y_hidden())
         .child(
             text(title.into())
                 .font(k.ty.ui_medium)
@@ -251,34 +327,43 @@ pub(crate) fn section_card(
     }
     header = header.child(el().grow(1.0));
     if !trailing.is_empty() {
-        header = header.child(row().gap(4.0).center_y().children(trailing));
+        header = header.child(row().gap(2.0).center_y().children(trailing));
     }
 
-    let mut card = col()
-        .key(key.into())
-        .w_full()
-        .radius(k.radius.lg)
-        .fill(k.c.surface_raised_base)
-        .border(1.0, k.c.border_weak)
-        .child(header);
+    let mut section = col().key(key.into()).w_full().gap(8.0).child(header);
     if !body.is_empty() {
-        card = card
-            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
-            .child(col().w_full().px(12.0).py(12.0).gap(8.0).children(body));
+        section = section.child(col().w_full().gap(6.0).children(body));
     }
-    card
+    section
+}
+
+/// Separate flat sections with the same subtle hairline as the drawer header.
+pub(crate) fn join_sections(k: &Kit, sections: Vec<El>) -> Vec<El> {
+    let mut out = Vec::with_capacity(sections.len().saturating_mul(2));
+    for (idx, section) in sections.into_iter().enumerate() {
+        if idx > 0 {
+            out.push(
+                el().key(format!("section-sep-{idx}"))
+                    .w_full()
+                    .h(1.0)
+                    .fill(k.c.border_muted)
+                    .a11y_hidden(),
+            );
+        }
+        out.push(section);
+    }
+    out
 }
 
 pub(crate) fn sub_card(k: &Kit, key: impl Into<String>) -> El {
     col()
         .key(key.into())
         .w_full()
-        .px(10.0)
-        .py(10.0)
-        .gap(6.0)
+        .px(8.0)
+        .py(7.0)
+        .gap(4.0)
         .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.55))
-        .border(1.0, k.c.border_weak.alpha(0.75))
+        .fill(k.c.layer_01.alpha(0.45))
 }
 
 pub(crate) fn short_path(path: &str) -> String {
@@ -503,9 +588,7 @@ fn filter_pill(
                 .a11y_hidden(),
         );
     if active {
-        b = b.fill(k.c.surface_raised_base).border(1.0, k.c.border_weak);
-    } else {
-        b = b.fill(k.c.layer_01.alpha(0.55));
+        b = b.fill(k.c.layer_02);
     }
     k.interactive(b).on_press(on_press)
 }
@@ -616,6 +699,7 @@ fn branch_switcher_dropdown(
     asid: &str,
     cur_branch: &str,
     local: &[String],
+    upstream: Option<&str>,
     use_gateway_vcs: bool,
     cwd: Option<&str>,
 ) -> El {
@@ -623,87 +707,226 @@ fn branch_switcher_dropdown(
     let open = s.menu == Some(OpenMenu::GitBranch);
     let can_switch = !local.is_empty();
     let chevron = if open { "▴" } else { "▾" };
+    let tooltip = match upstream {
+        Some(up) if !up.is_empty() => format!("{cur_branch} → {up}"),
+        _ => tr(language, "Switch branch"),
+    };
 
     let mut trigger = row()
         .key(format!("git-branch-switcher-trigger-{asid}"))
         .w_full()
         .h(30.0)
-        .px(10.0)
-        .gap(8.0)
+        .px(8.0)
+        .gap(6.0)
         .center_y()
         .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(1.0, if open { k.c.bg_accent } else { k.c.border_weak })
+        .fill(k.c.layer_01.alpha(0.75))
+        .border(
+            1.0,
+            if open {
+                k.c.bg_accent
+            } else {
+                k.c.border_muted
+            },
+        )
         .role("button")
         .label(tr_ref(language, "Switch branch"))
+        .help(tooltip)
         .focusable(can_switch)
         .child(
-            rune::icon(&icons::BRANCH, 14.0)
+            rune::icon(&icons::BRANCH, 13.5)
                 .color(k.c.text_accent)
                 .a11y_hidden(),
         )
         .child(
             text(cur_branch.to_string())
-                .font(k.ty.ui_medium)
+                .font(k.ty.small_medium)
                 .color(k.c.text_base)
                 .truncate()
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0),
-        )
-        .child(
-            text(chevron)
+        );
+    if !local.is_empty() {
+        trigger = trigger.child(
+            text(local.len().to_string())
                 .font(k.ty.small)
-                .color(k.c.text_muted)
+                .color(k.c.text_faint)
                 .a11y_hidden(),
         );
+    }
+    trigger = trigger.child(
+        text(chevron)
+            .font(k.ty.small)
+            .color(k.c.text_muted)
+            .a11y_hidden(),
+    );
     if !can_switch {
         return trigger;
     }
+    let close_branches = |s: &mut UiState| {
+        s.menu = None;
+        s.git_branch_query = rune::TextEdit::new("");
+    };
     trigger = k
         .interactive(trigger)
         .expanded(open)
         .on_press(move |s: &mut UiState| {
-            s.menu = (!open).then_some(OpenMenu::GitBranch);
+            if open {
+                close_branches(s);
+            } else {
+                s.menu = Some(OpenMenu::GitBranch);
+                s.git_branch_query = rune::TextEdit::new("");
+                s.git_branch_query.focused = true;
+            }
         });
-    let mut menu = Menu::new(format!("git-branch-switcher-{asid}"))
+
+    let checkout_branch = move |s: &mut UiState,
+                                target_branch: String,
+                                is_current: bool,
+                                asid_owned: String,
+                                cwd_owned: String| {
+        close_branches(s);
+        if is_current {
+            return;
+        }
+        if use_gateway_vcs && !asid_owned.is_empty() {
+            let mode = {
+                let gp = s.git_panel_mut(&asid_owned);
+                gp.busy_action = Some("checkout".into());
+                gp.diff_mode.as_str().to_string()
+            };
+            s.send(Command::VcsCheckout {
+                asid: AgentSessionId(asid_owned),
+                branch: Some(target_branch),
+                pr_number: None,
+                mode,
+            });
+        } else if !cwd_owned.is_empty() {
+            s.send(Command::Compose(ComposeCommand::Checkout {
+                cwd: cwd_owned,
+                branch: target_branch,
+            }));
+        }
+    };
+
+    const BRANCH_POPUP_W: f32 = 248.0;
+    const BRANCH_LIST_MAX_H: f32 = 240.0;
+
+    let mut pop = Popover::new(format!("git-branch-switcher-{asid}"))
+        .placement(Placement::BottomStart)
         .trigger(trigger)
         .open(open)
-        .min_width(220.0)
-        .on_close(|s: &mut UiState| s.menu = None);
-    for branch in local.iter().take(60) {
-        let is_current = branch == cur_branch;
-        let target_branch = branch.clone();
-        let asid_owned = asid.to_string();
-        let cwd_owned = cwd.unwrap_or_default().to_string();
-        menu = menu.item(MenuItem::new(branch.clone()).checked(is_current).on_select(
-            move |s: &mut UiState| {
-                s.menu = None;
+        .padding(6.0)
+        .label(tr_ref(language, "Switch branch"))
+        .on_close(close_branches);
+
+    if open {
+        let query = s.git_branch_query.text.trim().to_ascii_lowercase();
+        let filtered: Vec<&String> = local
+            .iter()
+            .filter(|b| query.is_empty() || b.to_ascii_lowercase().contains(&query))
+            .collect();
+        let first_match = filtered.first().map(|b| (*b).clone());
+        let submit_cur = cur_branch.to_string();
+        let submit_asid = asid.to_string();
+        let submit_cwd = cwd.unwrap_or_default().to_string();
+
+        pop = pop.child(
+            TextInput::new(&s.git_branch_query)
+                .placeholder(tr_ref(language, "Search branches…"))
+                .label(tr_ref(language, "Search branches"))
+                .leading_icon(&rune_kit::glyphs::SEARCH)
+                .leading_icon_size(13.0)
+                .width(Some(BRANCH_POPUP_W))
+                .on_edit(|s: &mut UiState| &mut s.git_branch_query)
+                .on_submit(move |s: &mut UiState, _: &mut Tx| {
+                    if let Some(target) = first_match.clone() {
+                        let is_cur = target == submit_cur;
+                        checkout_branch(s, target, is_cur, submit_asid.clone(), submit_cwd.clone());
+                    }
+                })
+                .build(k)
+                .key(format!("git-branch-search-{asid}"))
+                .mb(4.0),
+        );
+
+        let mut list = col()
+            .key(format!("git-branch-list-{asid}"))
+            .w(BRANCH_POPUP_W)
+            .gap(1.0)
+            .role("list");
+        if filtered.is_empty() {
+            list = list.child(
+                row().w_full().px(8.0).py(10.0).child(
+                    text(tr_ref(language, "No matching branches"))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                ),
+            );
+        } else {
+            for branch in filtered {
+                let is_current = branch == cur_branch;
+                let target_branch = branch.clone();
+                let asid_owned = asid.to_string();
+                let cwd_owned = cwd.unwrap_or_default().to_string();
+                let mut item = row()
+                    .key(format!("git-branch-opt-{asid}-{branch}"))
+                    .w_full()
+                    .h(28.0)
+                    .px(8.0)
+                    .gap(6.0)
+                    .center_y()
+                    .radius(k.radius.sm)
+                    .role("listitem")
+                    .label(branch.clone())
+                    .focusable(true)
+                    .child(
+                        text(branch.clone())
+                            .font(if is_current {
+                                k.ty.small_medium
+                            } else {
+                                k.ty.small
+                            })
+                            .color(k.c.text_base)
+                            .truncate()
+                            .grow(1.0)
+                            .shrink()
+                            .min_w(0.0)
+                            .a11y_hidden(),
+                    );
                 if is_current {
-                    return;
+                    item = item.fill(k.c.layer_02).child(
+                        rune::icon(k.glyph.check, 12.0)
+                            .color(k.c.icon_accent)
+                            .a11y_hidden(),
+                    );
                 }
-                if use_gateway_vcs && !asid_owned.is_empty() {
-                    let mode = {
-                        let gp = s.git_panel_mut(&asid_owned);
-                        gp.busy_action = Some("checkout".into());
-                        gp.diff_mode.as_str().to_string()
-                    };
-                    s.send(Command::VcsCheckout {
-                        asid: AgentSessionId(asid_owned.clone()),
-                        branch: Some(target_branch.clone()),
-                        pr_number: None,
-                        mode,
-                    });
-                } else if !cwd_owned.is_empty() {
-                    s.send(Command::Compose(ComposeCommand::Checkout {
-                        cwd: cwd_owned.clone(),
-                        branch: target_branch.clone(),
-                    }));
-                }
-            },
-        ));
+                list = list.child(k.interactive(item).on_press(move |s: &mut UiState| {
+                    checkout_branch(
+                        s,
+                        target_branch.clone(),
+                        is_current,
+                        asid_owned.clone(),
+                        cwd_owned.clone(),
+                    );
+                }));
+            }
+        }
+
+        pop = pop.child(
+            col()
+                .key(format!("git-branch-scroll-{asid}"))
+                .w(BRANCH_POPUP_W)
+                .max_h(BRANCH_LIST_MAX_H)
+                .scroll(ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k)
+                .child(list),
+        );
     }
-    menu.build(k, layer).w_full()
+    pop.build(k, layer).w_full()
 }
 
 fn format_relative_time(ts_ms: i64) -> String {
@@ -741,27 +964,6 @@ fn file_row_view(
     let t = |en: &'static str| tr_ref(language, en);
     let path_for_diff = file.path.clone();
     let asid_for_diff = asid.to_string();
-    let diff_btn = small_btn(
-        k,
-        t("Diff"),
-        ButtonVariant::Outline,
-        format!("git-diff-{asid}-{staged_group}-{idx}"),
-        move |s| {
-            if !asid_for_diff.is_empty() {
-                if s.selected.as_deref() != Some(asid_for_diff.as_str()) {
-                    if let Some(tile_idx) = s.tile_of(&asid_for_diff) {
-                        s.focus_tile(tile_idx);
-                    }
-                }
-                s.send(Command::OpenDiff {
-                    asid: AgentSessionId(asid_for_diff.clone()),
-                    file: Some(path_for_diff.clone()),
-                });
-            }
-            s.mode = Mode::Session;
-            s.show_diff = true;
-        },
-    );
 
     let mut actions = row().gap(4.0).center_y();
     if allow_stage_ops {
@@ -801,7 +1003,6 @@ fn file_row_view(
             ));
         }
     }
-    actions = actions.child(diff_btn);
     if allow_discard && !staged_group {
         let p = file.path.clone();
         let a = asid.to_string();
@@ -855,30 +1056,57 @@ fn file_row_view(
         }
     }
 
-    row()
-        .key(format!("gf-{asid}-{staged_group}-{}", file.path))
-        .w_full()
-        .gap(8.0)
-        .center_y()
-        .px(10.0)
-        .py(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01.alpha(0.55))
-        .border(1.0, k.c.border_weak.alpha(0.75))
-        .child(
+    let file_target = k
+        .interactive(
             col()
+                .key(format!("git-diff-{asid}-{staged_group}-{idx}"))
                 .grow(1.0)
                 .shrink()
                 .min_w(0.0)
                 .gap(2.0)
+                .px(4.0)
+                .py(3.0)
+                .radius(k.radius.sm)
+                .role("button")
+                .label(file.path.clone())
+                .help(file.path.clone())
+                .focusable(true)
                 .child(
                     text(file.path.clone())
                         .font(k.ty.small_medium)
                         .color(k.c.text_base)
-                        .truncate(),
+                        .truncate()
+                        .a11y_hidden(),
                 )
-                .child(stats),
+                .child(stats.a11y_hidden()),
         )
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut UiState| {
+            if !asid_for_diff.is_empty() {
+                if s.selected.as_deref() != Some(asid_for_diff.as_str()) {
+                    if let Some(tile_idx) = s.tile_of(&asid_for_diff) {
+                        s.focus_tile(tile_idx);
+                    }
+                }
+                s.send(Command::OpenDiff {
+                    asid: AgentSessionId(asid_for_diff.clone()),
+                    file: Some(path_for_diff.clone()),
+                });
+            }
+            s.mode = Mode::Session;
+            s.set_show_diff(true);
+        });
+
+    row()
+        .key(format!("gf-{asid}-{staged_group}-{}", file.path))
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .px(2.0)
+        .py(2.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_01.alpha(0.28))
+        .child(file_target)
         .child(actions)
 }
 
@@ -902,46 +1130,438 @@ fn commit_changes(s: &mut UiState, asid: &str, push: bool, stage_all: bool) {
     });
 }
 
-fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) -> El {
+fn git_tab_button(
+    k: &Kit,
+    label: &str,
+    count: Option<String>,
+    active: bool,
+    key: String,
+    on_press: impl Fn(&mut UiState) + 'static,
+) -> El {
+    let mut inner = row().grow(1.0).px(7.0).gap(4.0).center().child(
+        text(label.to_string())
+            .font(if active {
+                k.ty.small_medium
+            } else {
+                k.ty.small
+            })
+            .color(if active {
+                k.c.text_base
+            } else {
+                k.c.text_muted
+            })
+            .truncate()
+            .shrink()
+            .min_w(0.0)
+            .a11y_hidden(),
+    );
+    if let Some(count) = count {
+        inner = inner.child(
+            text(count)
+                .font(k.ty.small)
+                .color(if active {
+                    k.c.text_accent
+                } else {
+                    k.c.text_faint
+                })
+                .a11y_hidden(),
+        );
+    }
+
+    let tab = col()
+        .key(key)
+        .h(32.0)
+        .shrink()
+        .min_w(0.0)
+        .role("tab")
+        .label(label.to_string())
+        .focusable(true)
+        .focus_selected(active)
+        .child(inner)
+        .child(
+            el().w_full()
+                .h(2.0)
+                .radius(1.0)
+                .fill(if active {
+                    k.c.bg_accent
+                } else {
+                    Color::TRANSPARENT
+                })
+                .a11y_hidden(),
+        );
+
+    k.interactive(tab).on_press(on_press)
+}
+
+#[allow(clippy::too_many_arguments)]
+fn changes_tab_view(
+    s: &UiState,
+    k: &Kit,
+    asid: &str,
+    files_list: &[GitChangedFile],
+    has_gateway_ops: bool,
+    is_remote: bool,
+) -> El {
+    let language = s.cfg.general.language;
+    let t = |en: &'static str| tr_ref(language, en);
+    let gp = s.git_panel_for(asid);
+    let total_files = files_list.len();
+
+    let mode_asid_w = asid.to_string();
+    let mode_asid_b = asid.to_string();
+    let mut toolbar = row()
+        .key(format!("git-changes-toolbar-{asid}"))
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(4.0)
+        .center_y()
+        .child(filter_pill(
+            k,
+            t("Working"),
+            gp.diff_mode == GitDiffMode::Working,
+            format!("git-mode-working-{asid}"),
+            move |s| {
+                if s.git_panel_for(&mode_asid_w).diff_mode != GitDiffMode::Working {
+                    let gp = s.git_panel_mut(&mode_asid_w);
+                    gp.diff_mode = GitDiffMode::Working;
+                    gp.files_limit = INITIAL_FILES_LIMIT;
+                    gp.files_last_auto_load = None;
+                    s.send(Command::VcsLoadOverview {
+                        asid: AgentSessionId(mode_asid_w.clone()),
+                        mode: "working".into(),
+                    });
+                }
+            },
+        ))
+        .child(filter_pill(
+            k,
+            t("Branch"),
+            gp.diff_mode == GitDiffMode::Branch,
+            format!("git-mode-branch-{asid}"),
+            move |s| {
+                if s.git_panel_for(&mode_asid_b).diff_mode != GitDiffMode::Branch {
+                    let gp = s.git_panel_mut(&mode_asid_b);
+                    gp.diff_mode = GitDiffMode::Branch;
+                    gp.files_limit = INITIAL_FILES_LIMIT;
+                    gp.files_last_auto_load = None;
+                    s.send(Command::VcsLoadOverview {
+                        asid: AgentSessionId(mode_asid_b.clone()),
+                        mode: "branch".into(),
+                    });
+                }
+            },
+        ))
+        .child(el().grow(1.0));
+
+    if total_files > 0 {
+        let diff_asid = asid.to_string();
+        toolbar = toolbar.child(small_btn(
+            k,
+            t("View diff"),
+            ButtonVariant::GhostMuted,
+            format!("view-changes-{asid}"),
+            move |s| {
+                if s.selected.as_deref() != Some(diff_asid.as_str()) {
+                    if let Some(tile_idx) = s.tile_of(&diff_asid) {
+                        s.focus_tile(tile_idx);
+                    }
+                }
+                if !diff_asid.is_empty() {
+                    s.send(Command::RefreshDiff(AgentSessionId(diff_asid.clone())));
+                }
+                s.mode = Mode::Session;
+                s.set_show_diff(true);
+            },
+        ));
+    }
+
+    let mut list_items = Vec::new();
+    let mut shown_total = 0usize;
+    let mut staged_count = 0usize;
+
+    if total_files == 0 {
+        list_items.push(
+            text(if gp.diff_mode == GitDiffMode::Working {
+                t("Working tree is clean")
+            } else {
+                t("No diff against base branch")
+            })
+            .font(k.ty.small)
+            .color(k.c.text_faint),
+        );
+    } else {
+        let staged_files: Vec<&GitChangedFile> = if gp.diff_mode == GitDiffMode::Working {
+            files_list.iter().filter(|f| f.staged).collect()
+        } else {
+            Vec::new()
+        };
+        let unstaged_files: Vec<&GitChangedFile> = if gp.diff_mode == GitDiffMode::Working {
+            files_list
+                .iter()
+                .filter(|f| f.unstaged || !f.staged)
+                .collect()
+        } else {
+            files_list.iter().collect()
+        };
+        staged_count = staged_files.len();
+        shown_total = staged_files.len() + unstaged_files.len();
+
+        let mut remaining = gp.files_limit;
+
+        if !staged_files.is_empty() {
+            let unstage_asid = asid.to_string();
+            let mut hdr = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(format!("{} ({})", t("Staged"), staged_files.len()))
+                        .font(k.ty.small_medium)
+                        .color(k.c.success.fg),
+                )
+                .child(el().grow(1.0));
+            if has_gateway_ops {
+                hdr = hdr.child(small_btn(
+                    k,
+                    t("Unstage all"),
+                    ButtonVariant::GhostMuted,
+                    format!("git-unstage-all-{asid}"),
+                    move |s| {
+                        let mode = s
+                            .git_panel_for(&unstage_asid)
+                            .diff_mode
+                            .as_str()
+                            .to_string();
+                        s.send(Command::VcsUnstage {
+                            asid: AgentSessionId(unstage_asid.clone()),
+                            paths: Vec::new(),
+                            all: true,
+                            mode,
+                        });
+                    },
+                ));
+            }
+            list_items.push(hdr);
+            let mut staged_list = col().w_full().gap(2.0);
+            for (i, f) in staged_files.iter().take(remaining).enumerate() {
+                staged_list = staged_list.child(file_row_view(
+                    s,
+                    k,
+                    asid,
+                    f,
+                    i,
+                    true,
+                    has_gateway_ops,
+                    false,
+                ));
+            }
+            list_items.push(staged_list);
+            remaining = remaining.saturating_sub(staged_files.len());
+        }
+
+        if !unstaged_files.is_empty() && remaining > 0 {
+            let stage_asid = asid.to_string();
+            let group_title = if gp.diff_mode == GitDiffMode::Working {
+                format!("{} ({})", t("Changes"), unstaged_files.len())
+            } else {
+                format!("{} ({})", t("Branch diff"), unstaged_files.len())
+            };
+            let mut hdr = row()
+                .w_full()
+                .center_y()
+                .gap(6.0)
+                .child(
+                    text(group_title)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(el().grow(1.0));
+            if has_gateway_ops && gp.diff_mode == GitDiffMode::Working {
+                hdr = hdr.child(small_btn(
+                    k,
+                    t("Stage all"),
+                    ButtonVariant::GhostMuted,
+                    format!("git-stage-all-{asid}"),
+                    move |s| {
+                        let mode = s.git_panel_for(&stage_asid).diff_mode.as_str().to_string();
+                        s.send(Command::VcsStage {
+                            asid: AgentSessionId(stage_asid.clone()),
+                            paths: Vec::new(),
+                            all: true,
+                            mode,
+                        });
+                    },
+                ));
+            }
+            list_items.push(hdr);
+            let mut unstaged_list = col().w_full().gap(2.0);
+            for (i, f) in unstaged_files.iter().take(remaining).enumerate() {
+                unstaged_list = unstaged_list.child(file_row_view(
+                    s,
+                    k,
+                    asid,
+                    f,
+                    i,
+                    false,
+                    has_gateway_ops && gp.diff_mode == GitDiffMode::Working,
+                    gp.diff_mode == GitDiffMode::Working,
+                ));
+            }
+            list_items.push(unstaged_list);
+        }
+
+        if shown_total > gp.files_limit {
+            let more_count = shown_total - gp.files_limit;
+            let more_asid = asid.to_string();
+            let all_asid = asid.to_string();
+            list_items.push(
+                row()
+                    .w_full()
+                    .pt(2.0)
+                    .gap(6.0)
+                    .child(
+                        small_btn(
+                            k,
+                            &format!("{} ({more_count})", t("Show more")),
+                            ButtonVariant::Ghost,
+                            format!("git-files-more-{asid}"),
+                            move |s| {
+                                let gp = s.git_panel_mut(&more_asid);
+                                gp.files_limit = gp
+                                    .files_limit
+                                    .saturating_add(FILES_PAGE_STEP)
+                                    .min(shown_total);
+                                gp.files_last_auto_load = Some(Instant::now());
+                            },
+                        )
+                        .grow(1.0),
+                    )
+                    .child(small_btn(
+                        k,
+                        t("Show all"),
+                        ButtonVariant::GhostMuted,
+                        format!("git-files-all-{asid}"),
+                        move |s| {
+                            let gp = s.git_panel_mut(&all_asid);
+                            gp.files_limit = shown_total;
+                            gp.files_last_auto_load = Some(Instant::now());
+                        },
+                    )),
+            );
+        }
+    }
+
+    let scroll_asid = asid.to_string();
+    let scroll = col()
+        .key(format!("git-tab-scroll-{asid}-changes"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .pt(2.0)
+        .pb(10.0)
+        .gap(6.0)
+        .children(list_items)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_at_bottom(move |s: &mut UiState, at| {
+            if !at || scroll_asid.is_empty() || shown_total == 0 {
+                return;
+            }
+            s.git_panel_mut(&scroll_asid)
+                .maybe_load_more_files(shown_total, Instant::now());
+        })
+        .scroll_bar(k);
+
+    let mut pane = col()
+        .key(format!("git-changes-card-{asid}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(scroll);
+
+    if total_files > 0 && gp.diff_mode == GitDiffMode::Working && (has_gateway_ops || !is_remote) {
+        let stage_all = staged_count == 0;
+        let commit_label = if stage_all {
+            format!("{} ({})", t("Commit All"), total_files)
+        } else {
+            format!("{} ({})", t("Commit Staged"), staged_count)
+        };
+        let has_msg = !s.git_commit_msg.text.trim().is_empty();
+        let busy = gp.busy_action.is_some();
+        let sub_asid = asid.to_string();
+        let btn_asid = asid.to_string();
+        let push_asid = asid.to_string();
+        let commit_input = TextInput::new(&s.git_commit_msg)
+            .placeholder(t("Commit message…"))
+            .label(t("Commit message"))
+            .on_edit(|s: &mut UiState| &mut s.git_commit_msg)
+            .on_submit(move |s: &mut UiState, _: &mut Tx| {
+                commit_changes(s, &sub_asid, false, stage_all)
+            })
+            .build(k)
+            .key(format!("git-commit-msg-field-{asid}"))
+            .w_full();
+        pane = pane
+            .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+            .child(
+                col()
+                    .key(format!("git-commit-box-{asid}"))
+                    .w_full()
+                    .px(12.0)
+                    .py(8.0)
+                    .gap(6.0)
+                    .child(commit_input)
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                Button::new(commit_label)
+                                    .variant(ButtonVariant::Neutral)
+                                    .control_size(ControlSize::Regular)
+                                    .disabled(!has_msg || busy)
+                                    .on_press(move |s: &mut UiState| {
+                                        commit_changes(s, &btn_asid, false, stage_all)
+                                    })
+                                    .build(k)
+                                    .key(format!("git-commit-btn-{asid}")),
+                            )
+                            .child(
+                                Button::new(t("Commit & Push"))
+                                    .variant(ButtonVariant::Submit)
+                                    .control_size(ControlSize::Regular)
+                                    .disabled(!has_msg || busy)
+                                    .on_press(move |s: &mut UiState| {
+                                        commit_changes(s, &push_asid, true, stage_all)
+                                    })
+                                    .build(k)
+                                    .key(format!("git-commit-push-btn-{asid}")),
+                            ),
+                    ),
+            );
+    }
+
+    pane
+}
+
+fn pull_requests_tab_view(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) -> El {
     let language = s.cfg.general.language;
     let t = |en: &'static str| tr_ref(language, en);
     let gp = s.git_panel_for(asid);
 
-    let mut trailing = Vec::new();
-    if let Some(url) = gp.pr_repo_url.as_deref().or(repo_url) {
-        let host = GitRemoteHost::detect(url);
-        if host != GitRemoteHost::Remote {
-            let cur_branch = gp.overview.as_ref().and_then(|o| o.branch.as_deref());
-            let pr_url = host.pr_url(url, cur_branch);
-            trailing.push(small_btn(
-                k,
-                t("New PR"),
-                ButtonVariant::Outline,
-                format!("git-prs-new-{asid}"),
-                move |_| crate::platform::shell::open_url(&pr_url),
-            ));
-        }
-    }
-    let refresh_asid = asid.to_string();
-    trailing.push(
-        IconButton::new(&icons::REFRESH)
-            .variant(IconButtonVariant::Ghost)
-            .control_size(ControlSize::Small)
-            .label(t("Refresh"))
-            .help(t("Refresh"))
-            .on_press(move |s: &mut UiState| {
-                s.request_git_prs(&refresh_asid, 1, true);
-            })
-            .build(k)
-            .key(format!("git-prs-refresh-{asid}")),
-    );
-
     let asid_open = asid.to_string();
     let asid_mine = asid.to_string();
     let asid_all = asid.to_string();
-    let filter_bar = row()
+    let mut toolbar = row()
         .key(format!("git-prs-filters-{asid}"))
         .w_full()
+        .px(12.0)
+        .py(6.0)
         .gap(4.0)
         .center_y()
         .child(filter_pill(
@@ -953,6 +1573,7 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
                 let gp = s.git_panel_mut(&asid_open);
                 gp.pr_state = "open";
                 gp.pr_author = "all";
+                gp.pr_last_auto_load = None;
                 s.request_git_prs(&asid_open, 1, false);
             },
         ))
@@ -965,6 +1586,7 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
                 let gp = s.git_panel_mut(&asid_mine);
                 gp.pr_state = "open";
                 gp.pr_author = "me";
+                gp.pr_last_auto_load = None;
                 s.request_git_prs(&asid_mine, 1, false);
             },
         ))
@@ -977,12 +1599,42 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
                 let gp = s.git_panel_mut(&asid_all);
                 gp.pr_state = "all";
                 gp.pr_author = "all";
+                gp.pr_last_auto_load = None;
                 s.request_git_prs(&asid_all, 1, false);
             },
-        ));
+        ))
+        .child(el().grow(1.0));
 
-    let mut body = vec![filter_bar];
+    if let Some(url) = gp.pr_repo_url.as_deref().or(repo_url) {
+        let host = GitRemoteHost::detect(url);
+        if host != GitRemoteHost::Remote {
+            let cur_branch = gp.overview.as_ref().and_then(|o| o.branch.as_deref());
+            let pr_url = host.pr_url(url, cur_branch);
+            toolbar = toolbar.child(small_btn(
+                k,
+                t("New PR"),
+                ButtonVariant::GhostMuted,
+                format!("git-prs-new-{asid}"),
+                move |_| crate::platform::shell::open_url(&pr_url),
+            ));
+        }
+    }
+    let refresh_asid = asid.to_string();
+    toolbar = toolbar.child(
+        IconButton::new(&icons::REFRESH)
+            .variant(IconButtonVariant::Ghost)
+            .control_size(ControlSize::Small)
+            .label(t("Refresh"))
+            .help(t("Refresh"))
+            .on_press(move |s: &mut UiState| {
+                s.git_panel_mut(&refresh_asid).pr_last_auto_load = None;
+                s.request_git_prs(&refresh_asid, 1, true);
+            })
+            .build(k)
+            .key(format!("git-prs-refresh-{asid}")),
+    );
 
+    let mut body = Vec::new();
     if gp.pr_loading && gp.prs.is_empty() {
         body.push(
             text(t("Loading pull requests…"))
@@ -1053,17 +1705,22 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
             }
             top_row = top_row
                 .child(el().grow(1.0))
-                .child(small_btn(
-                    k,
-                    t("Open"),
-                    ButtonVariant::GhostMuted,
-                    format!("pr-open-{asid}-{}", pr.number),
-                    move |_| crate::platform::shell::open_url(&open_url),
-                ))
+                .child(
+                    IconButton::new(&parts::glyphs::OPEN)
+                        .variant(IconButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .label(t("Open"))
+                        .help(t("Open"))
+                        .on_press(move |_: &mut UiState| {
+                            crate::platform::shell::open_url(&open_url)
+                        })
+                        .build(k)
+                        .key(format!("pr-open-{asid}-{}", pr.number)),
+                )
                 .child(small_btn(
                     k,
                     t("Checkout"),
-                    ButtonVariant::Outline,
+                    ButtonVariant::Ghost,
                     format!("pr-co-{asid}-{}", pr.number),
                     move |s| {
                         let mode = {
@@ -1118,10 +1775,11 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
             };
             body.push(
                 Button::new(label)
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Regular)
+                    .variant(ButtonVariant::Ghost)
+                    .control_size(ControlSize::Small)
                     .disabled(gp.pr_loading)
                     .on_press(move |s: &mut UiState| {
+                        s.git_panel_mut(&more_asid).pr_last_auto_load = Some(Instant::now());
                         s.request_git_prs(&more_asid, next_page, false);
                     })
                     .build(k)
@@ -1131,129 +1789,183 @@ fn pull_requests_card(s: &UiState, k: &Kit, asid: &str, repo_url: Option<&str>) 
         }
     }
 
-    let badge = (!gp.prs.is_empty()).then(|| {
-        if gp.pr_has_more {
-            format!("{}+", gp.prs.len())
-        } else {
-            gp.prs.len().to_string()
-        }
-    });
-    section_card(
-        k,
-        format!("git-prs-card-{asid}"),
-        &icons::FORK,
-        t("Pull Requests"),
-        badge,
-        trailing,
-        body,
-    )
+    let scroll_asid = asid.to_string();
+    let scroll = col()
+        .key(format!("git-tab-scroll-{asid}-prs"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .pt(2.0)
+        .pb(10.0)
+        .gap(6.0)
+        .children(body)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_at_bottom(move |s: &mut UiState, at| {
+            if !at || scroll_asid.is_empty() {
+                return;
+            }
+            if let Some(next_page) = s
+                .git_panel_mut(&scroll_asid)
+                .next_pr_auto_load_page(Instant::now())
+            {
+                s.request_git_prs(&scroll_asid, next_page, false);
+            }
+        })
+        .scroll_bar(k);
+
+    col()
+        .key(format!("git-prs-card-{asid}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(scroll)
 }
 
-fn commits_card(s: &UiState, k: &Kit, asid: &str) -> El {
+fn commits_tab_view(s: &UiState, k: &Kit, asid: &str, has_gateway_ops: bool) -> El {
     let language = s.cfg.general.language;
     let t = |en: &'static str| tr_ref(language, en);
     let gp = s.git_panel_for(asid);
-    let open = gp.commits_open;
-    let toggle_asid = asid.to_string();
-    let toggle_btn = small_btn(
-        k,
-        if open { t("Hide") } else { t("Show") },
-        ButtonVariant::GhostMuted,
-        format!("git-commits-toggle-{asid}"),
-        move |s| {
-            let should_load = {
-                let gp = s.git_panel_mut(&toggle_asid);
-                gp.commits_open = !gp.commits_open;
-                gp.commits_open && gp.commits.is_empty() && !gp.commits_loading
-            };
-            if should_load {
-                s.request_git_commits(&toggle_asid, 0);
-            }
-        },
-    );
+
+    let refresh_asid = asid.to_string();
+    let mut toolbar = row()
+        .key(format!("git-commits-toolbar-{asid}"))
+        .w_full()
+        .px(12.0)
+        .py(6.0)
+        .gap(6.0)
+        .center_y()
+        .child(
+            text(t("Recent Commits"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(el().grow(1.0));
+    if has_gateway_ops {
+        toolbar = toolbar.child(
+            IconButton::new(&icons::REFRESH)
+                .variant(IconButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .label(t("Refresh"))
+                .help(t("Refresh"))
+                .on_press(move |s: &mut UiState| {
+                    s.git_panel_mut(&refresh_asid).commits_last_auto_load = None;
+                    s.request_git_commits(&refresh_asid, 0);
+                })
+                .build(k)
+                .key(format!("git-commits-refresh-{asid}")),
+        );
+    }
 
     let mut body = Vec::new();
-    if open {
-        if gp.commits_loading && gp.commits.is_empty() {
+    if (gp.commits_loading || (!has_gateway_ops && gp.overview_loading)) && gp.commits.is_empty() {
+        body.push(
+            text(t("Loading commits…"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else if gp.commits.is_empty() {
+        body.push(
+            text(t("No commits yet"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        for c in &gp.commits {
+            let rel = format_relative_time(c.timestamp_ms);
+            let meta = if rel.is_empty() {
+                c.author.clone()
+            } else {
+                format!("{} · {rel}", c.author)
+            };
             body.push(
-                text(t("Loading commits…"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
+                sub_card(k, format!("commit-{asid}-{}", c.hash))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(
+                                text(c.short_hash.clone())
+                                    .font(k.ty.mono)
+                                    .color(k.c.text_accent),
+                            )
+                            .child(
+                                text(c.subject.clone())
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .truncate()
+                                    .grow(1.0)
+                                    .shrink()
+                                    .min_w(0.0),
+                            ),
+                    )
+                    .child(text(meta).font(k.ty.small).color(k.c.text_faint).truncate()),
             );
-        } else if gp.commits.is_empty() {
+        }
+        if gp.commits_has_more {
+            let next_offset = gp.commits_offset;
+            let more_asid = asid.to_string();
             body.push(
-                text(t("No commits yet"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            );
-        } else {
-            for c in &gp.commits {
-                let rel = format_relative_time(c.timestamp_ms);
-                let meta = if rel.is_empty() {
-                    c.author.clone()
+                Button::new(if gp.commits_loading {
+                    t("Loading…")
                 } else {
-                    format!("{} · {rel}", c.author)
-                };
-                body.push(
-                    sub_card(k, format!("commit-{asid}-{}", c.hash))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(
-                                    text(c.short_hash.clone())
-                                        .font(k.ty.mono)
-                                        .color(k.c.text_accent),
-                                )
-                                .child(
-                                    text(c.subject.clone())
-                                        .font(k.ty.small_medium)
-                                        .color(k.c.text_base)
-                                        .truncate()
-                                        .grow(1.0)
-                                        .shrink()
-                                        .min_w(0.0),
-                                ),
-                        )
-                        .child(text(meta).font(k.ty.small).color(k.c.text_faint).truncate()),
-                );
-            }
-            if gp.commits_has_more {
-                let next_offset = gp.commits_offset;
-                let more_asid = asid.to_string();
-                body.push(
-                    Button::new(if gp.commits_loading {
-                        t("Loading…")
-                    } else {
-                        t("Load more commits")
-                    })
-                    .variant(ButtonVariant::Outline)
-                    .control_size(ControlSize::Small)
-                    .disabled(gp.commits_loading)
-                    .on_press(move |s: &mut UiState| {
-                        s.request_git_commits(&more_asid, next_offset);
-                    })
-                    .build(k)
-                    .key(format!("git-commits-more-{asid}"))
-                    .w_full(),
-                );
-            }
+                    t("Load more commits")
+                })
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .disabled(gp.commits_loading)
+                .on_press(move |s: &mut UiState| {
+                    s.git_panel_mut(&more_asid).commits_last_auto_load = Some(Instant::now());
+                    s.request_git_commits(&more_asid, next_offset);
+                })
+                .build(k)
+                .key(format!("git-commits-more-{asid}"))
+                .w_full(),
+            );
         }
     }
 
-    section_card(
-        k,
-        format!("git-commits-card-{asid}"),
-        &parts::glyphs::TIME,
-        t("Recent Commits"),
-        (!gp.commits.is_empty()).then(|| gp.commits.len().to_string()),
-        vec![toggle_btn],
-        body,
-    )
+    let scroll_asid = asid.to_string();
+    let scroll = col()
+        .key(format!("git-tab-scroll-{asid}-commits"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .pt(2.0)
+        .pb(10.0)
+        .gap(6.0)
+        .children(body)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_at_bottom(move |s: &mut UiState, at| {
+            if !at || scroll_asid.is_empty() || !has_gateway_ops {
+                return;
+            }
+            if let Some(next_offset) = s
+                .git_panel_mut(&scroll_asid)
+                .next_commits_auto_load_offset(Instant::now())
+            {
+                s.request_git_commits(&scroll_asid, next_offset);
+            }
+        })
+        .scroll_bar(k);
+
+    col()
+        .key(format!("git-commits-card-{asid}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(toolbar)
+        .child(scroll)
 }
 
-fn worktrees_card(
+fn worktrees_tab_view(
     s: &UiState,
     k: &Kit,
     asid: &str,
@@ -1263,98 +1975,144 @@ fn worktrees_card(
 ) -> El {
     let language = s.cfg.general.language;
     let t = |en: &'static str| tr_ref(language, en);
-    let open = s.git_panel_for(asid).worktrees_open;
-    let toggle_asid = asid.to_string();
-    let toggle_btn = small_btn(
-        k,
-        if open { t("Hide") } else { t("Show") },
-        ButtonVariant::GhostMuted,
-        format!("git-wt-toggle-{asid}"),
-        move |s| {
-            let gp = s.git_panel_mut(&toggle_asid);
-            gp.worktrees_open = !gp.worktrees_open;
-        },
-    );
+    let gp = s.git_panel_for(asid);
+    let total = worktrees.len();
 
     let mut body = Vec::new();
-    if open {
-        if worktrees.is_empty() {
-            body.push(
-                text(t("No linked worktrees"))
-                    .font(k.ty.small)
-                    .color(k.c.text_faint),
-            );
-        } else {
-            for w in worktrees {
-                let dir_path = PathBuf::from(&w.directory);
-                let mut actions = row().gap(4.0).center_y().child(small_btn(
+    if worktrees.is_empty() {
+        body.push(
+            text(t("No linked worktrees"))
+                .font(k.ty.small)
+                .color(k.c.text_faint),
+        );
+    } else {
+        for w in worktrees.iter().take(gp.worktrees_limit) {
+            let dir_path = PathBuf::from(&w.directory);
+            let mut actions = row().gap(4.0).center_y().child(small_btn(
+                k,
+                t("Terminal"),
+                ButtonVariant::GhostMuted,
+                format!("term-wt-{asid}-{}", w.directory),
+                move |s| {
+                    s.term_new_tab_in(dir_path.clone(), None);
+                },
+            ));
+            if !w.is_root() && !agent.is_empty() && !dir.is_empty() {
+                let (a, project, worktree) =
+                    (agent.to_string(), dir.to_string(), w.directory.clone());
+                let confirm_key = format!("rm-wt:{}", w.directory);
+                actions = actions.child(confirm_btn(
+                    s,
                     k,
-                    t("Terminal"),
-                    ButtonVariant::Outline,
-                    format!("term-wt-{asid}-{}", w.directory),
+                    asid,
+                    confirm_key,
+                    (t("Remove"), t("Confirm")),
+                    ButtonVariant::GhostMuted,
+                    format!("rmw-{asid}-{}", w.directory),
                     move |s| {
-                        s.term_new_tab_in(dir_path.clone(), None);
+                        s.worktrees.retain(|x| x.directory != worktree);
+                        s.send(Command::RemoveWorktree {
+                            agent: a.clone(),
+                            project: project.clone(),
+                            worktree: worktree.clone(),
+                        });
                     },
                 ));
-                if !w.is_root() && !agent.is_empty() && !dir.is_empty() {
-                    let (a, project, worktree) =
-                        (agent.to_string(), dir.to_string(), w.directory.clone());
-                    let confirm_key = format!("rm-wt:{}", w.directory);
-                    actions = actions.child(confirm_btn(
-                        s,
-                        k,
-                        asid,
-                        confirm_key,
-                        (t("Remove"), t("Confirm")),
-                        ButtonVariant::GhostMuted,
-                        format!("rmw-{asid}-{}", w.directory),
-                        move |s| {
-                            s.worktrees.retain(|x| x.directory != worktree);
-                            s.send(Command::RemoveWorktree {
-                                agent: a.clone(),
-                                project: project.clone(),
-                                worktree: worktree.clone(),
-                            });
-                        },
-                    ));
-                }
-                let strategy = w
-                    .strategy
-                    .clone()
-                    .filter(|st| !st.is_empty())
-                    .unwrap_or_else(|| tr(language, "root"));
-                body.push(
-                    sub_card(k, format!("wt-{asid}-{}", w.directory))
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(Badge::new(strategy).variant(BadgeVariant::Subtle).build(k))
-                                .child(el().grow(1.0))
-                                .child(actions),
-                        )
-                        .child(
-                            text(short_path(&w.directory))
-                                .font(k.ty.mono)
-                                .color(k.c.text_muted)
-                                .truncate(),
-                        ),
-                );
             }
+            let strategy = w
+                .strategy
+                .clone()
+                .filter(|st| !st.is_empty())
+                .unwrap_or_else(|| tr(language, "root"));
+            body.push(
+                sub_card(k, format!("wt-{asid}-{}", w.directory))
+                    .child(
+                        row()
+                            .w_full()
+                            .gap(6.0)
+                            .center_y()
+                            .child(Badge::new(strategy).variant(BadgeVariant::Subtle).build(k))
+                            .child(el().grow(1.0))
+                            .child(actions),
+                    )
+                    .child(
+                        text(short_path(&w.directory))
+                            .font(k.ty.mono)
+                            .color(k.c.text_muted)
+                            .truncate(),
+                    ),
+            );
+        }
+
+        if total > gp.worktrees_limit {
+            let more_count = total - gp.worktrees_limit;
+            let more_asid = asid.to_string();
+            let all_asid = asid.to_string();
+            body.push(
+                row()
+                    .w_full()
+                    .pt(2.0)
+                    .gap(6.0)
+                    .child(
+                        small_btn(
+                            k,
+                            &format!("{} ({more_count})", t("Show more")),
+                            ButtonVariant::Ghost,
+                            format!("git-wt-more-{asid}"),
+                            move |s| {
+                                let gp = s.git_panel_mut(&more_asid);
+                                gp.worktrees_limit = gp
+                                    .worktrees_limit
+                                    .saturating_add(WORKTREES_PAGE_STEP)
+                                    .min(total);
+                                gp.worktrees_last_auto_load = Some(Instant::now());
+                            },
+                        )
+                        .grow(1.0),
+                    )
+                    .child(small_btn(
+                        k,
+                        t("Show all"),
+                        ButtonVariant::GhostMuted,
+                        format!("git-wt-all-{asid}"),
+                        move |s| {
+                            let gp = s.git_panel_mut(&all_asid);
+                            gp.worktrees_limit = total;
+                            gp.worktrees_last_auto_load = Some(Instant::now());
+                        },
+                    )),
+            );
         }
     }
 
-    let linked_count = worktrees.iter().filter(|w| !w.is_root()).count();
-    section_card(
-        k,
-        format!("git-worktrees-card-{asid}"),
-        &icons::BRANCH,
-        t("Worktrees"),
-        (linked_count > 0).then(|| linked_count.to_string()),
-        vec![toggle_btn],
-        body,
-    )
+    let scroll_asid = asid.to_string();
+    let scroll = col()
+        .key(format!("git-tab-scroll-{asid}-worktrees"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .px(12.0)
+        .py(8.0)
+        .gap(6.0)
+        .children(body)
+        .scroll(ScrollSpec {
+            stick_bottom: false,
+        })
+        .on_at_bottom(move |s: &mut UiState, at| {
+            if !at || scroll_asid.is_empty() || total == 0 {
+                return;
+            }
+            s.git_panel_mut(&scroll_asid)
+                .maybe_load_more_worktrees(total, Instant::now());
+        })
+        .scroll_bar(k);
+
+    col()
+        .key(format!("git-worktrees-card-{asid}"))
+        .w_full()
+        .grow(1.0)
+        .min_h(0.0)
+        .child(scroll)
 }
 
 /// Render the Git Workbench for a specific session `asid`.
@@ -1393,37 +2151,53 @@ pub(crate) fn view_for_session(
         }
     };
 
-    let mut cards = Vec::new();
     let refresh_asid = asid.to_string();
     let refresh_btn = IconButton::new(&icons::REFRESH)
-        .variant(IconButtonVariant::Ghost)
-        .control_size(ControlSize::Small)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
         .label(t("Refresh"))
         .help(t("Refresh"))
         .on_press(move |s: &mut UiState| s.refresh_git_panel_for(&refresh_asid, true))
         .build(k)
         .key(format!("git-refresh-btn-{asid}"));
 
+    let mut root = col()
+        .key(if inline {
+            format!("git-panel-inline-{asid}")
+        } else {
+            "git-panel".to_string()
+        })
+        .w_full()
+        .h_full()
+        .min_h(0.0);
+    if !inline {
+        root = root.child(target_session_bar(s, k, layer, "git"));
+    }
+
     if asid.is_empty() {
-        cards.push(section_card(
-            k,
-            "git-no-session-card",
-            &icons::BRANCH,
-            "Git",
-            None,
-            Vec::new(),
-            vec![
-                text(t("No session selected"))
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-                text(t(
-                    "Open a session to inspect its branch, diffs, and pull requests.",
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-            ],
+        return root.child(col().w_full().grow(1.0).min_h(0.0).px(12.0).py(12.0).child(
+            section_card(
+                k,
+                "git-no-session-card",
+                &icons::BRANCH,
+                "Git",
+                None,
+                Vec::new(),
+                vec![
+                        text(t("No session selected"))
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_muted),
+                        text(t(
+                            "Open a session to inspect its branch, diffs, and pull requests.",
+                        ))
+                        .font(k.ty.small)
+                        .color(k.c.text_faint),
+                    ],
+            ),
         ));
-    } else if !is_repo && !gp.overview_loading {
+    }
+
+    if !is_repo && !gp.overview_loading {
         let cwd_path = cwd.as_ref().map(PathBuf::from);
         let init_btn = small_btn(
             k,
@@ -1453,534 +2227,301 @@ pub(crate) fn view_for_session(
             body.push(text(err.to_string()).font(k.ty.small).color(k.c.text_faint));
         }
         body.push(row().pt(2.0).child(init_btn));
-        cards.push(section_card(
-            k,
-            format!("git-no-repo-card-{asid}"),
-            &icons::BRANCH,
-            t("No repository"),
-            None,
-            vec![refresh_btn],
-            body,
+        return root.child(col().w_full().grow(1.0).min_h(0.0).px(12.0).py(12.0).child(
+            section_card(
+                k,
+                format!("git-no-repo-card-{asid}"),
+                &icons::BRANCH,
+                t("No repository"),
+                None,
+                vec![refresh_btn],
+                body,
+            ),
         ));
-    } else {
-        // ---- 1. Repository & Sync Card ----
-        let cur_branch = gp
-            .overview
-            .as_ref()
-            .and_then(|o| o.branch.clone())
-            .or_else(|| local_branch_fallback.and_then(|b| b.current.clone()))
-            .unwrap_or_else(|| "HEAD".into());
-        let local_branches: Vec<String> = gp
-            .overview
-            .as_ref()
-            .map(|o| o.local_branches.clone())
-            .filter(|v| !v.is_empty())
-            .or_else(|| local_branch_fallback.map(|b| b.local.clone()))
-            .unwrap_or_default();
-        let remote_url = gp
-            .overview
-            .as_ref()
-            .and_then(|o| o.remote_url.clone())
-            .or_else(|| local_branch_fallback.and_then(|b| b.remote_url.clone()));
-        let ahead = gp.overview.as_ref().map_or(0, |o| o.ahead);
-        let behind = gp.overview.as_ref().map_or(0, |o| o.behind);
-        let has_gateway_ops = gp.overview.is_some();
+    }
 
-        let cwd_path = cwd.as_ref().map(PathBuf::from);
-        let open_term = small_btn(
-            k,
-            t("Terminal"),
-            ButtonVariant::Outline,
-            format!("git-open-term-{asid}"),
-            move |s| {
-                let dir = cwd_path.clone().unwrap_or_else(|| s.terminal_cwd());
-                s.term_new_tab_in(dir, Some("git status\n".into()));
-            },
+    // ---- 1. Pinned Repository & Sync Header (2 compact rows) ----
+    let cur_branch = gp
+        .overview
+        .as_ref()
+        .and_then(|o| o.branch.clone())
+        .or_else(|| local_branch_fallback.and_then(|b| b.current.clone()))
+        .unwrap_or_else(|| "HEAD".into());
+    let local_branches: Vec<String> = gp
+        .overview
+        .as_ref()
+        .map(|o| o.local_branches.clone())
+        .filter(|v| !v.is_empty())
+        .or_else(|| local_branch_fallback.map(|b| b.local.clone()))
+        .unwrap_or_default();
+    let remote_url = gp
+        .overview
+        .as_ref()
+        .and_then(|o| o.remote_url.clone())
+        .or_else(|| local_branch_fallback.and_then(|b| b.remote_url.clone()));
+    let upstream = gp.overview.as_ref().and_then(|o| o.upstream.as_deref());
+    let ahead = gp.overview.as_ref().map_or(0, |o| o.ahead);
+    let behind = gp.overview.as_ref().map_or(0, |o| o.behind);
+    let has_gateway_ops = gp.overview.is_some();
+
+    let cwd_path = cwd.as_ref().map(PathBuf::from);
+    let open_term = IconButton::new(&parts::glyphs::TERMINAL)
+        .variant(IconButtonVariant::GhostMuted)
+        .control_size(ControlSize::Regular)
+        .label(t("Terminal"))
+        .help(t("Terminal"))
+        .on_press(move |s: &mut UiState| {
+            let dir = cwd_path.clone().unwrap_or_else(|| s.terminal_cwd());
+            s.term_new_tab_in(dir, Some("git status\n".into()));
+        })
+        .build(k)
+        .key(format!("git-open-term-{asid}"))
+        .size(28.0, 28.0);
+
+    let mut top_bar = row()
+        .w_full()
+        .gap(4.0)
+        .center_y()
+        .child(
+            branch_switcher_dropdown(
+                s,
+                k,
+                layer,
+                asid,
+                &cur_branch,
+                &local_branches,
+                upstream,
+                has_gateway_ops,
+                cwd.as_deref(),
+            )
+            .grow(1.0)
+            .shrink()
+            .min_w(0.0),
+        )
+        .child(open_term);
+
+    if let Some(url) = remote_url.as_deref() {
+        let repo_view_url = url.to_string();
+        top_bar = top_bar.child(
+            IconButton::new(&icons::OPEN_EXTERNAL)
+                .variant(IconButtonVariant::GhostMuted)
+                .control_size(ControlSize::Regular)
+                .label(t("Repo"))
+                .help(t("Repo"))
+                .on_press(move |_: &mut UiState| crate::platform::shell::open_url(&repo_view_url))
+                .build(k)
+                .key(format!("git-view-repo-{asid}"))
+                .size(28.0, 28.0),
         );
+    }
+    top_bar = top_bar.child(refresh_btn.size(28.0, 28.0));
 
-        let mut repo_body = vec![branch_switcher_dropdown(
-            s,
-            k,
-            layer,
-            asid,
-            &cur_branch,
-            &local_branches,
-            has_gateway_ops,
-            cwd.as_deref(),
-        )];
+    let mut repo_section = col()
+        .key(format!("git-branch-card-{asid}"))
+        .w_full()
+        .px(12.0)
+        .py(10.0)
+        .gap(8.0)
+        .child(top_bar);
 
-        if ahead > 0 || behind > 0 || gp.overview.as_ref().is_some_and(|o| o.upstream.is_some()) {
-            let mut sync_info = row().w_full().gap(6.0).center_y();
-            if ahead > 0 {
-                sync_info = sync_info.child(
-                    Badge::new(format!("↑{ahead}"))
-                        .variant(BadgeVariant::Accent)
-                        .build(k),
-                );
-            }
-            if behind > 0 {
-                sync_info = sync_info.child(
-                    Badge::new(format!("↓{behind}"))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                );
-            }
-            if let Some(up) = gp.overview.as_ref().and_then(|o| o.upstream.as_deref()) {
-                sync_info = sync_info.child(
-                    text(up.to_string())
-                        .font(k.ty.small)
-                        .color(k.c.text_faint)
-                        .truncate(),
-                );
-            }
-            repo_body.push(sync_info);
-        }
-
-        let mut action_row = row().w_full().gap(6.0).center_y().flex_wrap();
-        if has_gateway_ops {
-            let busy = gp.busy_action.is_some();
-            for (action_id, label) in [
-                ("fetch", t("Fetch")),
-                ("pull", t("Pull")),
-                ("push", t("Push")),
-            ] {
-                let a_asid = asid.to_string();
-                let act = action_id.to_string();
-                action_row = action_row.child(
-                    Button::new(label)
-                        .variant(if action_id == "push" && ahead > 0 {
-                            ButtonVariant::Neutral
-                        } else {
-                            ButtonVariant::Outline
-                        })
-                        .control_size(ControlSize::Small)
-                        .disabled(busy)
-                        .on_press(move |s: &mut UiState| {
-                            let mode = {
-                                let gp = s.git_panel_mut(&a_asid);
-                                gp.busy_action = Some(act.clone());
-                                gp.diff_mode.as_str().to_string()
-                            };
-                            s.send(Command::VcsSync {
-                                asid: AgentSessionId(a_asid.clone()),
-                                action: act.clone(),
-                                mode,
-                            });
-                        })
-                        .build(k)
-                        .key(format!("git-sync-{asid}-{action_id}")),
-                );
-            }
-        }
-        if let Some(url) = remote_url.as_deref() {
-            let repo_view_url = url.to_string();
-            action_row = action_row.child(small_btn(
-                k,
-                t("Repo"),
-                ButtonVariant::GhostMuted,
-                format!("git-view-repo-{asid}"),
-                move |_| crate::platform::shell::open_url(&repo_view_url),
-            ));
-        }
-        repo_body.push(action_row);
-
-        if let Some(err) = gp.overview_error.as_deref() {
-            repo_body.push(text(err.to_string()).font(k.ty.small).color(k.c.text_faint));
-        }
-
-        cards.push(section_card(
-            k,
-            format!("git-branch-card-{asid}"),
-            &icons::BRANCH,
-            t("Repository"),
-            (!local_branches.is_empty()).then(|| local_branches.len().to_string()),
-            vec![open_term, refresh_btn],
-            repo_body,
-        ));
-
-        // ---- 2. Changes Card ----
-        let mode_asid_w = asid.to_string();
-        let mode_asid_b = asid.to_string();
-        let mode_toggle = row()
-            .gap(4.0)
-            .center_y()
-            .child(filter_pill(
-                k,
-                t("Working"),
-                gp.diff_mode == GitDiffMode::Working,
-                format!("git-mode-working-{asid}"),
-                move |s| {
-                    if s.git_panel_for(&mode_asid_w).diff_mode != GitDiffMode::Working {
-                        let gp = s.git_panel_mut(&mode_asid_w);
-                        gp.diff_mode = GitDiffMode::Working;
-                        gp.files_limit = INITIAL_FILES_LIMIT;
-                        s.send(Command::VcsLoadOverview {
-                            asid: AgentSessionId(mode_asid_w.clone()),
-                            mode: "working".into(),
-                        });
-                    }
-                },
-            ))
-            .child(filter_pill(
-                k,
-                t("Branch"),
-                gp.diff_mode == GitDiffMode::Branch,
-                format!("git-mode-branch-{asid}"),
-                move |s| {
-                    if s.git_panel_for(&mode_asid_b).diff_mode != GitDiffMode::Branch {
-                        let gp = s.git_panel_mut(&mode_asid_b);
-                        gp.diff_mode = GitDiffMode::Branch;
-                        gp.files_limit = INITIAL_FILES_LIMIT;
-                        s.send(Command::VcsLoadOverview {
-                            asid: AgentSessionId(mode_asid_b.clone()),
-                            mode: "branch".into(),
-                        });
-                    }
-                },
-            ));
-
-        let files_list: Vec<GitChangedFile> = if !gp.files.files.is_empty() || gp.overview.is_some()
-        {
-            gp.files.files.clone()
-        } else if s.selected.as_deref() == Some(asid) {
-            s.diff_stat
-                .paths
-                .iter()
-                .map(|p| GitChangedFile {
-                    path: p.path.clone(),
-                    old_path: None,
-                    status: "modified".into(),
-                    staged: false,
-                    unstaged: true,
-                    binary: false,
-                    added: Some(p.added as u64),
-                    removed: Some(p.removed as u64),
-                })
-                .collect()
+    if has_gateway_ops {
+        let busy = gp.busy_action.is_some();
+        let pull_label = if behind > 0 {
+            format!("{} ↓{behind}", t("Pull"))
         } else {
-            Vec::new()
+            t("Pull").to_string()
         };
-
-        let mut changes_body = vec![mode_toggle];
-        let total_files = files_list.len();
-
-        if total_files == 0 {
-            changes_body.push(
-                text(if gp.diff_mode == GitDiffMode::Working {
-                    t("Working tree is clean")
-                } else {
-                    t("No diff against base branch")
-                })
-                .font(k.ty.small)
-                .color(k.c.text_faint),
-            );
+        let push_label = if ahead > 0 {
+            format!("{} ↑{ahead}", t("Push"))
         } else {
-            let staged_files: Vec<&GitChangedFile> = if gp.diff_mode == GitDiffMode::Working {
-                files_list.iter().filter(|f| f.staged).collect()
-            } else {
-                Vec::new()
-            };
-            let unstaged_files: Vec<&GitChangedFile> = if gp.diff_mode == GitDiffMode::Working {
-                files_list
-                    .iter()
-                    .filter(|f| f.unstaged || !f.staged)
-                    .collect()
-            } else {
-                files_list.iter().collect()
-            };
-
-            let mut remaining = gp.files_limit;
-
-            if !staged_files.is_empty() {
-                let unstage_asid = asid.to_string();
-                let mut hdr = row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(format!("{} ({})", t("Staged"), staged_files.len()))
-                            .font(k.ty.small_medium)
-                            .color(k.c.success.fg),
-                    )
-                    .child(el().grow(1.0));
-                if has_gateway_ops {
-                    hdr = hdr.child(small_btn(
-                        k,
-                        t("Unstage all"),
-                        ButtonVariant::GhostMuted,
-                        format!("git-unstage-all-{asid}"),
-                        move |s| {
-                            let mode = s
-                                .git_panel_for(&unstage_asid)
-                                .diff_mode
-                                .as_str()
-                                .to_string();
-                            s.send(Command::VcsUnstage {
-                                asid: AgentSessionId(unstage_asid.clone()),
-                                paths: Vec::new(),
-                                all: true,
-                                mode,
-                            });
-                        },
-                    ));
-                }
-                changes_body.push(hdr);
-                for (i, f) in staged_files.iter().take(remaining).enumerate() {
-                    changes_body.push(file_row_view(
-                        s,
-                        k,
-                        asid,
-                        f,
-                        i,
-                        true,
-                        has_gateway_ops,
-                        false,
-                    ));
-                }
-                remaining = remaining.saturating_sub(staged_files.len());
-            }
-
-            if !unstaged_files.is_empty() && remaining > 0 {
-                let stage_asid = asid.to_string();
-                let group_title = if gp.diff_mode == GitDiffMode::Working {
-                    format!("{} ({})", t("Changes"), unstaged_files.len())
-                } else {
-                    format!("{} ({})", t("Branch diff"), unstaged_files.len())
-                };
-                let mut hdr = row()
-                    .w_full()
-                    .center_y()
-                    .gap(6.0)
-                    .child(
-                        text(group_title)
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_muted),
-                    )
-                    .child(el().grow(1.0));
-                if has_gateway_ops && gp.diff_mode == GitDiffMode::Working {
-                    hdr = hdr.child(small_btn(
-                        k,
-                        t("Stage all"),
-                        ButtonVariant::GhostMuted,
-                        format!("git-stage-all-{asid}"),
-                        move |s| {
-                            let mode = s.git_panel_for(&stage_asid).diff_mode.as_str().to_string();
-                            s.send(Command::VcsStage {
-                                asid: AgentSessionId(stage_asid.clone()),
-                                paths: Vec::new(),
-                                all: true,
-                                mode,
-                            });
-                        },
-                    ));
-                }
-                changes_body.push(hdr);
-                for (i, f) in unstaged_files.iter().take(remaining).enumerate() {
-                    changes_body.push(file_row_view(
-                        s,
-                        k,
-                        asid,
-                        f,
-                        i,
-                        false,
-                        has_gateway_ops && gp.diff_mode == GitDiffMode::Working,
-                        gp.diff_mode == GitDiffMode::Working,
-                    ));
-                }
-            }
-
-            let shown_total = staged_files.len() + unstaged_files.len();
-            if shown_total > gp.files_limit {
-                let more_count = shown_total - gp.files_limit;
-                let more_asid = asid.to_string();
-                let all_asid = asid.to_string();
-                changes_body.push(
-                    row()
-                        .w_full()
-                        .gap(6.0)
-                        .child(
-                            small_btn(
-                                k,
-                                &format!("{} ({more_count})", t("Show more")),
-                                ButtonVariant::Outline,
-                                format!("git-files-more-{asid}"),
-                                move |s| s.git_panel_mut(&more_asid).files_limit += FILES_PAGE_STEP,
-                            )
-                            .grow(1.0),
-                        )
-                        .child(small_btn(
-                            k,
-                            t("Show all"),
-                            ButtonVariant::GhostMuted,
-                            format!("git-files-all-{asid}"),
-                            move |s| s.git_panel_mut(&all_asid).files_limit = shown_total,
-                        )),
-                );
-            }
-
-            if gp.diff_mode == GitDiffMode::Working && (has_gateway_ops || !is_remote) {
-                let stage_all = staged_files.is_empty();
-                let commit_label = if stage_all {
-                    format!("{} ({})", t("Commit All"), total_files)
-                } else {
-                    format!("{} ({})", t("Commit Staged"), staged_files.len())
-                };
-                let has_msg = !s.git_commit_msg.text.trim().is_empty();
-                let busy = gp.busy_action.is_some();
-                let sub_asid = asid.to_string();
-                let btn_asid = asid.to_string();
-                let push_asid = asid.to_string();
-                let commit_input = TextInput::new(&s.git_commit_msg)
-                    .placeholder(t("Commit message…"))
-                    .label(t("Commit message"))
-                    .on_edit(|s: &mut UiState| &mut s.git_commit_msg)
-                    .on_submit(move |s: &mut UiState, _: &mut Tx| {
-                        commit_changes(s, &sub_asid, false, stage_all)
+            t("Push").to_string()
+        };
+        let mut sync_strip = row()
+            .w_full()
+            .px(2.0)
+            .py(2.0)
+            .gap(2.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01.alpha(0.55))
+            .border(1.0, k.c.border_muted);
+        for (action_id, label, emphasize) in [
+            ("fetch", t("Fetch").to_string(), false),
+            ("pull", pull_label, behind > 0),
+            ("push", push_label, ahead > 0),
+        ] {
+            let a_asid = asid.to_string();
+            let act = action_id.to_string();
+            sync_strip = sync_strip.child(
+                Button::new(label)
+                    .variant(if emphasize {
+                        ButtonVariant::Neutral
+                    } else {
+                        ButtonVariant::Ghost
+                    })
+                    .control_size(ControlSize::Small)
+                    .disabled(busy)
+                    .on_press(move |s: &mut UiState| {
+                        let mode = {
+                            let gp = s.git_panel_mut(&a_asid);
+                            gp.busy_action = Some(act.clone());
+                            gp.diff_mode.as_str().to_string()
+                        };
+                        s.send(Command::VcsSync {
+                            asid: AgentSessionId(a_asid.clone()),
+                            action: act.clone(),
+                            mode,
+                        });
                     })
                     .build(k)
-                    .key(format!("git-commit-msg-field-{asid}"))
-                    .w_full();
-                changes_body.push(
-                    col()
-                        .key(format!("git-commit-box-{asid}"))
-                        .w_full()
-                        .pt(4.0)
-                        .gap(6.0)
-                        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
-                        .child(commit_input)
-                        .child(
-                            row()
-                                .w_full()
-                                .gap(6.0)
-                                .center_y()
-                                .child(
-                                    Button::new(commit_label)
-                                        .variant(ButtonVariant::Neutral)
-                                        .control_size(ControlSize::Regular)
-                                        .disabled(!has_msg || busy)
-                                        .on_press(move |s: &mut UiState| {
-                                            commit_changes(s, &btn_asid, false, stage_all)
-                                        })
-                                        .build(k)
-                                        .key(format!("git-commit-btn-{asid}")),
-                                )
-                                .child(
-                                    Button::new(t("Commit & Push"))
-                                        .variant(ButtonVariant::Submit)
-                                        .control_size(ControlSize::Regular)
-                                        .disabled(!has_msg || busy)
-                                        .on_press(move |s: &mut UiState| {
-                                            commit_changes(s, &push_asid, true, stage_all)
-                                        })
-                                        .build(k)
-                                        .key(format!("git-commit-push-btn-{asid}")),
-                                ),
-                        ),
-                );
-            }
+                    .key(format!("git-sync-{asid}-{action_id}"))
+                    .h(24.0)
+                    .grow(1.0),
+            );
         }
+        repo_section = repo_section.child(sync_strip);
+    }
 
-        let diff_asid = asid.to_string();
-        let view_diff_btn = (total_files > 0).then(|| {
-            small_btn(
-                k,
-                t("View diff"),
-                ButtonVariant::Outline,
-                format!("view-changes-{asid}"),
-                move |s| {
-                    if s.selected.as_deref() != Some(diff_asid.as_str()) {
-                        if let Some(tile_idx) = s.tile_of(&diff_asid) {
-                            s.focus_tile(tile_idx);
-                        }
-                    }
-                    s.mode = Mode::Session;
-                    s.show_diff = true;
-                },
-            )
-        });
-        cards.push(section_card(
+    if let Some(err) = gp.overview_error.as_deref() {
+        repo_section =
+            repo_section.child(text(err.to_string()).font(k.ty.small).color(k.c.text_faint));
+    }
+
+    // ---- 2. Shared Data & 4-Tab Bar ----
+    let files_list: Vec<GitChangedFile> = if !gp.files.files.is_empty() || gp.overview.is_some() {
+        gp.files.files.clone()
+    } else if s.selected.as_deref() == Some(asid) {
+        s.diff_stat
+            .paths
+            .iter()
+            .map(|p| GitChangedFile {
+                path: p.path.clone(),
+                old_path: None,
+                status: "modified".into(),
+                staged: false,
+                unstaged: true,
+                binary: false,
+                added: Some(p.added as u64),
+                removed: Some(p.removed as u64),
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    let worktrees = gp
+        .overview
+        .as_ref()
+        .filter(|o| !o.worktrees.is_empty())
+        .map(|o| o.worktrees.as_slice())
+        .unwrap_or(&s.worktrees);
+    let linked_worktrees = worktrees.iter().filter(|w| !w.is_root()).count();
+
+    let changes_count = (!files_list.is_empty()).then(|| files_list.len().to_string());
+    let prs_count = (!gp.prs.is_empty()).then(|| {
+        if gp.pr_has_more {
+            format!("{}+", gp.prs.len())
+        } else {
+            gp.prs.len().to_string()
+        }
+    });
+    let commits_count = (!gp.commits.is_empty()).then(|| {
+        if gp.commits_has_more {
+            format!("{}+", gp.commits.len())
+        } else {
+            gp.commits.len().to_string()
+        }
+    });
+    let worktrees_count = (linked_worktrees > 0).then(|| linked_worktrees.to_string());
+
+    let tab_asid_changes = asid.to_string();
+    let tab_asid_prs = asid.to_string();
+    let tab_asid_commits = asid.to_string();
+    let tab_asid_worktrees = asid.to_string();
+
+    let tab_bar = row()
+        .key(format!("git-tabs-{asid}"))
+        .w_full()
+        .px(8.0)
+        .gap(2.0)
+        .center_y()
+        .child(git_tab_button(
             k,
-            format!("git-changes-card-{asid}"),
-            &parts::glyphs::DIFF,
             t("Changes"),
-            (total_files > 0).then(|| total_files.to_string()),
-            view_diff_btn.into_iter().collect(),
-            changes_body,
+            changes_count,
+            gp.active_tab == GitPanelTab::Changes,
+            format!("git-tab-changes-{asid}"),
+            move |s| {
+                s.git_panel_mut(&tab_asid_changes).active_tab = GitPanelTab::Changes;
+            },
+        ))
+        .child(git_tab_button(
+            k,
+            t("PRs"),
+            prs_count,
+            gp.active_tab == GitPanelTab::PullRequests,
+            format!("git-tab-prs-{asid}"),
+            move |s| {
+                let should_load = {
+                    let gp = s.git_panel_mut(&tab_asid_prs);
+                    gp.active_tab = GitPanelTab::PullRequests;
+                    gp.pr_supported.is_none() && !gp.pr_loading
+                };
+                if should_load {
+                    s.request_git_prs(&tab_asid_prs, 1, false);
+                }
+            },
+        ))
+        .child(git_tab_button(
+            k,
+            t("Commits"),
+            commits_count,
+            gp.active_tab == GitPanelTab::Commits,
+            format!("git-tab-commits-{asid}"),
+            move |s| {
+                let should_load = {
+                    let gp = s.git_panel_mut(&tab_asid_commits);
+                    gp.active_tab = GitPanelTab::Commits;
+                    gp.commits.is_empty() && !gp.commits_loading && gp.overview.is_some()
+                };
+                if should_load {
+                    s.request_git_commits(&tab_asid_commits, 0);
+                }
+            },
+        ))
+        .child(git_tab_button(
+            k,
+            t("Worktrees"),
+            worktrees_count,
+            gp.active_tab == GitPanelTab::Worktrees,
+            format!("git-tab-worktrees-{asid}"),
+            move |s| {
+                s.git_panel_mut(&tab_asid_worktrees).active_tab = GitPanelTab::Worktrees;
+            },
         ));
 
-        // ---- 3. Pull Requests Card (Paginated) ----
-        cards.push(pull_requests_card(s, k, asid, remote_url.as_deref()));
-
-        // ---- 4. Collapsible Recent Commits Card ----
-        if has_gateway_ops {
-            cards.push(commits_card(s, k, asid));
+    // ---- 3. Active Tab Content (Independent Scroll + Auto Load-More) ----
+    let tab_content = match gp.active_tab {
+        GitPanelTab::Changes => {
+            changes_tab_view(s, k, asid, &files_list, has_gateway_ops, is_remote)
         }
-
-        // ---- 5. Collapsible Universal Worktrees Card ----
-        let worktrees = gp
-            .overview
-            .as_ref()
-            .filter(|o| !o.worktrees.is_empty())
-            .map(|o| o.worktrees.as_slice())
-            .unwrap_or(&s.worktrees);
-        cards.push(worktrees_card(
+        GitPanelTab::PullRequests => pull_requests_tab_view(s, k, asid, remote_url.as_deref()),
+        GitPanelTab::Commits => commits_tab_view(s, k, asid, has_gateway_ops),
+        GitPanelTab::Worktrees => worktrees_tab_view(
             s,
             k,
             asid,
             worktrees,
             &agent_id,
             cwd.as_deref().unwrap_or(""),
-        ));
-    }
+        ),
+    };
 
-    let scroll_asid = asid.to_string();
-    let scroll = col()
-        .key(format!("git-panel-scroll-{asid}"))
-        .w_full()
-        .grow(1.0)
-        .min_h(0.0)
-        .px(12.0)
-        .py(12.0)
-        .gap(10.0)
-        .children(cards)
-        .scroll(ScrollSpec {
-            stick_bottom: false,
-        })
-        .on_at_bottom(move |s: &mut UiState, at| {
-            if !at || scroll_asid.is_empty() {
-                return;
-            }
-            let next_page = {
-                let gp = s.git_panel_for(&scroll_asid);
-                if !gp.pr_has_more || gp.pr_loading || gp.prs.is_empty() {
-                    return;
-                }
-                if gp
-                    .pr_last_auto_load
-                    .is_some_and(|t| t.elapsed() < PR_AUTO_LOAD_COOLDOWN)
-                {
-                    return;
-                }
-                gp.pr_page.saturating_add(1).max(2)
-            };
-            s.git_panel_mut(&scroll_asid).pr_last_auto_load = Some(Instant::now());
-            s.request_git_prs(&scroll_asid, next_page, false);
-        })
-        .scroll_bar(k);
-
-    let mut root = col()
-        .key(if inline {
-            format!("git-panel-inline-{asid}")
-        } else {
-            "git-panel".to_string()
-        })
-        .w_full()
-        .h_full()
-        .min_h(0.0);
-    if !inline {
-        root = root.child(target_session_bar(s, k, layer, "git"));
-    }
-    root.child(scroll)
+    root.child(repo_section)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(tab_bar)
+        .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
+        .child(tab_content)
 }
 
 /// Render the standalone top-level Git Workbench plugin panel.
@@ -2084,5 +2625,81 @@ mod tests {
         gp.pr_author = "me";
         gp.apply_prs("ses-1", "open", "all", false, Ok(GitPrsPage::default()));
         assert_eq!(gp.prs.len(), 2);
+    }
+
+    #[test]
+    fn auto_load_more_paginates_files_and_worktrees_with_cooldown() {
+        let mut gp = GitPanelState::default();
+        assert_eq!(gp.active_tab, GitPanelTab::Changes);
+        assert_eq!(gp.files_limit, INITIAL_FILES_LIMIT);
+        assert_eq!(gp.worktrees_limit, INITIAL_WORKTREES_LIMIT);
+
+        let t0 = Instant::now();
+        assert!(gp.maybe_load_more_files(60, t0));
+        assert_eq!(gp.files_limit, INITIAL_FILES_LIMIT + FILES_PAGE_STEP);
+
+        // Cooldown blocks immediate re-trigger on consecutive frames.
+        assert!(!gp.maybe_load_more_files(60, t0 + Duration::from_millis(50)));
+
+        // After cooldown, caps cleanly at total and stops.
+        let t1 = t0 + LOCAL_AUTO_LOAD_COOLDOWN + Duration::from_millis(10);
+        assert!(gp.maybe_load_more_files(60, t1));
+        assert_eq!(gp.files_limit, 60);
+        assert!(!gp.maybe_load_more_files(60, t1 + Duration::from_secs(1)));
+
+        assert!(gp.maybe_load_more_worktrees(85, t0));
+        assert_eq!(
+            gp.worktrees_limit,
+            INITIAL_WORKTREES_LIMIT + WORKTREES_PAGE_STEP
+        );
+        assert!(!gp.maybe_load_more_worktrees(85, t0 + Duration::from_millis(50)));
+        assert!(gp.maybe_load_more_worktrees(85, t1));
+        assert_eq!(
+            gp.worktrees_limit,
+            INITIAL_WORKTREES_LIMIT + WORKTREES_PAGE_STEP * 2
+        );
+    }
+
+    #[test]
+    fn commits_and_prs_auto_load_guard_loading_and_cooldown() {
+        let mut gp = GitPanelState {
+            target_asid: Some("ses-1".into()),
+            ..Default::default()
+        };
+        let t0 = Instant::now();
+        assert_eq!(gp.next_commits_auto_load_offset(t0), None);
+        assert_eq!(gp.next_pr_auto_load_page(t0), None);
+
+        gp.apply_commits(
+            "ses-1",
+            false,
+            Ok(GitCommitsPage {
+                items: vec![GitCommitRow {
+                    hash: "aaaa".into(),
+                    short_hash: "aaaa".into(),
+                    subject: "init".into(),
+                    author: "ryu".into(),
+                    timestamp_ms: 0,
+                }],
+                offset: 0,
+                next_offset: Some(1),
+                has_more: true,
+            }),
+        );
+        assert_eq!(gp.next_commits_auto_load_offset(t0), Some(1));
+        assert_eq!(
+            gp.next_commits_auto_load_offset(t0 + Duration::from_millis(100)),
+            None
+        );
+        gp.commits_loading = true;
+        assert_eq!(
+            gp.next_commits_auto_load_offset(t0 + Duration::from_secs(2)),
+            None
+        );
+        gp.commits_loading = false;
+        assert_eq!(
+            gp.next_commits_auto_load_offset(t0 + Duration::from_secs(2)),
+            Some(1)
+        );
     }
 }

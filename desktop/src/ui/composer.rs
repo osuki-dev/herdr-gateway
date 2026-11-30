@@ -16,9 +16,11 @@ use crate::config::ConfigEdit;
 use crate::model::commands::Command;
 use crate::model::compose::{ComposeCommand, Deliver, Source, Target};
 
-/// Chip thumbnail size (wide enough to read the picture, short for the row).
-const CHIP_THUMB_W: f32 = 56.0;
-const CHIP_THUMB_H: f32 = 40.0;
+/// Chip thumbnail size (fits cleanly inside a 32–34pt rounded chip without touching its corners).
+const CHIP_THUMB_W: f32 = 32.0;
+const CHIP_THUMB_H: f32 = 22.0;
+/// Unified height for queued/steer composer chips and their adjacent action buttons.
+const QUEUED_CHIP_H: f32 = 34.0;
 
 /// The most file hits the `@` popup lists (App `FILE_MENTION_LIMIT`); the
 /// list scrolls, as `/` and `$` (uncapped, as the App) do.
@@ -326,7 +328,7 @@ pub(super) fn toast_skill_args(s: &mut UiState, args: &str) {
 
 /// A compact floating capsule for the active project or session controls.
 pub fn context_capsule(k: &Kit, look: &crate::theme::look::Look, content: El) -> El {
-    look.panel(k, content.px(14.0).py(8.0), k.radius.xl)
+    look.panel(k, content.px(6.0).py(5.0), k.radius.xl)
 }
 
 /// A borderless frosted surface with a silky animated theme-accent gradient
@@ -1051,6 +1053,7 @@ fn queued_chip(
                 })
                 .build(k)
                 .key(format!("queued-pill-{id}"))
+                .h(QUEUED_CHIP_H - 2.0)
                 .min_w(0.0)
                 .w_full(),
         )
@@ -1074,31 +1077,36 @@ fn queued_chip(
         .min_w(0.0)
         .gap(8.0)
         .center_y();
-    let mut content = row()
-        .grow(1.0)
-        .min_w(0.0)
-        .center_y()
-        .px(4.0)
-        .radius(k.radius.lg)
-        .fill(k.c.surface_raised_base)
-        .border(1.0, k.c.border_weak);
     let queued_images: Vec<&crate::model::compose::QueuedFile> =
         item.files.iter().filter(|f| f.image).collect();
-    if !queued_images.is_empty() {
-        if let Some(thumbs) = queued_file_thumbs(s, k, &format!("q-{id}"), &queued_images) {
-            content = content.child(thumbs);
-        }
+    let thumbs = if !queued_images.is_empty() {
+        queued_file_thumbs(s, k, &format!("q-{id}"), &queued_images)
     } else if item.files.is_empty() {
-        if let Some(asid) = s.selected.as_deref() {
+        s.selected.as_deref().and_then(|asid| {
             let echo_thumbs: Vec<&str> = s
                 .queue_echo_images(asid, &id)
                 .iter()
                 .map(String::as_str)
                 .collect();
-            if let Some(thumbs) = queue_thumbs(s, k, &format!("q-{id}"), &echo_thumbs) {
-                content = content.child(thumbs);
-            }
-        }
+            queue_thumbs(s, k, &format!("q-{id}"), &echo_thumbs)
+        })
+    } else {
+        None
+    };
+    let mut content = row()
+        .key(format!("queued-content-{id}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .h(QUEUED_CHIP_H)
+        .center_y()
+        .gap(4.0)
+        .pl(if thumbs.is_some() { 8.0 } else { 4.0 })
+        .pr(4.0)
+        .radius(k.radius.lg)
+        .fill(k.c.surface_raised_base)
+        .border(1.0, k.c.border_weak);
+    if let Some(thumbs) = thumbs {
+        content = content.child(thumbs);
     }
     let mut chip_row = chip_row.child(content.child(pill.grow(1.0).min_w(0.0)));
     if !item.steer {
@@ -1112,6 +1120,7 @@ fn queued_chip(
                 .on_press(move |s: &mut UiState| toggle_queued_steer(s, &send_id, true))
                 .build(k)
                 .key(format!("queued-send-{id}"))
+                .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
                 .radius(k.radius.lg)
                 .fill(k.c.bg_accent.alpha(0.12))
                 .border(1.0, k.c.border_active.alpha(0.45)),
@@ -1128,6 +1137,7 @@ fn queued_chip(
                 .on_press(move |s: &mut UiState| edit_queued(s, &edit_id, text.clone()))
                 .build(k)
                 .key(format!("queued-edit-{id}"))
+                .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
                 .radius(k.radius.lg)
                 .fill(k.c.surface_raised_base)
                 .border(1.0, k.c.border_weak),
@@ -1142,6 +1152,7 @@ fn queued_chip(
             .on_press(move |s: &mut UiState| cancel_queued(s, &cancel_inline_id))
             .build(k)
             .key(format!("queued-cancel-{id}"))
+            .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
             .radius(k.radius.lg)
             .fill(k.c.surface_raised_base)
             .border(1.0, k.c.border_weak),
@@ -2164,7 +2175,8 @@ pub(super) fn switch_mode(s: &mut UiState, mode: String) {
 
 /// A pill-sized button that opens `menu` (toggling it).
 pub fn pill(k: &Kit, key: &str, label: String, open: bool, menu: OpenMenu) -> El {
-    Button::new(label)
+    let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
+    let e = Button::new(label)
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .expanded(open)
@@ -2175,8 +2187,15 @@ pub fn pill(k: &Kit, key: &str, label: String, open: bool, menu: OpenMenu) -> El
         .h(32.0)
         .px(12.0)
         .py(0.0)
-        .fill(k.c.layer_01.alpha(0.35))
-        .border(1.0, k.c.border_muted.alpha(0.25))
+        .border(0.0, c0.alpha(0.0));
+    if open {
+        e.linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
+        )
+    } else {
+        e.fill(k.c.layer_01.alpha(0.55))
+    }
 }
 
 /// The model menu: App-style searchable, provider-grouped picker with inline effort chips.
@@ -2222,25 +2241,43 @@ pub fn branch_menu(
         OpenMenu::StartBranch => "start-branch",
         _ => "branch",
     };
-    let label = format!("⎇ {current}");
+    let clipped = super::timeline::clip(&current, 32);
     if info.local.len() < 2 {
         return Some(
             row()
                 .key(key)
                 .gap(6.0)
                 .center_y()
-                .child(rune::icon(&super::icons::BRANCH, 16.0).color(k.c.icon_muted))
-                .child(text(current).font(k.ty.small).color(k.c.text_muted))
-                .h(32.0)
+                .help(current)
+                .child(rune::icon(&super::icons::BRANCH, 14.0).color(k.c.icon_muted))
+                .child(text(clipped).font(k.ty.small).color(k.c.text_muted))
+                .h(28.0)
                 .px(10.0)
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.35))
-                .border(0.5, k.c.border_muted.alpha(0.3)),
+                .radius(k.radius.lg),
         );
     }
+    let trigger = Button::new(current.clone())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .label_with(move |font, ink| {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(&super::icons::BRANCH, 14.0).color(ink))
+                .child(text(clipped).font(font).color(ink))
+        })
+        .help(current)
+        .on_press(move |s: &mut UiState| s.toggle_composer_menu(kind.clone()))
+        .build(k)
+        .key(format!("{key}-pill"))
+        .h(28.0)
+        .px(10.0)
+        .py(0.0)
+        .radius(k.radius.lg);
     let menu = Menu::new(key)
         .placement(rune_kit::Placement::TopStart)
-        .trigger(pill(k, &format!("{key}-pill"), label, open, kind))
+        .trigger(trigger)
         .open(open)
         .on_close(|s: &mut UiState| s.menu = None);
     Some(branch_items(menu, cwd, info).build(k, layer))
@@ -2692,24 +2729,32 @@ pub(super) fn session_footer(
         if show_git_btn {
             footer = footer.child(
                 Button::new(git_label)
-                    .variant(ButtonVariant::Neutral)
+                    .variant(ButtonVariant::GhostMuted)
                     .control_size(ControlSize::Small)
                     .on_press(|s: &mut UiState| s.toggle_git_panel())
                     .build(k)
                     .key("composer-git")
                     .h(32.0)
-                    .radius(k.radius.lg),
+                    .px(12.0)
+                    .py(0.0)
+                    .radius(k.radius.lg)
+                    .fill(k.c.layer_01.alpha(0.55))
+                    .border(0.0, k.c.bg_accent.alpha(0.0)),
             );
         }
         let trigger = super::timeline::context_meter(s, k, asid).unwrap_or_else(|| {
             let target = asid.to_string();
             Button::new(tr_ref(language, "Context"))
-                .variant(ButtonVariant::Neutral)
+                .variant(ButtonVariant::GhostMuted)
                 .control_size(ControlSize::Small)
                 .on_press(move |s: &mut UiState| super::parts::context::open(s, &target))
                 .build(k)
                 .h(32.0)
+                .px(12.0)
+                .py(0.0)
                 .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.55))
+                .border(0.0, k.c.bg_accent.alpha(0.0))
         });
         footer = footer.child(super::parts::context::popover(s, k, layer, asid, trigger));
     }
@@ -2776,21 +2821,14 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let card_key = card_layout_key(s.selected.as_deref(), compact);
     let inner = rune::memo::layout_with(&card_key, |r| r[2].round())
         .map_or(f32::INFINITY, |w| w - CARD_PAD - 24.0);
-    let mut tools = row()
+    let tools = row()
         .gap(ACTION_GAP)
         .center_y()
         .flex_wrap()
         .shrink()
         .min_w(0.0)
-        .child(attach);
-    if has_session && !s.in_split() {
-        tools = tools.child(super::orchestration::composer_bar(
-            s,
-            k,
-            layer,
-            Slot::Session,
-        ));
-    }
+        .child(attach)
+        .children(s.plugins.render_composer_tools(s, k, layer, Slot::Session));
     let mut actions = row().key("composer-actions").gap(ACTION_GAP).center_y();
     if s.cfg.voice.usable() || s.voice.is_some() {
         actions = actions.child(
@@ -3174,6 +3212,63 @@ mod tests {
         assert!(
             steered,
             "expected ComposeCommand::InboxDelivery(steer=true)"
+        );
+    }
+
+    #[test]
+    fn queued_chip_and_action_buttons_share_unified_height_with_images() {
+        use crate::model::compose::{InboxItem, QueuedFile};
+        use crate::ui::Mode;
+        use rune::{Cx, Env, Runtime};
+
+        fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
+            let k = Kit::neutral(true);
+            let mut layer = Vec::new();
+            let body = chips(s, &k, &mut layer).unwrap_or_else(el);
+            rune_kit::root(el().w_full().h_full().center().child(body), layer)
+        }
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.mode = Mode::Session;
+        s.selected = Some("session-1".into());
+        s.queue.push(InboxItem {
+            id: "q-img".into(),
+            text: "[Image #1] Steer message".into(),
+            steer: true,
+            files: vec![QueuedFile {
+                name: "shot.jpg".into(),
+                path: "/tmp/shot.jpg".into(),
+                media_url: None,
+                image: true,
+            }],
+        });
+
+        let mut rt = Runtime::new(s, view, (800.0, 400.0), Env::new(true, 1.0));
+        for i in 0..5 {
+            rt.frame(i as f64 / 60.0);
+        }
+        let nodes = rt.elements();
+        let rect = |key: &str| {
+            nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing layout node {key}"))
+                .rect
+        };
+        let pill_h = rect("queued-content-q-img")[3];
+        let edit_h = rect("queued-edit-q-img")[3];
+        let cancel_h = rect("queued-cancel-q-img")[3];
+
+        assert!((pill_h - QUEUED_CHIP_H).abs() < 0.5, "pill h={pill_h}");
+        assert!((edit_h - QUEUED_CHIP_H).abs() < 0.5, "edit h={edit_h}");
+        assert!(
+            (cancel_h - QUEUED_CHIP_H).abs() < 0.5,
+            "cancel h={cancel_h}"
+        );
+        assert!(
+            (pill_h - edit_h).abs() < 0.5 && (pill_h - cancel_h).abs() < 0.5,
+            "left pill ({pill_h}) and right buttons ({edit_h}, {cancel_h}) must share the same height"
         );
     }
 

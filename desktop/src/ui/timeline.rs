@@ -440,23 +440,41 @@ impl SessionTimeline {
     }
 }
 
-/// A linked path without a trailing position: `:line`, `:line:column` or
-/// `#L…`. A path that has none is returned unchanged.
-pub(super) fn without_position(path: &str) -> &str {
+/// Split a linked path from a trailing position (`:line`, `:line:column`,
+/// `#L123`, or `#L123-L145`). A path with no position returns `(path, None)`.
+pub(super) fn split_position(path: &str) -> (&str, Option<usize>) {
     if let Some((file, anchor)) = path.rsplit_once('#') {
-        if anchor.starts_with('L') && !file.is_empty() {
-            return file;
+        if let Some(rest) = anchor.strip_prefix('L') {
+            if !file.is_empty() {
+                let digits: String = rest.chars().take_while(|c| c.is_ascii_digit()).collect();
+                let line = digits.parse::<usize>().ok().filter(|&n| n > 0);
+                return (file, line);
+            }
         }
     }
     let digits = |part: &str| !part.is_empty() && part.bytes().all(|b| b.is_ascii_digit());
     let mut rest = path;
+    let mut nums: Vec<usize> = Vec::with_capacity(2);
     for _ in 0..2 {
         match rest.rsplit_once(':') {
-            Some((file, part)) if digits(part) && !file.is_empty() => rest = file,
+            Some((file, part)) if digits(part) && !file.is_empty() => {
+                if let Ok(n) = part.parse::<usize>() {
+                    nums.push(n);
+                }
+                rest = file;
+            }
             _ => break,
         }
     }
-    rest
+    // `nums` is collected right-to-left: `:line` -> `[line]`, `:line:col` -> `[col, line]`.
+    let line = nums.last().copied().filter(|&n| n > 0);
+    (rest, line)
+}
+
+/// A linked path without a trailing position: `:line`, `:line:column` or
+/// `#L…`. A path that has none is returned unchanged.
+pub(super) fn without_position(path: &str) -> &str {
+    split_position(path).0
 }
 
 /// A folded group's key, from the item that names it.
@@ -1598,7 +1616,7 @@ mod tests {
     /// found" because the position was taken as part of the file name.
     #[test]
     fn a_linked_path_opens_without_its_line_position() {
-        use super::without_position;
+        use super::{split_position, without_position};
         assert_eq!(
             without_position("/w/log/sandbox.md:64"),
             "/w/log/sandbox.md"
@@ -1607,6 +1625,25 @@ mod tests {
         assert_eq!(without_position("/w/src/lib.rs#L20-L24"), "/w/src/lib.rs");
         assert_eq!(without_position("/w/notes.md"), "/w/notes.md");
         assert_eq!(without_position("/w/a:b/notes.md"), "/w/a:b/notes.md");
+
+        assert_eq!(
+            split_position("/w/log/sandbox.md:64"),
+            ("/w/log/sandbox.md", Some(64))
+        );
+        assert_eq!(
+            split_position("/w/src/lib.rs:12:5"),
+            ("/w/src/lib.rs", Some(12))
+        );
+        assert_eq!(
+            split_position("/w/src/lib.rs#L20-L24"),
+            ("/w/src/lib.rs", Some(20))
+        );
+        assert_eq!(
+            split_position("/w/src/lib.rs#L9"),
+            ("/w/src/lib.rs", Some(9))
+        );
+        assert_eq!(split_position("/w/notes.md"), ("/w/notes.md", None));
+        assert_eq!(split_position("/w/a:b/notes.md"), ("/w/a:b/notes.md", None));
     }
 
     use super::*;

@@ -861,6 +861,7 @@ fn viewer_with(s: &mut UiState, name: &str, kind: crate::model::viewer::FileKind
         image_pan_start: None,
         source: false,
         read: None,
+        target_line: None,
     });
     s.show_file_window();
 }

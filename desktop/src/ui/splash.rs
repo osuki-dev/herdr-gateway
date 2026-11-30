@@ -1,7 +1,6 @@
-//! Native counterpart of the App's launch-intro-timeline: ignite, bloom,
-//! hero lift, typed theme name, then a dissolve into the loaded workspace.
-//! Uses the applied theme only. The frame clock also makes preview recordings
-//! exercise the same timeline as a real window.
+//! Native launch intro: calm theme backdrop reveal, hero settle, theme title,
+//! then a seamless dissolve into the loaded workspace without double-stacked
+//! wallpapers or decode pop-in flashes.
 
 use super::art;
 use crate::theme::{color_scheme::ColorScheme, look::Look};
@@ -9,9 +8,9 @@ use rune::{col, el, row, text, El, ImageCache, Spring};
 use rune_kit::Kit;
 
 // App motion tokens: micro 150, short 200, medium 300, long 400 ms.
-const HOLD: f32 = 1.0;
-const DEADLINE: f32 = 1.3;
-const EXIT: f32 = 0.3;
+const HOLD: f32 = 0.85;
+const DEADLINE: f32 = 1.25;
+const EXIT: f32 = 0.28;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum SplashKind {
@@ -26,6 +25,7 @@ pub struct Splash {
     origin: Option<f64>,
     exit_at: Option<f32>,
     landing: std::cell::Cell<Option<[f32; 4]>>,
+    art_ready_at: std::cell::Cell<Option<f32>>,
 }
 
 impl Splash {
@@ -36,6 +36,7 @@ impl Splash {
             origin: None,
             exit_at: None,
             landing: Default::default(),
+            art_ready_at: Default::default(),
         }
     }
     pub fn data_ready(kind: SplashKind, agents_seen: bool, hub_ready: bool) -> bool {
@@ -62,7 +63,7 @@ impl Splash {
     ) -> Option<El> {
         // Freeze the measured destination before travel starts. A late Home
         // layout must not redirect the artwork in the middle of its flight.
-        if self.elapsed <= 0.2 {
+        if self.elapsed <= 0.16 {
             self.landing
                 .set(rune::memo::window_layout_with("home-figure", |mut r| {
                     // Home lifts its stage under the empty toolbar using a
@@ -84,6 +85,7 @@ impl Splash {
             scheme,
             self.elapsed,
             self.landing.get(),
+            &self.art_ready_at,
             exit,
         ))
     }
@@ -104,76 +106,85 @@ fn stage(
     scheme: ColorScheme,
     t: f32,
     landing: Option<[f32; 4]>,
+    art_ready_at: &std::cell::Cell<Option<f32>>,
     exit: f32,
 ) -> El {
     let [w, h] =
         rune::memo::layout_with("theme-splash", |r| [r[2], r[3]]).unwrap_or([1120.0, 760.0]);
-    let center = [w * 0.5, h * 0.43];
-    let bloom = if look.motion {
-        ease(beat(t, 0.15, 0.6))
-    } else {
-        1.0
-    };
-    let lift = if look.motion {
-        ease(beat(t, 0.2, 0.6))
-    } else {
-        1.0
-    };
+    let center = [w * 0.5, h * 0.44];
     let leave = ease(exit);
-    let side = (h * 0.38).clamp(120.0, 300.0).min(w * 0.65);
-    // Home is already laid out underneath the opening. Land in its real
-    // artwork rect, rather than fading a small logo into a different picture.
-    let start = [center[0] - side * 0.5, center[1] - side * 0.5, side, side];
-    let destination = landing.unwrap_or(start);
-    let hero_rect =
-        std::array::from_fn::<_, 4, _>(|i| start[i] + (destination[i] - start[i]) * lift);
-    let hero_y = hero_rect[1];
-    let radius = w.hypot(h) * 0.65 * bloom;
     let accent = k.c.bg_accent;
 
+    let wallpaper = crate::theme::apply::backdrop(scheme, landing.is_some())
+        .or_else(|| crate::theme::apply::backdrop(scheme, true));
+    let launch_art = crate::theme::apply::launch(scheme);
+    let home_art = landing.and_then(|_| crate::theme::apply::home_artwork(scheme));
+
+    // Gate artwork fade-in on actual decoded pixels so large custom theme
+    // wallpapers/illustrations never pop in harshly mid-animation.
+    let decoded = [&wallpaper, &launch_art, &home_art]
+        .into_iter()
+        .flatten()
+        .all(|a| art::image(images, &a.bytes).size().is_some());
+    if decoded && art_ready_at.get().is_none() {
+        art_ready_at.set(Some(t));
+    }
+    let ready_at = art_ready_at.get();
+    let art_fade = if !look.motion {
+        if decoded {
+            1.0
+        } else {
+            0.0
+        }
+    } else if let Some(at) = ready_at {
+        ease(beat(t, at, 0.24))
+    } else {
+        0.0
+    };
+    let lift_start = ready_at.unwrap_or(0.0) + 0.14;
+    let lift = if look.motion {
+        ease(beat(t, lift_start, 0.48))
+    } else {
+        1.0
+    };
+
+    let side = (h * 0.36).clamp(120.0, 280.0).min(w * 0.6);
+    let start = [center[0] - side * 0.5, center[1] - side * 0.5, side, side];
+    let destination = landing.unwrap_or(start);
+    let rise_offset = if look.motion && landing.is_none() {
+        (1.0 - art_fade) * 10.0
+    } else {
+        0.0
+    };
+    let hero_rect = [
+        start[0] + (destination[0] - start[0]) * lift,
+        start[1] + (destination[1] - start[1]) * lift + rise_offset,
+        start[2] + (destination[2] - start[2]) * lift,
+        start[3] + (destination[3] - start[3]) * lift,
+    ];
+
+    // Single matched full-window backdrop (never double-stacked) so dissolving
+    // into the workspace matches the theme wallpaper opacity 1:1 with zero flash.
     let mut world = el()
         .key("launch-world")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .fill(k.c.bg_base)
         .child(look.light("launch-primary-field", [0.3, 0.35], [0.8, 0.8], accent))
         .child(look.light("launch-info-field", [0.85, 0.75], [0.7, 0.8], k.c.info.icon));
-    if let Some(wallpaper) = crate::theme::apply::backdrop(scheme, true) {
-        let from = [0.0, 0.0, w, h];
-        let to = rune::memo::window_layout_with("window-backdrop", |r| r).unwrap_or(from);
-        let rect: [f32; 4] = std::array::from_fn(|i| from[i] + (to[i] - from[i]) * lift);
-        // Keep the theme across the whole window until the shell is revealed.
-        // Moving the only backdrop into the main card exposes a dark sidebar
-        // sized hole before any of its controls have appeared.
+    if let Some(wallpaper) = wallpaper.as_ref() {
+        let settle = if look.motion {
+            1.025 - 0.025 * ease(beat(t, ready_at.unwrap_or(0.0), 0.65))
+        } else {
+            1.0
+        };
         world = world.child(
-            art::cover(images, &wallpaper, "launch-window-wallpaper", w, h)
+            art::cover(images, wallpaper, "launch-window-wallpaper", w, h)
                 .absolute(0.0, 0.0)
-                .opacity(wallpaper.look.opacity)
-                .scale(1.06 - 0.06 * ease(beat(t, 0.15, 0.8))),
-        );
-        world = world.child(
-            art::place(images, &wallpaper, "launch-wallpaper", rect[2], rect[3])
-                .clip_fade(96.0, 16.0, 16.0, 16.0)
-                .absolute(rect[0], rect[1])
-                .opacity(wallpaper.look.opacity)
-                .scale(1.06 - 0.06 * ease(beat(t, 0.15, 0.8))),
+                .opacity(wallpaper.look.opacity * art_fade)
+                .scale(settle),
         );
     }
-    // Reveal the actual pack painting through an expanding iris. The App's
-    // Skia ink front is represented by a soft native mask on Desktop.
-    let cover = el()
-        .key("launch-iris")
-        .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
-        .fill(k.c.bg_base)
-        .cutout_circle(center, (radius - 18.0).max(0.0), radius.max(1.0));
-    let front = el()
-        .key("launch-front")
-        .absolute(center[0] - radius, center[1] - radius)
-        .size(radius * 2.0, radius * 2.0)
-        .radius(radius)
-        .border(2.0, accent.alpha((1.0 - bloom) * bloom * 3.0));
 
-    let launch_art = crate::theme::apply::launch(scheme);
-    let home_art = landing.and_then(|_| crate::theme::apply::home_artwork(scheme));
     let draw_hero = |art: Option<&crate::theme::apply::Art>, key: &str, rect: [f32; 4]| {
         let [x, y, width, height] = rect;
         let picture = if let Some(art) = art {
@@ -197,43 +208,52 @@ fn stage(
                     )
                     .opacity(art.look.opacity)
             }
+        } else if let Some(bytes) = crate::theme::apply::identity().logo {
+            art::picture(images, bytes, rune::SurfaceFit::Fit).size(width, height)
         } else {
-            if let Some(bytes) = crate::theme::apply::identity().logo {
-                art::picture(images, bytes, rune::SurfaceFit::Fit).size(width, height)
-            } else {
-                art::picture(images, crate::branding::APP_ICON_PNG, rune::SurfaceFit::Fit)
-                    .size(width, height)
-            }
+            art::picture(images, crate::branding::APP_ICON_PNG, rune::SurfaceFit::Fit)
+                .size(width, height)
         };
         el().key(key.to_string())
             .absolute(x, y)
             .size(width, height)
             .child(picture)
     };
+
+    let hero_scale = if look.motion {
+        0.96 + 0.04 * art_fade
+    } else {
+        1.0
+    };
+    let same_hero = match (&launch_art, &home_art) {
+        (Some(a), Some(b)) => std::sync::Arc::ptr_eq(&a.bytes, &b.bytes),
+        _ => false,
+    };
     let mut hero = el()
         .key("launch-hero")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0));
-    if let Some(home) = home_art.as_ref() {
+    if let Some(home) = home_art.as_ref().filter(|_| !same_hero) {
         hero = hero
-            .child(draw_hero(launch_art.as_ref(), "launch-source", hero_rect).opacity(1.0 - lift))
-            .child(draw_hero(Some(home), "launch-landing", hero_rect).opacity(lift));
-    } else {
-        hero = hero.child(draw_hero(launch_art.as_ref(), "launch-source", hero_rect));
-    }
-    // The App trails copies of the actual artwork, never a frame around it.
-    if look.motion && lift > 0.0 && lift < 1.0 {
-        for (i, lag) in [0.06, 0.12].into_iter().enumerate() {
-            let behind = ease(beat(t - lag, 0.2, 0.6));
-            let rect = std::array::from_fn(|n| start[n] + (destination[n] - start[n]) * behind);
-            hero = hero.child(
-                draw_hero(
-                    home_art.as_ref().or(launch_art.as_ref()),
-                    &format!("launch-trail-{i}"),
-                    rect,
-                )
-                .opacity((1.0 - lift) * 0.12 / (i + 1) as f32),
+            .child(
+                draw_hero(launch_art.as_ref(), "launch-source", hero_rect)
+                    .opacity(art_fade * (1.0 - lift))
+                    .scale(hero_scale),
+            )
+            .child(
+                draw_hero(Some(home), "launch-landing", hero_rect)
+                    .opacity(art_fade * lift)
+                    .scale(hero_scale),
             );
-        }
+    } else {
+        hero = hero.child(
+            draw_hero(
+                launch_art.as_ref().or(home_art.as_ref()),
+                "launch-source",
+                hero_rect,
+            )
+            .opacity(art_fade)
+            .scale(hero_scale),
+        );
     }
 
     let name = crate::theme::apply::current_title()
@@ -245,64 +265,35 @@ fn stage(
     if truncated {
         name = name.chars().take(31).chain(['…']).collect();
     }
-    let progress = if look.motion { beat(t, 0.3, 0.55) } else { 1.0 };
-    let count = (progress * name.chars().count() as f32).floor() as usize;
-    let typed: String = name.chars().take(count).collect();
-    let blink = beat(t, 0.85, 0.15);
-    let cursor = !(0.3..0.72).contains(&blink);
+    let title_alpha = if look.motion {
+        ease(beat(t, 0.08, 0.28))
+    } else {
+        1.0
+    };
     let prompt = col()
         .key("launch-prompt")
-        .absolute(0.0, h * 0.78)
+        .absolute(0.0, h * 0.77)
         .w_full()
         .items_center()
-        .gap(12.0)
-        .opacity(1.0 - leave)
+        .opacity(title_alpha * (1.0 - leave))
         .child(
             row()
-                .gap(10.0)
+                .gap(8.0)
                 .center_y()
                 .child(text("›").font(k.ty.mono).color(accent))
-                .child(text(typed).font(k.ty.mono).color(k.c.text_base))
-                .child(
-                    el().size(8.0, 18.0)
-                        .fill(accent)
-                        .opacity(if cursor { 1.0 } else { 0.0 }),
-                ),
+                .child(text(name).font(k.ty.mono).color(k.c.text_base)),
         );
 
-    let mut stage = el()
-        .key("theme-splash")
+    el().key("theme-splash")
         .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
         .clip_soft(0.0)
         .motion(Spring::NONE)
         .opacity(1.0 - leave)
         .child(world)
-        .child(cover)
-        .child(front)
         .child(hero)
-        .child(prompt);
-    // A sparse trail from the hero's outline, not particles over readable text.
-    if look.motion && t > 0.3 && t < HOLD {
-        for i in 0..20 {
-            let angle = i as f32 * std::f32::consts::TAU / 20.0;
-            let travel = beat(t, 0.3 + (i % 4) as f32 * 0.035, 0.85);
-            let distance = hero_rect[2].min(hero_rect[3]) * 0.45 + travel * 25.0;
-            stage = stage.child(
-                el().key(format!("launch-grain-{i}"))
-                    .absolute(
-                        hero_rect[0] + hero_rect[2] * 0.5 + angle.cos() * distance + travel * 25.0,
-                        hero_y + hero_rect[3] * 0.5 + angle.sin() * distance - travel * 30.0,
-                    )
-                    .size(2.0 + (i % 3) as f32, 2.0)
-                    .radius(1.0)
-                    .fill(accent)
-                    .opacity((1.0 - travel) * travel * 2.5),
-            );
-        }
-    }
-    stage
+        .child(prompt)
         .on_press(|s: &mut super::UiState| {
-            if s.splash.as_ref().is_some_and(|intro| intro.elapsed >= 0.4) {
+            if s.splash.as_ref().is_some_and(|intro| intro.elapsed >= 0.3) {
                 s.splash = None;
             }
         })
@@ -316,13 +307,13 @@ mod tests {
     fn readiness_holds_the_intro_but_a_dead_hub_cannot_block_the_workspace() {
         let mut ready = Splash::start(SplashKind::Boot);
         assert!(ready.tick(10.0, true, true));
-        assert!(ready.tick(10.8, true, true));
+        assert!(ready.tick(10.7, true, true));
         assert!(ready.exit_at.is_none());
-        assert!(ready.tick(11.0, true, true));
-        assert!(!ready.tick(11.31, true, true));
+        assert!(ready.tick(10.9, true, true));
+        assert!(!ready.tick(11.2, true, true));
         let mut offline = Splash::start(SplashKind::Boot);
         assert!(offline.tick(0.0, false, false));
-        assert!(offline.tick(1.3, false, false));
-        assert!(!offline.tick(1.61, false, false));
+        assert!(offline.tick(1.25, false, false));
+        assert!(!offline.tick(1.55, false, false));
     }
 }

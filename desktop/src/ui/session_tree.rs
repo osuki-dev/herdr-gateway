@@ -386,7 +386,7 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
             tr_ref(language, "Split")
         },
         if in_tile {
-            ButtonVariant::Outline
+            ButtonVariant::GhostMuted
         } else {
             ButtonVariant::Ghost
         },
@@ -424,7 +424,7 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
     }
 
     let mut meta = row()
-        .gap(6.0)
+        .gap(5.0)
         .center_y()
         .flex_wrap()
         .child(
@@ -432,14 +432,19 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
                 .font(k.ty.small)
                 .color(k.c.text_muted),
         )
+        .child(text("·").font(k.ty.small).color(k.c.text_faint))
         .child(
             text(status_label)
                 .font(k.ty.small_medium)
                 .color(status_color),
         );
-    if let Some(role) = &node.role_or_mode {
+    if let Some(role) = node
+        .role_or_mode
+        .as_deref()
+        .filter(|r| !r.is_empty() && !r.eq_ignore_ascii_case("default"))
+    {
         meta = meta.child(
-            Badge::new(role.clone())
+            Badge::new(role.to_string())
                 .variant(BadgeVariant::Subtle)
                 .build(k),
         );
@@ -486,26 +491,22 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
         .min_w(0.0)
         .gap(8.0)
         .center_y()
-        .px(10.0)
+        .px(8.0)
         .py(7.0)
-        .radius(k.radius.lg)
+        .radius(k.radius.md)
         .child(copy)
         .child(actions);
 
     if node.is_current {
-        card = card
-            .fill(k.c.bg_accent.alpha(if s.dark { 0.16 } else { 0.10 }))
-            .border(1.0, k.c.bg_accent.alpha(0.45));
+        card = card.fill(k.c.bg_accent.alpha(if s.dark { 0.14 } else { 0.08 }));
     } else {
-        card = card
-            .fill(k.c.layer_01.alpha(0.5))
-            .border(1.0, k.c.border_muted);
+        card = card.fill(k.c.layer_01.alpha(0.35));
     }
 
     let mut outer = row()
         .key(format!("tree-node-{}", node.asid))
         .w_full()
-        .min_h(44.0)
+        .min_h(42.0)
         .center_y();
     if let Some(guides) = connector_guides(k, node) {
         outer = outer.child(guides);
@@ -513,8 +514,13 @@ fn tree_row(s: &UiState, k: &Kit, node: &TreeNode, root_asid: &str) -> El {
     outer.child(card)
 }
 
-/// Render the hierarchical session tree for a specific session `asid`.
-pub(crate) fn view_for_session(s: &UiState, k: &Kit, asid: &str) -> Vec<El> {
+/// Build the Session Tree body rows without a duplicate section header, plus
+/// the node count and optional "Tile all" action for the outer section header.
+pub(crate) fn view_for_session_body(
+    s: &UiState,
+    k: &Kit,
+    asid: &str,
+) -> (usize, Option<El>, Vec<El>) {
     let language = s.cfg.general.language;
     let current_asid = (!asid.is_empty()).then_some(asid);
     let root_id = current_asid.map(|id| s.session_tree_root_id(id));
@@ -527,32 +533,95 @@ pub(crate) fn view_for_session(s: &UiState, k: &Kit, asid: &str) -> Vec<El> {
 
     let nodes = build_tree(root_info, descendants, &s.sessions, current_asid);
     if nodes.is_empty() {
-        return vec![col()
-            .key("empty-session-tree")
-            .w_full()
-            .gap(2.0)
-            .px(4.0)
-            .py(8.0)
-            .child(
-                text(tr_ref(language, "No sub-agents"))
-                    .font(k.ty.ui_medium)
-                    .color(k.c.text_muted),
-            )
-            .child(muted(
-                k,
-                tr_ref(language, "Sessions this one delegates to appear here."),
-            ))];
+        return (
+            0,
+            None,
+            vec![col()
+                .key("empty-session-tree")
+                .w_full()
+                .gap(2.0)
+                .px(2.0)
+                .py(4.0)
+                .child(
+                    text(tr_ref(language, "No sub-agents"))
+                        .font(k.ty.ui_medium)
+                        .color(k.c.text_muted),
+                )
+                .child(muted(
+                    k,
+                    tr_ref(language, "Sessions this one delegates to appear here."),
+                ))],
+        );
     }
 
     let resolved_root = nodes[0].asid.clone();
-    let mut out = Vec::with_capacity(nodes.len() + 2);
+    let tile_all = (nodes.len() > 1).then(|| {
+        let tile_targets: Vec<(String, Option<String>, String, bool)> = nodes
+            .iter()
+            .filter(|n| !n.is_current)
+            .take(MAX_TILES.saturating_sub(1))
+            .map(|n| {
+                (
+                    n.asid.clone(),
+                    n.parent_id.clone().or_else(|| Some(resolved_root.clone())),
+                    n.agent_id.clone(),
+                    n.depth > 0,
+                )
+            })
+            .collect();
+        small_btn(
+            k,
+            tr_ref(language, "Tile all"),
+            ButtonVariant::GhostMuted,
+            "tile-all-subagents".into(),
+            move |s| {
+                for (id, parent, agent, is_child) in &tile_targets {
+                    if *is_child {
+                        s.remember_subagent_context_with_agent(
+                            id,
+                            parent.as_deref(),
+                            (!agent.is_empty()).then_some(agent.as_str()),
+                        );
+                    }
+                    s.open_in_tile(id);
+                }
+            },
+        )
+    });
 
+    let mut out = Vec::with_capacity(nodes.len() + 1);
+    for node in &nodes {
+        out.push(tree_row(s, k, node, &resolved_root));
+    }
+
+    if nodes.len() == 1 {
+        out.push(
+            col()
+                .key("session-tree-no-children")
+                .w_full()
+                .px(2.0)
+                .pt(2.0)
+                .child(muted(k, tr_ref(language, "No sub-agents or forks yet."))),
+        );
+    }
+
+    (nodes.len(), tile_all, out)
+}
+
+/// Render the hierarchical session tree for a specific session `asid` with a standalone header.
+#[cfg_attr(not(test), allow(dead_code))]
+pub(crate) fn view_for_session(s: &UiState, k: &Kit, asid: &str) -> Vec<El> {
+    let language = s.cfg.general.language;
+    let (count, tile_all, body) = view_for_session_body(s, k, asid);
+    if count == 0 {
+        return body;
+    }
     let mut header = row()
         .key("session-tree-header")
         .w_full()
         .center_y()
         .gap(6.0)
-        .px(4.0)
+        .px(2.0)
         .py(2.0)
         .child(
             text(tr_ref(language, "Session tree"))
@@ -560,7 +629,7 @@ pub(crate) fn view_for_session(s: &UiState, k: &Kit, asid: &str) -> Vec<El> {
                 .color(k.c.text_base),
         )
         .child(
-            Badge::new(nodes.len().to_string())
+            Badge::new(count.to_string())
                 .variant(BadgeVariant::Subtle)
                 .build(k),
         )
@@ -575,57 +644,12 @@ pub(crate) fn view_for_session(s: &UiState, k: &Kit, asid: &str) -> Vec<El> {
                 .build(k)
                 .key("session-tree-refresh"),
         );
-
-    if nodes.len() > 1 {
-        let tile_targets: Vec<(String, Option<String>, String, bool)> = nodes
-            .iter()
-            .filter(|n| !n.is_current)
-            .take(MAX_TILES.saturating_sub(1))
-            .map(|n| {
-                (
-                    n.asid.clone(),
-                    n.parent_id.clone().or_else(|| Some(resolved_root.clone())),
-                    n.agent_id.clone(),
-                    n.depth > 0,
-                )
-            })
-            .collect();
-        header = header.child(small_btn(
-            k,
-            tr_ref(language, "Tile all"),
-            ButtonVariant::Outline,
-            "tile-all-subagents".into(),
-            move |s| {
-                for (id, parent, agent, is_child) in &tile_targets {
-                    if *is_child {
-                        s.remember_subagent_context_with_agent(
-                            id,
-                            parent.as_deref(),
-                            (!agent.is_empty()).then_some(agent.as_str()),
-                        );
-                    }
-                    s.open_in_tile(id);
-                }
-            },
-        ));
+    if let Some(btn) = tile_all {
+        header = header.child(btn);
     }
+    let mut out = Vec::with_capacity(body.len() + 1);
     out.push(header);
-
-    for node in &nodes {
-        out.push(tree_row(s, k, node, &resolved_root));
-    }
-
-    if nodes.len() == 1 {
-        out.push(
-            col()
-                .key("session-tree-no-children")
-                .w_full()
-                .px(4.0)
-                .pt(4.0)
-                .child(muted(k, tr_ref(language, "No sub-agents or forks yet."))),
-        );
-    }
-
+    out.extend(body);
     out
 }
 

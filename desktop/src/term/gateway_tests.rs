@@ -486,6 +486,9 @@ fn a_launch_restores_only_saved_terminals_the_gateway_lists_as_the_desktops() {
         computer: None,
         cwd: PathBuf::from("/tmp"),
         title: None,
+        editor_workspace: None,
+        editor_kind: None,
+        editor_ipc: None,
     };
     // A saved id may since name another client's terminal, or none.
     let saved = vec![tab(&saved_desktop), tab(&saved_task), tab("t999")];

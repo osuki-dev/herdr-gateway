@@ -1033,6 +1033,16 @@ pub trait SessionHub: Send + Sync {
     /// The working-tree changes in the session's folder, as the agent's
     /// `get_vcs_diff` reports them (`working` mode).
     fn vcs_diff<'a>(&'a self, asid: &'a AgentSessionId) -> HubFuture<'a, Vec<FileDiffItem>>;
+
+    /// One changed file's unified patch from git (`GET /api/agent-sessions/{asid}/vcs/file`).
+    fn vcs_file_patch<'a>(
+        &'a self,
+        _asid: &'a AgentSessionId,
+        _path: &'a str,
+        _mode: &'a str,
+    ) -> HubFuture<'a, FileDiffItem> {
+        Box::pin(async { Err(HubError::Agent(AgentError::Unsupported("vcs_file".into()))) })
+    }
     /// Repository overview (branch, ahead/behind, branches, remote, universal worktrees).
     fn vcs_overview<'a>(&'a self, _asid: &'a AgentSessionId) -> HubFuture<'a, GitRepoOverview> {
         Box::pin(async {

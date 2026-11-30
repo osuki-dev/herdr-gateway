@@ -299,10 +299,10 @@ pub fn meter(s: &UiState, k: &Kit, asid: &str) -> Option<El> {
         .key("context-meter")
         .gap(6.0)
         .center_y()
-        .px(8.0)
+        .px(10.0)
         .h(32.0)
-        .fill(k.c.layer_01.alpha(0.7))
-        .border(0.5, k.c.border_muted.alpha(0.3));
+        .fill(k.c.layer_01.alpha(0.55))
+        .border(0.0, k.c.bg_accent.alpha(0.0));
     let help = match usage(s, info) {
         Some((used, Some(limit))) => {
             let fraction = used as f32 / limit as f32;

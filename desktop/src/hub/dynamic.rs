@@ -521,6 +521,16 @@ impl SessionHub for DynamicHub {
         Box::pin(async move { active.vcs_diff(asid).await })
     }
 
+    fn vcs_file_patch<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        path: &'a str,
+        mode: &'a str,
+    ) -> HubFuture<'a, FileDiffItem> {
+        let active = self.active();
+        Box::pin(async move { active.vcs_file_patch(asid, path, mode).await })
+    }
+
     fn vcs_overview<'a>(
         &'a self,
         asid: &'a AgentSessionId,

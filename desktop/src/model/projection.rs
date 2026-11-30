@@ -343,7 +343,7 @@ impl ConfigStore {
                     return None;
                 }
                 let bytes = crate::config::DEFAULT_USER_CONFIG_TEMPLATE.as_bytes();
-                let _ = crate::platform::write_atomic(&self.paths.user_config, bytes);
+                let _ = crate::platform::write_private_atomic(&self.paths.user_config, bytes);
                 let digest = crate::config::sha256_bytes(bytes);
                 let user_cfg = crate::config::parse_user_config_bytes(bytes).unwrap_or_default();
                 let mut state = self.state.lock().unwrap();
@@ -764,6 +764,7 @@ impl Core {
             && !matches!(
                 command,
                 Command::SwitchComputer(_)
+                    | Command::RefreshFleetSessions(_)
                     | Command::PairComputerRequest { .. }
                     | Command::PairComputerClaim { .. }
                     | Command::PairComputerToken { .. }
@@ -834,6 +835,10 @@ impl Core {
         }
         match command {
             Command::Refresh => self.refresh().await,
+            Command::RefreshFleetSessions(target) => {
+                self.fleet
+                    .refresh_sessions(target.as_deref(), self.inbox.clone());
+            }
             Command::SwitchComputer(target) => self.switch_computer(target).await,
             Command::PairComputerRequest {
                 attempt,
@@ -906,10 +911,13 @@ impl Core {
                 self.open(&asid).await;
             }
             Command::ReadDetail(asid) => {
-                let read = match self.hub.peek(&asid).await {
+                let mut read = match self.hub.peek(&asid).await {
                     Ok(Some(snapshot)) => Ok(snapshot),
                     _ => self.hub.snapshot(&asid).await,
                 };
+                if let Ok(ref mut snapshot) = read {
+                    self.ready_rows(&mut snapshot.timeline);
+                }
                 self.inbox.push(Update::Detail {
                     asid: asid.0,
                     result: read.map(Box::new).map_err(|err| err.to_string()),
@@ -1095,15 +1103,19 @@ impl Core {
                 }
             },
             Command::OpenDiff { asid, file } => match file {
-                Some(path) => self
-                    .inbox
-                    .push(Update::Ui(super::inbox::UiAction::OpenDiffFile {
-                        asid: asid.0,
-                        path,
-                    })),
-                None => self
-                    .inbox
-                    .push(Update::Ui(super::inbox::UiAction::ToggleDiffPanel)),
+                Some(path) => {
+                    self.inbox
+                        .push(Update::Ui(super::inbox::UiAction::OpenDiffFile {
+                            asid: asid.0.clone(),
+                            path: path.clone(),
+                        }));
+                    crate::hub::spawn_connected(self.clone().open_diff_file(asid, path));
+                }
+                None => {
+                    self.inbox
+                        .push(Update::Ui(super::inbox::UiAction::ToggleDiffPanel));
+                    crate::hub::spawn_connected(self.clone().diff(asid));
+                }
             },
             Command::RefreshDiff(asid) => {
                 crate::hub::spawn_connected(self.clone().diff(asid));
@@ -2347,7 +2359,7 @@ impl Core {
                 let path = store.user_config_path().to_path_buf();
                 let res = tokio::task::spawn_blocking(move || {
                     if !path.exists() && store.user_config_broken().is_none() {
-                        let _ = crate::platform::write_atomic(
+                        let _ = crate::platform::write_private_atomic(
                             &path,
                             crate::config::DEFAULT_USER_CONFIG_TEMPLATE.as_bytes(),
                         );
@@ -3008,7 +3020,22 @@ impl Core {
                         .is_some_and(|path| super::media::write(&path, &bytes)),
                     Err(err) => {
                         tracing::debug!(%url, %err, "timeline picture unavailable");
-                        false
+                        // If a derivative `/preview` fails (e.g. unsupported
+                        // codec/APNG or transient derivative error), fall back
+                        // to `/original` so the thumbnail still renders.
+                        if let Some(prefix) = url.strip_suffix("/preview") {
+                            let original = format!("{prefix}/original");
+                            match hub.media(&original).await {
+                                Ok(bytes) => super::media::target(&original)
+                                    .is_some_and(|path| super::media::write(&path, &bytes)),
+                                Err(orig_err) => {
+                                    tracing::debug!(url = %original, err = %orig_err, "timeline original picture unavailable");
+                                    false
+                                }
+                            }
+                        } else {
+                            false
+                        }
                     }
                 };
                 fetching.lock().unwrap().remove(&url);
@@ -3220,11 +3247,92 @@ impl Core {
         }
     }
 
-    /// The open session's working-tree change count, when the agent can
-    /// say; nothing is shown when it cannot.
+    /// Fetch a single changed file's unified git patch on demand so clicking
+    /// any file in the Git panel works for every agent (including agents whose
+    /// native `vcs_diff` returns empty).
+    async fn open_diff_file(self: Arc<Self>, asid: AgentSessionId, path: String) {
+        let fetched = match tokio::time::timeout(
+            LIST_TIMEOUT,
+            self.hub.vcs_file_patch(&asid, &path, "working"),
+        )
+        .await
+        {
+            Ok(Ok(item)) if !item.patch.is_empty() => Some(item),
+            _ => match tokio::time::timeout(
+                LIST_TIMEOUT,
+                self.hub.vcs_file_patch(&asid, &path, "branch"),
+            )
+            .await
+            {
+                Ok(Ok(item)) if !item.patch.is_empty() => Some(item),
+                _ => None,
+            },
+        };
+        if let Some(item) = fetched {
+            self.inbox.push(Update::DiffFilePatch {
+                asid: asid.0,
+                file: super::types::DiffFile {
+                    path: item.path,
+                    added: item.additions,
+                    removed: item.deletions,
+                    patch: item.patch,
+                },
+            });
+        } else {
+            self.diff(asid).await;
+        }
+    }
+
+    /// The open session's working-tree change count and patches. Falls back to
+    /// agent-independent git (`vcs/files` + `vcs/file`) when the agent's native
+    /// `vcs_diff` returns empty or unsupported.
     async fn diff(self: Arc<Self>, asid: AgentSessionId) {
-        match tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_diff(&asid)).await {
-            Ok(Ok(files)) => self.inbox.push(Update::Diff(DiffStat {
+        let mut files = match tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_diff(&asid)).await {
+            Ok(Ok(files)) => files,
+            Ok(Err(err)) => {
+                tracing::debug!(asid = %asid.0, %err, "native vcs_diff unavailable; trying git");
+                Vec::new()
+            }
+            Err(_) => {
+                tracing::debug!(asid = %asid.0, "native vcs_diff timed out; trying git");
+                Vec::new()
+            }
+        };
+
+        if files.is_empty() {
+            if let Ok(Ok(changed)) =
+                tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_files(&asid, "working")).await
+            {
+                if !changed.files.is_empty() {
+                    let mut assembled = Vec::with_capacity(changed.files.len().min(48));
+                    for (idx, f) in changed.files.into_iter().take(48).enumerate() {
+                        let patch = if idx < 16 && !f.binary {
+                            match tokio::time::timeout(
+                                std::time::Duration::from_secs(4),
+                                self.hub.vcs_file_patch(&asid, &f.path, "working"),
+                            )
+                            .await
+                            {
+                                Ok(Ok(item)) => item.patch,
+                                _ => String::new(),
+                            }
+                        } else {
+                            String::new()
+                        };
+                        assembled.push(muqun_gateway::agents::ports::FileDiffItem {
+                            path: f.path,
+                            additions: f.added.unwrap_or(0) as usize,
+                            deletions: f.removed.unwrap_or(0) as usize,
+                            patch,
+                        });
+                    }
+                    files = assembled;
+                }
+            }
+        }
+
+        if !files.is_empty() {
+            self.inbox.push(Update::Diff(DiffStat {
                 asid: asid.0,
                 files: files.len(),
                 added: files.iter().map(|f| f.additions).sum(),
@@ -3239,9 +3347,7 @@ impl Core {
                         patch: f.patch,
                     })
                     .collect(),
-            })),
-            Ok(Err(err)) => tracing::debug!(asid = %asid.0, %err, "no diff for the session"),
-            Err(_) => tracing::debug!(asid = %asid.0, "diff timed out"),
+            }));
         }
     }
 

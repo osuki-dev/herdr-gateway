@@ -89,6 +89,10 @@ impl UiState {
         if self.current_computer() == id {
             self.switch_computer("local".into());
         }
+        if self.sidebar_computer() == id {
+            self.cfg.sidebar_computer = "local".into();
+            self.edit(ConfigEdit::SidebarComputer("local".into()));
+        }
         self.forgotten_computers.insert(id.into());
         self.computer_data.remove(id);
         self.remote_computers.remove(id);
@@ -102,9 +106,6 @@ impl UiState {
             info: Default::default(),
         });
         self.fleet_pending.remove(id);
-        if self.current_computer() == "all" {
-            self.rebuild_all_sessions();
-        }
         self.edit(ConfigEdit::ForgetComputer(id.into()));
         self.computer_unpair = Unpair::Idle;
     }

@@ -4,7 +4,7 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use muqun_gateway::agents::ports::AgentPendingSnapshot;
-use muqun_gateway::agents::{AgentDomainEvent, AgentSessionInfo};
+use muqun_gateway::agents::{AgentDomainEvent, AgentSessionInfo, SessionQuery};
 use tokio::sync::broadcast;
 
 use super::inbox::{Inbox, Update};
@@ -232,6 +232,25 @@ impl Fleet {
             .get(computer)
             .map(|e| e.hub.clone())
     }
+
+    pub fn refresh_sessions(&self, computer: Option<&str>, inbox: Arc<Inbox>) {
+        let targets: Vec<(String, Arc<dyn SessionHub>)> = {
+            let entries = self.entries.lock().unwrap();
+            match computer {
+                Some(target) => entries
+                    .get(target)
+                    .map(|entry| vec![(target.to_string(), entry.hub.clone())])
+                    .unwrap_or_default(),
+                None => entries
+                    .iter()
+                    .map(|(id, entry)| (id.clone(), entry.hub.clone()))
+                    .collect(),
+            }
+        };
+        for (id, hub) in targets {
+            tokio::spawn(fetch_and_publish_sessions(id, hub, inbox.clone()));
+        }
+    }
     pub async fn maintain(self: Arc<Self>, config: Arc<ConfigStore>, inbox: Arc<Inbox>) {
         let mut tick = tokio::time::interval(Duration::from_secs(3));
         loop {
@@ -261,6 +280,10 @@ impl Fleet {
                     raised: vec![],
                     info: HashMap::new(),
                 })));
+                inbox.push(Update::FleetSessions {
+                    computer: id.clone(),
+                    sessions: vec![],
+                });
                 false
             });
             for (id, profile) in &profiles {
@@ -330,6 +353,71 @@ async fn reconcile(
     }
 }
 
+const FLEET_SESSION_LIST_LIMIT: usize = 80;
+const FLEET_SESSION_TIMEOUT: Duration = Duration::from_secs(10);
+
+async fn fetch_computer_sessions(hub: Arc<dyn SessionHub>) -> Option<Vec<AgentSessionInfo>> {
+    let mut agents = match tokio::time::timeout(FLEET_SESSION_TIMEOUT, hub.attached()).await {
+        Ok(Ok(attached)) => attached,
+        _ => Vec::new(),
+    };
+    if agents.is_empty() {
+        match tokio::time::timeout(FLEET_SESSION_TIMEOUT, hub.agents()).await {
+            Ok(Ok(discovered)) => {
+                agents = discovered
+                    .into_iter()
+                    .filter(|a| {
+                        a.enabled
+                            && matches!(
+                                a.status,
+                                muqun_gateway::platform::discovery::AgentAvailability::Connected
+                                    | muqun_gateway::platform::discovery::AgentAvailability::Reachable
+                            )
+                    })
+                    .map(|a| a.id)
+                    .collect();
+            }
+            _ => return None,
+        }
+    }
+    if agents.is_empty() {
+        return Some(Vec::new());
+    }
+    let query = SessionQuery {
+        parent_id: Some("null".into()),
+        limit: Some(FLEET_SESSION_LIST_LIMIT),
+        ..SessionQuery::default()
+    };
+    let mut all = Vec::new();
+    let mut any_ok = false;
+    for agent in agents {
+        if let Ok(Ok(sessions)) =
+            tokio::time::timeout(FLEET_SESSION_TIMEOUT, hub.sessions(&agent, query.clone())).await
+        {
+            any_ok = true;
+            for session in sessions {
+                if !all.iter().any(|existing: &AgentSessionInfo| {
+                    existing.asid == session.asid && existing.agent_id == session.agent_id
+                }) {
+                    all.push(session);
+                }
+            }
+        }
+    }
+    if any_ok {
+        all.sort_by_key(|session| std::cmp::Reverse(session.updated_ms));
+        Some(all)
+    } else {
+        None
+    }
+}
+
+async fn fetch_and_publish_sessions(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
+    if let Some(sessions) = fetch_computer_sessions(hub).await {
+        inbox.push(Update::FleetSessions { computer, sessions });
+    }
+}
+
 async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
     let mut events = hub.events();
     let mut ledger = Ledger::default();
@@ -341,29 +429,51 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
         epoch,
         ledger.changed.clone(),
     ));
+    let mut sessions_read = tokio::spawn(fetch_and_publish_sessions(
+        computer.clone(),
+        hub.clone(),
+        inbox.clone(),
+    ));
     let mut last_read = Instant::now();
+    let mut last_sessions_read = Instant::now();
     let mut unsupported_reported = false;
     let mut tick = tokio::time::interval(Duration::from_secs(2));
     tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     let mut resync = false;
+    let mut sessions_dirty = false;
     loop {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
                     if let AgentDomainEvent::Resync { reason, .. } = &event {
                         resync = true;
+                        sessions_dirty = true;
                         if reason == "connected" {
                             read.abort();
                             epoch += 1;
                             ledger.seq.clear();
                         }
                     }
+                    if matches!(
+                        event,
+                        AgentDomainEvent::SessionUpdated { .. }
+                            | AgentDomainEvent::StatusChanged { .. }
+                    ) {
+                        sessions_dirty = true;
+                    }
                     let changed = matches!(event, AgentDomainEvent::PermissionPending { .. } | AgentDomainEvent::FormPending { .. } | AgentDomainEvent::PermissionResolved { .. } | AgentDomainEvent::FormResolved { .. });
                     let raised = ledger.event(&computer, &event).into_iter().collect();
                     if changed { ledger.publish(&computer, raised, &inbox); }
                 }
-                Err(broadcast::error::RecvError::Lagged(_)) => resync = true,
-                Err(broadcast::error::RecvError::Closed) => { read.abort(); return; }
+                Err(broadcast::error::RecvError::Lagged(_)) => {
+                    resync = true;
+                    sessions_dirty = true;
+                }
+                Err(broadcast::error::RecvError::Closed) => {
+                    read.abort();
+                    sessions_read.abort();
+                    return;
+                }
             },
             Some(result) = snapshots.recv() => {
                 if result.epoch != epoch { continue; }
@@ -381,6 +491,15 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
                     resync = false;
                     last_read = Instant::now();
                     read = tokio::spawn(reconcile(hub.clone(), tx.clone(), epoch, ledger.changed.clone()));
+                }
+                if (sessions_dirty || last_sessions_read.elapsed() >= Duration::from_secs(60)) && sessions_read.is_finished() {
+                    sessions_dirty = false;
+                    last_sessions_read = Instant::now();
+                    sessions_read = tokio::spawn(fetch_and_publish_sessions(
+                        computer.clone(),
+                        hub.clone(),
+                        inbox.clone(),
+                    ));
                 }
                 let raised: Vec<_> = ledger.gate.finished(Instant::now()).into_iter().map(|asid| Attention { asid, kind: AttentionKind::Finished }).collect();
                 if !raised.is_empty() { ledger.publish(&computer, raised, &inbox); }

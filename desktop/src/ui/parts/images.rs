@@ -30,6 +30,11 @@ fn session_directory<'a>(s: &'a UiState, asid: &str) -> Option<&'a str> {
     s.session_by_id(asid).and_then(|i| i.directory.as_deref())
 }
 
+fn session_is_remote(s: &UiState, asid: &str) -> bool {
+    let comp = s.computer_of_session(asid);
+    UiState::is_remote_computer_id(comp.as_deref().unwrap_or_else(|| s.current_computer()))
+}
+
 fn push_resolved(out: &mut Vec<PathBuf>, src: &str, directory: Option<&str>) {
     let Some(path) = resolve_host_media(src, directory) else {
         return;
@@ -112,7 +117,7 @@ fn push_asset(
 /// `image_assets`, else treat a clear image URI as a local file; with no
 /// attachments, the assets a markdown body embeds.
 pub fn item_image_paths(s: &UiState, asid: &str, item: &TimelineItem) -> Vec<PathBuf> {
-    let remote = s.is_remote_session();
+    let remote = session_is_remote(s, asid);
     let directory = (!remote).then(|| session_directory(s, asid)).flatten();
     let mut paths = Vec::new();
     let assets = item.image_assets.as_deref();
@@ -174,7 +179,7 @@ pub fn carries_images(item: &TimelineItem) -> bool {
 /// `content`, inline pictures the core kept as files), and the picture a
 /// read-like tool opened.
 pub fn tool_image_paths(s: &UiState, asid: &str, call: &ToolCall) -> Vec<PathBuf> {
-    let remote = s.is_remote_session();
+    let remote = session_is_remote(s, asid);
     let directory = (!remote).then(|| session_directory(s, asid)).flatten();
     let mut paths = Vec::new();
     for src in crate::model::media::tool_image_refs(call) {
@@ -717,6 +722,42 @@ fn format_bytes(bytes: u64) -> String {
     }
 }
 
+fn tool_media_pictures(
+    s: &UiState,
+    asid: &str,
+    item: &TimelineItem,
+    call: &ToolCall,
+    target_path: &str,
+) -> Vec<PathBuf> {
+    let directory = session_directory(s, asid);
+    // Prefer gateway-resolved `image_assets` (which use remote cached
+    // `preview_url` cleanly), then merge any direct local tool image refs.
+    let mut pictures = if item.image_assets.is_some() {
+        item_image_paths(s, asid, item)
+    } else {
+        Vec::new()
+    };
+    for path in tool_image_paths(s, asid, call) {
+        if pictures.len() >= MAX_IMAGES {
+            break;
+        }
+        if !pictures.iter().any(|existing| existing == &path) {
+            pictures.push(path);
+        }
+    }
+    // On this computer, if gateway-hosted `/api/agent-images/...` URLs are not
+    // cached locally yet (or their preview fetch failed), fall back directly to
+    // the tool's local target image path so the thumbnail renders immediately
+    // instead of staying stuck on a placeholder while clicking still opens it.
+    if pictures.is_empty() && !target_path.is_empty() && !session_is_remote(s, asid) {
+        let bare = crate::ui::timeline::without_position(target_path);
+        if image_ext(Path::new(bare)) {
+            push_resolved(&mut pictures, bare, directory);
+        }
+    }
+    pictures
+}
+
 /// Unified inline media/file card for any tool call that read or returned
 /// images or files (Codex `image_view`, Antigravity `read_file`, Claude `Read`,
 /// OpenCode/Pi/DeepSeek `read`, Copilot `view`, Cursor/FX/Qoder/T3).
@@ -729,21 +770,7 @@ pub fn tool_media_preview(
     let k = cx.k;
     let directory = session_directory(cx.s, cx.asid);
 
-    // Prefer gateway-resolved `image_assets` (which use remote cached
-    // `preview_url` cleanly), then merge any direct local tool image refs.
-    let mut pictures = if item.image_assets.is_some() {
-        item_image_paths(cx.s, cx.asid, item)
-    } else {
-        Vec::new()
-    };
-    for path in tool_image_paths(cx.s, cx.asid, call) {
-        if pictures.len() >= MAX_IMAGES {
-            break;
-        }
-        if !pictures.iter().any(|existing| existing == &path) {
-            pictures.push(path);
-        }
-    }
+    let pictures = tool_media_pictures(cx.s, cx.asid, item, call, target_path);
     let pending = pending_images(item, pictures.len());
     let files = tool_file_refs(item, directory, target_path);
 
@@ -804,18 +831,14 @@ pub fn tool_media_preview(
         let mut card = col()
             .key(format!("img-card-{}", item.id))
             .w_full()
-            .gap(8.0)
-            .px(8.0)
-            .py(8.0)
-            .radius(k.radius.md)
-            .border(1.0, k.c.border_weak)
-            .fill(k.c.layer_01.alpha(0.55))
+            .gap(6.0)
+            .py(2.0)
             .child(gallery);
 
         if !display_name.is_empty() && !display_name.starts_with("/api/") {
             let mut footer = row()
                 .key("img-meta")
-                .w_full()
+                .self_start()
                 .gap(8.0)
                 .center_y()
                 .child(
@@ -838,11 +861,8 @@ pub fn tool_media_preview(
                         .color(k.c.text_faint)
                         .single_line()
                         .truncate_head()
-                        .shrink()
-                        .grow(1.0),
+                        .shrink(),
                 );
-            } else {
-                footer = footer.child(col().grow(1.0));
             }
             if let Some(open_img) = pictures.first().cloned() {
                 footer = footer.child(
@@ -1118,6 +1138,72 @@ mod tests {
                 parent: "docs".into(),
                 size: Some(85_000),
             }]
+        );
+    }
+
+    #[test]
+    fn tool_media_preview_falls_back_to_local_target_when_api_image_is_uncached() {
+        let dir = tempfile::tempdir().unwrap();
+        let img_path = dir.path().join("warehouse-selection.png");
+        std::fs::write(
+            &img_path,
+            include_bytes!("../../../assets/icons/app-icon.png"),
+        )
+        .unwrap();
+        let target = img_path.to_string_lossy().into_owned();
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let s = UiState::new(tx);
+
+        let call: ToolCall = serde_json::from_value(serde_json::json!({
+            "id": "tc-1",
+            "name": "view_image",
+            "status": "completed",
+            "state": "completed",
+            "input": { "path": target },
+            "content": [
+                {
+                    "type": "file",
+                    "uri": "/api/agent-images/ai_uncached_test_only/original",
+                    "mime": "image/png"
+                }
+            ]
+        }))
+        .unwrap();
+        let item = TimelineItem {
+            id: "1".into(),
+            message_id: "m1".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Tool(call.clone()),
+            seq: 1,
+            updated_ms: 0,
+            ordinal: 0,
+            attachments: None,
+            image_assets: Some(vec![MessageImageAsset {
+                src: "/api/agent-images/ai_uncached_test_only/original".into(),
+                asset_id: "ai_uncached_test_only".into(),
+                url: "/api/agent-images/ai_uncached_test_only/original".into(),
+                mime: "image/png".into(),
+                width: Some(1240),
+                height: Some(980),
+                thumbnail_url: Some("/api/agent-images/ai_uncached_test_only/thumbnail".into()),
+                preview_url: Some("/api/agent-images/ai_uncached_test_only/preview".into()),
+                download_url: Some("/api/agent-images/ai_uncached_test_only/download".into()),
+                version_url: Some("/api/agent-images/ai_uncached_test_only/version".into()),
+                size: Some(112_080),
+                unavailable_reason: None,
+            }]),
+            generation: None,
+            origin: None,
+        };
+
+        let pictures = tool_media_pictures(&s, "local-session", &item, &call, &target);
+        assert_eq!(pictures.len(), 1, "should resolve local target image");
+        assert_eq!(pictures[0], std::fs::canonicalize(&img_path).unwrap());
+        assert_eq!(
+            pending_images(&item, pictures.len()),
+            0,
+            "should not remain stuck on placeholder once local target resolves"
         );
     }
 }

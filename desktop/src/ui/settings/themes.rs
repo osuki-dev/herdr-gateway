@@ -279,9 +279,8 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
             .variant(ButtonVariant::Submit)
             .control_size(ControlSize::Small)
             .on_press(move |s: &mut UiState| {
-                let comp = s.current_computer().to_string();
                 s.edit(ConfigEdit::ComputerTheme {
-                    computer: comp,
+                    computer: "local".into(),
                     theme_id: btn_apply_id.clone(),
                 });
                 s.send(Command::ThemeApply(btn_apply_id.clone(), scheme));
@@ -316,9 +315,8 @@ fn library_tile(s: &UiState, k: &Kit, entry: &ThemeEntry, w: f32) -> El {
             current,
             apply: (!current).then(|| {
                 Box::new(move |s: &mut UiState| {
-                    let comp = s.current_computer().to_string();
                     s.edit(ConfigEdit::ComputerTheme {
-                        computer: comp,
+                        computer: "local".into(),
                         theme_id: apply_id.clone(),
                     });
                     s.send(Command::ThemeApply(apply_id.clone(), scheme))
@@ -404,9 +402,8 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
                         .on_press(move |s: &mut UiState| {
-                            let comp = s.current_computer().to_string();
                             s.edit(ConfigEdit::ComputerTheme {
-                                computer: comp,
+                                computer: "local".into(),
                                 theme_id: apply_id.clone(),
                             });
                             s.send(Command::ThemeApply(apply_id.clone(), scheme));
@@ -439,9 +436,8 @@ fn gallery_tile(s: &UiState, k: &Kit, entry: &IndexEntry, w: f32) -> El {
     let apply: Option<Apply> = (installed && !current).then(|| {
         let apply_id = entry.id.clone();
         Box::new(move |s: &mut UiState| {
-            let comp = s.current_computer().to_string();
             s.edit(ConfigEdit::ComputerTheme {
-                computer: comp,
+                computer: "local".into(),
                 theme_id: apply_id.clone(),
             });
             s.send(Command::ThemeApply(apply_id.clone(), scheme));

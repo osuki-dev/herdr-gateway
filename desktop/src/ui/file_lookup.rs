@@ -41,6 +41,7 @@ pub(crate) const AUTO_PICTURE_BYTES: u64 = 96 * 1024 * 1024;
 pub struct FileLookup {
     pub attempt: u64,
     pub path: String,
+    pub line: Option<usize>,
     pub asked: Vec<(String, Option<FileProbe>)>,
     /// Paired computers not asked yet: asked only on the owner's word.
     pub others: Vec<String>,
@@ -213,6 +214,7 @@ impl UiState {
         if path.is_empty() {
             return;
         }
+        let (bare, line) = super::timeline::split_position(path);
         let session = self.active_session_computer();
         if let Some(origin) = origin.filter(|o| Self::is_remote_computer_id(o) && *o != session) {
             // Agent output names the computer: believed only for one this
@@ -221,25 +223,31 @@ impl UiState {
                 && self.touched_computers().iter().any(|c| c == origin)
             {
                 self.file_lookup = None;
-                self.open_computer_file(origin, super::timeline::without_position(path));
+                self.open_computer_file_at(origin, bare, line);
                 return;
             }
             // Otherwise it is a bare path; one that is here (this computer
             // named itself) opens here, without any credential.
             if let Some(local) = self.local_timeline_path(path) {
-                self.open_file_here(local.into());
+                let effective_line = (local.to_string_lossy().as_ref() != path)
+                    .then_some(line)
+                    .flatten();
+                self.open_file_here_at(local.into(), effective_line);
                 return;
             }
         }
         if Self::is_remote_computer_id(&session) {
             // The session's computer reads it, relative paths included.
-            self.open_file(std::path::PathBuf::from(super::timeline::without_position(
-                path,
-            )));
+            self.open_file_at(std::path::PathBuf::from(bare), line);
             return;
         }
         match self.local_timeline_path(path) {
-            Some(local) => self.open_file(local),
+            Some(local) => {
+                let effective_line = (local.to_string_lossy().as_ref() != path)
+                    .then_some(line)
+                    .flatten();
+                self.open_file_at(local, effective_line);
+            }
             None => self.look_elsewhere(path),
         }
     }
@@ -248,7 +256,8 @@ impl UiState {
     /// not on this one; the other paired ones wait for the owner's word.
     fn look_elsewhere(&mut self, path: &str) {
         let language = self.cfg.general.language;
-        let file = super::timeline::without_position(path).to_string();
+        let (bare, line) = super::timeline::split_position(path);
+        let file = bare.to_string();
         let (touched, others) = if is_rooted(&file) {
             let paired = self.paired_computers();
             let os = |c: &str| self.known_family(c);
@@ -273,13 +282,14 @@ impl UiState {
             );
             return;
         }
-        self.start_lookup(file, Vec::new(), touched, others, false);
+        self.start_lookup(file, line, Vec::new(), touched, others, false);
     }
 
     /// Ask `computers` for `path`, keeping the answers already in `asked`.
     fn start_lookup(
         &mut self,
         path: String,
+        line: Option<usize>,
         mut asked: Vec<(String, Option<FileProbe>)>,
         computers: Vec<String>,
         others: Vec<String>,
@@ -291,6 +301,7 @@ impl UiState {
         self.file_lookup = Some(FileLookup {
             attempt,
             path: path.clone(),
+            line,
             asked,
             others,
             widened,
@@ -307,7 +318,14 @@ impl UiState {
     /// The owner asked to look on the paired computers not asked yet.
     pub fn widen_lookup(&mut self) {
         if let Some(lookup) = self.file_lookup.take() {
-            self.start_lookup(lookup.path, lookup.asked, lookup.others, Vec::new(), true);
+            self.start_lookup(
+                lookup.path,
+                lookup.line,
+                lookup.asked,
+                lookup.others,
+                Vec::new(),
+                true,
+            );
         }
     }
 
@@ -321,15 +339,16 @@ impl UiState {
         }
         if let Outcome::Open(found) = lookup.outcome() {
             let path = lookup.path.clone();
+            let line = lookup.line;
             self.file_lookup = None;
-            self.open_computer_file(&found, &path);
+            self.open_computer_file_at(&found, &path, line);
         }
     }
 
     /// The owner picked `computer` from the lookup's choices.
     pub fn open_looked_up(&mut self, computer: &str) {
         if let Some(lookup) = self.file_lookup.take() {
-            self.open_computer_file(computer, &lookup.path);
+            self.open_computer_file_at(computer, &lookup.path, lookup.line);
         }
     }
 
@@ -339,6 +358,7 @@ impl UiState {
             let computers = lookup.asked.into_iter().map(|(c, _)| c).collect();
             self.start_lookup(
                 lookup.path,
+                lookup.line,
                 Vec::new(),
                 computers,
                 lookup.others,

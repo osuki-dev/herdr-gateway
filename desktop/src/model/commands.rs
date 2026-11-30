@@ -35,6 +35,9 @@ pub enum Command {
     Voice(std::sync::Arc<VoiceStart>),
     /// Re-read agent status and the session list.
     Refresh,
+    /// Re-read background session inventories across paired computers in the fleet.
+    /// `None` refreshes all paired computers; `Some(id)` refreshes that computer.
+    RefreshFleetSessions(Option<String>),
     /// Switch active computer target: reconnect or swap the hub and reload data.
     SwitchComputer(String),
     /// Request a pairing code from a remote computer.

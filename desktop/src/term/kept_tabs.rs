@@ -22,6 +22,14 @@ pub struct KeptTab {
     pub cwd: PathBuf,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub title: Option<String>,
+    /// Optional editor-tab metadata so a kept Neovim tab can be reused via its
+    /// exact RPC socket after Desktop restarts.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_workspace: Option<PathBuf>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_kind: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub editor_ipc: Option<String>,
 }
 
 #[derive(Default, serde::Serialize, serde::Deserialize)]

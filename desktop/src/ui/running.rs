@@ -81,13 +81,15 @@ pub fn entries(s: &UiState) -> Vec<Entry<'_>> {
                 .find(|t| task_live(t) && t.asid.as_deref() == Some(info.asid.0.as_str())),
         })
         .collect();
-    for t in s.tasks.iter().filter(|t| task_live(t)) {
-        let shown = t.asid.as_deref().is_some_and(|asid| {
-            out.iter()
-                .any(|e| matches!(e, Entry::Session { info, .. } if info.asid.0 == asid))
-        });
-        if !shown {
-            out.push(Entry::Task(t));
+    if s.plugins.mode_enabled(Mode::Tasks, &s.cfg.plugins_disabled) {
+        for t in s.tasks.iter().filter(|t| task_live(t)) {
+            let shown = t.asid.as_deref().is_some_and(|asid| {
+                out.iter()
+                    .any(|e| matches!(e, Entry::Session { info, .. } if info.asid.0 == asid))
+            });
+            if !shown {
+                out.push(Entry::Task(t));
+            }
         }
     }
     out.sort_by_key(|e| (!e.waiting(s), std::cmp::Reverse(e.since(s))));

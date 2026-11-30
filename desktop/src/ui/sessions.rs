@@ -33,21 +33,21 @@ pub(super) fn is_hidden_sidebar_session(
     s.is_subagent_session(info) || s.orchestration.is_internal_child_session(&info.asid.0)
 }
 
-fn recent_sessions(s: &UiState, now: u64) -> Vec<&muqun_gateway::agents::AgentSessionInfo> {
-    let mut sessions: Vec<_> = s
-        .sessions
-        .iter()
-        .filter(|info| !is_hidden_sidebar_session(s, info))
-        .collect();
-    let last_worked = |info: &muqun_gateway::agents::AgentSessionInfo| {
+fn recent_sessions(
+    s: &UiState,
+    now: u64,
+) -> Vec<(String, &muqun_gateway::agents::AgentSessionInfo)> {
+    let mut sessions = s.sidebar_sessions();
+    let last_worked = |(computer, info): &(String, &muqun_gateway::agents::AgentSessionInfo)| {
         info.updated_ms.max(info.time_viewed.unwrap_or(0)).max(
             s.sidebar_opened
-                .get(&format!("{}:{}", s.current_computer(), info.asid.0))
+                .get(&format!("{computer}:{}", info.asid.0))
                 .copied()
                 .unwrap_or(0),
         )
     };
-    sessions.sort_by_cached_key(|info| std::cmp::Reverse(last_worked(info)));
+    sessions.sort_by_cached_key(|entry| std::cmp::Reverse(last_worked(entry)));
+    let curr = s.current_computer();
     let selected_root = s.selected.as_deref().and_then(|id| s.sidebar_root(id));
     let open_tile_roots: std::collections::HashSet<&str> = s
         .tiles
@@ -55,23 +55,37 @@ fn recent_sessions(s: &UiState, now: u64) -> Vec<&muqun_gateway::agents::AgentSe
         .filter_map(|tile| tile.asid.as_deref())
         .filter_map(|open| s.sidebar_root(open))
         .collect();
-    let active_roots: std::collections::HashSet<&str> = s
-        .sessions
+    let active_roots: std::collections::HashSet<(String, String)> = sessions
         .iter()
-        .filter(|info| matches!(s.activity(info), Activity::Working | Activity::NeedsYou))
-        .filter_map(|info| s.sidebar_root(&info.asid.0))
+        .filter(|(computer, info)| {
+            matches!(
+                s.activity_on(computer, info),
+                Activity::Working | Activity::NeedsYou
+            )
+        })
+        .map(|(computer, info)| {
+            let root = if computer == curr {
+                s.sidebar_root(&info.asid.0)
+                    .unwrap_or(&info.asid.0)
+                    .to_string()
+            } else {
+                info.asid.0.clone()
+            };
+            (computer.clone(), root)
+        })
         .collect();
     let mut ordinary = 0;
-    sessions.retain(|info| {
+    sessions.retain(|entry| {
+        let (computer, info) = entry;
         let id = &info.asid.0;
-        if selected_root == Some(id.as_str())
-            || open_tile_roots.contains(id.as_str())
+        if (computer == curr
+            && (selected_root == Some(id.as_str()) || open_tile_roots.contains(id.as_str())))
             || s.cfg.general.pinned.contains(id)
-            || active_roots.contains(id.as_str())
+            || active_roots.contains(&(computer.clone(), id.clone()))
         {
             return true;
         }
-        if now.saturating_sub(last_worked(info)) > RECENT_AGE_MS || ordinary >= RECENT_LIMIT {
+        if now.saturating_sub(last_worked(entry)) > RECENT_AGE_MS || ordinary >= RECENT_LIMIT {
             return false;
         }
         ordinary += 1;
@@ -118,26 +132,31 @@ fn nav(s: &UiState, k: &Kit, label: &str, icon: &'static rune::Icon, mode: Mode)
 }
 
 fn projects(s: &UiState) -> Vec<Project> {
-    // Search always receives the complete inventory, independent of the
-    // sidebar scope. Nothing is deleted, archived or hidden in the backend.
+    // Search always receives the complete inventory for the selected computer
+    // scope. Nothing is deleted, archived or hidden in the backend.
     let recent_only = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let sessions = if recent_only {
         recent_sessions(s, now_ms())
     } else {
-        s.sessions
-            .iter()
-            .filter(|info| !is_hidden_sidebar_session(s, info))
-            .collect()
+        s.sidebar_sessions()
     };
     let listed: Vec<ListedSession> = sessions
         .into_iter()
-        .map(|x| ListedSession {
+        .map(|(_, x)| ListedSession {
             asid: x.asid.0.clone(),
             directory: x.directory.clone(),
         })
         .collect();
-    let known: Vec<AgentProject> = s.known_projects.values().flatten().cloned().collect();
-    let recent: Vec<PathBuf> = s.cfg.general.last_cwd.values().cloned().collect();
+    let known: Vec<AgentProject> = if s.sidebar_computer() == s.current_computer() {
+        s.known_projects.values().flatten().cloned().collect()
+    } else {
+        Vec::new()
+    };
+    let recent: Vec<PathBuf> = if s.sidebar_computer() == "local" {
+        s.cfg.general.last_cwd.values().cloned().collect()
+    } else {
+        Vec::new()
+    };
     let home = dirs::home_dir();
     let mut projects = derive(&Sources {
         sessions: &listed,
@@ -163,10 +182,7 @@ fn scope(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         "Recent sessions"
     });
     let count = if s.sidebar_all_sessions {
-        s.sessions
-            .iter()
-            .filter(|info| !is_hidden_sidebar_session(s, info))
-            .count()
+        s.sidebar_sessions().len()
     } else {
         recent_sessions(s, now_ms()).len()
     };
@@ -249,9 +265,21 @@ fn project_label(language: crate::config::Language, p: &Project) -> String {
     }
 }
 
+/// Index of visible sidebar sessions by `asid` (prefers the active computer if ids collide).
+fn sidebar_index(s: &UiState) -> HashMap<&str, (String, &muqun_gateway::agents::AgentSessionInfo)> {
+    let mut by_id = HashMap::new();
+    for (computer, info) in s.sidebar_sessions() {
+        by_id
+            .entry(info.asid.0.as_str())
+            .or_insert((computer, info));
+    }
+    by_id
+}
+
 /// The sidebar's rows, as drawn (folded projects and the search applied).
 fn tree_rows(s: &UiState, all: &[Project]) -> Vec<TreeRow> {
     let query = s.search.text.trim().to_lowercase();
+    let by_id = sidebar_index(s);
     flatten(
         all,
         &TreeOptions {
@@ -269,7 +297,7 @@ fn tree_rows(s: &UiState, all: &[Project]) -> Vec<TreeRow> {
                 PER_PROJECT
             },
         },
-        |asid| s.session_by_id(asid).map(title_of),
+        |asid| by_id.get(asid).map(|(_, info)| title_of(info)),
     )
 }
 
@@ -278,7 +306,7 @@ pub fn listed(s: &UiState) -> Vec<String> {
     if !s.sidebar_all_sessions && s.search.text.trim().is_empty() {
         return recent_sessions(s, now_ms())
             .into_iter()
-            .map(|i| i.asid.0.clone())
+            .map(|(_, i)| i.asid.0.clone())
             .collect();
     }
     tree_rows(s, &projects(s))
@@ -292,13 +320,14 @@ pub fn listed(s: &UiState) -> Vec<String> {
 
 fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     if !s.sidebar_all_sessions && s.search.text.trim().is_empty() {
-        return listed(s)
+        return recent_sessions(s, now_ms())
             .into_iter()
-            .map(|id| session_row(s, k, layer, &id))
+            .map(|(computer, info)| session_row(s, k, layer, &computer, info))
             .collect();
     }
     let all = projects(s);
     let by_id: HashMap<&str, &Project> = all.iter().map(|p| (p.id.as_str(), p)).collect();
+    let sessions_by_id = sidebar_index(s);
     let rows = tree_rows(s, &all);
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
@@ -343,7 +372,13 @@ fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                 }
                 el
             }
-            TreeRow::Session { asid, .. } => session_row(s, k, layer, &asid),
+            TreeRow::Session { asid, .. } => {
+                if let Some((computer, info)) = sessions_by_id.get(asid.as_str()) {
+                    session_row(s, k, layer, computer, info)
+                } else {
+                    el().key(format!("session-{asid}")).h(0.0)
+                }
+            }
             TreeRow::More { project, hidden } => {
                 let key = format!("more-{project}");
                 SidebarRow::new(super::copy::localize(
@@ -491,8 +526,14 @@ fn commit_rename(s: &mut UiState, _: &mut Tx) {
     });
 }
 
-fn start_rename(s: &mut UiState, asid: &str) {
-    let title = s.session_by_id(asid).map(title_of).unwrap_or_default();
+fn start_rename(s: &mut UiState, computer: &str, asid: &str) {
+    if s.current_computer() != computer {
+        s.switch_computer(computer.to_string());
+    }
+    let title = s
+        .session_on_computer(computer, asid)
+        .map(title_of)
+        .unwrap_or_default();
     s.menu = None;
     s.rename_asid = Some(asid.to_string());
     s.rename_edit = TextEdit::new(title);
@@ -500,31 +541,35 @@ fn start_rename(s: &mut UiState, asid: &str) {
 }
 
 /// Rename, pin, fork, delete: one session's menu.
-fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
-    let open = s.menu == Some(OpenMenu::Session(asid.to_string()));
+fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, computer: &str, asid: &str) -> El {
+    let menu_key = format!("{computer}:{asid}");
+    let open = s.menu == Some(OpenMenu::Session(menu_key.clone()));
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
     let id = asid.to_string();
+    let comp = computer.to_string();
     let (rename_id, pin_id, fork_id, delete_id) = (id.clone(), id.clone(), id.clone(), id.clone());
+    let (rename_comp, split_comp, fork_comp, delete_comp) =
+        (comp.clone(), comp.clone(), comp.clone(), comp.clone());
     let split_id = id.clone();
     let language = s.cfg.general.language;
     let t = |en: &'static str| super::copy::tr_ref(language, en);
-    let trigger = Menu::new(format!("smenu-{id}"))
+    let trigger = Menu::new(format!("smenu-{computer}-{id}"))
         .trigger(menu_button(
             s,
             k,
-            &format!("sbtn-{id}"),
+            &format!("sbtn-{computer}-{id}"),
             t("Session actions"),
             open,
             {
-                let id = id.clone();
-                move |s: &mut UiState| s.menu = (!open).then(|| OpenMenu::Session(id.clone()))
+                let menu_key = menu_key.clone();
+                move |s: &mut UiState| s.menu = (!open).then(|| OpenMenu::Session(menu_key.clone()))
             },
         ))
         .open(open)
         .on_close(|s: &mut UiState| s.menu = None)
         .item(
             MenuItem::new(t("Rename…"))
-                .on_select(move |s: &mut UiState| start_rename(s, &rename_id)),
+                .on_select(move |s: &mut UiState| start_rename(s, &rename_comp, &rename_id)),
         )
         .item(
             MenuItem::new(if pinned { t("Unpin") } else { t("Pin") }).on_select(
@@ -537,11 +582,14 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
         .item(
             MenuItem::new(t("Add to split view")).on_select(move |s: &mut UiState| {
                 s.menu = None;
-                s.open_in_tile(&split_id);
+                s.open_in_tile_on(&split_comp, &split_id);
             }),
         )
         .item(MenuItem::new(t("Fork")).on_select(move |s: &mut UiState| {
             s.menu = None;
+            if s.current_computer() != fork_comp {
+                s.switch_computer(fork_comp.clone());
+            }
             s.send(Command::ForkSession {
                 asid: AgentSessionId(fork_id.clone()),
                 message_id: None,
@@ -553,6 +601,9 @@ fn session_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
                 .danger(true)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
+                    if s.current_computer() != delete_comp {
+                        s.switch_computer(delete_comp.clone());
+                    }
                     s.send(Command::DeleteSession(AgentSessionId(delete_id.clone())));
                 }),
         )
@@ -601,17 +652,23 @@ fn avatar_with_state(
     avatar
 }
 
-fn session_row(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
-    let Some(info) = s.session_by_id(asid) else {
-        return el().key(format!("session-{asid}")).h(0.0);
-    };
+fn session_row(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    computer: &str,
+    info: &muqun_gateway::agents::AgentSessionInfo,
+) -> El {
+    let asid = info.asid.0.as_str();
+    let is_active_computer = computer == s.current_computer();
     let look = s.look();
-    let mut activity = s.activity(info);
-    if activity == super::Activity::Idle && s.orchestration.row_working(asid) {
+    let mut activity = s.activity_on(computer, info);
+    if is_active_computer && activity == super::Activity::Idle && s.orchestration.row_working(asid)
+    {
         activity = super::Activity::Working;
     }
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
-    let in_tile = s.in_split() && s.tile_of(asid).is_some();
+    let in_tile = is_active_computer && s.in_split() && s.tile_of(asid).is_some();
     let when = ago(info.updated_ms, now_ms(), s.cfg.general.language);
     let flat = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let directory = info
@@ -619,15 +676,19 @@ fn session_row(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
         .as_deref()
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    let subtitle = match (
-        s.orchestration.row_status(asid, s.cfg.general.language),
-        directory,
-    ) {
-        (Some(mao), Some(dir)) => format!("{mao} · {dir}"),
-        (Some(mao), None) => mao,
-        (None, Some(dir)) => dir,
-        (None, None) => String::new(),
-    };
+    let mut subtitle_parts = Vec::with_capacity(3);
+    if s.sidebar_computer() == "all" {
+        subtitle_parts.push(s.computer_short_name(computer));
+    }
+    if is_active_computer {
+        if let Some(mao) = s.orchestration.row_status(asid, s.cfg.general.language) {
+            subtitle_parts.push(mao);
+        }
+    }
+    if let Some(dir) = directory {
+        subtitle_parts.push(dir);
+    }
+    let subtitle = subtitle_parts.join(" · ");
     let mut row = SidebarRow::new(format!(
         "{}{}",
         if pinned { "★ " } else { "" },
@@ -639,16 +700,13 @@ fn session_row(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
     .subtitle(subtitle)
     .subtitle_color(k.c.text_muted.alpha(0.72))
     .detail(when)
-    .selected(super::search::row_selected(s, asid));
+    .selected(is_active_computer && super::search::row_selected(s, asid));
     if in_tile {
         row = row.detail(super::copy::tr(s.cfg.general.language, "split"));
-    } else if s.current_computer() == "all" {
-        if let Some(comp) = s.computer_of_session(asid) {
-            row = row.detail(s.computer_name(&comp));
-        }
     }
     let id = asid.to_string();
-    if s.rename_asid.as_deref() == Some(asid) {
+    let comp = computer.to_string();
+    if is_active_computer && s.rename_asid.as_deref() == Some(asid) {
         row = row.renaming(
             &s.rename_edit,
             |s: &mut UiState| &mut s.rename_edit,
@@ -656,36 +714,41 @@ fn session_row(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
             |s: &mut UiState, _: &mut Tx| s.rename_asid = None,
         );
     } else {
-        row = row.trailing(session_menu(s, k, layer, asid));
+        row = row.trailing(session_menu(s, k, layer, computer, asid));
     }
-    let (menu_id, rename_id) = (id.clone(), id.clone());
+    let (menu_key, rename_id, rename_comp) =
+        (format!("{computer}:{asid}"), id.clone(), comp.clone());
     // Ctrl-, Cmd-, Alt-, or Shift-click opens the session beside the current one.
     row.on_select(move |s: &mut UiState, tx: &mut Tx| {
         let mods = tx.mods();
         if mods.ctrl || mods.cmd || mods.alt || mods.shift {
-            s.open_in_tile(&id);
+            s.open_in_tile_on(&comp, &id);
         } else {
-            s.open_session(&id);
+            s.open_session_on(&comp, &id);
         }
         tx.focus("draft", false);
     })
-    .on_double_click(move |s: &mut UiState, _: &mut Tx| start_rename(s, &rename_id))
+    .on_double_click(move |s: &mut UiState, _: &mut Tx| start_rename(s, &rename_comp, &rename_id))
     .build(k)
-    .key(format!("session-{asid}"))
+    .key(if is_active_computer {
+        format!("session-{asid}")
+    } else {
+        format!("session-{computer}-{asid}")
+    })
     .help(info.directory.clone().unwrap_or_default())
     .radius(k.radius.lg)
     .mb(4.0)
     .on_secondary_press(move |s: &mut UiState, _, _: &mut Tx| {
-        s.menu = Some(OpenMenu::Session(menu_id.clone()));
+        s.menu = Some(OpenMenu::Session(menu_key.clone()));
     })
 }
 
 fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
-    let curr = s.current_computer();
+    let scope = s.sidebar_computer();
     let open = s.menu == Some(OpenMenu::ComputerPicker);
 
-    let (glyph, status, status_color) = match curr {
+    let (glyph, status, status_color) = match scope {
         "all" => (&super::parts::glyphs::NETWORK, "Fleet", k.c.text_accent),
         "local" | "self" => (
             &super::parts::glyphs::COMPUTER,
@@ -693,7 +756,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             k.c.success.fg,
         ),
         _ => {
-            let (label, color) = match s.peer_by_id(curr).map(|p| p.reachable) {
+            let (label, color) = match s.peer_by_id(scope).map(|p| p.reachable) {
                 Some(true) => ("Online", k.c.success.fg),
                 Some(false) => ("Offline", k.c.warning.fg),
                 None => ("Paired", k.c.icon_muted),
@@ -715,7 +778,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .label(super::copy::tr_ref(language, "Switch computer"))
         .child(rune::icon(glyph, 15.0).color(status_color))
         .child(
-            rune::text(s.computer_name(curr))
+            rune::text(s.computer_short_name(scope))
                 .font(k.ty.ui_medium)
                 .color(k.c.text_base)
                 .truncate()
@@ -766,10 +829,10 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         MenuItem::new(super::copy::tr_ref(language, "All computers"))
             .description(super::copy::tr_ref(language, "Show all sessions"))
             .lead(rune::icon(&super::parts::glyphs::NETWORK, 15.0).color(k.c.text_accent))
-            .checked(curr == "all")
+            .checked(scope == "all")
             .on_select(|s: &mut UiState| {
                 s.menu = None;
-                s.switch_computer("all".to_string());
+                s.set_sidebar_computer("all".to_string());
             }),
     );
 
@@ -781,7 +844,7 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         if cid == "all" {
             continue;
         }
-        let is_curr = curr == cid || (curr == "local" && cid == "self");
+        let is_selected = scope == cid || (scope == "local" && cid == "self");
         let reachable = comp.reachable;
         let is_paired = s.is_computer_paired(&cid);
 
@@ -815,14 +878,10 @@ fn computer_switcher(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             MenuItem::new(comp.name.clone())
                 .description(desc)
                 .lead(rune::icon(&super::parts::glyphs::COMPUTER, 16.0).color(status_color))
-                .checked(is_curr)
+                .checked(is_selected)
                 .on_select(move |s: &mut UiState| {
                     s.menu = None;
-                    if s.is_computer_paired(&target_id) {
-                        s.switch_computer(target_id.clone());
-                    } else {
-                        s.open_pairing(target_id.clone());
-                    }
+                    s.set_sidebar_computer(target_id.clone());
                 }),
         );
     }
@@ -858,7 +917,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .variant(IconButtonVariant::Ghost)
                         .label(super::copy::tr_ref(language, "New session"))
                         .help(super::copy::tr_ref(language, "New session"))
-                        .on_press(|s: &mut UiState| s.go(Mode::Home))
+                        .on_press(|s: &mut UiState| s.new_session_from_sidebar())
                         .build(k)
                         .key("sidebar-new-session")
                         .size(32.0, 32.0)
@@ -873,7 +932,8 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .label(super::copy::tr_ref(language, "Sessions"))
         .header(header_box);
 
-    if s.sessions.is_empty() {
+    let has_sessions = !s.sidebar_sessions().is_empty();
+    if !has_sessions {
         sidebar = sidebar.child(
             rune::text(super::copy::tr_ref(language, "No sessions yet"))
                 .key("empty-sessions")
@@ -886,7 +946,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let searching = !s.search.text.trim().is_empty();
     if !searching
         && !s.sidebar_all_sessions
-        && !s.sessions.is_empty()
+        && has_sessions
         && recent_sessions(s, now_ms()).is_empty()
     {
         sidebar = sidebar.child(super::search::note(
@@ -900,7 +960,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     }
     if super::search::titles_shown(s) {
         let rows = tree(s, k, layer);
-        if searching && !s.sessions.is_empty() && listed(s).is_empty() {
+        if searching && has_sessions && listed(s).is_empty() {
             sidebar = sidebar.child(super::search::note(
                 k,
                 "no-titles",
@@ -1258,7 +1318,7 @@ mod tests {
         s.waiting_forms.insert("waiting".into(),vec![serde_json::from_value(serde_json::json!({"id":"question","asid":"waiting","title":"Question","fields":[],"nonblocking":false})).unwrap()]);
         let ids: Vec<_> = recent_sessions(&s, now_ms())
             .iter()
-            .map(|i| i.asid.0.as_str())
+            .map(|(_, i)| i.asid.0.as_str())
             .collect();
         assert_eq!(ids.len(), RECENT_LIMIT + 4);
         for id in ["pinned", "open", "working", "waiting"] {
@@ -1329,7 +1389,7 @@ mod tests {
         s.close_tile(1);
         let ids: Vec<_> = recent_sessions(&s, now_ms())
             .iter()
-            .map(|i| i.asid.0.as_str())
+            .map(|(_, i)| i.asid.0.as_str())
             .collect();
         assert!(
             ids.contains(&"closed-tile"),
@@ -1569,5 +1629,77 @@ mod tests {
                 "palette leaked child {child_id}"
             );
         }
+    }
+
+    #[test]
+    fn sidebar_computer_scope_filters_non_destructively_and_keeps_all_computers_on_open() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.cfg.appearance.theme_id = "system-omarchy".into();
+        s.cfg.computers.insert(
+            "mini".into(),
+            crate::config::ComputerProfile {
+                name: "mini".into(),
+                url: Some("http://mini.local:9000".into()),
+                token: Some("tok".into()),
+                theme_id: Some("jade-tempest".into()),
+                ..Default::default()
+            },
+        );
+        let now = now_ms();
+        s.sessions = vec![session("local-1", now - 10)];
+        s.open_session("local-1");
+        assert_eq!(s.mode, Mode::Session);
+        assert_eq!(s.selected.as_deref(), Some("local-1"));
+
+        // Fleet background sync populates remote sessions without switching active computer.
+        s.apply_updates(vec![crate::model::inbox::Update::FleetSessions {
+            computer: "mini".into(),
+            sessions: vec![session("mini-1", now + 1_000)],
+        }]);
+        assert_eq!(s.current_computer(), "local");
+        assert_eq!(listed(&s), vec!["local-1"]);
+
+        // Switching sidebar scope to "all" merges all computers WITHOUT clearing open session.
+        while rx.try_recv().is_ok() {}
+        s.set_sidebar_computer("all".into());
+        assert_eq!(s.sidebar_computer(), "all");
+        assert_eq!(s.current_computer(), "local");
+        assert_eq!(s.mode, Mode::Session);
+        assert_eq!(s.selected.as_deref(), Some("local-1"));
+        assert_eq!(listed(&s), vec!["mini-1", "local-1"]);
+
+        // Filtering sidebar to "mini" does NOT kick the user out of the open local session.
+        s.set_sidebar_computer("mini".into());
+        assert_eq!(s.sidebar_computer(), "mini");
+        assert_eq!(s.current_computer(), "local");
+        assert_eq!(s.mode, Mode::Session);
+        assert_eq!(s.selected.as_deref(), Some("local-1"));
+        assert_eq!(listed(&s), vec!["mini-1"]);
+
+        // Back to "all" and opening a remote session routes backend hub to "mini",
+        // keeps sidebar scope on "all", and NEVER switches the global theme.
+        s.set_sidebar_computer("all".into());
+        while rx.try_recv().is_ok() {}
+        s.open_session_on("mini", "mini-1");
+        assert_eq!(s.current_computer(), "mini");
+        assert_eq!(s.sidebar_computer(), "all");
+        assert_eq!(s.selected.as_deref(), Some("mini-1"));
+        assert_eq!(s.cfg.appearance.theme_id, "system-omarchy");
+        assert_eq!(listed(&s), vec!["mini-1", "local-1"]);
+        while let Ok(cmd) = rx.try_recv() {
+            assert!(
+                !matches!(cmd, Command::ThemeApply(..)),
+                "switching computers must keep one global theme"
+            );
+        }
+
+        // Clicking "+" while sidebar is filtered to "local" opens Home targeting "local".
+        s.set_sidebar_computer("local".into());
+        assert_eq!(s.current_computer(), "mini");
+        s.new_session_from_sidebar();
+        assert_eq!(s.mode, Mode::Home);
+        assert_eq!(s.current_computer(), "local");
     }
 }

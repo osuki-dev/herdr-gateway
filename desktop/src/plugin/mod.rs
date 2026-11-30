@@ -343,6 +343,65 @@ pub trait DesktopPlugin: Send + Sync {
         let _ = (s, command_id);
         false
     }
+
+    /// Top-level `Mode` owned by this plugin (e.g. `Mode::Tasks`, `Mode::Inbox`, `Mode::Mao`, `Mode::Settings`).
+    fn owned_mode(&self) -> Option<Mode> {
+        None
+    }
+
+    /// Optional control contributed to the Home or Session composer toolbar.
+    fn render_composer_tools(
+        &self,
+        _s: &UiState,
+        _k: &Kit,
+        _layer: &mut Vec<El>,
+        _slot: crate::ui::Slot,
+    ) -> Option<El> {
+        None
+    }
+
+    /// Optional banner contributed above an open session timeline.
+    fn render_session_banner(&self, _s: &UiState, _k: &Kit) -> Option<El> {
+        None
+    }
+
+    /// Optional per-tile / per-session banner above `asid`'s timeline (`compact = true` in split panes).
+    fn render_session_banner_for(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        asid: &str,
+        compact: bool,
+    ) -> Option<El> {
+        if !compact && s.selected.as_deref() == Some(asid) {
+            self.render_session_banner(s, k)
+        } else {
+            None
+        }
+    }
+
+    /// Optional action button contributed to the session header (`tile_index = None`
+    /// for single-session toolbar, `Some(i)` for split tile `i`).
+    fn render_session_header_action(
+        &self,
+        _s: &UiState,
+        _k: &Kit,
+        _tile_index: Option<usize>,
+    ) -> Option<El> {
+        None
+    }
+
+    /// Optional action button contributed to an edited-file tool card.
+    fn render_tool_card_action(
+        &self,
+        _cx: &crate::ui::parts::Tcx<'_>,
+        _diff_path: &str,
+    ) -> Option<El> {
+        None
+    }
+
+    /// Clean up plugin-owned host state when the plugin is closed or disabled.
+    fn on_close_windows(&self, _s: &mut UiState) {}
 }
 
 /// Registry managing active desktop plugins.
@@ -440,6 +499,87 @@ impl PluginRegistry {
             return None;
         }
         self.get(id)
+    }
+
+    /// Whether `id` is registered and enabled.
+    pub fn is_active(&self, id: &str, disabled: &BTreeSet<String>) -> bool {
+        self.get_enabled(id, disabled).is_some()
+    }
+
+    /// The plugin id that owns `mode`, if any.
+    pub fn owner_of_mode(&self, mode: Mode) -> Option<&'static str> {
+        self.order
+            .iter()
+            .filter_map(|id| self.plugins.get(id))
+            .find(|p| p.owned_mode() == Some(mode))
+            .map(|p| p.id())
+    }
+
+    /// Whether `mode` is reachable (either not plugin-owned, or its owning plugin is enabled).
+    pub fn mode_enabled(&self, mode: Mode, disabled: &BTreeSet<String>) -> bool {
+        self.owner_of_mode(mode)
+            .is_none_or(|id| is_enabled(id, disabled))
+    }
+
+    /// Composer toolbar controls contributed by all enabled plugins.
+    pub fn render_composer_tools(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        layer: &mut Vec<El>,
+        slot: crate::ui::Slot,
+    ) -> Vec<El> {
+        self.all_enabled(&s.cfg.plugins_disabled)
+            .into_iter()
+            .filter_map(|p| p.render_composer_tools(s, k, layer, slot))
+            .collect()
+    }
+
+    /// Session banners contributed by all enabled plugins.
+    pub fn render_session_banners(&self, s: &UiState, k: &Kit) -> Vec<El> {
+        self.all_enabled(&s.cfg.plugins_disabled)
+            .into_iter()
+            .filter_map(|p| p.render_session_banner(s, k))
+            .collect()
+    }
+
+    /// Per-session / per-tile banners contributed by all enabled plugins.
+    pub fn render_session_banners_for(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        asid: &str,
+        compact: bool,
+    ) -> Vec<El> {
+        self.all_enabled(&s.cfg.plugins_disabled)
+            .into_iter()
+            .filter_map(|p| p.render_session_banner_for(s, k, asid, compact))
+            .collect()
+    }
+
+    /// Session / split-tile header action buttons contributed by all enabled plugins.
+    pub fn render_session_header_actions(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        tile_index: Option<usize>,
+    ) -> Vec<El> {
+        self.all_enabled(&s.cfg.plugins_disabled)
+            .into_iter()
+            .filter_map(|p| p.render_session_header_action(s, k, tile_index))
+            .collect()
+    }
+
+    /// Edited-file tool card actions contributed by all enabled plugins.
+    pub fn render_tool_card_actions(
+        &self,
+        cx: &crate::ui::parts::Tcx<'_>,
+        diff_path: &str,
+    ) -> Vec<El> {
+        self.all_enabled(&cx.s.cfg.plugins_disabled)
+            .into_iter()
+            .filter_map(|p| p.render_tool_card_action(cx, diff_path))
+            .collect()
     }
 
     /// Retrieve all plugins that support split view tiles.
@@ -827,27 +967,51 @@ impl DesktopPlugin for SysInfoPlugin {
                         )
                     });
 
-                let action_label = if is_installing {
-                    tr_ref(lang, "Installing…")
-                } else if status.available {
-                    tr_ref(lang, "Update Managed Runtime")
-                } else {
-                    tr_ref(lang, "Install Managed Runtime")
-                };
-
-                let install_btn = Button::new(action_label)
-                    .variant(if status.available {
-                        ButtonVariant::Ghost
+                let show_managed_action = is_installing
+                    || !status.available
+                    || matches!(status.source, Some(RuntimeSource::Managed(_)));
+                let install_btn = show_managed_action.then(|| {
+                    let action_label = if is_installing {
+                        tr_ref(lang, "Installing…")
+                    } else if status.available {
+                        tr_ref(lang, "Update Managed Runtime")
                     } else {
-                        ButtonVariant::Outline
-                    })
-                    .control_size(ControlSize::Small)
-                    .disabled(is_installing)
-                    .on_press(move |s: &mut UiState| {
-                        s.install_managed_runtime(kind);
-                    })
-                    .build(k)
-                    .key(format!("sysinfo-rt-install-{}-{tile_id}", kind.id()));
+                        tr_ref(lang, "Install Managed Runtime")
+                    };
+                    Button::new(action_label)
+                        .variant(if status.available {
+                            ButtonVariant::Ghost
+                        } else {
+                            ButtonVariant::Outline
+                        })
+                        .control_size(ControlSize::Small)
+                        .disabled(is_installing)
+                        .on_press(move |s: &mut UiState| {
+                            s.install_managed_runtime(kind);
+                        })
+                        .build(k)
+                        .key(format!("sysinfo-rt-install-{}-{tile_id}", kind.id()))
+                });
+
+                let mut rt_head = row()
+                    .w_full()
+                    .gap(8.0)
+                    .center_y()
+                    .child(
+                        text(kind.display_name())
+                            .font(k.ty.ui_medium)
+                            .color(k.c.text_base),
+                    )
+                    .child(
+                        Badge::new(tr_ref(lang, source_label))
+                            .variant(badge_variant)
+                            .build(k),
+                    )
+                    .child(text(version_text).font(k.ty.mono).color(k.c.text_muted))
+                    .child(el().grow(1.0));
+                if let Some(btn) = install_btn {
+                    rt_head = rt_head.child(btn);
+                }
 
                 let rt_card = col()
                     .key(format!("sysinfo-rt-card-{}-{tile_id}", kind.id()))
@@ -858,25 +1022,7 @@ impl DesktopPlugin for SysInfoPlugin {
                     .fill(k.alpha(k.c.layer_01, 0.25))
                     .radius(k.radius.sm)
                     .border(1.0, k.alpha(k.c.border_weak, 0.25))
-                    .child(
-                        row()
-                            .w_full()
-                            .gap(8.0)
-                            .center_y()
-                            .child(
-                                text(kind.display_name())
-                                    .font(k.ty.ui_medium)
-                                    .color(k.c.text_base),
-                            )
-                            .child(
-                                Badge::new(tr_ref(lang, source_label))
-                                    .variant(badge_variant)
-                                    .build(k),
-                            )
-                            .child(text(version_text).font(k.ty.mono).color(k.c.text_muted))
-                            .child(el().grow(1.0))
-                            .child(install_btn),
-                    )
+                    .child(rt_head)
                     .child(
                         text(path_text)
                             .font(k.ty.caption())
@@ -1192,7 +1338,7 @@ impl DesktopPlugin for DiffPlugin {
                 }
                 s.close_plugin_page();
                 s.mode = Mode::Session;
-                s.show_diff = true;
+                s.set_show_diff(true);
                 true
             }
             "diff.open_git" | "diff.open_inspector" => {
@@ -1207,6 +1353,38 @@ impl DesktopPlugin for DiffPlugin {
             }
             _ => false,
         }
+    }
+
+    fn render_tool_card_action(
+        &self,
+        cx: &crate::ui::parts::Tcx<'_>,
+        diff_path: &str,
+    ) -> Option<El> {
+        let asid = cx.asid.to_string();
+        let p = diff_path.to_string();
+        Some(
+            Button::new(cx.t("View in Diff"))
+                .variant(ButtonVariant::Ghost)
+                .control_size(ControlSize::Small)
+                .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
+                    s.send(Command::OpenDiff {
+                        asid: AgentSessionId(asid.clone()),
+                        file: Some(p.clone()),
+                    });
+                    s.set_show_diff(true);
+                    if let Some(diff) = &mut s.diff {
+                        if let Some(idx) = diff.file_index(&p) {
+                            s.diff_active_file = idx;
+                            diff.scroll_to_file(idx, tx);
+                        }
+                    }
+                })
+                .build(cx.k),
+        )
+    }
+
+    fn on_close_windows(&self, s: &mut UiState) {
+        s.show_diff = false;
     }
 
     fn render_tile(&self, ctx: &PluginViewContext<'_>, _layer: &mut Vec<El>) -> Option<El> {
@@ -1447,6 +1625,48 @@ impl DesktopPlugin for GitPlugin {
         }
     }
 
+    fn render_session_header_action(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        tile_index: Option<usize>,
+    ) -> Option<El> {
+        let language = s.cfg.general.language;
+        let active = match tile_index {
+            Some(i) => {
+                s.tiles.get(i).and_then(|t| t.inline_panel) == Some(crate::ui::TileInlinePanel::Git)
+            }
+            None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Git),
+        };
+        let key = match tile_index {
+            Some(i) => format!("tile-git-{i}"),
+            None => "session-git".to_string(),
+        };
+        Some(
+            icons::header_button(&icons::BRANCH, tr_ref(language, "Git"))
+                .variant(if active {
+                    rune_kit::IconButtonVariant::Contrast
+                } else {
+                    rune_kit::IconButtonVariant::GhostMuted
+                })
+                .help(tr_ref(language, "Git"))
+                .on_press(move |s: &mut UiState| match tile_index {
+                    Some(i) => s.toggle_tile_inline_panel(i, crate::ui::TileInlinePanel::Git),
+                    None => s.toggle_git_panel(),
+                })
+                .build(k)
+                .key(key),
+        )
+    }
+
+    fn on_close_windows(&self, s: &mut UiState) {
+        for tile in &mut s.tiles {
+            if tile.inline_panel == Some(crate::ui::TileInlinePanel::Git) {
+                tile.inline_panel = None;
+            }
+        }
+    }
+
     fn render_tile(&self, ctx: &PluginViewContext<'_>, layer: &mut Vec<El>) -> Option<El> {
         Some(crate::ui::git_panel::view(ctx.s, ctx.k, layer))
     }
@@ -1507,6 +1727,49 @@ impl DesktopPlugin for ActivityPlugin {
         }
     }
 
+    fn render_session_header_action(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        tile_index: Option<usize>,
+    ) -> Option<El> {
+        let language = s.cfg.general.language;
+        let active = match tile_index {
+            Some(i) => {
+                s.tiles.get(i).and_then(|t| t.inline_panel)
+                    == Some(crate::ui::TileInlinePanel::Activity)
+            }
+            None => s.active_tile_inline_panel() == Some(crate::ui::TileInlinePanel::Activity),
+        };
+        let key = match tile_index {
+            Some(i) => format!("tile-activity-{i}"),
+            None => "session-activity".to_string(),
+        };
+        Some(
+            icons::header_button(&icons::catalog::STACK, tr_ref(language, "Activity"))
+                .variant(if active {
+                    rune_kit::IconButtonVariant::Contrast
+                } else {
+                    rune_kit::IconButtonVariant::GhostMuted
+                })
+                .help(tr_ref(language, "Activity"))
+                .on_press(move |s: &mut UiState| match tile_index {
+                    Some(i) => s.toggle_tile_inline_panel(i, crate::ui::TileInlinePanel::Activity),
+                    None => s.toggle_activity_panel(),
+                })
+                .build(k)
+                .key(key),
+        )
+    }
+
+    fn on_close_windows(&self, s: &mut UiState) {
+        for tile in &mut s.tiles {
+            if tile.inline_panel == Some(crate::ui::TileInlinePanel::Activity) {
+                tile.inline_panel = None;
+            }
+        }
+    }
+
     fn render_tile(&self, ctx: &PluginViewContext<'_>, layer: &mut Vec<El>) -> Option<El> {
         Some(crate::ui::activity_panel::view(ctx.s, ctx.k, layer))
     }
@@ -1521,6 +1784,10 @@ pub struct TasksPlugin;
 impl DesktopPlugin for TasksPlugin {
     fn id(&self) -> &'static str {
         "tasks"
+    }
+
+    fn owned_mode(&self) -> Option<Mode> {
+        Some(Mode::Tasks)
     }
 
     fn title(&self, lang: Language) -> String {
@@ -1584,6 +1851,37 @@ pub struct MaoPlugin;
 impl DesktopPlugin for MaoPlugin {
     fn id(&self) -> &'static str {
         "mao"
+    }
+
+    fn owned_mode(&self) -> Option<Mode> {
+        Some(Mode::Mao)
+    }
+
+    fn render_composer_tools(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        layer: &mut Vec<El>,
+        slot: crate::ui::Slot,
+    ) -> Option<El> {
+        if slot == crate::ui::Slot::Session && (s.selected.is_none() || s.in_split()) {
+            return None;
+        }
+        Some(crate::ui::orchestration::composer_bar(s, k, layer, slot))
+    }
+
+    fn render_session_banner(&self, s: &UiState, k: &Kit) -> Option<El> {
+        crate::ui::orchestration::session_banner(s, k)
+    }
+
+    fn render_session_banner_for(
+        &self,
+        s: &UiState,
+        k: &Kit,
+        asid: &str,
+        compact: bool,
+    ) -> Option<El> {
+        crate::ui::orchestration::session_banner_for(s, k, asid, compact)
     }
 
     fn title(&self, lang: Language) -> String {
@@ -1663,6 +1961,10 @@ impl DesktopPlugin for InboxPlugin {
         "inbox"
     }
 
+    fn owned_mode(&self) -> Option<Mode> {
+        Some(Mode::Inbox)
+    }
+
     fn title(&self, lang: Language) -> String {
         tr_ref(lang, "Inbox").to_string()
     }
@@ -1722,6 +2024,10 @@ pub struct SettingsPlugin;
 impl DesktopPlugin for SettingsPlugin {
     fn id(&self) -> &'static str {
         "settings"
+    }
+
+    fn owned_mode(&self) -> Option<Mode> {
+        Some(Mode::Settings)
     }
 
     fn title(&self, lang: Language) -> String {
@@ -2184,5 +2490,72 @@ mod tests {
             tile_head.rect,
             settings_stage.rect
         );
+    }
+
+    #[test]
+    fn registry_contribution_points_automatically_hide_disabled_plugins() {
+        use crate::config::ConfigEdit;
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.sessions.push(sample_session("s1"));
+        s.selected = Some("s1".into());
+        let k = Kit::neutral(true);
+        let mut layer = Vec::new();
+
+        // Enabled by default: contributions present.
+        assert_eq!(
+            s.plugins
+                .render_composer_tools(&s, &k, &mut layer, crate::ui::Slot::Start)
+                .len(),
+            1
+        );
+        assert_eq!(
+            s.plugins.render_session_header_actions(&s, &k, None).len(),
+            2
+        );
+        let cx = crate::ui::parts::Tcx::new(&s, &k, "s1");
+        assert_eq!(
+            s.plugins.render_tool_card_actions(&cx, "src/lib.rs").len(),
+            1
+        );
+        assert!(s.plugins.mode_enabled(Mode::Tasks, &s.cfg.plugins_disabled));
+        assert!(s.plugins.mode_enabled(Mode::Inbox, &s.cfg.plugins_disabled));
+        assert!(s.plugins.mode_enabled(Mode::Mao, &s.cfg.plugins_disabled));
+
+        // Disabling each plugin removes its contributions at the registry boundary
+        // and runs its on_close_windows cleanup hook.
+        s.set_show_diff(true);
+        assert!(s.diff_view_open());
+        for plugin in ["mao", "git", "activity", "diff", "tasks", "inbox"] {
+            s.edit(ConfigEdit::PluginEnabled {
+                plugin: plugin.into(),
+                on: false,
+            });
+        }
+        assert!(s
+            .plugins
+            .render_composer_tools(&s, &k, &mut layer, crate::ui::Slot::Start)
+            .is_empty());
+        assert!(s
+            .plugins
+            .render_composer_tools(&s, &k, &mut layer, crate::ui::Slot::Session)
+            .is_empty());
+        assert!(s
+            .plugins
+            .render_session_header_actions(&s, &k, None)
+            .is_empty());
+        assert!(s.plugins.render_session_banners(&s, &k).is_empty());
+        let cx = crate::ui::parts::Tcx::new(&s, &k, "s1");
+        assert!(s
+            .plugins
+            .render_tool_card_actions(&cx, "src/lib.rs")
+            .is_empty());
+        assert!(!s.show_diff);
+        assert!(!s.diff_view_open());
+        s.toggle_diff_view();
+        assert!(!s.diff_view_open());
+        assert!(!s.plugins.mode_enabled(Mode::Tasks, &s.cfg.plugins_disabled));
+        assert!(!s.plugins.mode_enabled(Mode::Inbox, &s.cfg.plugins_disabled));
+        assert!(!s.plugins.mode_enabled(Mode::Mao, &s.cfg.plugins_disabled));
     }
 }

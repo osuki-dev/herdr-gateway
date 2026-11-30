@@ -283,16 +283,20 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
             &keymap::label(Action::AddSplit),
             Act::Split,
         ));
-        out.push(action(
-            tr(language, "Toggle inspector"),
-            &keymap::label(Action::ToggleInspector),
-            Act::Inspector,
-        ));
-        out.push(action(
-            tr(language, "Git"),
-            &keymap::label(Action::ToggleGit),
-            Act::Git,
-        ));
+        if s.plugins.is_active("activity", &s.cfg.plugins_disabled) {
+            out.push(action(
+                tr(language, "Toggle inspector"),
+                &keymap::label(Action::ToggleInspector),
+                Act::Inspector,
+            ));
+        }
+        if s.plugins.is_active("git", &s.cfg.plugins_disabled) {
+            out.push(action(
+                tr(language, "Git"),
+                &keymap::label(Action::ToggleGit),
+                Act::Git,
+            ));
+        }
         let dictating = s.voice.is_some();
         out.push(action(
             if dictating {
@@ -328,11 +332,13 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         (tr_ref(language, "Tasks"), Mode::Tasks, Action::Tasks),
         (tr_ref(language, "MAO"), Mode::Mao, Action::Mao),
     ] {
-        out.push(action(
-            format!("{} {label}", tr(language, "Go to")),
-            &keymap::label(key),
-            Act::Go(mode),
-        ));
+        if s.plugins.mode_enabled(mode, &s.cfg.plugins_disabled) {
+            out.push(action(
+                format!("{} {label}", tr(language, "Go to")),
+                &keymap::label(key),
+                Act::Go(mode),
+            ));
+        }
     }
     for a in [
         Action::Settings,

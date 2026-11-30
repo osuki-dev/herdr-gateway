@@ -34,8 +34,7 @@ const FOLDER_PICKER_W: f32 = 308.0;
 const FOLDERS_SHOWN: usize = 8;
 
 pub fn submit_start(s: &mut UiState) {
-    // The aggregate list has no execution target. Never use the previous hub.
-    if s.current_computer() == "all" || s.pending_start.is_some() {
+    if s.pending_start.is_some() {
         return;
     }
     let prompt = s.start_draft.text.trim().to_string();
@@ -121,7 +120,8 @@ pub fn submit_start(s: &mut UiState) {
     if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
-    let gateway_mao = s.cfg.ui.mao.enabled
+    let mao_active = super::orchestration::is_start_enabled(s);
+    let gateway_mao = mao_active
         && !worktree
         && is_prompt
         && super::orchestration::dispatch_gateway_start(
@@ -184,7 +184,7 @@ pub fn submit_start(s: &mut UiState) {
             attachments,
             computer_ids,
             delivery: None,
-            auto_approve: s.cfg.ui.mao.enabled,
+            auto_approve: mao_active,
         }));
     }
 }
@@ -269,30 +269,38 @@ fn agents(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         },
         k.c.icon_muted,
     );
+    let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
+    let trigger = Button::new(&selected)
+        .label_with(move |font, ink| {
+            row()
+                .gap(8.0)
+                .center_y()
+                .child(super::agents::mark(&agent_id, composer::AGENT_ICON, dark))
+                .child(text(selected).font(font).color(ink))
+                .child(arrow)
+        })
+        .variant(ButtonVariant::Ghost)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .on_press(move |s: &mut UiState| s.menu = (!open).then_some(OpenMenu::StartAgents))
+        .build(k)
+        .key("agents-more")
+        .radius(k.radius.lg)
+        .h(32.0)
+        .px(12.0)
+        .py(0.0)
+        .border(0.0, c0.alpha(0.0));
+    let trigger = if open {
+        trigger.linear_gradient(
+            std::f32::consts::FRAC_PI_2,
+            [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
+        )
+    } else {
+        trigger.fill(k.c.layer_01.alpha(0.55))
+    };
     let mut menu = rune_kit::Menu::new("start-agents")
         .placement(rune_kit::Placement::TopStart)
-        .trigger(
-            Button::new(&selected)
-                .label_with(move |font, ink| {
-                    row()
-                        .gap(8.0)
-                        .center_y()
-                        .child(super::agents::mark(&agent_id, composer::AGENT_ICON, dark))
-                        .child(text(selected).font(font).color(ink))
-                        .child(arrow)
-                })
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .expanded(open)
-                .on_press(move |s: &mut UiState| s.menu = (!open).then_some(OpenMenu::StartAgents))
-                .build(k)
-                .key("agents-more")
-                .radius(k.radius.lg)
-                .h(32.0)
-                .px(12.0)
-                .py(0.0)
-                .border(1.0, k.c.info.icon.alpha(0.35)),
-        )
+        .trigger(trigger)
         .open(open)
         .min_width(220.0)
         .on_close(|s: &mut UiState| s.menu = None);
@@ -377,6 +385,7 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let trigger = Button::new(name.clone())
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
+        .expanded(open)
         .label_with(move |font, ink| {
             row()
                 .gap(6.0)
@@ -399,7 +408,11 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             }
         })
         .build(k)
-        .key("start-folder");
+        .key("start-folder")
+        .h(28.0)
+        .px(10.0)
+        .py(0.0)
+        .radius(k.radius.lg);
     let mut pop = rune_kit::Popover::new("start-folders")
         .placement(rune_kit::Placement::TopStart)
         .trigger(trigger)
@@ -536,33 +549,6 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     pop.build(k, layer)
 }
 
-/// The worktree choice as a compact toggle in the bottom row: a branch
-/// mark and a word, lit while on.
-fn worktree(s: &UiState, k: &Kit) -> El {
-    let language = s.cfg.general.language;
-    let on = s.start_worktree;
-    Button::new(tr(language, "Worktree"))
-        .variant(if on {
-            ButtonVariant::Outline
-        } else {
-            ButtonVariant::GhostMuted
-        })
-        .control_size(ControlSize::Small)
-        .label_with(move |font, ink| {
-            row()
-                .gap(6.0)
-                .center_y()
-                .child(rune::icon(&super::icons::BRANCH, 14.0).color(ink))
-                .child(text(tr(language, "Worktree")).font(font).color(ink))
-        })
-        .help(tr(language, "Start in a new git worktree"))
-        .on_press(|s: &mut UiState| s.start_worktree = !s.start_worktree)
-        .build(k)
-        .role("switch")
-        .checked(on)
-        .key("worktree")
-}
-
 /// The chosen folder's branch, when it is a checkout (a menu with others).
 fn start_branch(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let cwd = s.start_cwd.text.trim();
@@ -597,7 +583,13 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                 .control_size(ControlSize::Small)
                 .on_press(UiState::refresh_start_catalog)
                 .build(k)
-                .key("start-model-reload"),
+                .key("start-model-reload")
+                .h(32.0)
+                .px(12.0)
+                .py(0.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.55))
+                .border(0.0, k.c.bg_accent.alpha(0.0)),
         );
         any = true;
     }
@@ -723,20 +715,139 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
 
 // ---- the page ------------------------------------------------------------------------
 
+/// Target computer selector inside the Home top context capsule when multiple
+/// computers are configured or discovered.
+fn start_computer(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
+    let computers: Vec<_> = s
+        .all_computers()
+        .into_iter()
+        .filter(|comp| {
+            let cid = comp.server_id.as_str();
+            if cid == "all" {
+                return false;
+            }
+            let local = matches!(cid, "local" | "self");
+            let observed = local || s.peers.iter().any(|p| p.server_id == cid);
+            observed || s.is_computer_paired(cid)
+        })
+        .collect();
+    if computers.len() <= 1 {
+        return None;
+    }
+    let language = s.cfg.general.language;
+    let curr = s.current_computer();
+    let open = s.menu == Some(OpenMenu::StartComputer);
+    let label = s.computer_short_name(curr);
+    let status_color = match curr {
+        "local" | "self" => k.c.success.fg,
+        _ => match s.peer_by_id(curr).map(|p| p.reachable) {
+            Some(true) => k.c.success.fg,
+            Some(false) => k.c.warning.fg,
+            None => k.c.icon_muted,
+        },
+    };
+    let arrow = super::art::directional_arrow(
+        s,
+        k,
+        10.0,
+        if open {
+            -std::f32::consts::FRAC_PI_2
+        } else {
+            std::f32::consts::FRAC_PI_2
+        },
+        k.c.icon_muted,
+    );
+    let trigger = Button::new(label.clone())
+        .variant(ButtonVariant::GhostMuted)
+        .control_size(ControlSize::Small)
+        .expanded(open)
+        .label_with(move |font, ink| {
+            row()
+                .gap(6.0)
+                .center_y()
+                .child(rune::icon(&super::parts::glyphs::COMPUTER, 14.0).color(status_color))
+                .child(
+                    text(super::timeline::clip(&label, 20))
+                        .font(font)
+                        .color(ink),
+                )
+                .child(arrow.clone())
+        })
+        .help(tr(language, "Switch computer"))
+        .on_press(move |s: &mut UiState| {
+            s.menu = (!open).then_some(OpenMenu::StartComputer);
+        })
+        .build(k)
+        .key("start-computer")
+        .h(28.0)
+        .px(10.0)
+        .py(0.0)
+        .radius(k.radius.lg);
+
+    let mut menu = rune_kit::Menu::new("start-computer-menu")
+        .placement(rune_kit::Placement::TopStart)
+        .trigger(trigger)
+        .open(open)
+        .min_width(220.0)
+        .on_close(|s: &mut UiState| s.menu = None);
+
+    for comp in computers {
+        let cid = comp.server_id.clone();
+        let is_curr = curr == cid || (curr == "local" && cid == "self");
+        let local = matches!(cid.as_str(), "local" | "self");
+        let observed = local || s.peers.iter().any(|p| p.server_id == cid);
+        let is_paired = s.is_computer_paired(&cid);
+        let desc = if !observed {
+            tr(language, "Paired")
+        } else if !comp.reachable {
+            tr(language, "Offline")
+        } else if !is_paired {
+            tr(language, "Unpaired · Click to link")
+        } else if local {
+            tr(language, "This computer")
+        } else {
+            tr(language, "Online")
+        };
+        let item_color = if !observed {
+            k.c.icon_muted
+        } else if comp.reachable {
+            k.c.success.fg
+        } else {
+            k.c.warning.fg
+        };
+        let target_id = cid.clone();
+        menu = menu.item(
+            rune_kit::MenuItem::new(comp.name)
+                .description(desc)
+                .lead(rune::icon(&super::parts::glyphs::COMPUTER, 15.0).color(item_color))
+                .checked(is_curr)
+                .on_select(move |s: &mut UiState| {
+                    s.menu = None;
+                    s.select_home_computer(target_id.clone());
+                }),
+        );
+    }
+
+    Some(menu.build(k, layer))
+}
+
 /// Context above the editor; agent and delivery actions below it.
 fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f32; 2]) -> El {
     let language = s.cfg.general.language;
     let mut card = composer::body().key("home-card");
-    let mut context = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(folder(s, k, layer));
+    let mut context = row().gap(4.0).center_y().flex_wrap();
+    if let Some(computer) = start_computer(s, k, layer) {
+        context = context
+            .child(computer)
+            .child(el().w(1.0).h(14.0).fill(k.c.border_weak.alpha(0.6)));
+    }
+    context = context.child(folder(s, k, layer));
     if s.current_computer() == "local" {
         if let Some(branch) = start_branch(s, k, layer) {
-            context = context.child(branch);
+            context = context
+                .child(el().w(1.0).h(14.0).fill(k.c.border_weak.alpha(0.6)))
+                .child(branch);
         }
-        context = context.child(worktree(s, k));
     }
     let context = composer::context_capsule(k, look, context);
     composer::popup(s, k, layer, Slot::Start);
@@ -774,7 +885,7 @@ fn quick_start(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>, size: [f3
         .center_y()
         .flex_wrap()
         .child(tools)
-        .child(super::orchestration::composer_bar(s, k, layer, Slot::Start));
+        .children(s.plugins.render_composer_tools(s, k, layer, Slot::Start));
     let actions = row()
         .key("start-actions")
         .gap(8.0)
@@ -1007,46 +1118,6 @@ pub fn view(
     dock: Option<[f32; 2]>,
     layer: &mut Vec<El>,
 ) -> El {
-    if s.current_computer() == "all" {
-        let language = s.cfg.general.language;
-        let mut computers = row().gap(12.0).flex_wrap();
-        for computer in s.all_computers() {
-            let id = computer.server_id;
-            if id == "all" {
-                continue;
-            }
-            computers = computers.child(
-                Button::new(computer.name)
-                    .variant(ButtonVariant::Neutral)
-                    .on_press(move |s: &mut UiState| s.switch_computer(id.clone()))
-                    .build(k),
-            );
-        }
-        let panel = col()
-            .key("computer-picker-panel")
-            .w((card[0] - 48.0).clamp(0.0, 520.0))
-            .padding(24.0)
-            .radius(k.radius.xl)
-            .fill(k.c.bg_base.alpha(0.97))
-            .gap(16.0)
-            .child(
-                text(tr(language, "Choose a computer to start a session"))
-                    .font(k.ty.body_medium)
-                    .color(k.c.text_base),
-            )
-            .child(muted(
-                k,
-                tr(language, "Or open an existing session from the sidebar."),
-            ))
-            .child(computers);
-        return col()
-            .key("all-computers-home")
-            .w_full()
-            .h_full()
-            .items_center()
-            .justify_center()
-            .child(panel);
-    }
     let look = s.look();
     let [w, h] = card;
     let side = (w * 0.04).clamp(24.0, 56.0);
@@ -1113,16 +1184,44 @@ pub fn view(
 #[cfg(test)]
 mod aggregate_tests {
     #[test]
-    fn aggregate_home_cannot_submit_to_previous_computer() {
+    fn all_computers_sidebar_scope_still_renders_home_composer_with_target_computer() {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = super::UiState::new(tx);
-        s.cfg.current_computer = "all".into();
+        s.cfg.computers.insert(
+            "mini".into(),
+            crate::config::ComputerProfile {
+                name: "mini".into(),
+                url: Some("http://mini.local:9000".into()),
+                token: Some("tok".into()),
+                ..Default::default()
+            },
+        );
+        s.set_sidebar_computer("all".into());
+        assert_eq!(s.sidebar_computer(), "all");
+        assert_eq!(s.current_computer(), "local");
+
+        let mut rt = rune::Runtime::new(
+            s,
+            |s: &super::UiState, _| {
+                let k = rune_kit::Kit::neutral(s.dark);
+                let mut layer = Vec::new();
+                let root = super::view(s, &k, [1200.0, 800.0], None, &mut layer);
+                rune_kit::root(root, layer)
+            },
+            (1200.0, 800.0),
+            rune::Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        let keys: Vec<_> = rt.elements().into_iter().filter_map(|e| e.key).collect();
+        assert!(keys.iter().any(|k| k == "home-page"));
+        assert!(keys.iter().any(|k| k == "start-computer"));
+        assert!(!keys.iter().any(|k| k == "all-computers-home"));
+
+        let s = &mut rt.state;
         s.start_agent = "codex".into();
-        s.start_draft = rune::TextEdit::new("keep this draft");
+        s.start_draft = rune::TextEdit::new("start on active computer");
         while rx.try_recv().is_ok() {}
-        super::submit_start(&mut s);
-        assert!(rx.try_recv().is_err());
-        assert_eq!(s.start_draft.text, "keep this draft");
-        assert!(s.pending_start.is_none());
+        super::submit_start(s);
+        assert!(s.pending_start.is_some());
     }
 }

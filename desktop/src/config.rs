@@ -80,9 +80,12 @@ pub struct DesktopConfig {
     /// Per-computer profiles (theme, accent, agent configs) by computer id / server_id.
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub computers: HashMap<String, ComputerProfile>,
-    /// Currently active computer id ("local" or peer server_id / name).
+    /// Currently active computer id ("local" or peer server_id / name; never "all").
     #[serde(default = "default_computer")]
     pub current_computer: String,
+    /// Sidebar session-list computer filter ("all", "local", or peer server_id).
+    #[serde(default = "default_computer")]
+    pub sidebar_computer: String,
     /// Plugin ids the owner turned off in Settings → Plugins.
     /// Core always-on plugins (`terminal`, `settings`) are ignored here.
     #[serde(default, skip_serializing_if = "BTreeSet::is_empty")]
@@ -121,6 +124,21 @@ fn default_computer() -> String {
     "local".to_string()
 }
 
+pub fn normalize_active_computer(id: &str) -> String {
+    match id.trim() {
+        "" | "self" | "local" | "all" => "local".to_string(),
+        other => other.to_string(),
+    }
+}
+
+pub fn normalize_sidebar_computer(id: &str) -> String {
+    match id.trim() {
+        "" | "self" | "local" => "local".to_string(),
+        "all" => "all".to_string(),
+        other => other.to_string(),
+    }
+}
+
 /// A computer's custom profile: distinct theme, accent color, and agent configs.
 #[derive(Debug, Clone, Default, Serialize, Deserialize)]
 #[serde(default)]
@@ -153,19 +171,15 @@ impl Default for DesktopConfig {
             keymap: KeymapConfig::default(),
             computers: HashMap::new(),
             current_computer: default_computer(),
+            sidebar_computer: default_computer(),
             plugins_disabled: BTreeSet::new(),
         }
     }
 }
 
 impl DesktopConfig {
-    /// Return the theme chosen for `computer`, falling back to global appearance.
-    pub fn theme_for(&self, computer: &str) -> &str {
-        if let Some(p) = self.computers.get(computer) {
-            if let Some(t) = &p.theme_id {
-                return t.as_str();
-            }
-        }
+    /// Return the global theme id (one theme across all computers).
+    pub fn theme_for(&self, _computer: &str) -> &str {
         &self.appearance.theme_id
     }
 
@@ -967,7 +981,9 @@ pub enum ConfigEdit {
     },
     /// Switch active computer target.
     CurrentComputer(String),
-    /// Set a per-computer theme.
+    /// Change the sidebar session-list computer scope ("all", "local", or peer id).
+    SidebarComputer(String),
+    /// Set the global theme (the `computer` field is kept for compatibility).
     ComputerTheme {
         computer: String,
         theme_id: String,
@@ -1070,7 +1086,8 @@ impl ConfigEdit {
             | Self::TogglePin(_)
             | Self::RunningOpen(_)
             | Self::Draft { .. }
-            | Self::CurrentComputer(_) => SaveTargets::UI_STATE,
+            | Self::CurrentComputer(_)
+            | Self::SidebarComputer(_) => SaveTargets::UI_STATE,
 
             // Saved computer connection credentials and tokens.
             Self::ForgetComputer(_) | Self::ComputerToken { .. } => SaveTargets::COMPUTERS,
@@ -1228,15 +1245,13 @@ impl DesktopConfig {
                 }
             }
             ConfigEdit::CurrentComputer(id) => {
-                self.current_computer = id;
+                self.current_computer = normalize_active_computer(&id);
             }
-            ConfigEdit::ComputerTheme { computer, theme_id } => {
-                if computer == "local" || computer == "self" {
-                    self.appearance.theme_id = theme_id;
-                } else {
-                    let p = self.computers.entry(computer).or_default();
-                    p.theme_id = Some(theme_id);
-                }
+            ConfigEdit::SidebarComputer(id) => {
+                self.sidebar_computer = normalize_sidebar_computer(&id);
+            }
+            ConfigEdit::ComputerTheme { theme_id, .. } => {
+                self.appearance.theme_id = theme_id;
             }
             ConfigEdit::ComputerAccent { computer, accent } => {
                 let p = self.computers.entry(computer).or_default();
@@ -1248,6 +1263,9 @@ impl DesktopConfig {
                     p.token = None;
                     p.device_id = None;
                     p.transport_key = None;
+                }
+                if self.sidebar_computer == computer {
+                    self.sidebar_computer = default_computer();
                 }
             }
             ConfigEdit::ComputerToken {
@@ -1492,7 +1510,7 @@ impl UserConfigFile {
 
     pub fn save(&self, path: &Path) -> anyhow::Result<Vec<u8>> {
         let bytes = self.to_pretty_jsonc()?;
-        crate::platform::write_atomic(path, &bytes)
+        crate::platform::write_private_atomic(path, &bytes)
             .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))?;
         Ok(bytes)
     }
@@ -1549,6 +1567,8 @@ pub struct UiStateFile {
     pub window: WindowGeometry,
     #[serde(default = "default_computer")]
     pub current_computer: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub sidebar_computer: Option<String>,
     #[serde(default, skip_serializing_if = "HashMap::is_empty")]
     pub last_cwd: HashMap<String, PathBuf>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -1575,6 +1595,7 @@ impl Default for UiStateFile {
             ui: UiStatePrefs::default(),
             window: WindowGeometry::default(),
             current_computer: default_computer(),
+            sidebar_computer: None,
             last_cwd: HashMap::new(),
             last_agent: None,
             last_model: HashMap::new(),
@@ -1607,7 +1628,7 @@ impl UiStateFile {
     pub fn save(&self, path: &Path) -> anyhow::Result<()> {
         let mut json = serde_json::to_vec_pretty(self)?;
         json.push(b'\n');
-        crate::platform::write_atomic(path, &json)
+        crate::platform::write_private_atomic(path, &json)
             .map_err(|err| anyhow::anyhow!("cannot write {}: {err}", path.display()))
     }
 }
@@ -1789,7 +1810,7 @@ pub fn open_split(config_dir: &Path, state_dir: &Path) -> LoadedSplit {
         Ok(None) => {
             // Fresh install: write documented JSONC template.
             let template_bytes = DEFAULT_USER_CONFIG_TEMPLATE.as_bytes();
-            match crate::platform::write_atomic(&paths.user_config, template_bytes) {
+            match crate::platform::write_private_atomic(&paths.user_config, template_bytes) {
                 Ok(()) => {
                     user_config_digest = Some(sha256_bytes(template_bytes));
                 }
@@ -1972,7 +1993,11 @@ impl DesktopConfig {
             voice: user.voice,
             keymap: user.keymap,
             computers,
-            current_computer: ui_state.current_computer,
+            sidebar_computer: match ui_state.sidebar_computer.as_deref() {
+                Some(id) => normalize_sidebar_computer(id),
+                None => normalize_sidebar_computer(&ui_state.current_computer),
+            },
+            current_computer: normalize_active_computer(&ui_state.current_computer),
             plugins_disabled: user.plugins_disabled,
         }
     }
@@ -2037,7 +2062,8 @@ impl DesktopConfig {
                 running_open: self.ui.running_open,
             },
             window: self.window,
-            current_computer: self.current_computer.clone(),
+            current_computer: normalize_active_computer(&self.current_computer),
+            sidebar_computer: Some(normalize_sidebar_computer(&self.sidebar_computer)),
             last_cwd: self.general.last_cwd.clone(),
             last_agent: self.general.last_agent.clone(),
             last_model: self.general.last_model.clone(),
@@ -2373,21 +2399,24 @@ mod tests {
     }
 
     #[test]
-    fn computer_profiles_isolate_their_theme() {
+    fn theme_is_global_across_computers_and_sidebar_scope_persists() {
         let mut config = DesktopConfig::default();
         assert_eq!(config.current_computer, "local");
+        assert_eq!(config.sidebar_computer, "local");
         assert_eq!(config.theme_for("local"), "cover-courier");
 
-        // Set theme and agent for remote "mini"
+        // Switching computers and changing theme keeps one global theme.
         config.apply(ConfigEdit::CurrentComputer("mini".into()));
         assert_eq!(config.current_computer, "mini");
+        assert_eq!(config.sidebar_computer, "local");
 
         config.apply(ConfigEdit::ComputerTheme {
             computer: "mini".into(),
             theme_id: "jade-tempest".into(),
         });
+        assert_eq!(config.appearance.theme_id, "jade-tempest");
         assert_eq!(config.theme_for("mini"), "jade-tempest");
-        assert_eq!(config.theme_for("local"), "cover-courier"); // local is unchanged!
+        assert_eq!(config.theme_for("local"), "jade-tempest");
 
         config.apply(ConfigEdit::ComputerAccent {
             computer: "mini".into(),
@@ -2395,9 +2424,28 @@ mod tests {
         });
         assert_eq!(config.accent_for("mini"), Some("emerald"));
 
-        // Switch back to local
-        config.apply(ConfigEdit::CurrentComputer("local".into()));
+        // Sidebar scope is independent of active computer and supports "all".
+        config.apply(ConfigEdit::SidebarComputer("all".into()));
+        assert_eq!(config.sidebar_computer, "all");
+        assert_eq!(config.current_computer, "mini");
+
+        // CurrentComputer never becomes "all".
+        config.apply(ConfigEdit::CurrentComputer("all".into()));
         assert_eq!(config.current_computer, "local");
+
+        // Legacy ui-state with current_computer="all" migrates cleanly to sidebar_computer="all" + active "local".
+        let legacy_ui = UiStateFile {
+            current_computer: "all".into(),
+            sidebar_computer: None,
+            ..Default::default()
+        };
+        let migrated = DesktopConfig::from_parts(
+            UserConfigFile::default(),
+            legacy_ui,
+            CredentialsFile::default(),
+        );
+        assert_eq!(migrated.sidebar_computer, "all");
+        assert_eq!(migrated.current_computer, "local");
     }
 
     #[test]
@@ -2838,5 +2886,30 @@ mod tests {
             cfg.computers["mini"].theme_id.as_deref(),
             Some("eclipse-archivist")
         );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn config_and_ui_state_files_use_explicit_owner_only_permissions() {
+        let root = std::env::temp_dir().join(format!("muqun-perm-{}", uuid::Uuid::new_v4()));
+        let config_dir = root.join("config");
+        let state_dir = root.join("state");
+
+        // Fresh install template write sets 0700 dir + 0600 config.json.
+        let _loaded = open_split(&config_dir, &state_dir);
+        let config_path = config_dir.join(CONFIG_FILE);
+        assert_eq!(crate::platform::unix_mode(&config_dir), Some(0o700));
+        assert_eq!(crate::platform::unix_mode(&config_path), Some(0o600));
+
+        // Explicit UserConfigFile::save and UiStateFile::save enforce 0700 dir + 0600 file.
+        UserConfigFile::default().save(&config_path).unwrap();
+        let ui_state_path = state_dir.join(UI_STATE_FILE);
+        UiStateFile::default().save(&ui_state_path).unwrap();
+        assert_eq!(crate::platform::unix_mode(&config_dir), Some(0o700));
+        assert_eq!(crate::platform::unix_mode(&config_path), Some(0o600));
+        assert_eq!(crate::platform::unix_mode(&state_dir), Some(0o700));
+        assert_eq!(crate::platform::unix_mode(&ui_state_path), Some(0o600));
+
+        let _ = std::fs::remove_dir_all(&root);
     }
 }

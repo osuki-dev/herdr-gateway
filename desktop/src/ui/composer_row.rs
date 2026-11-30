@@ -373,10 +373,10 @@ impl Controls {
             items.push(if f.agent_icon {
                 ICON_PILL
             } else {
-                7.0 + super::composer::AGENT_ICON
-                    + 5.0
+                10.0 + super::composer::AGENT_ICON
+                    + 6.0
                     + text_w(&self.agent_name, k.ty.small_medium)
-                    + 7.0
+                    + 10.0
             });
         }
         if let Some(m) = &self.model {
@@ -426,7 +426,7 @@ impl Controls {
         }
         if !f.more_branch {
             if let Some(label) = self.branch_text(f.branch_icon) {
-                items.push(text_w(label, btn_font) + PILL_PAD);
+                items.push(GLYPH + 5.0 + text_w(label, btn_font) + PILL_PAD);
             }
         }
         if !f.more_mode && self.has_permission_control() {
@@ -537,7 +537,7 @@ fn pill_button(
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         );
     } else {
-        e = e.fill(k.c.layer_01.alpha(0.38));
+        e = e.fill(k.c.layer_01.alpha(0.55));
     }
     e
 }
@@ -551,7 +551,7 @@ fn agent_chip(c: &Controls, k: &Kit, f: Fold) -> El {
         .center_y()
         .h(32.0)
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.38))
+        .fill(k.c.layer_01.alpha(0.55))
         .child(mark);
     if f.agent_icon {
         return chip
@@ -561,7 +561,7 @@ fn agent_chip(c: &Controls, k: &Kit, f: Fold) -> El {
             .center()
             .help(c.agent_name.clone());
     }
-    chip.gap(5.0).px(7.0).child(
+    chip.gap(6.0).px(10.0).child(
         text(c.agent_name.clone())
             .font(k.ty.small_medium)
             .color(k.c.text_muted)
@@ -582,7 +582,11 @@ fn reload_model(k: &Kit, c: &Controls, label: String) -> El {
         .build(k)
         .key("model-reload")
         .h(32.0)
+        .px(12.0)
+        .py(0.0)
         .radius(k.radius.lg)
+        .fill(k.c.layer_01.alpha(0.55))
+        .border(0.0, k.c.bg_accent.alpha(0.0))
 }
 
 fn model_chips(
@@ -854,23 +858,45 @@ fn auto_help(c: &Controls) -> String {
     )
 }
 
-fn branch_control(
-    _s: &UiState,
-    c: &Controls,
-    k: &Kit,
-    _layer: &mut Vec<El>,
-    f: Fold,
-) -> Option<El> {
-    let label = c.branch_text(f.branch_icon)?;
+fn branch_control(s: &UiState, c: &Controls, k: &Kit, _layer: &mut Vec<El>, f: Fold) -> Option<El> {
+    let label = c.branch_text(f.branch_icon)?.to_string();
+    let display = label.clone();
+    if !s.plugins.is_active("git", &s.cfg.plugins_disabled) {
+        return Some(
+            row()
+                .key("branch")
+                .role("image")
+                .label(label)
+                .gap(5.0)
+                .center_y()
+                .h(32.0)
+                .px(12.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.55))
+                .child(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
+                .child(text(display).font(k.ty.small).color(k.c.text_muted)),
+        );
+    }
     Some(
-        Button::new(label.to_string())
-            .variant(ButtonVariant::Neutral)
+        Button::new(label)
+            .variant(ButtonVariant::GhostMuted)
             .control_size(ControlSize::Small)
+            .label_with(move |font, ink| {
+                row()
+                    .gap(5.0)
+                    .center_y()
+                    .child(icon(&super::icons::BRANCH, GLYPH).color(ink))
+                    .child(text(display).font(font).color(ink))
+            })
             .on_press(|s: &mut UiState| s.toggle_git_panel())
             .build(k)
             .key("branch")
             .h(32.0)
-            .radius(k.radius.lg),
+            .px(12.0)
+            .py(0.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.55))
+            .border(0.0, k.c.bg_accent.alpha(0.0)),
     )
 }
 
@@ -927,15 +953,17 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
         }
     }
     if let (true, Some((_, info))) = (f.more_branch, c.branch.as_ref()) {
-        menu = section(menu).item(
-            MenuItem::new("Git")
-                .lead(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
-                .description(info.current.clone().unwrap_or_default())
-                .on_select(|s: &mut UiState| {
-                    s.menu = None;
-                    s.toggle_git_panel();
-                }),
-        );
+        if s.plugins.is_active("git", &s.cfg.plugins_disabled) {
+            menu = section(menu).item(
+                MenuItem::new("Git")
+                    .lead(icon(&super::icons::BRANCH, GLYPH).color(k.c.icon_muted))
+                    .description(info.current.clone().unwrap_or_default())
+                    .on_select(|s: &mut UiState| {
+                        s.menu = None;
+                        s.toggle_git_panel();
+                    }),
+            );
+        }
     }
     menu.build(k, layer)
 }

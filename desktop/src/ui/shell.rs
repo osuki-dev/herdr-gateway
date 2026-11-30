@@ -823,39 +823,8 @@ fn toolbar(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> Toolbar {
                 );
             }
             if !asid.is_empty() {
-                if crate::plugin::is_enabled("git", &s.cfg.plugins_disabled) {
-                    let active = s.active_tile_inline_panel() == Some(super::TileInlinePanel::Git);
-                    bar = bar.trailing(
-                        super::icons::header_button(&super::icons::BRANCH, tr_ref(language, "Git"))
-                            .variant(if active {
-                                IconButtonVariant::Contrast
-                            } else {
-                                IconButtonVariant::GhostMuted
-                            })
-                            .help(tr_ref(language, "Git"))
-                            .on_press(|s: &mut UiState| s.toggle_git_panel())
-                            .build(k)
-                            .key("session-git"),
-                    );
-                }
-                if crate::plugin::is_enabled("activity", &s.cfg.plugins_disabled) {
-                    let active =
-                        s.active_tile_inline_panel() == Some(super::TileInlinePanel::Activity);
-                    bar = bar.trailing(
-                        super::icons::header_button(
-                            &super::icons::catalog::STACK,
-                            tr_ref(language, "Activity"),
-                        )
-                        .variant(if active {
-                            IconButtonVariant::Contrast
-                        } else {
-                            IconButtonVariant::GhostMuted
-                        })
-                        .help(tr_ref(language, "Activity"))
-                        .on_press(|s: &mut UiState| s.toggle_activity_panel())
-                        .build(k)
-                        .key("session-activity"),
-                    );
+                for btn in s.plugins.render_session_header_actions(s, k, None) {
+                    bar = bar.trailing(btn);
                 }
                 bar = bar.trailing(session_more(s, k, layer, &asid, busy));
             }
@@ -926,7 +895,7 @@ pub fn light_rule(k: &Kit, color: rune::Color, strength: f32) -> El {
 }
 
 fn session(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> El {
-    let body = if s.show_diff {
+    let body = if s.diff_view_open() {
         timeline::changes(s, k)
     } else {
         timeline::view(s, k)
@@ -964,7 +933,7 @@ fn session(s: &UiState, k: &Kit, look: &Look, layer: &mut Vec<El>) -> El {
             )),
         _ => chat.w_full(),
     };
-    page.children(super::orchestration::session_banner(s, k))
+    page.children(s.plugins.render_session_banners(s, k))
         .child(main)
 }
 

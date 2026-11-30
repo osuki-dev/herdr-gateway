@@ -39,6 +39,24 @@ fn runtime_detail(
     }
 }
 
+/// Show a runtime row in Settings → Plugins only when the user actually needs
+/// Muqun to install or update it (missing, currently installing, or managed by
+/// Muqun). Hide it when a system or explicitly configured Bun is already active.
+fn should_show_runtime_row(
+    status: Option<&muqun_gateway::platform::runtimes::RuntimeStatus>,
+    is_installing: bool,
+) -> bool {
+    if is_installing {
+        return true;
+    }
+    !matches!(
+        status
+            .filter(|st| st.available)
+            .and_then(|st| st.source.as_ref()),
+        Some(RuntimeSource::System(_) | RuntimeSource::Configured(_))
+    )
+}
+
 fn runtime_row(s: &UiState, k: &Kit, kind: RuntimeKind) -> El {
     let language = s.cfg.general.language;
     let status = s.runtime_statuses.iter().find(|st| st.kind == kind);
@@ -191,11 +209,55 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
         out.push(progress);
     }
     out.push(cards::catalog(s, k));
-    out.push(group(
-        k,
-        "plugins-runtimes",
-        tr_ref(language, "Runtimes"),
-        vec![runtime_row(s, k, RuntimeKind::Bun)],
-    ));
+    if should_show_runtime_row(bun, s.runtime_installing.contains(&RuntimeKind::Bun)) {
+        out.push(group(
+            k,
+            "plugins-runtimes",
+            tr_ref(language, "Runtimes"),
+            vec![runtime_row(s, k, RuntimeKind::Bun)],
+        ));
+    }
     out
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use muqun_gateway::platform::runtimes::{RuntimeKind, RuntimeSource, RuntimeStatus};
+
+    use super::should_show_runtime_row;
+
+    fn status(source: Option<RuntimeSource>) -> RuntimeStatus {
+        let available = source.is_some();
+        RuntimeStatus {
+            kind: RuntimeKind::Bun,
+            available,
+            binary_path: source.as_ref().map(|s| s.path().to_path_buf()),
+            source,
+            version: available.then(|| "1.4.5".into()),
+            managed_dir: PathBuf::from("/tmp/runtimes/bun"),
+        }
+    }
+
+    #[test]
+    fn hides_bun_runtime_row_when_system_or_configured_bun_is_installed() {
+        let missing = status(None);
+        let managed = status(Some(RuntimeSource::Managed(PathBuf::from(
+            "/tmp/runtimes/bun/current/bun",
+        ))));
+        let system = status(Some(RuntimeSource::System(PathBuf::from(
+            "/usr/local/bin/bun",
+        ))));
+        let configured = status(Some(RuntimeSource::Configured(PathBuf::from(
+            "/opt/bun/bin/bun",
+        ))));
+
+        assert!(should_show_runtime_row(None, false));
+        assert!(should_show_runtime_row(Some(&missing), false));
+        assert!(should_show_runtime_row(Some(&managed), false));
+        assert!(!should_show_runtime_row(Some(&system), false));
+        assert!(!should_show_runtime_row(Some(&configured), false));
+        assert!(should_show_runtime_row(Some(&system), true));
+    }
 }

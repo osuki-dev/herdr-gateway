@@ -1179,7 +1179,7 @@ fn handle_leader_group(
                     s.open_git_panel();
                 }
             }
-            Some('d') => s.show_diff = !s.show_diff,
+            Some('d') => s.toggle_diff_view(),
             _ => {}
         },
         LeaderGroup::Plugin => match ch {

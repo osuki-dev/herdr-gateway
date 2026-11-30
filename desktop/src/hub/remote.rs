@@ -1860,6 +1860,44 @@ impl SessionHub for RemoteHub {
         })
     }
 
+    fn vcs_file_patch<'a>(
+        &'a self,
+        asid: &'a AgentSessionId,
+        path: &'a str,
+        mode: &'a str,
+    ) -> HubFuture<'a, FileDiffItem> {
+        Box::pin(async move {
+            let json = self
+                .session_call(
+                    Method::GET,
+                    asid,
+                    &["vcs", "file"],
+                    &[("path", path), ("mode", mode)],
+                    None,
+                )
+                .await?;
+            let data = json.get("data").unwrap_or(&json);
+            let file_path = data
+                .get("path")
+                .and_then(Value::as_str)
+                .unwrap_or(path)
+                .to_string();
+            let additions = data.get("added").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let deletions = data.get("removed").and_then(Value::as_u64).unwrap_or(0) as usize;
+            let patch = data
+                .get("patch")
+                .and_then(Value::as_str)
+                .unwrap_or("")
+                .to_string();
+            Ok(FileDiffItem {
+                path: file_path,
+                additions,
+                deletions,
+                patch,
+            })
+        })
+    }
+
     fn vcs_overview<'a>(
         &'a self,
         asid: &'a AgentSessionId,

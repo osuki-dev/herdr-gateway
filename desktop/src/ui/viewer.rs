@@ -45,6 +45,8 @@ pub struct Viewer {
     pub source: bool,
     /// The request that reads a remote file, to send again after a failure.
     pub read: Option<crate::model::commands::Command>,
+    /// Optional 1-based line number from a linked reference (`:line`, `#L123`).
+    pub target_line: Option<usize>,
 }
 
 #[derive(Debug, Clone)]
@@ -76,6 +78,10 @@ const ZOOM_STEPS: [f32; 9] = [0.25, 0.5, 0.75, 1.0, 1.5, 2.0, 3.0, 4.0, 8.0];
 impl UiState {
     /// Show `target` in the viewer overlay, replacing whatever it showed.
     pub fn open_file(&mut self, target: impl Into<FileRef>) {
+        self.open_file_at(target, None);
+    }
+
+    pub fn open_file_at(&mut self, target: impl Into<FileRef>, line: Option<usize>) {
         let target = target.into();
         let active_comp = self.active_session_computer();
         if Self::is_remote_computer_id(&active_comp) {
@@ -89,15 +95,15 @@ impl UiState {
                     path: path.clone(),
                 })
             });
-            self.show_remote(&active_comp, raw_path, &target, read);
+            self.show_remote_at(&active_comp, raw_path, line, &target, read);
             return;
         }
-        self.open_file_here(target);
+        self.open_file_here_at(target, line);
     }
 
     /// Show `target` from this computer, whichever computer the session
     /// runs on.
-    pub(crate) fn open_file_here(&mut self, target: FileRef) {
+    pub(crate) fn open_file_here_at(&mut self, target: FileRef, line: Option<usize>) {
         let path = target.resolve();
         if let Some(folder) = path.as_deref().filter(|path| path.is_dir()) {
             crate::platform::shell::open_folder(folder);
@@ -111,7 +117,7 @@ impl UiState {
         let kind = files::kind_of(path.as_deref().unwrap_or(Path::new(&name)), target.mime());
         if self.cfg.general.files_in_editor && kind.reads_text() {
             if let Some(path) = path.as_deref() {
-                self.open_editor_file(path);
+                self.open_editor_file_at(path, line);
                 return;
             }
         }
@@ -142,6 +148,7 @@ impl UiState {
             image_pan_start: None,
             source: false,
             read: None,
+            target_line: line.filter(|&n| n > 0),
         });
         self.show_file_window();
     }
@@ -150,23 +157,29 @@ impl UiState {
     /// with this desktop's own pairing for it, whichever computer the
     /// session runs on.
     pub fn open_computer_file(&mut self, computer: &str, path: &str) {
+        self.open_computer_file_at(computer, path, None);
+    }
+
+    pub fn open_computer_file_at(&mut self, computer: &str, path: &str, line: Option<usize>) {
         let target = FileRef::Path(PathBuf::from(path));
         let read = crate::model::commands::Command::ReadComputerFile {
             computer: computer.to_string(),
             path: path.to_string(),
         };
-        self.show_remote(computer, Some(path.to_string()), &target, Some(read));
+        self.show_remote_at(computer, Some(path.to_string()), line, &target, Some(read));
     }
 
     /// The viewer for a file on another computer: `read` fetches it (its
     /// answer fills the viewer); without a path there is nothing to show.
-    fn show_remote(
+    fn show_remote_at(
         &mut self,
         computer: &str,
         raw_path: Option<String>,
+        line: Option<usize>,
         target: &FileRef,
         read: Option<crate::model::commands::Command>,
     ) {
+        let line = line.filter(|&n| n > 0);
         let Some(raw_path) = raw_path else {
             let name = target.display_name();
             let kind = files::kind_of(Path::new(&name), target.mime());
@@ -183,6 +196,7 @@ impl UiState {
                 image_pan_start: None,
                 source: false,
                 read: None,
+                target_line: line,
             });
             self.show_file_window();
             return;
@@ -198,7 +212,7 @@ impl UiState {
                 self.cfg.general.editor_command.as_deref(),
                 Some(self.cfg.general.editor),
             ) {
-                self.open_remote_file_in_terminal(computer, &raw_path, &editor);
+                self.open_remote_file_in_terminal_at(computer, &raw_path, line, &editor);
                 return;
             }
         }
@@ -226,6 +240,7 @@ impl UiState {
             image_pan_start: None,
             source: false,
             read,
+            target_line: line,
         });
         self.show_file_window();
     }
@@ -274,10 +289,22 @@ impl UiState {
             image_pan_start: None,
             source: false,
             read: None,
+            target_line: None,
         }));
     }
 
     pub fn show_file_window(&mut self) {
+        if !self.plugins.is_active("files", &self.cfg.plugins_disabled) {
+            if let Some(path) = self.viewer.take().and_then(|v| v.path) {
+                if let Err(err) = crate::platform::open_in_editor(&path) {
+                    self.toast_error(
+                        tr_ref(self.cfg.general.language, "Could not open file"),
+                        Some(err.to_string()),
+                    );
+                }
+            }
+            return;
+        }
         let newly_opened = self.tile_of_plugin("files").is_none();
         self.open_plugin_tile("files");
         if let Some(i) = self.tile_of_plugin("files") {
@@ -326,6 +353,10 @@ impl UiState {
     /// Open a file with the configured editor. Terminal editors (such as nvim)
     /// open directly in the embedded terminal without slide animations.
     pub fn open_editor_file(&mut self, path: &Path) {
+        self.open_editor_file_at(path, None);
+    }
+
+    pub fn open_editor_file_at(&mut self, path: &Path, line: Option<usize>) {
         let custom = self.cfg.general.editor_command.clone();
         let choice = Some(self.cfg.general.editor);
         let language = self.cfg.general.language;
@@ -333,9 +364,9 @@ impl UiState {
         if let Some(editor) =
             crate::platform::editors::resolve_terminal_editor(custom.as_deref(), choice)
         {
-            self.open_file_in_terminal(path, &editor);
+            self.open_file_in_terminal_at(path, line, &editor);
         } else if let Some(cmd) = custom.as_deref().filter(|c| !c.trim().is_empty()) {
-            match crate::platform::editors::try_custom_command(cmd, path) {
+            match crate::platform::editors::try_custom_command_at(cmd, path, line) {
                 Ok(true) => {}
                 _ => {
                     let title = crate::ui::copy::tr(language, "Could not open editor");
@@ -351,27 +382,29 @@ impl UiState {
                 crate::platform::editors::Editor::FileManager => {
                     crate::platform::shell::reveal(path);
                 }
-                gui_editor => match crate::platform::editors::try_editor_choice(gui_editor, path) {
-                    Ok(true) => {}
-                    _ => {
-                        if let Ok(true) = crate::platform::editors::try_open_editor(path) {
-                            return;
+                gui_editor => {
+                    match crate::platform::editors::try_editor_choice_at(gui_editor, path, line) {
+                        Ok(true) => {}
+                        _ => {
+                            if let Ok(true) = crate::platform::editors::try_open_editor(path) {
+                                return;
+                            }
+                            if let Some(term_ed) =
+                                crate::platform::editors::detect_default_terminal_editor()
+                            {
+                                self.open_file_in_terminal_at(path, line, &term_ed);
+                                return;
+                            }
+                            let name = gui_editor.product().unwrap_or("Editor");
+                            let title = crate::ui::copy::tr(language, "Could not open editor");
+                            let detail = crate::ui::copy::tr(
+                                language,
+                                "Application not found. Check Settings > General.",
+                            );
+                            self.toast(title, Some(format!("{name}: {detail}")));
                         }
-                        if let Some(term_ed) =
-                            crate::platform::editors::detect_default_terminal_editor()
-                        {
-                            self.open_file_in_terminal(path, &term_ed);
-                            return;
-                        }
-                        let name = gui_editor.product().unwrap_or("Editor");
-                        let title = crate::ui::copy::tr(language, "Could not open editor");
-                        let detail = crate::ui::copy::tr(
-                            language,
-                            "Application not found. Check Settings > General.",
-                        );
-                        self.toast(title, Some(format!("{name}: {detail}")));
                     }
-                },
+                }
             }
         }
     }
@@ -627,6 +660,9 @@ fn meta_line(v: &Viewer, language: Language) -> String {
     if let Some(size) = v.meta.size {
         parts.push(files::human_size(size));
     }
+    if let Some(line) = v.target_line {
+        parts.push(format!("L{line}"));
+    }
     if let Body::Text { lines, .. } = &v.body {
         parts.push(tr(language, &format!("{lines} lines")));
     }
@@ -800,12 +836,18 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         let open_path = rpath;
         let open_comp = comp;
         let open_editor = editor;
+        let target_line = v.target_line;
         bar = bar.child(
             Button::new(tr_ref(language, "Open in editor"))
                 .icon(&OPEN_EXTERNAL)
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut UiState| {
-                    s.open_remote_file_in_terminal(&open_comp, &open_path, &open_editor);
+                    s.open_remote_file_in_terminal_at(
+                        &open_comp,
+                        &open_path,
+                        target_line,
+                        &open_editor,
+                    );
                 })
                 .build(k)
                 .key("viewer-open-remote"),
@@ -826,6 +868,7 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
         let open = path.clone();
         let reveal = path.clone();
         let is_text = v.kind.reads_text();
+        let target_line = v.target_line;
         bar = bar
             .child(
                 Button::new(if is_text {
@@ -836,7 +879,7 @@ fn header(s: &UiState, v: &Viewer, k: &Kit, fit_zoom: f32, layer: &mut Vec<El>) 
                 .icon(&OPEN_EXTERNAL)
                 .variant(ButtonVariant::Ghost)
                 .on_press(move |s: &mut UiState| {
-                    s.open_editor_file(&open);
+                    s.open_editor_file_at(&open, target_line);
                 })
                 .build(k)
                 .key("viewer-open"),

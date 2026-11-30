@@ -779,27 +779,7 @@ impl<'a> ToolCard<'a> {
         }
         let mut actions = self.actions;
         if let Some(path) = self.diff.clone().filter(|p| !p.is_empty()) {
-            let asid = cx.asid.to_string();
-            let p = path.clone();
-            actions.push(
-                rune_kit::Button::new(cx.t("View in Diff"))
-                    .variant(rune_kit::ButtonVariant::Ghost)
-                    .control_size(rune_kit::ControlSize::Small)
-                    .on_press_tx(move |s: &mut UiState, tx: &mut rune::Tx| {
-                        s.send(crate::model::commands::Command::OpenDiff {
-                            asid: muqun_gateway::agents::AgentSessionId(asid.clone()),
-                            file: Some(p.clone()),
-                        });
-                        s.show_diff = true;
-                        if let Some(diff) = &mut s.diff {
-                            if let Some(idx) = diff.file_index(&p) {
-                                s.diff_active_file = idx;
-                                diff.scroll_to_file(idx, tx);
-                            }
-                        }
-                    })
-                    .build(k),
-            );
+            actions.extend(cx.s.plugins.render_tool_card_actions(cx, &path));
         }
         if !actions.is_empty() {
             let mut line = row().key("actions").w_full().gap(6.0).wrap();

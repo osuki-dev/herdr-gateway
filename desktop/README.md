@@ -155,7 +155,7 @@ launch is its own (`src/platform/instance.rs`).
   transcribes into the draft — never sent on its own; Escape cancels. Settings → Voice: after
   recording (an OpenAI-compatible `/v1/audio/transcriptions`) or realtime (an
   OpenAI-Realtime-compatible WebSocket, PCM16 mono 24 kHz), URL, model, language, and an API
-  key kept in the system keyring (Secret Service on Linux; a 0600 file when there is none).
+  key kept in the system keyring (Secret Service on Linux, Keychain on macOS; a 0600 file when there is none).
   Building on Linux needs the ALSA headers (`libasound2-dev`) for the microphone.
 * **Inspector** — the open session's queue, git and worktrees, subagents, saved permissions and
   background shells. The working-tree diff, with staged revert.

@@ -26,16 +26,19 @@ fn child_metadata(info: &AgentSessionInfo) -> bool {
 
 impl UiState {
     fn lineage_computer(&self, asid: &str, ancestor: Option<&str>) -> Option<String> {
-        if self.current_computer() != "all" {
+        if self.sessions.iter().any(|s| s.asid.0 == asid) {
             return Some(self.current_computer().to_owned());
         }
         self.computer_of_session(asid)
             .or_else(|| ancestor.and_then(|id| self.computer_of_session(id)))
+            .or_else(|| Some(self.current_computer().to_owned()))
     }
 
     fn subagent_context(&self, asid: &str) -> Option<&SubagentContext> {
         let computer = self.lineage_computer(asid, self.selected.as_deref())?;
-        let agent = self.session_by_id(asid).map(|info| info.agent_id.as_str());
+        let agent = self
+            .session_on_computer(&computer, asid)
+            .map(|info| info.agent_id.as_str());
         if let Some(agent) = agent {
             if let Some(exact) = self.cfg.ui.subagent_contexts.iter().rev().find(|context| {
                 context.computer == computer && context.asid == asid && context.agent == agent
@@ -459,7 +462,7 @@ mod tests {
     #[test]
     fn all_computers_keeps_remote_child_evidence_across_background_inventory_refreshes() {
         let mut state = state();
-        state.cfg.current_computer = "all".into();
+        state.set_sidebar_computer("all".into());
         let mut child = info("remote-child");
         child.parent_id = Some("remote-root".into());
         child.agent_role = Some("explorer".into());
@@ -477,7 +480,10 @@ mod tests {
             info("remote-child"),
         ])]);
         state.selected = Some("remote-child".into());
-        assert_eq!(sessions::listed(&state), vec!["remote-root"]);
+        let visible = sessions::listed(&state);
+        assert!(visible.contains(&"remote-root".to_string()));
+        assert!(visible.contains(&"root".to_string()));
+        assert!(!visible.contains(&"remote-child".to_string()));
         assert_eq!(state.sidebar_root("remote-child"), Some("remote-root"));
         assert!(state
             .cfg

@@ -246,6 +246,11 @@ pub enum Update {
     },
     /// The open session's working-tree change count.
     Diff(super::types::DiffStat),
+    /// A single file's unified git patch fetched on demand for the diff viewer.
+    DiffFilePatch {
+        asid: String,
+        file: super::types::DiffFile,
+    },
     /// What the desktop keeps on disk, by folder (`Command::ScanStorage`).
     Storage(crate::model::storage::StorageReport),
     /// The link to the gateway went down (why) or came back (`None`).
@@ -317,6 +322,13 @@ pub enum Update {
     /// raises a system notification unless that session is on screen.
     FleetAttention(Box<super::fleet_attention::Change>),
     FleetAttentionUnavailable(String),
+    /// Background session inventory for one computer in the fleet, used to keep
+    /// the sidebar's "All computers" and per-computer scopes populated without
+    /// switching the active workspace hub.
+    FleetSessions {
+        computer: String,
+        sessions: Vec<AgentSessionInfo>,
+    },
     /// Dictation's progress (`model/voice.rs`).
     Voice(super::voice::VoiceEvent),
     /// Probed status of the plugin runtime (`bun`).
@@ -486,6 +498,7 @@ impl Inbox {
             Update::Ui(_)
                 | Update::FleetAttention(_)
                 | Update::FleetAttentionUnavailable(_)
+                | Update::FleetSessions { .. }
                 | Update::Theme(_)
                 | Update::Voice(_)
                 | Update::Storage(_)
@@ -580,6 +593,17 @@ impl State {
                 true
             }
             Update::Event(event) => self.accept_event(*event),
+            Update::FleetSessions { computer, sessions } => {
+                if let Some(existing) = self.pending.iter_mut().find(
+                    |u| matches!(u, Update::FleetSessions { computer: c, .. } if c == &computer),
+                ) {
+                    *existing = Update::FleetSessions { computer, sessions };
+                } else {
+                    self.pending
+                        .push(Update::FleetSessions { computer, sessions });
+                }
+                true
+            }
             other => {
                 self.pending.push(other);
                 true

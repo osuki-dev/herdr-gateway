@@ -591,10 +591,24 @@ impl View {
                 seen.push((key, run, 1));
             }
         }
-        seen.into_iter()
+        let mut grouped: Vec<(&MaoRun, usize)> = seen
+            .into_iter()
             .filter(|(_, latest, _)| filter.keeps(latest))
             .map(|(_, latest, count)| (latest, count))
-            .collect()
+            .collect();
+        if filter == Filter::All {
+            grouped.sort_by_key(|(run, _)| {
+                let priority: u8 = if run.needs_attention() {
+                    0
+                } else if run.is_active() {
+                    1
+                } else {
+                    2
+                };
+                (priority, std::cmp::Reverse(run.updated_ms))
+            });
+        }
+        grouped
     }
 
     /// All historical runs belonging to the same primary session as `run`, newest first.
@@ -1132,7 +1146,20 @@ fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
     s.edit(ConfigEdit::Mao(prefs));
 }
 
+/// Whether the built-in MAO plugin is enabled in Settings → Plugins.
+pub fn plugin_enabled(s: &UiState) -> bool {
+    crate::plugin::is_enabled("mao", &s.cfg.plugins_disabled)
+}
+
+/// Whether global MAO orchestration is active on Start/Home.
+pub fn is_start_enabled(s: &UiState) -> bool {
+    plugin_enabled(s) && s.cfg.ui.mao.enabled
+}
+
 pub fn is_session_mao_enabled(s: &UiState, asid: &str) -> bool {
+    if !plugin_enabled(s) {
+        return false;
+    }
     match s.cfg.ui.mao.session_overrides.get(asid) {
         Some(&on) => on,
         None => s.orchestration.is_session_enabled(asid),
@@ -1161,7 +1188,7 @@ fn set_session_mao_override(s: &mut UiState, asid: &str, enabled: bool) {
 
 pub fn is_slot_enabled(s: &UiState, slot: Slot) -> bool {
     match slot {
-        Slot::Start => s.cfg.ui.mao.enabled,
+        Slot::Start => is_start_enabled(s),
         Slot::Session => s
             .selected
             .as_deref()
@@ -1411,7 +1438,7 @@ pub fn on_start_submitted(
     coder_agent: &str,
     coder_model: Option<ModelRef>,
 ) {
-    if !s.cfg.ui.mao.enabled {
+    if !is_start_enabled(s) {
         return;
     }
     s.orchestration
@@ -2740,7 +2767,7 @@ fn details_expanded(s: &UiState, run: &MaoRun) -> bool {
         .expanded_details
         .get(&run.id)
         .copied()
-        .unwrap_or_else(|| run.is_active())
+        .unwrap_or(false)
 }
 
 fn toggle_details_expanded(s: &mut UiState, run_id: &str, currently_open: bool) {
@@ -2930,14 +2957,10 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
             row()
                 .gap(5.0)
                 .center_y()
-                .child(icon(&glyphs::WORKFLOW, 12.0).color(icon_color))
+                .child(icon(&glyphs::WORKFLOW, 13.0).color(icon_color))
                 .child(text(tr_ref(language, "MAO")).font(font).color(tint))
         })
-        .variant(if enabled {
-            ButtonVariant::Neutral
-        } else {
-            ButtonVariant::GhostMuted
-        })
+        .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
         .help(tr(
             language,
@@ -2949,6 +2972,9 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
             Slot::Start => "mao-toggle-start",
             Slot::Session => "mao-toggle-session",
         })
+        .h(28.0)
+        .px(10.0)
+        .py(0.0)
         .radius(k.radius.lg)
         .border(0.0, k.c.bg_accent.alpha(0.0));
     let toggle = if enabled {
@@ -2958,7 +2984,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        toggle.fill(k.c.layer_01.alpha(0.38))
+        toggle.fill(k.c.layer_02.alpha(0.65))
     };
 
     let mut bar = row()
@@ -3080,6 +3106,9 @@ fn reviewer_config_menu(
         })
         .build(k)
         .key(anchor.pill_key())
+        .h(28.0)
+        .px(10.0)
+        .py(0.0)
         .radius(k.radius.lg)
         .border(0.0, k.c.bg_accent.alpha(0.0));
     let trigger = if open {
@@ -3089,7 +3118,7 @@ fn reviewer_config_menu(
             [(0.0, c0.alpha(0.20)), (1.0, c1.alpha(0.14))],
         )
     } else {
-        trigger.fill(k.c.layer_01.alpha(0.38))
+        trigger.fill(k.c.layer_02.alpha(0.65))
     };
 
     let mut menu = Menu::new(anchor.menu_key())
@@ -3381,10 +3410,8 @@ fn reviewer_config_menu(
 
 struct AgentLiveSnapshot {
     status_label: String,
-    dot_color: Color,
     activity_line: String,
     waiting_attention: bool,
-    is_busy: bool,
 }
 
 fn summarize_tool_headline(call: &muqun_gateway::agents::ToolCall) -> String {
@@ -3397,7 +3424,7 @@ fn summarize_tool_headline(call: &muqun_gateway::agents::ToolCall) -> String {
 
 fn inspect_agent_live(
     s: &UiState,
-    k: &Kit,
+    _k: &Kit,
     asid: Option<&str>,
     is_active_role: bool,
     language: Language,
@@ -3405,10 +3432,8 @@ fn inspect_agent_live(
     let Some(id) = asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) else {
         return AgentLiveSnapshot {
             status_label: tr(language, "Pending start"),
-            dot_color: k.c.text_faint,
             activity_line: tr(language, "Waiting for session assignment…"),
             waiting_attention: false,
-            is_busy: false,
         };
     };
 
@@ -3460,16 +3485,16 @@ fn inspect_agent_live(
     ) || is_active_role
         || running_headline.is_some();
 
-    let (status_label, dot_color) = if waiting_attention {
-        (tr(language, "Waiting for approval"), k.c.warning.icon)
+    let status_label = if waiting_attention {
+        tr(language, "Waiting for approval")
     } else if matches!(session_status, Some(AgentSessionStatus::Failed)) {
-        (tr(language, "Failed"), k.c.danger.icon)
+        tr(language, "Failed")
     } else if matches!(session_status, Some(AgentSessionStatus::Interrupted)) {
-        (tr(language, "Stopped"), k.c.text_faint)
+        tr(language, "Stopped")
     } else if is_busy {
-        (tr(language, "Busy · Running"), k.c.text_accent)
+        tr(language, "Busy · Running")
     } else {
-        (tr(language, "Idle · Done"), k.c.success.icon)
+        tr(language, "Idle · Done")
     };
 
     let activity_line = if waiting_attention {
@@ -3489,10 +3514,8 @@ fn inspect_agent_live(
 
     AgentLiveSnapshot {
         status_label,
-        dot_color,
         activity_line,
         waiting_attention,
-        is_busy,
     }
 }
 
@@ -3526,143 +3549,6 @@ fn gate_status_colors(k: &Kit, status: &'static str) -> (Color, Color, Color) {
         ),
         _ => (k.c.layer_02, k.c.border_weak, k.c.text_muted),
     }
-}
-
-struct QualityGate {
-    title: &'static str,
-    detail: String,
-    status: &'static str,
-}
-
-fn quality_gates_for_run(run: &MaoRun, language: Language) -> [QualityGate; 4] {
-    let reviewer_failed =
-        matches!(&run.phase, MaoPhase::Failed { error } if is_reviewer_failure(run, error));
-    let coding_gate = match &run.phase {
-        MaoPhase::Coding { round } => QualityGate {
-            title: tr_ref(language, "Gate: Coding"),
-            detail: format!("{} #{round}", tr_ref(language, "Coding")),
-            status: "running",
-        },
-        MaoPhase::Failed { .. } if reviewer_failed => QualityGate {
-            title: tr_ref(language, "Gate: Coding"),
-            detail: tr(language, "Completed"),
-            status: "completed",
-        },
-        MaoPhase::Failed { .. } => QualityGate {
-            title: tr_ref(language, "Gate: Coding"),
-            detail: tr(language, "Failed"),
-            status: "failed",
-        },
-        MaoPhase::Cancelled => QualityGate {
-            title: tr_ref(language, "Gate: Coding"),
-            detail: tr(language, "Stopped"),
-            status: "idle",
-        },
-        _ => QualityGate {
-            title: tr_ref(language, "Gate: Coding"),
-            detail: tr(language, "Completed"),
-            status: "completed",
-        },
-    };
-
-    let (add_total, del_total) = diff_totals(&run.files);
-    let diff_gate = if !run.files.is_empty() {
-        QualityGate {
-            title: tr_ref(language, "Gate: Diff"),
-            detail: format!(
-                "{} {} (+{add_total} -{del_total})",
-                run.files.len(),
-                tr_ref(language, "changed files")
-            ),
-            status: "completed",
-        }
-    } else if matches!(
-        run.phase,
-        MaoPhase::Reviewing { .. } | MaoPhase::Approved { .. }
-    ) {
-        QualityGate {
-            title: tr_ref(language, "Gate: Diff"),
-            detail: tr(language, "Completed"),
-            status: "completed",
-        }
-    } else {
-        QualityGate {
-            title: tr_ref(language, "Gate: Diff"),
-            detail: tr(language, "Pending review"),
-            status: "idle",
-        }
-    };
-
-    let review_gate = match &run.phase {
-        MaoPhase::Reviewing { round } => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: format!(
-                "{} #{round}/{}",
-                tr_ref(language, "Reviewing"),
-                run.max_rounds
-            ),
-            status: "running",
-        },
-        MaoPhase::Approved { round, .. } => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: if run.skip_review && run.files.is_empty() {
-                tr(language, "Fast path")
-            } else {
-                format!("{} #{round}", tr_ref(language, "Approved"))
-            },
-            status: "completed",
-        },
-        MaoPhase::ChangesRequested { round, .. } => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: format!("{} #{round}", tr_ref(language, "Needs fix")),
-            status: "warning",
-        },
-        MaoPhase::Failed { .. } if reviewer_failed => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: tr(language, "Interrupted"),
-            status: "failed",
-        },
-        MaoPhase::Coding { round } if *round > 1 => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: format!("{} #{}", tr_ref(language, "Rework"), round),
-            status: "warning",
-        },
-        _ => QualityGate {
-            title: tr_ref(language, "Gate: Review"),
-            detail: tr(language, "Pending review"),
-            status: "idle",
-        },
-    };
-
-    let quality_gate = match &run.phase {
-        MaoPhase::Approved { .. } => QualityGate {
-            title: tr_ref(language, "Gate: Quality"),
-            detail: tr(language, "Quality passed"),
-            status: "completed",
-        },
-        MaoPhase::ChangesRequested { .. } => QualityGate {
-            title: tr_ref(language, "Gate: Quality"),
-            detail: tr(language, "Needs fix"),
-            status: "warning",
-        },
-        MaoPhase::Failed { .. } => QualityGate {
-            title: tr_ref(language, "Gate: Quality"),
-            detail: tr(language, "Failed"),
-            status: "failed",
-        },
-        MaoPhase::Cancelled => QualityGate {
-            title: tr_ref(language, "Gate: Quality"),
-            detail: tr(language, "Stopped"),
-            status: "idle",
-        },
-        MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => QualityGate {
-            title: tr_ref(language, "Gate: Quality"),
-            detail: tr(language, "Pending review"),
-            status: "idle",
-        },
-    };
-
-    [coding_gate, diff_gate, review_gate, quality_gate]
 }
 
 fn session_display_title(s: &UiState, run: &MaoRun) -> String {
@@ -3709,6 +3595,14 @@ fn route_badge_el(k: &Kit, decision: &MaoRouteDecision, language: Language) -> O
     )
 }
 
+fn short_candidate_model(model: &str) -> String {
+    let tail = model.rsplit('/').next().unwrap_or(model).trim();
+    if tail.is_empty() {
+        return String::new();
+    }
+    readable_catalog_id(tail)
+}
+
 fn candidate_health_strip(
     s: &UiState,
     k: &Kit,
@@ -3718,29 +3612,51 @@ fn candidate_health_strip(
     if candidates.is_empty() {
         return None;
     }
+    let agents_with_model: std::collections::HashSet<String> = candidates
+        .iter()
+        .filter(|c| c.model.as_deref().is_some_and(|m| !m.trim().is_empty()))
+        .map(|c| c.agent.to_ascii_lowercase())
+        .collect();
+    let mut seen_labels = std::collections::HashSet::new();
+    let mut filtered = Vec::new();
+    for c in candidates {
+        let has_model = c.model.as_deref().is_some_and(|m| !m.trim().is_empty());
+        if !has_model && agents_with_model.contains(&c.agent.to_ascii_lowercase()) {
+            continue;
+        }
+        let agent_label = s.agent_name(&c.agent);
+        let label = match c.model.as_deref().map(short_candidate_model) {
+            Some(m) if !m.is_empty() => format!("{agent_label} · {m}"),
+            _ => agent_label,
+        };
+        if seen_labels.insert(label.to_ascii_lowercase()) {
+            filtered.push((c, label));
+        }
+    }
+    if filtered.is_empty() {
+        return None;
+    }
     let mut strip = row()
         .key(format!("mao-health-{key_prefix}"))
         .w_full()
         .gap(6.0)
         .flex_wrap()
         .center_y();
-    for (idx, c) in candidates.iter().take(6).enumerate() {
+    for (idx, (c, label)) in filtered.into_iter().take(6).enumerate() {
         let dot = match c.health.as_str() {
             "healthy" => k.c.success.icon,
             "exhausted" => k.c.warning.icon,
             _ => k.c.text_faint,
         };
-        let label = s.agent_name(&c.agent);
         strip = strip.child(
             row()
                 .key(format!("mao-cand-{key_prefix}-{idx}"))
-                .h(20.0)
-                .px(6.0)
-                .gap(4.0)
+                .h(22.0)
+                .px(8.0)
+                .gap(5.0)
                 .center_y()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak.alpha(0.5))
+                .radius(k.radius.md)
+                .fill(k.c.layer_02.alpha(0.65))
                 .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
                 .child(agents::mark(&c.agent, 11.0, s.dark))
                 .child(
@@ -3756,115 +3672,6 @@ fn candidate_health_strip(
         );
     }
     Some(strip)
-}
-
-fn subtasks_box_el(
-    s: &UiState,
-    k: &Kit,
-    run: &MaoRun,
-    language: Language,
-    key_prefix: &str,
-) -> Option<El> {
-    if run.subtasks.is_empty() {
-        return None;
-    }
-    let mut box_col = col()
-        .key(format!("mao-subtasks-{key_prefix}"))
-        .w_full()
-        .px(10.0)
-        .py(8.0)
-        .gap(5.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak.alpha(0.6))
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(
-                    text(tr_ref(language, "Delegated subtasks"))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .grow(1.0),
-                )
-                .child(
-                    Badge::new(run.subtasks.len().to_string())
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                ),
-        );
-    for (idx, sub) in run.subtasks.iter().take(8).enumerate() {
-        let dot = match sub.state.as_str() {
-            "working" | "queued" | "dispatching" => k.c.text_accent,
-            "done" | "idle_unconfirmed" => k.c.success.icon,
-            "failed" => k.c.danger.icon,
-            "waiting" => k.c.warning.icon,
-            _ => k.c.text_faint,
-        };
-        let agent_label = sub
-            .agent_id
-            .as_deref()
-            .map(|a| s.agent_name(a))
-            .or_else(|| sub.machine.clone())
-            .unwrap_or_else(|| sub.kind.clone());
-        let detail = sub
-            .progress
-            .as_deref()
-            .or(sub.summary.as_deref())
-            .unwrap_or(&sub.goal);
-        let mut r = row()
-            .key(format!("mao-sub-{key_prefix}-{idx}"))
-            .w_full()
-            .h(24.0)
-            .px(6.0)
-            .gap(6.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_01)
-            .child(el().size(6.0, 6.0).radius(3.0).fill(dot))
-            .children(
-                sub.agent_id
-                    .as_deref()
-                    .map(|a| agents::mark(a, 11.0, s.dark)),
-            )
-            .child(
-                text(format!(
-                    "{agent_label} · {}",
-                    concise_excerpt(&sub.title, 36)
-                ))
-                .font(k.ty.small_medium)
-                .color(k.c.text_base)
-                .single_line(),
-            )
-            .child(
-                text(clean_one_line(detail))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .single_line()
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-            );
-        if let Some(ref target_asid) = sub.asid {
-            if !target_asid.is_empty() && !target_asid.starts_with("new-") {
-                let jump = target_asid.clone();
-                let parent = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
-                    .then(|| run.coder_asid.clone());
-                let agent = sub.agent_id.clone();
-                r = r.on_press(move |s: &mut UiState| {
-                    s.remember_subagent_context_with_agent(
-                        &jump,
-                        parent.as_deref(),
-                        agent.as_deref(),
-                    );
-                    s.open_session(&jump);
-                });
-            }
-        }
-        box_col = box_col.child(r);
-    }
-    Some(box_col)
 }
 
 fn advisor_box_el(
@@ -3956,14 +3763,70 @@ fn advisor_box_el(
 
 // ---- Session Pipeline Banner --------------------------------------------------------------
 
+fn format_elapsed_short(created_ms: u64, now: u64) -> Option<String> {
+    if created_ms == 0 || now <= created_ms {
+        return None;
+    }
+    let secs = (now - created_ms) / 1000;
+    if secs < 5 {
+        return None;
+    }
+    if secs < 60 {
+        Some(format!("{secs}s"))
+    } else if secs < 3600 {
+        let mins = secs / 60;
+        let rem = secs % 60;
+        if rem == 0 {
+            Some(format!("{mins}m"))
+        } else {
+            Some(format!("{mins}m {rem}s"))
+        }
+    } else {
+        let hrs = secs / 3600;
+        let mins = (secs % 3600) / 60;
+        Some(format!("{hrs}h {mins}m"))
+    }
+}
+
+fn role_model_short(s: &UiState, role: &MaoRole) -> Option<String> {
+    let m = role.model.as_ref()?;
+    let display = catalog_for_agent(s, &role.agent)
+        .and_then(|v| catalog_model_info(v, m))
+        .map(|i| i.name.as_str());
+    let name = format_model_name(m, "", display);
+    if name.trim().is_empty() {
+        return None;
+    }
+    Some(match m.variant.as_deref() {
+        Some(v) if !v.trim().is_empty() => format!("{name} · {}", readable_catalog_id(v)),
+        _ => name,
+    })
+}
+
+fn open_run_inspector(s: &mut UiState, run_id: &str) {
+    s.orchestration.selected_run = Some(run_id.to_string());
+    s.orchestration.finding_severity_filter = None;
+    s.open_plugin_drawer("mao");
+}
+
 pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
     let current_asid = s.selected.as_deref()?;
-    let run = s.orchestration.run_for_session(current_asid)?;
+    session_banner_for(s, k, current_asid, false)
+}
+
+/// Ultra-slim single-row (~34px) per-session / per-tile MAO live status strip.
+/// Never echoes the prompt or internal routing/cache logs inside the chat area;
+/// detailed orchestration inspection opens cleanly in the MAO Inspector window.
+pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Option<El> {
+    if !plugin_enabled(s) {
+        return None;
+    }
+    let run = s.orchestration.run_for_session(asid)?;
     if !run.is_active() && s.orchestration.dismissed_runs.contains(&run.id) {
         return None;
     }
     let language = s.cfg.general.language;
-    let is_reviewer_view = run.reviewer_asid.as_deref() == Some(current_asid);
+    let is_reviewer_view = run.reviewer_asid.as_deref() == Some(asid);
     let accent = phase_color(k, &run.phase);
 
     let coder_name = s.agent_name(&run.coder.agent);
@@ -3983,7 +3846,6 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
         language,
     );
 
-    // Dynamic single phase pill (replaces rigid 3-pill Coder > Review > Verdict chain).
     let (pill_label, pill_status, pill_agent) = match &run.phase {
         MaoPhase::Coding { round } => (
             if !run.subtasks.is_empty() {
@@ -3993,22 +3855,18 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
                     .filter(|t| matches!(t.state.as_str(), "done" | "idle_unconfirmed"))
                     .count();
                 format!(
-                    "{} · {coder_name} ({done}/{})",
-                    tr_ref(language, "Coding"),
+                    "{} {done}/{}",
+                    tr_ref(language, "Subtasks"),
                     run.subtasks.len()
                 )
             } else {
-                format!("{} #{round} · {coder_name}", tr_ref(language, "Coding"))
+                format!("{} #{round}", tr_ref(language, "Coding"))
             },
             "running",
             run.coder.agent.as_str(),
         ),
         MaoPhase::Reviewing { round } => (
-            format!(
-                "{} {round}/{} · {reviewer_name}",
-                tr_ref(language, "Review"),
-                run.max_rounds
-            ),
+            format!("{} {round}/{}", tr_ref(language, "Review"), run.max_rounds),
             "running",
             run.reviewer.agent.as_str(),
         ),
@@ -4030,22 +3888,21 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
             "warning",
             run.reviewer.agent.as_str(),
         ),
-        MaoPhase::Failed { .. } => (
-            tr(language, "Failed"),
-            "failed",
-            run.reviewer.agent.as_str(),
-        ),
+        MaoPhase::Failed { .. } => (tr(language, "Failed"), "failed", run.coder.agent.as_str()),
         MaoPhase::Cancelled => (tr(language, "Stopped"), "idle", run.coder.agent.as_str()),
     };
-    let (p_fill, p_border, p_ink) = gate_status_colors(k, pill_status);
+    let (p_fill, _p_border, p_ink) = gate_status_colors(k, pill_status);
+    let open_id_pill = run.id.clone();
     let phase_pill = row()
+        .key("mao-banner-phase")
         .h(22.0)
-        .px(7.0)
+        .px(8.0)
         .center_y()
         .gap(5.0)
-        .radius(k.radius.sm)
+        .radius(k.radius.md)
         .fill(p_fill)
-        .border(1.0, p_border)
+        .cursor(rune::Cursor::Pointer)
+        .on_press(move |s: &mut UiState| open_run_inspector(s, &open_id_pill))
         .child(el().size(6.0, 6.0).radius(3.0).fill(accent))
         .child(agents::mark(pill_agent, 11.0, s.dark))
         .child(
@@ -4054,23 +3911,25 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
                 .color(p_ink)
                 .single_line(),
         );
-    let route_chip = run
-        .route_decision
-        .as_ref()
-        .and_then(|d| route_badge_el(k, d, language));
 
-    let active_activity = clean_one_line(&if run.advisor_running {
+    let elapsed = run
+        .is_active()
+        .then(|| format_elapsed_short(run.created_ms, now_ms()))
+        .flatten();
+    let live_summary = clean_one_line(&if run.advisor_running {
         let adv_name = run
             .advisor_agent
             .as_deref()
             .map(|a| s.agent_name(a))
             .unwrap_or_else(|| tr(language, "Advisor"));
-        format!("{adv_name}: {}", tr_ref(language, "Advisor consulting…"))
+        format!("{adv_name} · {}", tr_ref(language, "Advisor consulting…"))
     } else if matches!(run.phase, MaoPhase::Reviewing { .. }) {
-        format!(
-            "{reviewer_name}: {} · {}",
-            rev_live.status_label, rev_live.activity_line
-        )
+        let rev_model = role_model_short(s, &run.reviewer);
+        let who = match rev_model {
+            Some(m) if !compact => format!("{reviewer_name} ({m})"),
+            _ => reviewer_name.clone(),
+        };
+        format!("{who} · {}", rev_live.activity_line)
     } else if matches!(run.phase, MaoPhase::Coding { .. }) {
         if let Some(running) = run
             .subtasks
@@ -4082,16 +3941,44 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
                 .as_deref()
                 .map(|a| s.agent_name(a))
                 .unwrap_or_else(|| running.kind.clone());
-            format!("{name}: {}", running.title)
+            match running.machine.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => format!("[{}] {name} · {}", s.computer_short_name(m), running.title),
+                None => format!("{name} · {}", running.title),
+            }
         } else {
-            format!(
-                "{coder_name}: {} · {}",
-                coder_live.status_label, coder_live.activity_line
-            )
+            let lead_model = role_model_short(s, &run.coder);
+            let who = match lead_model {
+                Some(m) if !compact => format!("{coder_name} ({m})"),
+                _ => coder_name.clone(),
+            };
+            format!("{who} · {}", coder_live.activity_line)
         }
+    } else if matches!(run.phase, MaoPhase::ChangesRequested { .. }) {
+        if !run.findings.is_empty() {
+            let high = run.findings.iter().filter(|f| f.severity == "high").count();
+            if high > 0 {
+                format!(
+                    "{} {} ({high} {})",
+                    run.findings.len(),
+                    tr_ref(language, "issues"),
+                    tr_ref(language, "high priority")
+                )
+            } else {
+                format!("{} {}", run.findings.len(), tr_ref(language, "issues"))
+            }
+        } else {
+            phase_summary_line(run, &coder_name, &reviewer_name, language)
+        }
+    } else if let MaoPhase::Failed { error } = &run.phase {
+        humanize_failure_reason(run, error, language)
     } else {
         phase_summary_line(run, &coder_name, &reviewer_name, language)
     });
+
+    let summary_with_time = match elapsed {
+        Some(dur) if !compact => format!("{live_summary} · {dur}"),
+        _ => live_summary,
+    };
 
     let mut right_actions = row().gap(5.0).center_y();
     if rev_live.waiting_attention {
@@ -4117,7 +4004,7 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
                 })
                 .build(k)
                 .key("mao-banner-attn-rev")
-                .border(1.0, k.c.warning.icon.alpha(0.65)),
+                .border(1.0, k.c.warning.icon.alpha(0.55)),
             );
         }
     } else if coder_live.waiting_attention
@@ -4135,11 +4022,11 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
             .on_press(move |s: &mut UiState| s.open_session(&target))
             .build(k)
             .key("mao-banner-attn-coder")
-            .border(1.0, k.c.warning.icon.alpha(0.65)),
+            .border(1.0, k.c.warning.icon.alpha(0.55)),
         );
     }
 
-    if !run.files.is_empty() && !run.coder_asid.starts_with("new-") {
+    if !compact && !run.files.is_empty() && !run.coder_asid.starts_with("new-") {
         let (adds, dels) = diff_totals(&run.files);
         let diff_target = run.coder_asid.clone();
         let files_count = run.files.len();
@@ -4150,16 +4037,10 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
                 .px(7.0)
                 .gap(4.0)
                 .center_y()
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak)
-                .on_press(move |s: &mut UiState| {
-                    if s.selected.as_deref() != Some(diff_target.as_str()) {
-                        s.open_session(&diff_target);
-                    }
-                    s.show_diff = true;
-                    s.send(Command::RefreshDiff(AgentSessionId(diff_target.clone())));
-                })
+                .radius(k.radius.md)
+                .fill(k.c.layer_02.alpha(0.65))
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut UiState| open_run_diff(s, &diff_target))
                 .child(
                     text(format!("{files_count}"))
                         .font(k.ty.small_medium)
@@ -4178,24 +4059,6 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
         );
     }
 
-    if run.id.starts_with("o_")
-        && !run.advisor_running
-        && matches!(
-            run.phase,
-            MaoPhase::Coding { .. } | MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. }
-        )
-    {
-        let id_adv = run.id.clone();
-        right_actions = right_actions.child(
-            Button::new(tr_ref(language, "Ask Advisor"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| ask_gateway_advisor(s, &id_adv, None))
-                .build(k)
-                .key("mao-banner-advisor"),
-        );
-    }
-
     match &run.phase {
         MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => {
             let id = run.id.clone();
@@ -4209,58 +4072,66 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
             );
         }
         MaoPhase::ChangesRequested { .. } => {
-            let id_rework = run.id.clone();
-            let id_approve = run.id.clone();
-            let excluded = s.orchestration.excluded_findings.get(&run.id);
-            let selected_count = run
-                .findings
-                .iter()
-                .enumerate()
-                .filter(|(i, _)| excluded.is_none_or(|ex| !ex.contains(i)))
-                .count();
-            let rework_label = if run.findings.is_empty() {
-                tr(language, "Continue rework")
-            } else {
-                format!("{} ({selected_count})", tr_ref(language, "Fix selected"))
-            };
-            right_actions = right_actions
-                .child(
-                    Button::new(tr_ref(language, "Mark approved"))
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| mark_approved(s, &id_approve))
-                        .build(k)
-                        .key("mao-banner-approve"),
-                )
-                .child(
-                    Button::new(rework_label)
+            if compact {
+                let id_open = run.id.clone();
+                right_actions = right_actions.child(
+                    Button::new(tr_ref(language, "Review"))
                         .variant(ButtonVariant::Submit)
                         .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| continue_rework(s, &id_rework))
+                        .on_press(move |s: &mut UiState| open_run_inspector(s, &id_open))
                         .build(k)
-                        .key("mao-banner-rework"),
+                        .key("mao-banner-review"),
                 );
+            } else {
+                let id_rework = run.id.clone();
+                let id_approve = run.id.clone();
+                let excluded = s.orchestration.excluded_findings.get(&run.id);
+                let selected_count = run
+                    .findings
+                    .iter()
+                    .enumerate()
+                    .filter(|(i, _)| excluded.is_none_or(|ex| !ex.contains(i)))
+                    .count();
+                let rework_label = if run.findings.is_empty() {
+                    tr(language, "Continue rework")
+                } else {
+                    format!("{} ({selected_count})", tr_ref(language, "Fix selected"))
+                };
+                right_actions = right_actions
+                    .child(
+                        Button::new(tr_ref(language, "Mark approved"))
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut UiState| mark_approved(s, &id_approve))
+                            .build(k)
+                            .key("mao-banner-approve"),
+                    )
+                    .child(
+                        Button::new(rework_label)
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut UiState| continue_rework(s, &id_rework))
+                            .build(k)
+                            .key("mao-banner-rework"),
+                    );
+            }
         }
         _ => {}
     }
 
-    let toggle_id = run.id.clone();
-    let expanded = run.expanded;
+    let inspect_id = run.id.clone();
     right_actions = right_actions.child(
-        Button::new(if expanded {
-            format!("{} ▴", tr_ref(language, "Hide details"))
+        Button::new(if compact {
+            "↗".to_string()
         } else {
-            format!("{} ▾", tr_ref(language, "Details"))
+            format!("{} ↗", tr_ref(language, "Inspector"))
         })
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .on_press(move |s: &mut UiState| {
-            if let Some(r) = s.orchestration.runs.iter_mut().find(|r| r.id == toggle_id) {
-                r.expanded = !r.expanded;
-            }
-        })
+        .help(tr(language, "Open MAO Inspector"))
+        .on_press(move |s: &mut UiState| open_run_inspector(s, &inspect_id))
         .build(k)
-        .key("mao-banner-expand"),
+        .key("mao-banner-window"),
     );
 
     if !run.is_active() {
@@ -4276,345 +4147,50 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
         );
     }
 
-    // Ultra-slim 1-line header bar (36px collapsed): icon + phase pill + route badge + inline summary + right controls.
-    let header_bar = row()
+    let strip_wash = match &run.phase {
+        MaoPhase::ChangesRequested { .. } => k.c.layer_01.mix(k.c.warning.icon, 0.06).alpha(0.75),
+        MaoPhase::Failed { .. } => k.c.layer_01.mix(k.c.danger.icon, 0.06).alpha(0.75),
+        MaoPhase::Approved { .. } => k.c.layer_01.mix(k.c.success.icon, 0.05).alpha(0.70),
+        _ => k.c.layer_01.alpha(0.55),
+    };
+
+    let bar = row()
         .w_full()
+        .h(34.0)
+        .px(if compact { 10.0 } else { 14.0 })
         .gap(8.0)
         .center_y()
-        .child(icon(&glyphs::WORKFLOW, 13.0).color(accent))
+        .fill(strip_wash)
         .child(phase_pill)
-        .children(route_chip)
         .child(
-            text(active_activity.clone())
+            text(summary_with_time)
                 .font(k.ty.small)
                 .color(if matches!(run.phase, MaoPhase::Failed { .. }) {
                     k.c.danger.fg
+                } else if matches!(run.phase, MaoPhase::ChangesRequested { .. }) {
+                    k.c.warning.fg
                 } else {
                     k.c.text_muted
                 })
                 .single_line()
                 .truncate()
                 .grow(1.0)
-                .min_w(40.0),
+                .min_w(24.0),
         )
         .child(right_actions);
 
-    let rework_note_row = matches!(run.phase, MaoPhase::ChangesRequested { .. }).then(|| {
-        let note_run_edit = run.id.clone();
-        let note_run_submit = run.id.clone();
-        let placeholder = tr_ref(language, "Optional extra guidance for rework…");
-        row().w_full().pt(2.0).child(
-            TextInput::new(&s.orchestration.rework_note)
-                .placeholder(placeholder)
-                .width(None)
-                .on_edit(move |s: &mut UiState| {
-                    s.orchestration.rework_note_run = Some(note_run_edit.clone());
-                    &mut s.orchestration.rework_note
-                })
-                .on_submit(move |s: &mut UiState, _: &mut Tx| {
-                    s.orchestration.rework_note_run = Some(note_run_submit.clone());
-                    continue_rework(s, &note_run_submit);
-                })
-                .build(k)
-                .key("mao-banner-rework-note")
-                .w_full(),
-        )
-    });
-
-    let mut inner = col()
-        .w_full()
-        .px(12.0)
-        .py(6.0)
-        .gap(5.0)
-        .fill(k.c.layer_01)
-        .child(header_bar)
-        .children(rework_note_row);
-
-    if run.expanded {
-        let mut drawer_body = col().w_full().gap(6.0).pt(4.0);
-        // 1. Signal-Cascade Routing & Live Quota Health Strip
-        if let Some(ref rd) = run.route_decision {
-            if !rd.reason.is_empty() || !rd.candidates.is_empty() {
-                let mut route_box = col()
-                    .w_full()
-                    .gap(5.0)
-                    .px(10.0)
-                    .py(7.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.border_weak.alpha(0.55));
-                if !rd.reason.is_empty() {
-                    route_box = route_box.child(
-                        text(format!(
-                            "{} ({}ms)",
-                            clean_one_line(&rd.reason),
-                            rd.latency_ms
-                        ))
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .single_line()
-                        .truncate(),
-                    );
-                }
-                if let Some(strip) = candidate_health_strip(s, k, &rd.candidates, "banner") {
-                    route_box = route_box.child(strip);
-                }
-                drawer_body = drawer_body.child(route_box);
-            }
-        }
-        if let Some(adv) = advisor_box_el(s, k, run, language, "banner") {
-            drawer_body = drawer_body.child(adv);
-        }
-        if let Some(subs) = subtasks_box_el(s, k, run, language, "banner") {
-            drawer_body = drawer_body.child(subs);
-        }
-
-        // 2. Selectable Findings List during ChangesRequested (review-in-the-loop)
-        if matches!(run.phase, MaoPhase::ChangesRequested { .. }) && !run.findings.is_empty() {
-            let excluded = s.orchestration.excluded_findings.get(&run.id);
-            let mut fbox = col()
-                .w_full()
-                .gap(2.0)
-                .px(8.0)
-                .py(5.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak.alpha(0.55));
-            for (fidx, f) in run.findings.iter().take(8).enumerate() {
-                let is_checked = excluded.is_none_or(|ex| !ex.contains(&fidx));
-                let rid = run.id.clone();
-                let sev_color = match f.severity.as_str() {
-                    "high" => k.c.danger.fg,
-                    "medium" => k.c.warning.fg,
-                    _ => k.c.text_muted,
-                };
-                fbox = fbox.child(
-                    row()
-                        .key(format!("mao-finding-{}-{fidx}", run.id))
-                        .w_full()
-                        .h(22.0)
-                        .px(4.0)
-                        .gap(6.0)
-                        .center_y()
-                        .on_press(move |s: &mut UiState| {
-                            toggle_finding_selected(s, &rid, fidx);
-                        })
-                        .child(
-                            text(if is_checked { "☑" } else { "☐" })
-                                .font(k.ty.small_medium)
-                                .color(if is_checked {
-                                    k.c.text_accent
-                                } else {
-                                    k.c.text_faint
-                                }),
-                        )
-                        .child(
-                            text(f.severity.to_ascii_uppercase())
-                                .font(k.ty.small_medium)
-                                .color(sev_color)
-                                .single_line(),
-                        )
-                        .child(
-                            text(format!("{} · {}", f.location, clean_one_line(&f.message)))
-                                .font(k.ty.small)
-                                .color(if is_checked {
-                                    k.c.text_base
-                                } else {
-                                    k.c.text_faint
-                                })
-                                .single_line()
-                                .truncate()
-                                .grow(1.0)
-                                .min_w(0.0),
-                        ),
-                );
-            }
-            drawer_body = drawer_body.child(fbox);
-        }
-
-        // 3. Lightweight borderless timeline inside one subtle container (no duplicate Coder summary box!).
-        if !run.steps.is_empty() {
-            let mut timeline_box = col()
-                .w_full()
-                .gap(2.0)
-                .px(10.0)
-                .py(6.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak.alpha(0.45));
-            let mut prev_detail: Option<String> = None;
-            for (idx, step) in run.steps.iter().rev().take(5).rev().enumerate() {
-                let title = format_step_title(s, &step.title);
-                let mut detail = clean_one_line(&step.detail);
-                if prev_detail.as_deref() == Some(detail.as_str()) {
-                    detail.clear();
-                } else if !detail.is_empty() {
-                    prev_detail = Some(detail.clone());
-                }
-                let coder_parent = (!run.coder_asid.is_empty()
-                    && !run.coder_asid.starts_with("new-"))
-                .then_some(run.coder_asid.as_str());
-                timeline_box = timeline_box.child(compact_timeline_row(
-                    k,
-                    idx,
-                    step,
-                    title,
-                    detail,
-                    coder_parent,
-                ));
-            }
-            drawer_body = drawer_body.child(timeline_box);
-        }
-
-        // 4. Compact drawer footer with secondary navigation links (keeps main top bar clean).
-        let mut footer_links = row().w_full().gap(6.0).center_y();
-        if is_reviewer_view && !run.coder_asid.starts_with("new-") {
-            let target = run.coder_asid.clone();
-            footer_links = footer_links.child(
-                Button::new(tr_ref(language, "Switch to coder"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| s.open_session(&target))
-                    .build(k)
-                    .key("mao-jump-coder"),
-            );
-        } else if let Some(ref rev_asid) = run.reviewer_asid {
-            if !rev_asid.starts_with("new-") {
-                let coder_parent = run.coder_asid.clone();
-                let rev_target = rev_asid.clone();
-                let rev_agent = run.reviewer.agent.clone();
-                footer_links = footer_links.child(
-                    Button::new(tr_ref(language, "Switch to reviewer"))
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| {
-                            let parent = (!coder_parent.is_empty()
-                                && !coder_parent.starts_with("new-")
-                                && coder_parent != rev_target)
-                                .then_some(coder_parent.as_str());
-                            s.remember_subagent_context_with_agent(
-                                &rev_target,
-                                parent,
-                                (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
-                            );
-                            if let Some(parent) = parent {
-                                s.open_detail(parent, &rev_target);
-                            } else {
-                                s.open_session(&rev_target);
-                            }
-                        })
-                        .build(k)
-                        .key("mao-jump-reviewer"),
-                );
-            }
-        }
-        footer_links = footer_links.child(el().grow(1.0)).child(
-            Button::new(tr_ref(language, "MAO window"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut UiState| s.open_plugin_drawer("mao"))
-                .build(k)
-                .key("mao-banner-window"),
-        );
-        drawer_body = drawer_body.child(footer_links);
-
-        inner = inner
+    Some(
+        col()
+            .key(format!("mao-banner-{asid}-{}", run.id))
+            .w_full()
+            .child(bar)
             .child(
                 el().w_full()
                     .h(1.0)
-                    .fill(k.c.border_weak.alpha(0.45))
+                    .fill(k.c.border_weak.alpha(0.32))
                     .a11y_hidden(),
-            )
-            .child(
-                col()
-                    .key("mao-banner-drawer-scroll")
-                    .w_full()
-                    .max_h(210.0)
-                    .child(drawer_body)
-                    .scroll(rune::ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_bar(k),
-            );
-    }
-
-    Some(
-        col()
-            .key(format!("mao-banner-{}", run.id))
-            .w_full()
-            .child(inner)
-            .child(el().w_full().h(1.0).fill(k.c.border_weak).a11y_hidden()),
+            ),
     )
-}
-
-fn format_step_title(s: &UiState, raw: &str) -> String {
-    if let Some((prefix, tail)) = raw.rsplit_once(" · ") {
-        let trimmed = tail.trim();
-        if s.agents.iter().any(|a| a.id.eq_ignore_ascii_case(trimmed)) {
-            return format!("{prefix} · {}", s.agent_name(trimmed));
-        }
-    }
-    raw.to_string()
-}
-
-fn compact_timeline_row(
-    k: &Kit,
-    idx: usize,
-    step: &MaoStep,
-    title: String,
-    detail: String,
-    coder_parent: Option<&str>,
-) -> El {
-    let dot_color = match step.status {
-        "running" => k.c.text_accent,
-        "completed" => k.c.success.icon,
-        "warning" => k.c.warning.icon,
-        "failed" => k.c.danger.icon,
-        _ => k.c.text_faint,
-    };
-    let mut item = row()
-        .key(format!("mao-step-compact-{idx}-{}", step.round))
-        .w_full()
-        .h(22.0)
-        .px(2.0)
-        .gap(7.0)
-        .center_y()
-        .child(el().size(6.0, 6.0).radius(3.0).fill(dot_color))
-        .child(
-            text(title)
-                .font(k.ty.small_medium)
-                .color(k.c.text_base)
-                .single_line(),
-        );
-    if !detail.is_empty() {
-        item = item.child(
-            text(detail)
-                .font(k.ty.small)
-                .color(if step.status == "failed" {
-                    k.c.danger.fg
-                } else {
-                    k.c.text_muted
-                })
-                .single_line()
-                .truncate()
-                .grow(1.0)
-                .min_w(0.0),
-        );
-    }
-    if let Some(asid) = &step.asid {
-        if !asid.starts_with("new-") {
-            let target = asid.clone();
-            let is_child = matches!(step.kind, MaoStepKind::Review | MaoStepKind::Advisor);
-            let parent = coder_parent.map(str::to_owned);
-            item = item.on_press(move |s: &mut UiState| {
-                if is_child {
-                    s.remember_subagent_context(&target, parent.as_deref());
-                }
-                s.open_session(&target);
-            });
-        }
-    }
-    item
 }
 
 fn phase_summary_line(
@@ -4841,7 +4417,6 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
 fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
     let language = s.cfg.general.language;
-    let enabled = s.cfg.ui.mao.enabled;
     let coder_id = s.start_agent.clone();
     let reviewer = effective_reviewer(s, &coder_id);
     let max_rounds = s.cfg.ui.mao.max_rounds.clamp(1, 5);
@@ -4862,22 +4437,6 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
         .flex_wrap()
         .child(reviewer_menu)
         .child(
-            Button::new(if enabled {
-                tr_ref(language, "Auto-collaborate: On")
-            } else {
-                tr_ref(language, "Auto-collaborate: Off")
-            })
-            .variant(if enabled {
-                ButtonVariant::Neutral
-            } else {
-                ButtonVariant::GhostMuted
-            })
-            .control_size(ControlSize::Small)
-            .on_press(|s: &mut UiState| toggle_enabled(s, Slot::Start))
-            .build(k)
-            .key("mao-page-toggle"),
-        )
-        .child(
             Button::new(tr_ref(language, "New task"))
                 .variant(ButtonVariant::Submit)
                 .control_size(ControlSize::Small)
@@ -4894,17 +4453,17 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
     let line = if stacked { col() } else { row().center_y() };
     line.key("mao-head")
         .w_full()
-        .px(28.0)
-        .pt(24.0)
-        .pb(12.0)
-        .gap(if stacked { 12.0 } else { 20.0 })
+        .px(24.0)
+        .pt(20.0)
+        .pb(10.0)
+        .gap(if stacked { 10.0 } else { 18.0 })
         .child(
             col()
                 .key("mao-title")
                 .grow(if stacked { 0.0 } else { 1.0 })
                 .shrink()
                 .min_w(0.0)
-                .gap(4.0)
+                .gap(3.0)
                 .child(
                     row()
                         .w_full()
@@ -4915,8 +4474,8 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
                             text(tr_ref(language, "Collaborate"))
                                 .key("page-title")
                                 .font(TextStyle {
-                                    size: 22.0,
-                                    line_height: 28.0,
+                                    size: 20.0,
+                                    line_height: 26.0,
                                     ..k.ty.ui_medium
                                 })
                                 .color(k.c.text_base),
@@ -4940,39 +4499,92 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
 
 fn page_filters(s: &UiState, k: &Kit) -> El {
     let language = s.cfg.general.language;
-    let labels: Vec<String> = Filter::ALL
-        .iter()
-        .map(|f| {
-            let n = s.orchestration.grouped_sessions(*f).len();
-            if *f == Filter::All || n == 0 {
-                f.word(language).to_string()
+    let mut pills = row()
+        .key("mao-state-filter")
+        .gap(6.0)
+        .center_y()
+        .flex_wrap();
+    for f in Filter::ALL {
+        let count = s.orchestration.grouped_sessions(f).len();
+        let selected = s.orchestration.filter == f;
+        let attention = f == Filter::Review && count > 0;
+        let fill = if selected {
+            if attention {
+                k.c.warning.icon.alpha(0.18)
             } else {
-                format!("{} {n}", f.word(language))
+                k.c.layer_02.alpha(0.85)
             }
-        })
-        .collect();
-    let at = Filter::ALL
-        .iter()
-        .position(|f| *f == s.orchestration.filter);
+        } else if attention {
+            k.c.warning.icon.alpha(0.10)
+        } else {
+            k.c.layer_01.alpha(0.45)
+        };
+        let ink = if selected {
+            if attention {
+                k.c.warning.fg
+            } else {
+                k.c.text_base
+            }
+        } else if attention {
+            k.c.warning.fg
+        } else {
+            k.c.text_muted
+        };
+        let mut pill = row()
+            .key(format!("mao-filter-{f:?}"))
+            .h(28.0)
+            .px(10.0)
+            .gap(6.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(fill)
+            .cursor(rune::Cursor::Pointer)
+            .on_press(move |s: &mut UiState| {
+                s.orchestration.filter = f;
+            })
+            .child(
+                text(f.word(language))
+                    .font(if selected {
+                        k.ty.small_medium
+                    } else {
+                        k.ty.small
+                    })
+                    .color(ink)
+                    .single_line(),
+            );
+        if count > 0 && f != Filter::All {
+            pill = pill.child(
+                el().h(16.0)
+                    .px(5.0)
+                    .radius(k.radius.sm)
+                    .center()
+                    .fill(if attention {
+                        k.c.warning.icon.alpha(0.22)
+                    } else {
+                        k.c.text_base.alpha(0.08)
+                    })
+                    .child(
+                        text(count.to_string())
+                            .font(k.ty.caption())
+                            .color(if attention {
+                                k.c.warning.fg
+                            } else {
+                                k.c.text_faint
+                            }),
+                    ),
+            );
+        }
+        pills = pills.child(pill);
+    }
 
     row()
         .key("mao-filters")
         .w_full()
-        .px(28.0)
-        .pb(12.0)
+        .px(24.0)
+        .pb(10.0)
         .center_y()
         .gap(10.0)
-        .child(super::settings::segmented(
-            k,
-            "mao-state-filter",
-            tr_ref(language, "State"),
-            &labels,
-            at,
-            false,
-            |s: &mut UiState, i| {
-                s.orchestration.filter = Filter::ALL[i];
-            },
-        ))
+        .child(pills)
         .child(el().grow(1.0))
         .child(
             Button::new(tr_ref(language, "Refresh"))
@@ -5100,7 +4712,7 @@ fn page_list(
 ) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();
-    let mut rows = col().key("mao-rows").w_full().padding(14.0).gap(8.0);
+    let mut rows = col().key("mao-rows").w_full().padding(14.0).gap(6.0);
     for &(run, turn_count) in groups {
         let is_selected = selected_group_key == Some(run.session_group_key());
         let id = run.id.clone();
@@ -5114,7 +4726,7 @@ fn page_list(
             .w_full()
             .gap(8.0)
             .center_y()
-            .child(el().size(8.0, 8.0).radius(4.0).fill(accent))
+            .child(el().size(7.0, 7.0).radius(3.5).fill(accent))
             .child(
                 text(session_title)
                     .font(k.ty.ui_medium)
@@ -5125,116 +4737,86 @@ fn page_list(
             )
             .child(phase_badge(k, &run.phase, language));
 
-        let goal_line = text(concise_excerpt(&run.goal, 88))
+        let status_summary = if high_count > 0 && run.needs_attention() {
+            format!("{high_count} {}", tr_ref(language, "high priority"))
+        } else if run.is_active() {
+            let live = inspect_agent_live(
+                s,
+                k,
+                Some(run.coder_asid.as_str()),
+                matches!(run.phase, MaoPhase::Coding { .. }),
+                language,
+            );
+            if !run.subtasks.is_empty() {
+                let done = run
+                    .subtasks
+                    .iter()
+                    .filter(|t| matches!(t.state.as_str(), "done" | "idle_unconfirmed"))
+                    .count();
+                format!(
+                    "{lead_name} · {} {done}/{}",
+                    tr_ref(language, "Subtasks"),
+                    run.subtasks.len()
+                )
+            } else {
+                format!("{lead_name} · {}", live.activity_line)
+            }
+        } else if !run.files.is_empty() {
+            format!(
+                "{} {} · +{adds} -{dels}",
+                run.files.len(),
+                tr_ref(language, "files")
+            )
+        } else if let MaoPhase::Failed { error } = &run.phase {
+            humanize_failure_reason(run, error, language)
+        } else {
+            concise_excerpt(&run.goal, 82)
+        };
+
+        let status_line = text(clean_one_line(&status_summary))
             .font(k.ty.small)
-            .color(k.c.text_muted)
+            .color(if high_count > 0 && run.needs_attention() {
+                k.c.danger.fg
+            } else if matches!(run.phase, MaoPhase::ChangesRequested { .. }) {
+                k.c.warning.fg
+            } else {
+                k.c.text_muted
+            })
             .single_line()
             .truncate()
             .w_full();
 
-        let lead_chip = row()
-            .px(7.0)
-            .py(3.0)
-            .gap(5.0)
-            .center_y()
-            .radius(k.radius.sm)
-            .fill(k.c.layer_02)
-            .child(agents::mark(&run.coder.agent, 12.0, s.dark))
-            .child(
-                text(lead_name)
-                    .font(k.ty.small)
-                    .color(k.c.text_base)
-                    .single_line(),
-            );
-
-        let signal_chip = if high_count > 0 && run.needs_attention() {
-            Some(
-                row()
-                    .px(7.0)
-                    .py(3.0)
-                    .radius(k.radius.sm)
-                    .fill(k.c.danger.icon.alpha(0.12))
-                    .border(1.0, k.c.danger.icon.alpha(0.32))
-                    .child(
-                        text(format!(
-                            "{high_count} {}",
-                            tr_ref(language, "high priority")
-                        ))
-                        .font(k.ty.small_medium)
-                        .color(k.c.danger.fg)
-                        .single_line(),
-                    ),
-            )
-        } else if !run.files.is_empty() {
-            Some(
-                row()
-                    .px(7.0)
-                    .py(3.0)
-                    .gap(4.0)
-                    .radius(k.radius.sm)
-                    .fill(k.c.layer_02)
-                    .child(
-                        text(format!("{} {}", run.files.len(), tr_ref(language, "files")))
-                            .font(k.ty.small)
-                            .color(k.c.text_muted)
-                            .single_line(),
-                    )
-                    .child(
-                        text(format!("+{adds}"))
-                            .font(k.ty.small_medium)
-                            .color(k.c.success.fg)
-                            .single_line(),
-                    )
-                    .child(
-                        text(format!("-{dels}"))
-                            .font(k.ty.small_medium)
-                            .color(k.c.danger.fg)
-                            .single_line(),
-                    ),
-            )
-        } else if !run.findings.is_empty() {
-            Some(
-                row()
-                    .px(7.0)
-                    .py(3.0)
-                    .radius(k.radius.sm)
-                    .fill(k.c.warning.icon.alpha(0.12))
-                    .child(
-                        text(format!(
-                            "{} {}",
-                            run.findings.len(),
-                            tr_ref(language, "issues")
-                        ))
-                        .font(k.ty.small_medium)
-                        .color(k.c.warning.fg)
-                        .single_line(),
-                    ),
-            )
-        } else {
-            None
-        };
-
+        let mut meta_parts = Vec::with_capacity(3);
+        if !run.computer.trim().is_empty() {
+            meta_parts.push(s.computer_short_name(&run.computer));
+        }
+        if let Some(dir) = std::path::Path::new(&run.cwd)
+            .file_name()
+            .map(|n| n.to_string_lossy().into_owned())
+            .filter(|n| !n.is_empty())
+        {
+            meta_parts.push(dir);
+        }
+        if turn_count > 1 {
+            meta_parts.push(format!("{turn_count} {}", tr_ref(language, "turns")));
+        }
         let meta = row()
             .w_full()
             .gap(6.0)
             .center_y()
-            .flex_wrap()
-            .child(lead_chip)
-            .children(signal_chip)
-            .children((turn_count > 1).then(|| {
-                Badge::new(format!("{turn_count} {}", tr_ref(language, "turns")))
-                    .variant(BadgeVariant::Subtle)
-                    .build(k)
-            }))
-            .children(
-                run.route_decision
-                    .as_ref()
-                    .and_then(|d| route_badge_el(k, d, language)),
+            .child(agents::mark(&run.coder.agent, 11.0, s.dark))
+            .child(
+                text(meta_parts.join(" · "))
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .single_line()
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
             )
-            .child(el().grow(1.0))
             .child(
                 text(ago(run.updated_ms, now, language))
-                    .font(k.ty.small)
+                    .font(k.ty.caption())
                     .color(k.c.text_faint),
             );
 
@@ -5242,38 +4824,32 @@ fn page_list(
         let mut row_card = col()
             .key(format!("mao-row-{}", run.session_group_key()))
             .w_full()
-            .padding(13.0)
-            .gap(7.0)
+            .px(12.0)
+            .py(11.0)
+            .gap(5.0)
             .radius(k.radius.lg)
-            .border(
-                1.0,
-                if is_selected {
-                    c0.alpha(0.35)
-                } else {
-                    k.c.border_weak.alpha(0.55)
-                },
-            )
+            .cursor(rune::Cursor::Pointer)
             .on_press(move |s: &mut UiState| {
                 s.orchestration.selected_run = Some(id.clone());
                 s.orchestration.finding_severity_filter = None;
             })
             .child(header)
-            .child(goal_line)
+            .child(status_line)
             .child(meta);
         if is_selected {
             row_card = row_card.linear_gradient(
                 std::f32::consts::FRAC_PI_2,
-                [(0.0, c0.alpha(0.16)), (1.0, c1.alpha(0.08))],
+                [(0.0, c0.alpha(0.18)), (1.0, c1.alpha(0.10))],
             );
         } else {
-            row_card = row_card.fill(k.c.layer_01.alpha(0.60));
+            row_card = row_card.fill(k.c.layer_01.alpha(0.52));
         }
         rows = rows.child(row_card);
     }
     col()
         .key("mao-list")
         .w(0.0)
-        .grow(0.36)
+        .grow(0.35)
         .min_w(260.0)
         .h_full()
         .min_h(0.0)
@@ -5289,128 +4865,6 @@ fn page_list(
                 })
                 .scroll_bar(k),
         )
-}
-
-#[allow(clippy::too_many_arguments)]
-fn agent_live_card(
-    s: &UiState,
-    k: &Kit,
-    role_title: &'static str,
-    role: &MaoRole,
-    asid: Option<&str>,
-    parent_asid: Option<&str>,
-    live: &AgentLiveSnapshot,
-    language: Language,
-    key_prefix: &str,
-) -> El {
-    let agent_name = s.agent_name(&role.agent);
-    let (model_ref, model_display) = match &role.model {
-        Some(m) => {
-            let d = catalog_for_agent(s, &role.agent)
-                .and_then(|v| catalog_model_info(v, m))
-                .map(|i| i.name.as_str());
-            (Some(m.clone()), d)
-        }
-        None => (None, None),
-    };
-    let model_text = model_ref
-        .as_ref()
-        .map(|m| {
-            let name = format_model_name(m, "Default", model_display);
-            match m.variant.as_deref() {
-                Some(v) => format!("{name} · {}", readable_catalog_id(v)),
-                None => name,
-            }
-        })
-        .unwrap_or_else(|| tr(language, "Agent default model"));
-
-    let mut card = col()
-        .key(format!("mao-agent-card-{key_prefix}"))
-        .padding(12.0)
-        .gap(6.0)
-        .radius(k.radius.md)
-        .fill(k.c.layer_01)
-        .border(
-            1.0,
-            if live.waiting_attention {
-                k.c.warning.icon.alpha(0.6)
-            } else if live.is_busy {
-                k.c.bg_accent.alpha(0.45)
-            } else {
-                k.c.border_weak
-            },
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .center_y()
-                .child(agents::mark(&role.agent, 15.0, s.dark))
-                .child(
-                    text(format!("{role_title} · {agent_name}"))
-                        .font(k.ty.ui_medium)
-                        .color(k.c.text_base)
-                        .grow(1.0)
-                        .min_w(0.0)
-                        .truncate(),
-                )
-                .child(el().size(7.0, 7.0).radius(3.5).fill(live.dot_color))
-                .child(
-                    text(live.status_label.clone())
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_muted),
-                ),
-        )
-        .child(
-            text(model_text)
-                .font(k.ty.small)
-                .color(k.c.text_faint)
-                .truncate(),
-        )
-        .child(
-            text(live.activity_line.clone())
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-        );
-
-    if let Some(target_id) = asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) {
-        let target = target_id.to_string();
-        let parent = parent_asid
-            .filter(|id| !id.is_empty() && !id.starts_with("new-") && *id != target_id)
-            .map(str::to_owned);
-        let child_agent = role.agent.clone();
-        card = card.child(
-            row().w_full().pt(2.0).child(
-                Button::new(if live.waiting_attention {
-                    tr_ref(language, "Review action")
-                } else {
-                    tr_ref(language, "Enter session")
-                })
-                .variant(if live.waiting_attention {
-                    ButtonVariant::Neutral
-                } else {
-                    ButtonVariant::GhostMuted
-                })
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| {
-                    if let Some(parent) = parent.as_deref() {
-                        s.remember_subagent_context_with_agent(
-                            &target,
-                            Some(parent),
-                            (!child_agent.is_empty()).then_some(child_agent.as_str()),
-                        );
-                    }
-                    s.open_session(&target);
-                })
-                .build(k)
-                .key(format!("mao-agent-open-{key_prefix}")),
-            ),
-        );
-    }
-
-    card
 }
 
 struct FileDirGroup<'a> {
@@ -5449,127 +4903,6 @@ fn group_files_by_dir(files: &[MaoDeliverableFile]) -> Vec<FileDirGroup<'_>> {
             })
         })
         .collect()
-}
-
-fn progress_stepper(k: &Kit, run: &MaoRun, code_task: bool, language: Language) -> El {
-    let reviewer_failed =
-        matches!(&run.phase, MaoPhase::Failed { error } if is_reviewer_failure(run, error));
-    let exec_step = match &run.phase {
-        MaoPhase::Coding { round } => (
-            if *round > 1 {
-                format!("{} #{round}", tr_ref(language, "Rework"))
-            } else {
-                tr(language, "Executing")
-            },
-            "running",
-        ),
-        MaoPhase::Failed { .. } if !reviewer_failed => (tr(language, "Interrupted"), "failed"),
-        MaoPhase::Cancelled => (tr(language, "Stopped"), "idle"),
-        _ => (tr(language, "Done"), "completed"),
-    };
-    let review_step = match &run.phase {
-        MaoPhase::Reviewing { round } => (
-            format!("{} {round}/{}", tr_ref(language, "Pass"), run.max_rounds),
-            "running",
-        ),
-        MaoPhase::Approved { .. } if run.skip_review && !code_task => {
-            (tr(language, "Fast path"), "completed")
-        }
-        MaoPhase::Approved { round, .. } => (
-            format!("{} #{round}", tr_ref(language, "Passed")),
-            "completed",
-        ),
-        MaoPhase::ChangesRequested { round, .. } => (
-            format!("{} {round}/{}", tr_ref(language, "Pass"), run.max_rounds),
-            "warning",
-        ),
-        MaoPhase::Failed { .. } if reviewer_failed => (
-            format!(
-                "{} · {}/{}",
-                tr_ref(language, "Interrupted"),
-                run.round,
-                run.max_rounds
-            ),
-            "failed",
-        ),
-        MaoPhase::Coding { round } if *round > 1 => (
-            format!("{} {}/{}", tr_ref(language, "Pass"), round, run.max_rounds),
-            "warning",
-        ),
-        _ => (tr(language, "Pending"), "idle"),
-    };
-    let outcome_step = match &run.phase {
-        MaoPhase::Approved { .. } => (tr(language, "Approved"), "completed"),
-        MaoPhase::ChangesRequested { .. } | MaoPhase::Failed { .. } => {
-            (tr(language, "Needs decision"), "warning")
-        }
-        MaoPhase::Cancelled => (tr(language, "Stopped"), "idle"),
-        MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => {
-            (tr(language, "In progress"), "idle")
-        }
-    };
-
-    let steps = [
-        ("1", tr_ref(language, "Execute"), exec_step.0, exec_step.1),
-        (
-            "2",
-            tr_ref(language, "Review"),
-            review_step.0,
-            review_step.1,
-        ),
-        (
-            "3",
-            tr_ref(language, "Outcome"),
-            outcome_step.0,
-            outcome_step.1,
-        ),
-    ];
-
-    let mut bar = row()
-        .key("mao-stepper")
-        .w_full()
-        .gap(6.0)
-        .center_y()
-        .flex_wrap();
-    for (idx, (num, label, detail, status)) in steps.into_iter().enumerate() {
-        let (fill, border, ink) = gate_status_colors(k, status);
-        let dot = match status {
-            "completed" => k.c.success.icon,
-            "running" => k.c.bg_accent,
-            "warning" => k.c.warning.icon,
-            "failed" => k.c.danger.icon,
-            _ => k.c.text_faint,
-        };
-        if idx > 0 {
-            bar = bar.child(el().w(14.0).h(1.0).fill(k.c.border_weak).a11y_hidden());
-        }
-        bar = bar.child(
-            row()
-                .key(format!("mao-step-pill-{idx}"))
-                .px(9.0)
-                .py(5.0)
-                .gap(6.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(fill)
-                .border(1.0, border)
-                .child(
-                    el().size(16.0, 16.0)
-                        .radius(8.0)
-                        .fill(dot.alpha(0.18))
-                        .center()
-                        .child(text(num).font(k.ty.small_medium).color(dot)),
-                )
-                .child(
-                    text(label)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(text(detail).font(k.ty.small).color(ink).single_line()),
-        );
-    }
-    bar
 }
 
 fn detail_headline(
@@ -5649,7 +4982,370 @@ fn detail_headline(
     }
 }
 
+/// Vertical orchestration pipeline rail: Lead -> (optional parallel Subtasks) -> Reviewer.
+/// Replaces rigid 3-pill steppers and oversized empty half-width agent boxes.
+fn pipeline_rail(
+    s: &UiState,
+    k: &Kit,
+    run: &MaoRun,
+    coder_live: &AgentLiveSnapshot,
+    rev_live: &AgentLiveSnapshot,
+    language: Language,
+) -> El {
+    let lead_name = s.agent_name(&run.coder.agent);
+    let lead_model = role_model_short(s, &run.coder);
+    let rev_name = s.agent_name(&run.reviewer.agent);
+    let rev_model = role_model_short(s, &run.reviewer);
+    let reviewer_failed =
+        matches!(&run.phase, MaoPhase::Failed { error } if is_reviewer_failure(run, error));
+
+    let lead_dot = match &run.phase {
+        MaoPhase::Coding { .. } => k.c.text_accent,
+        MaoPhase::Failed { .. } if !reviewer_failed => k.c.danger.icon,
+        MaoPhase::Cancelled => k.c.text_faint,
+        _ => k.c.success.icon,
+    };
+    let lead_open_asid = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
+        .then(|| run.coder_asid.clone());
+    let lead_title = match lead_model {
+        Some(m) => format!("{} · {lead_name} · {m}", tr_ref(language, "Lead")),
+        None => format!("{} · {lead_name}", tr_ref(language, "Lead")),
+    };
+    let lead_computer =
+        (!run.computer.trim().is_empty()).then(|| s.computer_short_name(&run.computer));
+
+    let mut lead_row = row()
+        .key("mao-rail-lead")
+        .w_full()
+        .px(12.0)
+        .py(9.0)
+        .gap(10.0)
+        .center_y()
+        .radius(k.radius.lg)
+        .fill(k.c.layer_01.alpha(0.55))
+        .child(el().size(8.0, 8.0).radius(4.0).fill(lead_dot))
+        .child(agents::mark(&run.coder.agent, 14.0, s.dark))
+        .child(
+            col()
+                .grow(1.0)
+                .min_w(0.0)
+                .gap(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(6.0)
+                        .center_y()
+                        .child(
+                            text(lead_title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .single_line()
+                                .truncate(),
+                        )
+                        .children(lead_computer.map(|comp| {
+                            el().px(5.0)
+                                .py(1.0)
+                                .radius(k.radius.sm)
+                                .fill(k.c.text_base.alpha(0.07))
+                                .child(
+                                    text(comp)
+                                        .font(k.ty.caption())
+                                        .color(k.c.text_faint)
+                                        .single_line(),
+                                )
+                        })),
+                )
+                .child(
+                    text(format!(
+                        "{} · {}",
+                        coder_live.status_label, coder_live.activity_line
+                    ))
+                    .font(k.ty.caption())
+                    .color(k.c.text_muted)
+                    .single_line()
+                    .truncate(),
+                ),
+        );
+    if let Some(asid) = lead_open_asid {
+        lead_row = lead_row.child(
+            Button::new(tr_ref(language, "Open"))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut UiState| s.open_session(&asid))
+                .build(k)
+                .key("mao-rail-lead-open"),
+        );
+    }
+
+    let mut rail = col()
+        .key("mao-pipeline-rail")
+        .w_full()
+        .gap(6.0)
+        .child(lead_row);
+
+    // Parallel / delegated subtasks indented under Lead when present.
+    if !run.subtasks.is_empty() {
+        let mut sub_col = col().key("mao-rail-subtasks").w_full().pl(18.0).gap(4.0);
+        let coder_parent = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
+            .then_some(run.coder_asid.as_str());
+        for (idx, sub) in run.subtasks.iter().enumerate() {
+            let sub_dot = match sub.state.as_str() {
+                "working" | "dispatching" => k.c.text_accent,
+                "done" | "idle_unconfirmed" => k.c.success.icon,
+                "waiting" => k.c.warning.icon,
+                "failed" => k.c.danger.icon,
+                _ => k.c.text_faint,
+            };
+            let agent_id = sub.agent_id.as_deref().unwrap_or(&run.coder.agent);
+            let sub_agent_name = s.agent_name(agent_id);
+            let sub_detail = sub
+                .progress
+                .as_deref()
+                .or(sub.summary.as_deref())
+                .map(clean_one_line)
+                .filter(|d| !d.is_empty())
+                .unwrap_or_else(|| sub.state.clone());
+            let mut sub_row = row()
+                .key(format!("mao-rail-sub-{idx}"))
+                .w_full()
+                .px(10.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(k.c.layer_01.alpha(0.42))
+                .child(el().size(6.0, 6.0).radius(3.0).fill(sub_dot))
+                .child(agents::mark(agent_id, 12.0, s.dark))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(1.0)
+                        .child(
+                            row()
+                                .w_full()
+                                .gap(6.0)
+                                .center_y()
+                                .children(sub.machine.as_deref().filter(|m| !m.is_empty()).map(
+                                    |m| {
+                                        el().px(5.0)
+                                            .py(1.0)
+                                            .radius(k.radius.sm)
+                                            .fill(k.c.text_base.alpha(0.07))
+                                            .child(
+                                                text(s.computer_short_name(m))
+                                                    .font(k.ty.caption())
+                                                    .color(k.c.text_faint)
+                                                    .single_line(),
+                                            )
+                                    },
+                                ))
+                                .child(
+                                    text(format!("{sub_agent_name} · {}", sub.title))
+                                        .font(k.ty.small_medium)
+                                        .color(k.c.text_base)
+                                        .single_line()
+                                        .truncate()
+                                        .grow(1.0)
+                                        .min_w(0.0),
+                                ),
+                        )
+                        .child(
+                            text(sub_detail)
+                                .font(k.ty.caption())
+                                .color(k.c.text_muted)
+                                .single_line()
+                                .truncate(),
+                        ),
+                );
+            if let Some(ref sub_asid) = sub.asid {
+                if !sub_asid.is_empty() && !sub_asid.starts_with("new-") {
+                    let target = sub_asid.clone();
+                    let parent = coder_parent.map(str::to_string);
+                    let agent_owned = agent_id.to_string();
+                    sub_row = sub_row.child(
+                        Button::new(tr_ref(language, "Open"))
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut UiState| {
+                                s.remember_subagent_context_with_agent(
+                                    &target,
+                                    parent.as_deref(),
+                                    Some(agent_owned.as_str()),
+                                );
+                                if let Some(ref p) = parent {
+                                    s.open_detail(p, &target);
+                                } else {
+                                    s.open_session(&target);
+                                }
+                            })
+                            .build(k)
+                            .key(format!("mao-rail-sub-open-{idx}")),
+                    );
+                }
+            }
+            sub_col = sub_col.child(sub_row);
+        }
+        rail = rail.child(sub_col);
+    }
+
+    // Reviewer node: ultra-quiet 1-line preview before review starts; expanded active/completed node once started.
+    let reviewer_started = run.reviewer_asid.is_some()
+        || matches!(
+            run.phase,
+            MaoPhase::Reviewing { .. }
+                | MaoPhase::ChangesRequested { .. }
+                | MaoPhase::Approved { .. }
+        )
+        || reviewer_failed;
+    let rev_title = match rev_model {
+        Some(m) => format!("{} · {rev_name} · {m}", tr_ref(language, "Reviewer")),
+        None => format!("{} · {rev_name}", tr_ref(language, "Reviewer")),
+    };
+    if !reviewer_started {
+        rail = rail.child(
+            row()
+                .key("mao-rail-reviewer-next")
+                .w_full()
+                .px(12.0)
+                .py(7.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.30))
+                .child(el().size(7.0, 7.0).radius(3.5).border(1.0, k.c.text_faint))
+                .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
+                .child(
+                    text(if run.skip_review {
+                        format!(
+                            "{rev_title} · {}",
+                            tr_ref(language, "Skipped for lightweight query")
+                        )
+                    } else {
+                        format!(
+                            "{rev_title} · {} {}R",
+                            tr_ref(language, "Next · max"),
+                            run.max_rounds
+                        )
+                    })
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .single_line()
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+                ),
+        );
+    } else if !(run.skip_review && run.reviewer_asid.is_none() && run.files.is_empty()) {
+        let rev_dot = match &run.phase {
+            MaoPhase::Reviewing { .. } => k.c.text_accent,
+            MaoPhase::Approved { .. } => k.c.success.icon,
+            MaoPhase::ChangesRequested { .. } => k.c.warning.icon,
+            MaoPhase::Failed { .. } if reviewer_failed => k.c.danger.icon,
+            _ => k.c.text_faint,
+        };
+        let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
+            format!("{} · {}", rev_live.status_label, rev_live.activity_line)
+        } else if !run.findings.is_empty() {
+            format!(
+                "{} {} · {}",
+                run.findings.len(),
+                tr_ref(language, "issues"),
+                phase_summary_line(run, &lead_name, &rev_name, language)
+            )
+        } else {
+            phase_summary_line(run, &lead_name, &rev_name, language)
+        };
+        let mut rev_row = row()
+            .key("mao-rail-reviewer")
+            .w_full()
+            .px(12.0)
+            .py(9.0)
+            .gap(10.0)
+            .center_y()
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.55))
+            .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
+            .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
+            .child(
+                col()
+                    .grow(1.0)
+                    .min_w(0.0)
+                    .gap(2.0)
+                    .child(
+                        text(rev_title)
+                            .font(k.ty.small_medium)
+                            .color(k.c.text_base)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .child(
+                        text(clean_one_line(&rev_subtitle))
+                            .font(k.ty.caption())
+                            .color(k.c.text_muted)
+                            .single_line()
+                            .truncate(),
+                    ),
+            );
+        if let Some(ref rev_asid) = run.reviewer_asid {
+            if !rev_asid.is_empty() && !rev_asid.starts_with("new-") {
+                let target = rev_asid.clone();
+                let parent = (!run.coder_asid.is_empty()
+                    && !run.coder_asid.starts_with("new-")
+                    && run.coder_asid != target)
+                    .then(|| run.coder_asid.clone());
+                let rev_agent = run.reviewer.agent.clone();
+                rev_row = rev_row.child(
+                    Button::new(tr_ref(language, "Open"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut UiState| {
+                            s.remember_subagent_context_with_agent(
+                                &target,
+                                parent.as_deref(),
+                                (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
+                            );
+                            if let Some(ref p) = parent {
+                                s.open_detail(p, &target);
+                            } else {
+                                s.open_session(&target);
+                            }
+                        })
+                        .build(k)
+                        .key("mao-rail-rev-open"),
+                );
+            }
+        }
+        rail = rail.child(rev_row);
+    }
+
+    rail
+}
+
 fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
+    let body = run_inspector(s, k, run, false);
+    col()
+        .key(format!("mao-detail-{}", run.id))
+        .w(0.0)
+        .grow(0.65)
+        .min_w(0.0)
+        .h_full()
+        .min_h(0.0)
+        .child(
+            col()
+                .key("mao-detail-scroll")
+                .w_full()
+                .grow(1.0)
+                .min_h(0.0)
+                .child(body)
+                .scroll(rune::ScrollSpec {
+                    stick_bottom: false,
+                })
+                .scroll_bar(k),
+        )
+}
+
+fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
     let language = s.cfg.general.language;
     let now = now_ms();
     let code_task = is_code_task(run);
@@ -5746,9 +5442,8 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             .w_full()
             .padding(8.0)
             .gap(4.0)
-            .radius(k.radius.md)
-            .fill(k.c.layer_01)
-            .border(1.0, k.c.border_weak);
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(0.65));
         for (idx, item) in session_turns.iter().take(10).enumerate() {
             let active = item.id == run.id;
             let id = item.id.clone();
@@ -5762,11 +5457,11 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                     .py(6.0)
                     .gap(8.0)
                     .center_y()
-                    .radius(k.radius.sm)
+                    .radius(k.radius.md)
                     .fill(if active {
-                        k.c.bg_accent.alpha(0.12)
+                        k.c.bg_accent.alpha(0.14)
                     } else {
-                        k.c.layer_02.alpha(0.5)
+                        k.c.layer_02.alpha(0.45)
                     })
                     .on_press(move |s: &mut UiState| {
                         s.orchestration.selected_run = Some(id.clone());
@@ -5804,11 +5499,11 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         drawer
     });
 
-    // Top detail header: session title + mode tag + compact turn nav + linear stepper.
+    // Top detail header: session title + turn nav + optional Overview jump in compact Dock window.
     let detail_header = col()
         .key("mao-detail-header")
         .w_full()
-        .gap(10.0)
+        .gap(8.0)
         .child(
             row()
                 .w_full()
@@ -5818,52 +5513,48 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                 .child(
                     text(session_title)
                         .font(TextStyle {
-                            size: 18.0,
-                            line_height: 24.0,
+                            size: if compact { 15.0 } else { 18.0 },
+                            line_height: if compact { 20.0 } else { 24.0 },
                             ..k.ty.ui_medium
                         })
                         .color(k.c.text_base)
                         .truncate()
                         .grow(1.0)
-                        .min_w(140.0),
+                        .min_w(120.0),
                 )
-                .child(
-                    Badge::new(if code_task {
-                        tr_ref(language, "Workspace task")
-                    } else {
-                        tr_ref(language, "General task")
-                    })
-                    .variant(BadgeVariant::Subtle)
-                    .build(k),
-                )
-                .children(turn_nav),
+                .children(turn_nav)
+                .children(compact.then(|| {
+                    Button::new(format!("{} ↗", tr_ref(language, "Overview")))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut UiState| {
+                            s.switch_plugin_surface("mao", crate::plugin::PluginSlot::Page)
+                        })
+                        .build(k)
+                        .key("mao-win-full")
+                })),
         )
-        .children(turn_drawer)
-        .child(progress_stepper(k, run, code_task, language));
+        .children(turn_drawer);
 
-    // Layer 1: Action / Decision Hero Card (first thing user sees).
-    let (hero_wash, hero_border, hero_ink) = match &run.phase {
+    // Layer 1: Clean borderless Status & Decision Hero Card (goal shown ONCE here).
+    let (hero_wash, hero_ink) = match &run.phase {
         MaoPhase::Approved { .. } => (
-            k.c.layer_01.mix(k.c.success.icon, 0.06),
-            k.c.success.icon.alpha(0.32),
+            k.c.layer_01.mix(k.c.success.icon, 0.08).alpha(0.75),
             k.c.success.fg,
         ),
         MaoPhase::Coding { .. } | MaoPhase::Reviewing { .. } => (
-            k.c.layer_01.mix(k.c.bg_accent, 0.06),
-            k.c.bg_accent.alpha(0.35),
+            k.c.layer_01.mix(k.c.bg_accent, 0.08).alpha(0.75),
             k.c.text_base,
         ),
         MaoPhase::ChangesRequested { .. } => (
-            k.c.layer_01.mix(k.c.warning.icon, 0.07),
-            k.c.warning.icon.alpha(0.36),
+            k.c.layer_01.mix(k.c.warning.icon, 0.10).alpha(0.80),
             k.c.warning.fg,
         ),
         MaoPhase::Failed { .. } => (
-            k.c.layer_01.mix(k.c.danger.icon, 0.06),
-            k.c.danger.icon.alpha(0.34),
+            k.c.layer_01.mix(k.c.danger.icon, 0.09).alpha(0.80),
             k.c.danger.fg,
         ),
-        MaoPhase::Cancelled => (k.c.layer_01, k.c.border_weak, k.c.text_muted),
+        MaoPhase::Cancelled => (k.c.layer_01.alpha(0.55), k.c.text_muted),
     };
     let excluded = s.orchestration.excluded_findings.get(&run.id);
     let selected_findings_count = run
@@ -5873,7 +5564,7 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         .filter(|(idx, _)| excluded.is_none_or(|ex| !ex.contains(idx)))
         .count();
 
-    let mut hero_actions = row().w_full().gap(8.0).center_y().flex_wrap();
+    let mut hero_actions = row().w_full().gap(6.0).center_y().flex_wrap();
     if actionable {
         let id_rework = run.id.clone();
         let id_approve = run.id.clone();
@@ -5952,16 +5643,20 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                 .key("mao-detail-advisor"),
         );
     }
-    if code_task {
+    if code_task && !run.files.is_empty() {
         if let Some(ref target) = diff_target {
             let t = target.clone();
             hero_actions = hero_actions.child(
-                Button::new(tr_ref(language, "View diff"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| open_run_diff(s, &t))
-                    .build(k)
-                    .key("mao-detail-diff"),
+                Button::new(format!(
+                    "{} ({})",
+                    tr_ref(language, "View diff"),
+                    run.files.len()
+                ))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut UiState| open_run_diff(s, &t))
+                .build(k)
+                .key("mao-detail-diff"),
             );
         }
     }
@@ -6009,14 +5704,19 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             .w_full()
     });
 
+    let elapsed_label = if run.is_active() {
+        format_elapsed_short(run.created_ms, now)
+    } else {
+        Some(ago(run.updated_ms, now, language))
+    };
+
     let hero_card = col()
         .key("mao-decision-card")
         .w_full()
-        .padding(16.0)
+        .padding(if compact { 12.0 } else { 15.0 })
         .gap(10.0)
         .radius(k.radius.lg)
         .fill(hero_wash)
-        .border(1.0, hero_border)
         .child(
             row()
                 .w_full()
@@ -6036,30 +5736,22 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                     .color(hero_ink)
                     .wrap()
                     .grow(1.0)
-                    .min_w(140.0),
+                    .min_w(120.0),
                 )
-                .children(
-                    run.route_decision
-                        .as_ref()
-                        .and_then(|d| route_badge_el(k, d, language)),
-                ),
+                .children(elapsed_label.map(|t| {
+                    text(t)
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                })),
         )
-        .child(
-            col()
+        .children((!run.goal.trim().is_empty()).then(|| {
+            text(concise_excerpt(&run.goal, 260))
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .wrap()
                 .w_full()
-                .px(10.0)
-                .py(8.0)
-                .radius(k.radius.md)
-                .fill(k.c.layer_01.alpha(0.82))
-                .border(1.0, k.c.border_weak.alpha(0.6))
-                .child(
-                    text(run.goal.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_base)
-                        .wrap()
-                        .w_full(),
-                ),
-        )
+        }))
         .children(failure_guidance.map(|msg| {
             text(msg)
                 .font(k.ty.small)
@@ -6594,48 +6286,10 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         .key("mao-trace-box")
         .w_full()
         .radius(k.radius.lg)
-        .fill(k.c.layer_01.alpha(0.72))
-        .border(1.0, k.c.border_weak)
+        .fill(k.c.layer_01.alpha(0.45))
         .child(trace_header);
 
     if trace_open {
-        let agents_pair = row()
-            .w_full()
-            .gap(10.0)
-            .flex_wrap()
-            .child(
-                agent_live_card(
-                    s,
-                    k,
-                    tr_ref(language, "Lead"),
-                    &run.coder,
-                    Some(run.coder_asid.as_str()),
-                    None,
-                    &coder_live,
-                    language,
-                    "coder",
-                )
-                .w(0.0)
-                .grow(1.0)
-                .min_w(180.0),
-            )
-            .child(
-                agent_live_card(
-                    s,
-                    k,
-                    tr_ref(language, "Reviewer"),
-                    &run.reviewer,
-                    run.reviewer_asid.as_deref(),
-                    Some(run.coder_asid.as_str()),
-                    &rev_live,
-                    language,
-                    "reviewer",
-                )
-                .w(0.0)
-                .grow(1.0)
-                .min_w(180.0),
-            );
-
         let route_panel = run.route_decision.as_ref().and_then(|rd| {
             if rd.reason.is_empty() && rd.candidates.is_empty() {
                 return None;
@@ -6646,8 +6300,7 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                 .padding(10.0)
                 .gap(6.0)
                 .radius(k.radius.md)
-                .fill(k.c.layer_02)
-                .border(1.0, k.c.border_weak.alpha(0.6));
+                .fill(k.c.layer_02.alpha(0.50));
             if !rd.reason.is_empty() {
                 box_col = box_col.child(
                     row()
@@ -6675,11 +6328,16 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
             Some(box_col)
         });
 
-        let mut steps_col = col().w_full().gap(6.0);
+        let mut steps_col = col().w_full().gap(4.0);
         let coder_parent = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
             .then_some(run.coder_asid.as_str());
         for (idx, step) in run.steps.iter().enumerate() {
-            steps_col = steps_col.child(step_row(k, idx, step, coder_parent));
+            // Avoid echoing the full user goal verbatim inside the step log.
+            let mut trimmed_step = step.clone();
+            if clean_one_line(&trimmed_step.detail) == clean_one_line(&run.goal) {
+                trimmed_step.detail.clear();
+            }
+            steps_col = steps_col.child(step_row(k, idx, &trimmed_step, coder_parent));
         }
 
         let raw_error_box = match &run.phase {
@@ -6690,8 +6348,7 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
                     .py(8.0)
                     .gap(3.0)
                     .radius(k.radius.md)
-                    .fill(k.c.layer_02)
-                    .border(1.0, k.c.danger.icon.alpha(0.28))
+                    .fill(k.c.layer_02.alpha(0.60))
                     .child(
                         text(tr_ref(language, "Technical detail"))
                             .font(k.ty.small_medium)
@@ -6710,21 +6367,19 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
 
         let trace_body = col()
             .w_full()
-            .px(14.0)
-            .pb(14.0)
+            .px(12.0)
+            .pb(12.0)
             .pt(2.0)
-            .gap(12.0)
-            .child(agents_pair)
+            .gap(10.0)
             .children(route_panel)
-            .children(subtasks_box_el(s, k, run, language, "detail"))
             .children(raw_error_box)
             .children((!run.steps.is_empty()).then(|| {
                 col()
                     .w_full()
-                    .gap(6.0)
+                    .gap(5.0)
                     .child(
                         text(tr_ref(language, "Pipeline timeline"))
-                            .font(k.ty.small_medium)
+                            .font(k.ty.caption())
                             .color(k.c.text_faint),
                     )
                     .child(steps_col)
@@ -6732,38 +6387,21 @@ fn page_detail(s: &UiState, k: &Kit, run: &MaoRun) -> El {
         trace_box = trace_box.child(trace_body);
     }
 
-    let content = col()
+    let rail = pipeline_rail(s, k, run, &coder_live, &rev_live, language);
+
+    col()
         .key(format!("mao-detail-body-{}", run.id))
         .w_full()
-        .padding(22.0)
-        .gap(14.0)
+        .padding(if compact { 12.0 } else { 20.0 })
+        .gap(if compact { 10.0 } else { 14.0 })
         .child(detail_header)
         .child(hero_card)
+        .child(rail)
         .children(advisor_box_el(s, k, run, language, "detail"))
         .children(findings_section)
         .children(files_box)
         .children(summaries_row)
-        .child(trace_box);
-
-    col()
-        .key(format!("mao-detail-{}", run.id))
-        .w(0.0)
-        .grow(0.64)
-        .min_w(0.0)
-        .h_full()
-        .min_h(0.0)
-        .child(
-            col()
-                .key("mao-detail-scroll")
-                .w_full()
-                .grow(1.0)
-                .min_h(0.0)
-                .child(content)
-                .scroll(rune::ScrollSpec {
-                    stick_bottom: false,
-                })
-                .scroll_bar(k),
-        )
+        .child(trace_box)
 }
 
 fn add_pool_entry(s: &mut UiState, entry: MaoRoleConfig) {
@@ -7278,7 +6916,6 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
 }
 
 fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let language = s.cfg.general.language;
     let toggle_slot = if s.selected.is_some() {
         Slot::Session
     } else {
@@ -7288,24 +6925,28 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let toggle_asid = slot_asid(s, toggle_slot);
     let reviewer = effective_reviewer_for(s, &coder_id, toggle_asid);
     let max_rounds = effective_max_rounds(s, toggle_asid);
-    let run = s
+    let active_session_run = s
         .selected
         .as_deref()
-        .and_then(|asid| s.orchestration.run_for_session(asid))
-        .or_else(|| {
-            s.orchestration
-                .selected_run
-                .as_deref()
-                .and_then(|id| s.orchestration.runs.iter().find(|r| r.id == id))
-        })
-        .or_else(|| s.orchestration.runs.last());
+        .and_then(|asid| s.orchestration.run_for_session(asid));
+    let selected_run = s
+        .orchestration
+        .selected_run
+        .as_deref()
+        .and_then(|id| s.orchestration.runs.iter().find(|r| r.id == id));
+    // Follow the focused session automatically, while honoring turn navigation
+    // within the same session (or an explicitly picked run when on Home).
+    let run = match (active_session_run, selected_run) {
+        (Some(active), Some(sel)) if sel.session_group_key() == active.session_group_key() => {
+            Some(sel)
+        }
+        (Some(active), _) => Some(active),
+        (None, Some(sel)) => Some(sel),
+        (None, None) => s.orchestration.runs.last(),
+    };
 
-    let mut content = col()
-        .key("mao-window-body")
-        .w_full()
-        .padding(14.0)
-        .gap(12.0)
-        .child(reviewer_config_menu(
+    let mut content = col().key("mao-window-body").w_full().gap(4.0).child(
+        row().w_full().px(12.0).pt(12.0).child(reviewer_config_menu(
             s,
             k,
             layer,
@@ -7314,226 +6955,11 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             &reviewer,
             max_rounds,
             Placement::BottomStart,
-        ));
+        )),
+    );
 
     if let Some(run) = run {
-        let session_title = session_display_title(s, run);
-        let coder_name = s.agent_name(&run.coder.agent);
-        let reviewer_name = s.agent_name(&run.reviewer.agent);
-        let coder_live = inspect_agent_live(
-            s,
-            k,
-            Some(run.coder_asid.as_str()),
-            matches!(run.phase, MaoPhase::Coding { .. }),
-            language,
-        );
-        let rev_live = inspect_agent_live(
-            s,
-            k,
-            run.reviewer_asid.as_deref(),
-            matches!(run.phase, MaoPhase::Reviewing { .. }),
-            language,
-        );
-
-        let mut gates = row().w_full().gap(6.0).flex_wrap();
-        for (i, gate) in quality_gates_for_run(run, language).into_iter().enumerate() {
-            let (fill, border, ink) = gate_status_colors(k, gate.status);
-            gates = gates.child(
-                col()
-                    .key(format!("mao-win-gate-{i}"))
-                    .grow(1.0)
-                    .min_w(120.0)
-                    .px(8.0)
-                    .py(6.0)
-                    .gap(2.0)
-                    .radius(k.radius.sm)
-                    .fill(fill)
-                    .border(1.0, border)
-                    .child(text(gate.title).font(k.ty.small).color(ink.alpha(0.85)))
-                    .child(text(gate.detail).font(k.ty.small_medium).color(ink)),
-            );
-        }
-
-        let mut steps_col = col().w_full().gap(4.0);
-        let coder_parent = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
-            .then_some(run.coder_asid.as_str());
-        for (idx, step) in run.steps.iter().rev().take(6).rev().enumerate() {
-            steps_col = steps_col.child(step_row(k, idx, step, coder_parent));
-        }
-
-        let mut win_header = row()
-            .w_full()
-            .gap(6.0)
-            .center_y()
-            .flex_wrap()
-            .child(phase_badge(k, &run.phase, language))
-            .children(
-                run.route_decision
-                    .as_ref()
-                    .and_then(|d| route_badge_el(k, d, language)),
-            )
-            .child(el().grow(1.0));
-        if run.id.starts_with("o_") && !run.advisor_running {
-            let id_adv = run.id.clone();
-            win_header = win_header.child(
-                Button::new(tr_ref(language, "Ask Advisor"))
-                    .variant(ButtonVariant::Neutral)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| ask_gateway_advisor(s, &id_adv, None))
-                    .build(k)
-                    .key("mao-win-advisor"),
-            );
-        }
-        win_header = win_header.child(
-            Button::new(tr_ref(language, "Overview"))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut UiState| {
-                    s.switch_plugin_surface("mao", crate::plugin::PluginSlot::Page)
-                })
-                .build(k)
-                .key("mao-win-full"),
-        );
-
-        let health_strip = run
-            .route_decision
-            .as_ref()
-            .and_then(|rd| candidate_health_strip(s, k, &rd.candidates, "win"));
-
-        content = content
-            .child(win_header)
-            .child(
-                col()
-                    .w_full()
-                    .gap(2.0)
-                    .child(
-                        text(format!(
-                            "{} · {session_title}",
-                            tr_ref(language, "Lead session")
-                        ))
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_faint)
-                        .truncate(),
-                    )
-                    .child(
-                        text(run.goal.clone())
-                            .font(k.ty.ui_medium)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full(),
-                    ),
-            )
-            .child(
-                text(phase_summary_line(
-                    run,
-                    &coder_name,
-                    &reviewer_name,
-                    language,
-                ))
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
-            )
-            .children(health_strip)
-            .children(advisor_box_el(s, k, run, language, "win"))
-            .children(subtasks_box_el(s, k, run, language, "win"))
-            .child(
-                col()
-                    .w_full()
-                    .gap(8.0)
-                    .child(
-                        agent_live_card(
-                            s,
-                            k,
-                            tr_ref(language, "Coder"),
-                            &run.coder,
-                            Some(run.coder_asid.as_str()),
-                            None,
-                            &coder_live,
-                            language,
-                            "win-coder",
-                        )
-                        .w_full(),
-                    )
-                    .child(
-                        agent_live_card(
-                            s,
-                            k,
-                            tr_ref(language, "Reviewer"),
-                            &run.reviewer,
-                            run.reviewer_asid.as_deref(),
-                            Some(run.coder_asid.as_str()),
-                            &rev_live,
-                            language,
-                            "win-reviewer",
-                        )
-                        .w_full(),
-                    ),
-            )
-            .child(gates)
-            .children((!run.files.is_empty()).then(|| {
-                let mut files_col = col()
-                    .w_full()
-                    .padding(10.0)
-                    .gap(4.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(
-                        text(tr_ref(language, "Changed files"))
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_faint),
-                    );
-                for file in run.files.iter().take(8) {
-                    files_col = files_col.child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .child(
-                                text(file.path.clone())
-                                    .font(k.ty.mono)
-                                    .color(k.c.text_base)
-                                    .truncate()
-                                    .grow(1.0)
-                                    .min_w(0.0),
-                            )
-                            .child(
-                                text(format!("+{}", file.additions))
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.success.fg),
-                            )
-                            .child(
-                                text(format!("-{}", file.deletions))
-                                    .font(k.ty.small_medium)
-                                    .color(k.c.danger.fg),
-                            ),
-                    );
-                }
-                files_col
-            }))
-            .children((!run.review_summary.is_empty()).then(|| {
-                col()
-                    .w_full()
-                    .padding(10.0)
-                    .gap(4.0)
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(
-                        text(tr_ref(language, "Review report"))
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_faint),
-                    )
-                    .child(
-                        text(run.review_summary.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full(),
-                    )
-            }))
-            .child(steps_col);
+        content = content.child(run_inspector(s, k, run, true));
     } else {
         content = content.child(page_empty(s, k));
     }
@@ -7648,7 +7074,7 @@ pub fn dispatch_gateway_start(
     existing_asid: Option<&str>,
     attachments: &[String],
 ) -> bool {
-    if !gateway_dispatch_available(s) {
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
         return false;
     }
     let computer = s.current_computer().to_string();
@@ -10024,5 +9450,127 @@ MAO_VERDICT: CHANGES_REQUESTED";
             "humanized message should not expose raw internal UUID: {human}"
         );
         assert!(human.contains("findings were preserved"));
+    }
+
+    #[test]
+    fn disabling_mao_plugin_gates_start_session_and_banner() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.ui.mao.enabled = true;
+        s.selected = Some("s1".into());
+        s.orchestration.enabled_sessions.insert("s1".into());
+        s.cfg.ui.mao.session_overrides.insert("s1".into(), true);
+
+        assert!(plugin_enabled(&s));
+        assert!(is_start_enabled(&s));
+        assert!(is_slot_enabled(&s, Slot::Start));
+        assert!(is_slot_enabled(&s, Slot::Session));
+        assert!(is_session_mao_enabled(&s, "s1"));
+
+        s.cfg.plugins_disabled.insert("mao".into());
+
+        assert!(!plugin_enabled(&s));
+        assert!(!is_start_enabled(&s));
+        assert!(!is_slot_enabled(&s, Slot::Start));
+        assert!(!is_slot_enabled(&s, Slot::Session));
+        assert!(!is_session_mao_enabled(&s, "s1"));
+
+        on_start_submitted(&mut s, "new-99", "Fix bug", "/tmp/repo", "claude", None);
+        assert!(s.orchestration.runs.is_empty());
+        assert!(!dispatch_gateway_start(
+            &mut s,
+            "new-99",
+            1,
+            "Fix bug",
+            "/tmp/repo",
+            "claude",
+            None,
+            None,
+            None,
+            &[],
+        ));
+        let k = Kit::neutral(true);
+        assert!(session_banner(&s, &k).is_none());
+    }
+
+    #[test]
+    fn per_tile_banner_priority_grouping_and_candidate_dedup() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.selected = Some("sess-running".into());
+
+        let done_run = MaoRun {
+            id: "o_done".into(),
+            coder_asid: "sess-done".into(),
+            phase: MaoPhase::Approved {
+                round: 1,
+                summary: "ok".into(),
+            },
+            updated_ms: 300,
+            ..Default::default()
+        };
+        let running_run = MaoRun {
+            id: "o_run".into(),
+            coder_asid: "sess-running".into(),
+            phase: MaoPhase::Coding { round: 1 },
+            updated_ms: 200,
+            ..Default::default()
+        };
+        let attention_run = MaoRun {
+            id: "o_attn".into(),
+            coder_asid: "sess-attn".into(),
+            phase: MaoPhase::ChangesRequested {
+                round: 1,
+                feedback: "fix".into(),
+            },
+            updated_ms: 100,
+            ..Default::default()
+        };
+        s.orchestration.runs = vec![done_run, running_run, attention_run];
+
+        // Priority order in Filter::All: Needs decision -> Running -> Completed.
+        let ordered: Vec<&str> = s
+            .orchestration
+            .grouped_sessions(Filter::All)
+            .into_iter()
+            .map(|(r, _)| r.id.as_str())
+            .collect();
+        assert_eq!(ordered, vec!["o_attn", "o_run", "o_done"]);
+
+        // Per-tile banner renders independently for unfocused split tile (`sess-attn`)
+        // even while `s.selected` is `sess-running`.
+        let k = Kit::neutral(true);
+        assert!(session_banner_for(&s, &k, "sess-running", true).is_some());
+        assert!(session_banner_for(&s, &k, "sess-attn", true).is_some());
+        assert!(session_banner_for(&s, &k, "sess-unknown", true).is_none());
+
+        // Candidate health strip drops bare `antigravity` when concrete models exist.
+        let candidates = vec![
+            MaoCandidateStatus {
+                agent: "codex".into(),
+                model: None,
+                health: "healthy".into(),
+                reason: None,
+            },
+            MaoCandidateStatus {
+                agent: "antigravity".into(),
+                model: None,
+                health: "healthy".into(),
+                reason: None,
+            },
+            MaoCandidateStatus {
+                agent: "antigravity".into(),
+                model: Some("antigravity/gemini-4-neon".into()),
+                health: "healthy".into(),
+                reason: None,
+            },
+            MaoCandidateStatus {
+                agent: "antigravity".into(),
+                model: Some("antigravity/gemini-4-carbon".into()),
+                health: "healthy".into(),
+                reason: None,
+            },
+        ];
+        assert!(candidate_health_strip(&s, &k, &candidates, "test").is_some());
     }
 }

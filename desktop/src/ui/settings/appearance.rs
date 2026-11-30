@@ -43,9 +43,7 @@ fn banner(s: &UiState, k: &Kit) -> El {
                 .pin(None, None, Some(16.0), Some(0.0))
         });
     }
-    let curr_comp = s.current_computer();
-    let comp_name = s.computer_name(curr_comp);
-    let theme_tag = format!("{} · {}", tr(language, "Theme").to_uppercase(), comp_name);
+    let theme_tag = tr(language, "Theme").to_uppercase();
     let copy = col()
         .key("theme-banner-copy")
         .h_full()

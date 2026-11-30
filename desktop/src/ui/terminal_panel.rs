@@ -774,12 +774,37 @@ fn fnv1a_64(bytes: &[u8]) -> u64 {
     hash
 }
 
-/// Deterministic per-workspace Neovim RPC socket path so kept terminal tabs
-/// can be rediscovered and reused even after `muqun-desktop` restarts.
+/// Legacy deterministic per-workspace Neovim RPC socket path used only when
+/// rediscovering pre-upgrade kept terminal tabs.
 fn nvim_workspace_socket(workspace: &std::path::Path) -> String {
     let hash = fnv1a_64(workspace.to_string_lossy().as_bytes());
     std::env::temp_dir()
         .join(format!("muqun-nvim-{hash:016x}.sock"))
+        .to_string_lossy()
+        .into_owned()
+}
+
+/// Allocate a fresh, guaranteed-unused Neovim RPC socket path for a new editor
+/// tab so an orphaned, external, or unrestored Neovim instance can never cause
+/// `nvim: Failed to --listen: address already in use`.
+fn nvim_unique_socket(workspace: &std::path::Path) -> String {
+    static NEXT_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
+    let hash = fnv1a_64(workspace.to_string_lossy().as_bytes());
+    let pid = std::process::id();
+    let dir = std::env::temp_dir();
+    for _ in 0..64 {
+        let seq = NEXT_SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        let sock = dir
+            .join(format!("muqun-nvim-{hash:016x}-{pid}-{seq}.sock"))
+            .to_string_lossy()
+            .into_owned();
+        if !nvim_socket_alive(&sock) {
+            let _ = std::fs::remove_file(&sock);
+            return sock;
+        }
+    }
+    let seq = NEXT_SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    dir.join(format!("muqun-nvim-{hash:016x}-{pid}-{seq}.sock"))
         .to_string_lossy()
         .into_owned()
 }
@@ -795,17 +820,98 @@ fn nvim_socket_alive(sock: &str) -> bool {
     }
 }
 
+fn vim_fnameescape(path: &str) -> String {
+    let mut out = String::with_capacity(path.len() + 8);
+    for ch in path.chars() {
+        if matches!(
+            ch,
+            '\\' | ' '
+                | '\t'
+                | '#'
+                | '%'
+                | '"'
+                | '\''
+                | '|'
+                | '*'
+                | '?'
+                | '['
+                | ']'
+                | '$'
+                | '`'
+                | ';'
+                | '!'
+                | '('
+                | ')'
+                | '&'
+                | '<'
+                | '>'
+        ) {
+            out.push('\\');
+        }
+        out.push(ch);
+    }
+    out
+}
+
+fn format_editor_launch_args(editor_kind: &str, path: &str, line: Option<usize>) -> String {
+    let line = line.filter(|&n| n > 0);
+    match (editor_kind, line) {
+        ("nvim" | "vim" | "vi" | "nano" | "emacs", Some(n)) => {
+            format!("+{n} {}", shell_quote(path))
+        }
+        ("hx" | "helix", Some(n)) => shell_quote(&format!("{path}:{n}")),
+        _ => shell_quote(path),
+    }
+}
+
+fn run_nvim_remote_open(
+    sock: &str,
+    file_path: &str,
+    line: Option<usize>,
+    workspace: &std::path::Path,
+) {
+    let ok = std::process::Command::new("nvim")
+        .args(["--server", sock, "--remote-silent", file_path])
+        .current_dir(workspace)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::null())
+        .stderr(std::process::Stdio::null())
+        .status()
+        .is_ok_and(|s| s.success());
+    if ok {
+        if let Some(n) = line.filter(|&n| n > 0) {
+            let jump = format!("<C-\\><C-N>:{n}<CR>zz");
+            let _ = std::process::Command::new("nvim")
+                .args(["--server", sock, "--remote-send", &jump])
+                .current_dir(workspace)
+                .stdin(std::process::Stdio::null())
+                .stdout(std::process::Stdio::null())
+                .stderr(std::process::Stdio::null())
+                .status();
+        }
+    }
+}
+
+/// Open `file_path` (and optionally jump to `line`) in a running Neovim server
+/// off the UI thread.
+fn nvim_remote_open(sock: String, file_path: String, line: Option<usize>, workspace: PathBuf) {
+    std::thread::spawn(move || {
+        run_nvim_remote_open(&sock, &file_path, line, &workspace);
+    });
+}
+
 /// Wait briefly for a freshly launched Neovim process to bind its `--listen`
 /// socket, then open `file_path` in that instance via `--remote-silent`.
-fn nvim_remote_open_when_ready(sock: String, file_path: String, workspace: PathBuf) {
+fn nvim_remote_open_when_ready(
+    sock: String,
+    file_path: String,
+    line: Option<usize>,
+    workspace: PathBuf,
+) {
     std::thread::spawn(move || {
         for _ in 0..60 {
             if nvim_socket_alive(&sock) {
-                let _ = spawn_detached(
-                    "nvim",
-                    &["--server", &sock, "--remote-silent", &file_path],
-                    &workspace,
-                );
+                run_nvim_remote_open(&sock, &file_path, line, &workspace);
                 return;
             }
             std::thread::sleep(std::time::Duration::from_millis(50));
@@ -893,6 +999,16 @@ impl UiState {
         remote_path: &str,
         editor: &str,
     ) {
+        self.open_remote_file_in_terminal_at(computer, remote_path, None, editor);
+    }
+
+    pub fn open_remote_file_in_terminal_at(
+        &mut self,
+        computer: &str,
+        remote_path: &str,
+        line: Option<usize>,
+        editor: &str,
+    ) {
         self.close_viewer();
         // The session's folder is a place on the file's computer only when
         // the session runs there.
@@ -912,6 +1028,7 @@ impl UiState {
             .unwrap_or_else(|| PathBuf::from("~"));
         let editor_kind = normalized_editor_kind(editor);
         let escaped_path = shell_quote(remote_path);
+        let launch_args = format_editor_launch_args(&editor_kind, remote_path, line);
 
         let existing_idx = self.term.tabs.iter().enumerate().find_map(|(idx, tab)| {
             if self.term.remote_tabs.get(&tab.id).map(String::as_str) != Some(computer) {
@@ -936,17 +1053,27 @@ impl UiState {
                 .clone()
                 .or_else(|| self.term.session.clone());
             if let Some(s) = session {
+                let line = line.filter(|&n| n > 0);
                 let cmd = match editor_kind.as_str() {
-                    "nvim" | "vim" | "vi" => format!("\x1b:edit {escaped_path}\r"),
-                    "hx" | "helix" => format!("\x1b:open {escaped_path}\r"),
-                    _ => format!("{editor} {escaped_path}\n"),
+                    "nvim" | "vim" | "vi" => {
+                        let vim_path = vim_fnameescape(remote_path);
+                        match line {
+                            Some(n) => format!("\x1c\x0e:edit +{n} {vim_path}\r"),
+                            None => format!("\x1c\x0e:edit {vim_path}\r"),
+                        }
+                    }
+                    "hx" | "helix" => match line {
+                        Some(n) => format!("\x1b:open {escaped_path}:{n}\r"),
+                        None => format!("\x1b:open {escaped_path}\r"),
+                    },
+                    _ => format!("{editor} {launch_args}\n"),
                 };
                 s.send(Msg::Text(cmd));
             }
             return;
         }
 
-        let cmd = format!("{editor} {escaped_path}\n");
+        let cmd = format!("{editor} {launch_args}\n");
         self.term_new_tab_on(Some(computer.to_owned()), workspace.clone(), Some(cmd));
         if let Some(tab) = self.term.tabs.get(self.term.active_tab) {
             self.term.editor_tabs.insert(
@@ -966,13 +1093,24 @@ impl UiState {
     /// terminal tabs reattached after Desktop restarts) instead of spawning multiple
     /// editor tabs for files inside the same workspace.
     pub fn open_file_in_terminal(&mut self, path: &std::path::Path, editor: &str) {
+        self.open_file_in_terminal_at(path, None, editor);
+    }
+
+    pub fn open_file_in_terminal_at(
+        &mut self,
+        path: &std::path::Path,
+        line: Option<usize>,
+        editor: &str,
+    ) {
         self.close_viewer();
 
         let workspace = self.editor_workspace_for(path);
         let editor_kind = normalized_editor_kind(editor);
         let path_str = path.to_string_lossy();
         let escaped_path = shell_quote(&path_str);
-        let workspace_sock = (editor_kind == "nvim").then(|| nvim_workspace_socket(&workspace));
+        let launch_args = format_editor_launch_args(&editor_kind, path_str.as_ref(), line);
+        let legacy_workspace_sock =
+            (editor_kind == "nvim").then(|| nvim_workspace_socket(&workspace));
 
         // 1. Reuse an existing tracked live local editor tab for the same workspace & editor.
         let mut existing_idx = self.term.tabs.iter().enumerate().find_map(|(idx, tab)| {
@@ -987,10 +1125,14 @@ impl UiState {
             alive.then_some(idx)
         });
 
-        // 2. If Desktop restarted while a kept terminal held a workspace Neovim,
-        //    rediscover that tab via the deterministic workspace socket.
+        // 2. If Desktop restarted while a legacy kept terminal held a workspace Neovim
+        //    (saved before per-tab `editor_ipc` persistence), rediscover that tab ONLY
+        //    when it is actually present in `self.term.tabs`.
         if existing_idx.is_none() {
-            if let Some(sock) = workspace_sock.as_deref().filter(|s| nvim_socket_alive(s)) {
+            if let Some(sock) = legacy_workspace_sock
+                .as_deref()
+                .filter(|s| nvim_socket_alive(s))
+            {
                 let rediscovered = self
                     .term
                     .tabs
@@ -1047,33 +1189,38 @@ impl UiState {
                 .or_else(|| self.term.session.clone());
             match editor_kind.as_str() {
                 "nvim" => {
-                    let sock = meta
-                        .as_ref()
-                        .and_then(|m| m.ipc.clone())
-                        .unwrap_or_else(|| nvim_workspace_socket(&workspace));
-                    if nvim_socket_alive(&sock)
-                        && spawn_detached(
-                            "nvim",
-                            &["--server", &sock, "--remote-silent", path_str.as_ref()],
-                            &workspace,
-                        )
-                    {
+                    let existing_sock = meta.as_ref().and_then(|m| m.ipc.clone());
+                    if let Some(sock) = existing_sock.as_deref().filter(|s| nvim_socket_alive(s)) {
+                        nvim_remote_open(sock.to_owned(), path_str.into_owned(), line, workspace);
                         return;
                     }
                     // If Neovim was launched moments ago and hasn't bound its
                     // socket yet, wait in the background and open via RPC
                     // instead of typing a second `nvim` command into the PTY.
-                    if meta
-                        .as_ref()
-                        .and_then(|m| m.launched_at)
-                        .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
-                    {
-                        nvim_remote_open_when_ready(sock, path_str.into_owned(), workspace);
-                        return;
+                    if let Some(sock) = existing_sock.clone() {
+                        if meta
+                            .as_ref()
+                            .and_then(|m| m.launched_at)
+                            .is_some_and(|at| at.elapsed() < std::time::Duration::from_secs(3))
+                        {
+                            nvim_remote_open_when_ready(
+                                sock,
+                                path_str.into_owned(),
+                                line,
+                                workspace,
+                            );
+                            return;
+                        }
                     }
-                    // Neovim exited back to the shell prompt in this tab: relaunch inside the same tab.
-                    let _ = std::fs::remove_file(&sock);
-                    let cmd = format!("{editor} --listen {} {escaped_path}\n", shell_quote(&sock));
+                    // Neovim exited back to the shell prompt in this tab: relaunch inside the same
+                    // tab with a guaranteed-free socket path so `--listen` can never collide.
+                    let sock = existing_sock
+                        .filter(|s| !nvim_socket_alive(s))
+                        .inspect(|s| {
+                            let _ = std::fs::remove_file(s);
+                        })
+                        .unwrap_or_else(|| nvim_unique_socket(&workspace));
+                    let cmd = format!("{editor} --listen {} {launch_args}\n", shell_quote(&sock));
                     if let Some(entry) = self.term.editor_tabs.get_mut(&tab_id) {
                         entry.ipc = Some(sock);
                         entry.launched_at = Some(std::time::Instant::now());
@@ -1085,61 +1232,68 @@ impl UiState {
                 }
                 "vim" => {
                     if let Some(server) = meta.and_then(|m| m.ipc) {
-                        if spawn_detached(
-                            "vim",
-                            &[
-                                "--servername",
-                                &server,
-                                "--remote-silent",
-                                path_str.as_ref(),
-                            ],
-                            &workspace,
-                        ) {
+                        let line_arg = line.filter(|&n| n > 0).map(|n| format!("+{n}"));
+                        let mut args: Vec<&str> = vec!["--servername", &server, "--remote-silent"];
+                        if let Some(ref la) = line_arg {
+                            args.push(la);
+                        }
+                        args.push(path_str.as_ref());
+                        if spawn_detached("vim", &args, &workspace) {
                             return;
                         }
                     }
                 }
                 "emacs" => {
-                    if spawn_detached("emacsclient", &["-n", path_str.as_ref()], &workspace) {
+                    let line_arg = line.filter(|&n| n > 0).map(|n| format!("+{n}"));
+                    let mut args: Vec<&str> = vec!["-n"];
+                    if let Some(ref la) = line_arg {
+                        args.push(la);
+                    }
+                    args.push(path_str.as_ref());
+                    if spawn_detached("emacsclient", &args, &workspace) {
                         return;
                     }
                 }
                 "hx" | "helix" => {
                     if let Some(s) = session {
-                        s.send(Msg::Text(format!("\x1b:open {escaped_path}\r")));
+                        let cmd = match line.filter(|&n| n > 0) {
+                            Some(n) => format!("\x1b:open {escaped_path}:{n}\r"),
+                            None => format!("\x1b:open {escaped_path}\r"),
+                        };
+                        s.send(Msg::Text(cmd));
                         return;
                     }
                 }
                 _ => {}
             }
             if let Some(s) = session {
-                s.send(Msg::Text(format!("{editor} {escaped_path}\n")));
+                s.send(Msg::Text(format!("{editor} {launch_args}\n")));
             }
             return;
         }
 
         let (cmd, ipc) = match editor_kind.as_str() {
             "nvim" => {
-                let sock = workspace_sock.unwrap_or_else(|| nvim_workspace_socket(&workspace));
-                if !nvim_socket_alive(&sock) {
-                    let _ = std::fs::remove_file(&sock);
-                }
+                // Always allocate a fresh per-tab socket path so an orphaned or
+                // external Neovim instance can never cause `address already in use`.
+                let sock = nvim_unique_socket(&workspace);
                 (
-                    format!("{editor} --listen {} {escaped_path}\n", shell_quote(&sock)),
+                    format!("{editor} --listen {} {launch_args}\n", shell_quote(&sock)),
                     Some(sock),
                 )
             }
             "vim" => {
                 let server = format!("MUQUN_{}_{}", std::process::id(), self.term.next_tab_id);
                 (
-                    format!("{editor} --servername {server} {escaped_path}\n"),
+                    format!("{editor} --servername {server} {launch_args}\n"),
                     Some(server),
                 )
             }
-            _ => (format!("{editor} {escaped_path}\n"), None),
+            _ => (format!("{editor} {launch_args}\n"), None),
         };
 
-        self.term_new_tab_in(workspace.clone(), Some(cmd));
+        // Always open a local file in a local terminal tab, even if a remote session is selected.
+        self.term_new_tab_on(None, workspace.clone(), Some(cmd));
         if let Some(tab) = self.term.tabs.get(self.term.active_tab) {
             self.term.editor_tabs.insert(
                 tab.id,
@@ -1776,6 +1930,19 @@ impl UiState {
                     if let Some(comp) = tab.computer {
                         self.term.remote_tabs.insert(id, comp);
                     }
+                    if let (Some(workspace), Some(editor_kind)) =
+                        (tab.editor_workspace, tab.editor_kind)
+                    {
+                        self.term.editor_tabs.insert(
+                            id,
+                            EditorTabMeta {
+                                workspace,
+                                editor_kind,
+                                ipc: tab.editor_ipc,
+                                launched_at: None,
+                            },
+                        );
+                    }
                     self.term.tabs.push(TermTab {
                         id,
                         session: Some(session),
@@ -1830,6 +1997,7 @@ impl UiState {
             .iter()
             .filter_map(|tab| {
                 let session = tab.session.as_ref().filter(|s| s.ended().is_none())?;
+                let editor = self.term.editor_tabs.get(&tab.id);
                 Some(KeptTab {
                     terminal_id: session.terminal_id()?,
                     computer: session.remote_computer.clone(),
@@ -1840,6 +2008,9 @@ impl UiState {
                             .map(|f| f.title.clone())
                             .filter(|t| !t.is_empty())
                     }),
+                    editor_workspace: editor.map(|m| m.workspace.clone()),
+                    editor_kind: editor.map(|m| m.editor_kind.clone()),
+                    editor_ipc: editor.and_then(|m| m.ipc.clone()),
                 })
             })
             .collect();
@@ -2495,21 +2666,18 @@ impl UiState {
             crate::term::link::TerminalLink::Url(url) => {
                 crate::platform::shell::open_url(&url);
             }
-            crate::term::link::TerminalLink::FilePath {
-                path,
-                line: _,
-                col: _,
-            } => {
+            crate::term::link::TerminalLink::FilePath { path, line, col: _ } => {
+                let line = line.map(|n| n as usize).filter(|&n| n > 0);
                 let custom = self.cfg.general.editor_command.clone();
                 let choice = Some(self.cfg.general.editor);
                 if let Some(editor) =
                     crate::platform::editors::resolve_terminal_editor(custom.as_deref(), choice)
                 {
-                    self.open_file_in_terminal(&path, &editor);
+                    self.open_file_in_terminal_at(&path, line, &editor);
                 } else if let Some(cmd) = custom.as_deref().filter(|c| !c.trim().is_empty()) {
-                    let _ = crate::platform::editors::try_custom_command(cmd, &path);
+                    let _ = crate::platform::editors::try_custom_command_at(cmd, &path, line);
                 } else {
-                    self.open_file(path);
+                    self.open_file_at(path, line);
                 }
             }
         }
@@ -4282,6 +4450,56 @@ mod tests {
             pending.starts_with("nvim --listen '")
                 && pending.ends_with(" '/tmp/another_file.rs'\n"),
             "{pending}"
+        );
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn open_file_in_terminal_avoids_live_legacy_socket_and_passes_line_number() {
+        let dir = tempfile::tempdir().unwrap();
+        let file = dir.path().join("driver.rs");
+        std::fs::write(&file, "fn main() {}\n").unwrap();
+
+        // Bind a live Unix listener on the legacy deterministic workspace socket
+        // to simulate an orphaned / external Neovim holding it.
+        let workspace = canonical_or_self(dir.path());
+        let legacy_sock = nvim_workspace_socket(&workspace);
+        let _ = std::fs::remove_file(&legacy_sock);
+        let _listener = std::os::unix::net::UnixListener::bind(&legacy_sock).unwrap();
+        assert!(nvim_socket_alive(&legacy_sock));
+
+        let (tx, _rx) = commands::channel();
+        let mut state = UiState::new(tx);
+        state.cfg.general.editor = crate::platform::editors::Editor::Neovim;
+        state.cfg.general.files_in_editor = true;
+        state.open_timeline_file(&format!("{}#L42-L55", file.display()));
+
+        let tab = &state.term.tabs[state.term.active_tab];
+        let pending = tab.pending_command.as_deref().unwrap();
+        let meta = state.term.editor_tabs.get(&tab.id).unwrap();
+        let assigned_sock = meta.ipc.as_deref().unwrap();
+        assert_ne!(
+            assigned_sock, legacy_sock,
+            "must allocate a fresh socket instead of colliding with an already-live socket"
+        );
+        assert!(
+            pending.starts_with(&format!("nvim --listen '{}' +42 ", assigned_sock))
+                && pending.ends_with(&format!("'{}'\n", file.display())),
+            "{pending}"
+        );
+
+        let _ = std::fs::remove_file(&legacy_sock);
+    }
+
+    #[test]
+    fn vim_fnameescape_escapes_spaces_and_quotes_without_wrapping() {
+        assert_eq!(
+            vim_fnameescape("/Users/mini/work/a.rs"),
+            "/Users/mini/work/a.rs"
+        );
+        assert_eq!(
+            vim_fnameescape("/Users/mini/my dir/a's file#1.rs"),
+            r"/Users/mini/my\ dir/a\'s\ file\#1.rs"
         );
     }
 

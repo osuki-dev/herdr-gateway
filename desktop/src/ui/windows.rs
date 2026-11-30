@@ -48,29 +48,15 @@ impl UiState {
         if id == "terminal" && self.term.open {
             self.close_terminal();
         }
-        if matches!(
-            (id, self.mode),
-            ("tasks", Mode::Tasks) | ("inbox", Mode::Inbox) | ("mao", Mode::Mao)
-        ) {
+        if self.plugins.owner_of_mode(self.mode) == Some(id) {
             self.go(if self.selected.is_some() {
                 Mode::Session
             } else {
                 Mode::Home
             });
         }
-        if id == "git" {
-            for tile in &mut self.tiles {
-                if tile.inline_panel == Some(super::TileInlinePanel::Git) {
-                    tile.inline_panel = None;
-                }
-            }
-        }
-        if id == "activity" {
-            for tile in &mut self.tiles {
-                if tile.inline_panel == Some(super::TileInlinePanel::Activity) {
-                    tile.inline_panel = None;
-                }
-            }
+        if let Some(plugin) = self.plugins.get(id) {
+            plugin.on_close_windows(self);
         }
         if matches!(id, "git" | "activity" | "inspector")
             && self.active_plugin_drawer.is_none()
@@ -520,7 +506,7 @@ impl UiState {
             PluginSlot::Drawer => {
                 self.plugin_page_origin = None;
                 self.release_plugin_page();
-                if plugin_id == "mao" && self.mode == Mode::Mao {
+                if self.plugins.owner_of_mode(self.mode) == Some(plugin_id) {
                     self.mode = if self.selected.is_some() {
                         Mode::Session
                     } else {
@@ -539,7 +525,7 @@ impl UiState {
             PluginSlot::Tile => {
                 self.plugin_page_origin = None;
                 self.release_plugin_page();
-                if plugin_id == "mao" && self.mode == Mode::Mao {
+                if self.plugins.owner_of_mode(self.mode) == Some(plugin_id) {
                     self.mode = if self.selected.is_some() {
                         Mode::Session
                     } else {

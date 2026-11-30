@@ -746,42 +746,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     // Unified window header trailing order across Tile, Float, Dock, and Page:
     // [contextual window actions] -> [... always-visible menu] -> [close].
     if matches!(content, super::TileContent::Session(_)) {
-        let active_inline = s.tiles.get(i).and_then(|t| t.inline_panel);
-        if crate::plugin::is_enabled("git", &s.cfg.plugins_disabled) {
-            head = head.child(
-                super::icons::header_button(&super::icons::BRANCH, tr_ref(language, "Git"))
-                    .variant(if active_inline == Some(super::TileInlinePanel::Git) {
-                        IconButtonVariant::Contrast
-                    } else {
-                        IconButtonVariant::GhostMuted
-                    })
-                    .help(tr_ref(language, "Git"))
-                    .on_press(move |s: &mut UiState| {
-                        s.toggle_tile_inline_panel(i, super::TileInlinePanel::Git);
-                    })
-                    .build(k)
-                    .key(format!("tile-git-{i}")),
-            );
-        }
-        if crate::plugin::is_enabled("activity", &s.cfg.plugins_disabled) {
-            head = head.child(
-                super::icons::header_button(
-                    &super::icons::catalog::STACK,
-                    tr_ref(language, "Activity"),
-                )
-                .variant(if active_inline == Some(super::TileInlinePanel::Activity) {
-                    IconButtonVariant::Contrast
-                } else {
-                    IconButtonVariant::GhostMuted
-                })
-                .help(tr_ref(language, "Activity"))
-                .on_press(move |s: &mut UiState| {
-                    s.toggle_tile_inline_panel(i, super::TileInlinePanel::Activity);
-                })
-                .build(k)
-                .key(format!("tile-activity-{i}")),
-            );
-        }
+        head = head.children(s.plugins.render_session_header_actions(s, k, Some(i)));
     }
     if let Some(plugin_id) = plugin_id {
         if let Some(actions) = s
@@ -1419,14 +1384,14 @@ fn tile(
                 scale,
                 surface: crate::plugin::PluginSlot::Tile,
             };
-            if let Some(plugin) = s.plugins.get("diff") {
+            if let Some(plugin) = s.plugins.get_enabled("diff", &s.cfg.plugins_disabled) {
                 if let Some(view) = crate::plugin::window::render(plugin.as_ref(), &ctx, layer) {
                     body = body.child(view);
                 }
             }
         }
         (super::TileContent::Session(asid), true) => {
-            let feed = if s.show_diff {
+            let feed = if s.diff_view_open() {
                 timeline::changes(s, k)
             } else {
                 timeline::view(s, k)
@@ -1440,6 +1405,7 @@ fn tile(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
+                .children(s.plugins.render_session_banners_for(s, k, asid, true))
                 .child(feed)
                 .child(composer::view(s, k, layer));
             if let Some(panel) = s.tiles[i].inline_panel {
@@ -1465,6 +1431,7 @@ fn tile(
                 .min_w(0.0)
                 .h_full()
                 .min_h(0.0)
+                .children(s.plugins.render_session_banners_for(s, k, asid, true))
                 .child(
                     timeline::session_view(s, k, asid)
                         .on_drop_files(move |s: &mut UiState, files, _| {

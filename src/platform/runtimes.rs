@@ -23,6 +23,9 @@ use sha2::{Digest as _, Sha256};
 /// Maximum allowed download size for a runtime archive or binary (256 MiB).
 pub const MAX_RUNTIME_ARCHIVE_BYTES: u64 = 256 * 1024 * 1024;
 
+/// Maximum allowed download size for a release checksum manifest (`SHASUMS256.txt`).
+const MAX_CHECKSUMS_BYTES: u64 = 64 * 1024;
+
 /// Bounded timeout for `probe_version` (`<binary> --version`).
 pub const VERSION_PROBE_TIMEOUT: Duration = Duration::from_secs(2);
 
@@ -79,39 +82,71 @@ impl RuntimeKind {
         }
     }
 
+    /// Optional environment variable specifying an expected SHA-256 digest when using
+    /// [`Self::release_url_env_var`].
+    pub fn release_sha256_env_var(self) -> &'static str {
+        match self {
+            Self::Bun => "MUQUN_BUN_RELEASE_SHA256",
+        }
+    }
+
+    /// Official release archive asset name for `(os, arch)`.
+    pub fn default_asset_name_for(self, os: &str, arch: &str) -> Result<&'static str> {
+        match self {
+            Self::Bun => match (os, arch) {
+                ("macos", "aarch64") => Ok("bun-darwin-aarch64.zip"),
+                ("macos", "x86_64") => Ok("bun-darwin-x64.zip"),
+                ("linux", "x86_64") => Ok("bun-linux-x64.zip"),
+                ("linux", "aarch64") => Ok("bun-linux-aarch64.zip"),
+                (os, arch) => anyhow::bail!("no official Bun release archive for {os}/{arch}"),
+            },
+        }
+    }
+
+    /// Official release archive asset name for the current platform and architecture.
+    pub fn default_asset_name(self) -> Result<&'static str> {
+        self.default_asset_name_for(std::env::consts::OS, std::env::consts::ARCH)
+    }
+
     /// Official release download URL for the current platform and architecture.
     pub fn default_release_url(self) -> Result<String> {
-        match self {
-            Self::Bun => {
-                let asset = match (std::env::consts::OS, std::env::consts::ARCH) {
-                    ("macos", "aarch64") => "bun-darwin-aarch64.zip",
-                    ("macos", "x86_64") => "bun-darwin-x64.zip",
-                    ("linux", "x86_64") => "bun-linux-x64.zip",
-                    ("linux", "aarch64") => "bun-linux-aarch64.zip",
-                    (os, arch) => {
-                        anyhow::bail!("no official Bun release archive for {os}/{arch}")
-                    }
-                };
-                Ok(format!(
-                    "https://github.com/oven-sh/bun/releases/latest/download/{asset}"
-                ))
-            }
-        }
+        let asset = self.default_asset_name()?;
+        Ok(format!(
+            "https://github.com/oven-sh/bun/releases/latest/download/{asset}"
+        ))
     }
 
     /// Resolve the effective download URL, preferring an explicit override argument,
     /// then the environment variable override, and finally the official platform URL.
     pub fn resolve_release_url(self, custom_url: Option<&str>) -> Result<String> {
+        Ok(self.resolve_release_spec(custom_url, None)?.0)
+    }
+
+    /// Resolve `(url, explicit_sha256, has_override)`.
+    fn resolve_release_spec(
+        self,
+        custom_url: Option<&str>,
+        expected_sha256: Option<&str>,
+    ) -> Result<(String, Option<String>, bool)> {
+        let explicit_sha = expected_sha256
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .map(str::to_owned);
+        let env_sha = std::env::var(self.release_sha256_env_var())
+            .ok()
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty());
+
         if let Some(url) = custom_url.map(str::trim).filter(|s| !s.is_empty()) {
-            return Ok(url.to_owned());
+            return Ok((url.to_owned(), explicit_sha.or(env_sha), true));
         }
         if let Ok(env_url) = std::env::var(self.release_url_env_var()) {
             let trimmed = env_url.trim();
             if !trimmed.is_empty() {
-                return Ok(trimmed.to_owned());
+                return Ok((trimmed.to_owned(), explicit_sha.or(env_sha), true));
             }
         }
-        self.default_release_url()
+        Ok((self.default_release_url()?, explicit_sha.or(env_sha), false))
     }
 }
 
@@ -365,16 +400,21 @@ impl RuntimeManager {
         custom_url: Option<&str>,
         expected_sha256: Option<&str>,
     ) -> Result<RuntimeStatus> {
-        let url = kind.resolve_release_url(custom_url)?;
-        let has_override = custom_url.is_some()
-            || std::env::var(kind.release_url_env_var())
-                .ok()
-                .is_some_and(|v| !v.trim().is_empty());
+        let (mut url, mut effective_sha256, has_override) =
+            kind.resolve_release_spec(custom_url, expected_sha256)?;
+        // Official default downloads resolve the latest tag first, fetch that exact
+        // release's `SHASUMS256.txt`, and verify the matching archive against it so
+        // Bun stays up to date without racing a release or skipping integrity checks.
+        if !has_override && effective_sha256.is_none() {
+            let asset = kind.default_asset_name()?;
+            let (resolved_url, sha256) = resolve_latest_bun_release_and_sha256(asset).await?;
+            url = resolved_url;
+            effective_sha256 = Some(sha256);
+        }
         let payload = fetch_release_payload(&url, has_override).await?;
         let manager = self.clone();
-        let expected_sha256 = expected_sha256.map(str::to_owned);
         tokio::task::spawn_blocking(move || {
-            manager.stage_and_activate(kind, &payload, expected_sha256.as_deref())
+            manager.stage_and_activate(kind, &payload, effective_sha256.as_deref())
         })
         .await
         .context("runtime installation worker failed")?
@@ -735,6 +775,137 @@ fn verify_staged_binary_header(path: &Path) -> Result<()> {
         }
     }
     verify_native_binary_header(path)
+}
+
+fn parse_github_release_tag_from_location(location: &str) -> Result<String> {
+    let trimmed = location.trim();
+    let tag = trimmed
+        .rsplit("/releases/tag/")
+        .next()
+        .filter(|_| trimmed.contains("/releases/tag/"))
+        .unwrap_or_default()
+        .split(['?', '#'])
+        .next()
+        .unwrap_or_default()
+        .trim_end_matches('/');
+    anyhow::ensure!(
+        tag.starts_with("bun-v")
+            && tag.len() > "bun-v".len()
+            && tag
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+')),
+        "unexpected Bun latest release redirect location `{trimmed}`"
+    );
+    Ok(tag.to_owned())
+}
+
+fn parse_shasums256(manifest: &str, asset: &str) -> Result<String> {
+    let mut matched: Option<String> = None;
+    for raw_line in manifest.lines() {
+        let line = raw_line.trim();
+        if line.is_empty() || line.starts_with('#') {
+            continue;
+        }
+        let mut parts = line.split_whitespace();
+        let Some(hash) = parts.next() else {
+            continue;
+        };
+        let Some(file) = parts.next() else {
+            continue;
+        };
+        let file = file.strip_prefix('*').unwrap_or(file);
+        let file = file.strip_prefix("./").unwrap_or(file);
+        if file != asset {
+            continue;
+        }
+        anyhow::ensure!(
+            hash.len() == 64 && hash.bytes().all(|b| b.is_ascii_hexdigit()),
+            "invalid SHA-256 entry for `{asset}` in SHASUMS256.txt"
+        );
+        let normalized = hash.to_ascii_lowercase();
+        if let Some(prev) = &matched {
+            anyhow::ensure!(
+                prev == &normalized,
+                "conflicting SHA-256 entries for `{asset}` in SHASUMS256.txt"
+            );
+        } else {
+            matched = Some(normalized);
+        }
+    }
+    matched.ok_or_else(|| anyhow::anyhow!("SHASUMS256.txt did not contain an entry for `{asset}`"))
+}
+
+async fn resolve_latest_bun_release_and_sha256(asset: &str) -> Result<(String, String)> {
+    const LATEST_URL: &str = "https://github.com/oven-sh/bun/releases/latest";
+
+    let no_redirect = reqwest::Client::builder()
+        .https_only(true)
+        .redirect(reqwest::redirect::Policy::none())
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("muqun-gateway/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("failed to initialize HTTP client for Bun release lookup")?;
+
+    let head = no_redirect
+        .head(LATEST_URL)
+        .send()
+        .await
+        .context("failed resolving latest Bun release tag")?;
+    let location = head
+        .headers()
+        .get(reqwest::header::LOCATION)
+        .and_then(|v| v.to_str().ok())
+        .ok_or_else(|| {
+            anyhow::anyhow!(
+                "latest Bun release lookup returned HTTP {} without redirect Location",
+                head.status().as_u16()
+            )
+        })?;
+    let tag = parse_github_release_tag_from_location(location)?;
+
+    let checksums_url =
+        format!("https://github.com/oven-sh/bun/releases/download/{tag}/SHASUMS256.txt");
+    let client = reqwest::Client::builder()
+        .https_only(true)
+        .connect_timeout(Duration::from_secs(10))
+        .timeout(Duration::from_secs(30))
+        .user_agent(concat!("muqun-gateway/", env!("CARGO_PKG_VERSION")))
+        .build()
+        .context("failed to initialize HTTP client for Bun checksum download")?;
+
+    let mut resp = client
+        .get(&checksums_url)
+        .send()
+        .await
+        .with_context(|| format!("failed downloading Bun checksums from {checksums_url}"))?;
+    anyhow::ensure!(
+        resp.status().is_success(),
+        "Bun checksum download returned HTTP {}",
+        resp.status().as_u16()
+    );
+    anyhow::ensure!(
+        resp.content_length()
+            .is_none_or(|len| len <= MAX_CHECKSUMS_BYTES),
+        "Bun SHASUMS256.txt exceeds maximum size limit"
+    );
+
+    let mut bytes = Vec::new();
+    while let Some(chunk) = resp
+        .chunk()
+        .await
+        .context("failed reading Bun SHASUMS256.txt stream")?
+    {
+        anyhow::ensure!(
+            bytes.len() as u64 + chunk.len() as u64 <= MAX_CHECKSUMS_BYTES,
+            "Bun SHASUMS256.txt stream exceeded maximum size limit"
+        );
+        bytes.extend_from_slice(&chunk);
+    }
+    let manifest = std::str::from_utf8(&bytes).context("Bun SHASUMS256.txt is not valid UTF-8")?;
+    let sha256 = parse_shasums256(manifest, asset)?;
+    let archive_url = format!("https://github.com/oven-sh/bun/releases/download/{tag}/{asset}");
+    Ok((archive_url, sha256))
 }
 
 fn verify_sha256_bytes(payload: &[u8], expected: &str) -> Result<()> {
@@ -1439,5 +1610,68 @@ mod tests {
         assert!(status.available);
         assert_eq!(status.version.as_deref(), Some("0.15.0"));
         assert!(manager.managed_binary_path(RuntimeKind::Bun).is_file());
+    }
+
+    #[test]
+    fn bun_latest_redirect_tag_and_shasums256_parsing() {
+        assert_eq!(
+            parse_github_release_tag_from_location(
+                "https://github.com/oven-sh/bun/releases/tag/bun-v1.4.5"
+            )
+            .unwrap(),
+            "bun-v1.4.5"
+        );
+        assert_eq!(
+            parse_github_release_tag_from_location("/oven-sh/bun/releases/tag/bun-v1.5.0-canary.1")
+                .unwrap(),
+            "bun-v1.5.0-canary.1"
+        );
+        assert!(parse_github_release_tag_from_location(
+            "https://github.com/oven-sh/bun/releases/tag/../evil"
+        )
+        .is_err());
+        assert!(parse_github_release_tag_from_location(
+            "https://github.com/oven-sh/bun/releases/latest"
+        )
+        .is_err());
+
+        let manifest = "\
+b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10  bun-darwin-aarch64.zip
+94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb *bun-linux-x64.zip
+";
+        assert_eq!(
+            parse_shasums256(manifest, "bun-darwin-aarch64.zip").unwrap(),
+            "b5d6bc2e13caf14e57c89661e89efd073ff16165b41bfe43882616410609cd10"
+        );
+        assert_eq!(
+            parse_shasums256(manifest, "bun-linux-x64.zip").unwrap(),
+            "94559b3b528995a49452f9f2404cec74f2efd7d06e0a000a8cd214b02c3666eb"
+        );
+        assert!(parse_shasums256(manifest, "bun-linux-aarch64.zip").is_err());
+        assert!(parse_shasums256("not-a-hash  bun-linux-x64.zip\n", "bun-linux-x64.zip").is_err());
+
+        let conflicting = "\
+aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa  bun-linux-x64.zip
+bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb  bun-linux-x64.zip
+";
+        assert!(parse_shasums256(conflicting, "bun-linux-x64.zip").is_err());
+    }
+
+    #[test]
+    fn default_release_uses_latest_url_and_override_respects_explicit_sha256() {
+        let (url, sha, has_override) = RuntimeKind::Bun
+            .resolve_release_spec(None, None)
+            .expect("current platform must have official Bun archive");
+        assert!(!has_override);
+        assert!(url.starts_with("https://github.com/oven-sh/bun/releases/latest/download/bun-"));
+        assert!(sha.is_none());
+
+        let custom_sha = "0123456789abcdef0123456789abcdef0123456789abcdef0123456789abcdef";
+        let (override_url, override_sha, override_flag) = RuntimeKind::Bun
+            .resolve_release_spec(Some("https://example.test/bun.zip"), Some(custom_sha))
+            .unwrap();
+        assert!(override_flag);
+        assert_eq!(override_url, "https://example.test/bun.zip");
+        assert_eq!(override_sha.as_deref(), Some(custom_sha));
     }
 }

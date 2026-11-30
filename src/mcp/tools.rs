@@ -1180,17 +1180,32 @@ impl MuqunMcp {
             if request.agent_id.is_none() {
                 request.agent_id = Some(agent_id);
             }
+            let auto_approve = self.state.config.allow_remote_auto_approve;
             match self
                 .state
                 .tasks
-                .delegate_in_session(&self.state, by, request, Some(&asid), None, false, None)
+                .delegate_in_session(
+                    &self.state,
+                    by,
+                    request,
+                    Some(&asid),
+                    None,
+                    auto_approve,
+                    None,
+                )
                 .await
             {
                 Ok(view) => view,
                 Err(error) => return Ok(task_error(error)),
             }
         } else {
-            match self.state.tasks.delegate(&self.state, by, request).await {
+            let auto_approve = self.state.config.allow_remote_auto_approve;
+            match self
+                .state
+                .tasks
+                .delegate_in_session(&self.state, by, request, None, None, auto_approve, None)
+                .await
+            {
                 Ok(view) => view,
                 Err(error) => return Ok(task_error(error)),
             }

@@ -25,7 +25,9 @@ use crate::{api_error, require_device, ApiResult, AppState};
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     router
         .route("/api/orchestrations", get(list).post(start))
+        .route("/api/orchestrations/audit", post(start_audit))
         .route("/api/orchestrations/{id}", get(read))
+        .route("/api/orchestrations/{id}/review", post(trigger_review))
         .route("/api/orchestrations/{id}/advisor", post(ask_advisor))
         .route("/api/orchestrations/{id}/approve", post(approve))
         .route("/api/orchestrations/{id}/rework", post(rework))
@@ -68,6 +70,143 @@ fn run_needs_reconcile(run: &Run) -> bool {
         || run.state.advisor_task_id.is_some()
 }
 
+fn extract_task_ids_from_text(raw: &str, out: &mut Vec<String>) {
+    let bytes = raw.as_bytes();
+    let mut i = 0;
+    while i + 10 < bytes.len() {
+        if bytes[i] == b't'
+            && bytes[i + 1] == b'_'
+            && (i == 0 || !(bytes[i - 1].is_ascii_alphanumeric() || bytes[i - 1] == b'_'))
+        {
+            let mut end = i + 2;
+            while end < bytes.len()
+                && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_' || bytes[end] == b'-')
+            {
+                end += 1;
+            }
+            let len = end - i;
+            if (16..=40).contains(&len) {
+                let candidate = &raw[i..end];
+                if !out.iter().any(|existing| existing == candidate) {
+                    out.push(candidate.to_string());
+                }
+            }
+            i = end;
+        } else {
+            i += 1;
+        }
+    }
+}
+
+/// Load the orchestration task tree plus any top-level subtasks spawned from
+/// `coder_asid` via shared-runtime Muqun MCP tools (`TokenBinding::Runtime`
+/// intentionally files `tasks.delegate` and `exec.run` with `parent = None`).
+async fn load_orchestration_tasks(
+    state: &AppState,
+    run: &Run,
+    root_id: &str,
+) -> anyhow::Result<Vec<TaskView>> {
+    let mut tasks = state
+        .tasks
+        .tree(&TaskId(root_id.to_string()), None, 1000)
+        .await?;
+    let Some(ref asid) = run.state.coder_asid else {
+        return Ok(tasks);
+    };
+    let coder_agent = run.effective_coder().agent;
+    let Some(manager) = state.agent_runtime.manager_for_agent(&coder_agent).await else {
+        return Ok(tasks);
+    };
+    let Ok(snapshot) = manager
+        .sessions()
+        .get_snapshot(&AgentSessionId(asid.clone()))
+        .await
+    else {
+        return Ok(tasks);
+    };
+    let mut candidate_tids: Vec<String> = Vec::new();
+    for item in &snapshot.timeline {
+        if let AgentPart::Tool(tc) = &item.part {
+            let lname = tc.name.to_ascii_lowercase();
+            if lname.contains("tasks_delegate")
+                || lname.contains("tasks.delegate")
+                || lname.contains("exec_run")
+                || lname.contains("exec.run")
+                || lname.contains("tasks_wait")
+                || lname.contains("tasks.wait")
+            {
+                if let Some(ref out) = tc.output {
+                    extract_task_ids_from_text(&out.to_string(), &mut candidate_tids);
+                }
+                if let Some(ref content) = tc.content {
+                    extract_task_ids_from_text(&content.to_string(), &mut candidate_tids);
+                }
+                extract_task_ids_from_text(&tc.input.to_string(), &mut candidate_tids);
+            }
+        }
+    }
+    let min_created = run.created_ms.saturating_sub(5_000);
+    for tid in candidate_tids.into_iter().take(24) {
+        if tid == root_id || tasks.iter().any(|t| t.task_id == tid) {
+            continue;
+        }
+        if let Ok(sub_tree) = state.tasks.tree(&TaskId(tid), None, 32).await {
+            for view in sub_tree {
+                if view.created_ms >= min_created
+                    && !tasks
+                        .iter()
+                        .any(|existing| existing.task_id == view.task_id)
+                {
+                    tasks.push(view);
+                }
+            }
+        }
+    }
+    Ok(tasks)
+}
+
+async fn collect_session_user_goals(
+    state: &AppState,
+    coder_agent: &str,
+    coder_asid: Option<&str>,
+    fallback_goal: &str,
+) -> String {
+    let Some(asid) = coder_asid else {
+        return fallback_goal.to_string();
+    };
+    let Some(manager) = state.agent_runtime.manager_for_agent(coder_agent).await else {
+        return fallback_goal.to_string();
+    };
+    let Ok(snapshot) = manager
+        .sessions()
+        .get_snapshot(&AgentSessionId(asid.to_string()))
+        .await
+    else {
+        return fallback_goal.to_string();
+    };
+    let mut prompts: Vec<String> = Vec::new();
+    for item in &snapshot.timeline {
+        if item.role == TimelineRole::User {
+            if let AgentPart::Text { text } = &item.part {
+                let clean = text.trim();
+                if !clean.is_empty() && !clean.starts_with("You coordinate this software task") {
+                    prompts.push(concise_excerpt(clean, 360));
+                }
+            }
+        }
+    }
+    if prompts.is_empty() {
+        return fallback_goal.to_string();
+    }
+    let start = prompts.len().saturating_sub(6);
+    prompts[start..]
+        .iter()
+        .enumerate()
+        .map(|(i, p)| format!("{}. {p}", i + 1))
+        .collect::<Vec<_>>()
+        .join("\n")
+}
+
 async fn reconcile_active_runs(state: &AppState, runs: &mut [Run]) {
     for run in runs {
         if run_needs_reconcile(run) {
@@ -83,7 +222,7 @@ async fn reconcile_active_runs(state: &AppState, runs: &mut [Run]) {
                 *run = recovered;
             }
             if let Some(root) = run.task_id.clone() {
-                if let Ok(mut tasks) = state.tasks.tree(&TaskId(root.clone()), None, 1000).await {
+                if let Ok(mut tasks) = load_orchestration_tasks(state, run, &root).await {
                     let _ = reconcile_pipeline(state, run, &mut tasks, &root).await;
                 }
             }
@@ -91,14 +230,37 @@ async fn reconcile_active_runs(state: &AppState, runs: &mut [Run]) {
     }
 }
 
-/// Autonomous background reconciler so Gateway-managed Coder ⇄ Reviewer runs
-/// keep advancing even when Desktop or mobile Apps are closed or disconnected.
+/// Event-driven + periodic background reconciler so Gateway-managed Coder ⇄ Reviewer
+/// runs advance immediately when tasks settle, even when Desktop/Apps are disconnected.
 pub(crate) fn spawn_reconciler(state: AppState) {
+    let mut events = state.task_events.subscribe();
     tokio::spawn(async move {
-        let mut interval = tokio::time::interval(std::time::Duration::from_secs(3));
+        use crate::tasks::events::TaskDomainEvent;
+        use tokio::sync::broadcast::error::{RecvError, TryRecvError};
+        let mut interval = tokio::time::interval(std::time::Duration::from_secs(4));
         interval.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
         loop {
-            interval.tick().await;
+            let should_check = tokio::select! {
+                _ = interval.tick() => true,
+                ev = events.recv() => match ev {
+                    Ok(TaskDomainEvent::Updated { task, .. }) => matches!(
+                        task.state,
+                        TaskState::Done
+                            | TaskState::IdleUnconfirmed
+                            | TaskState::Failed
+                            | TaskState::Cancelled
+                    ),
+                    Ok(_) => false,
+                    Err(RecvError::Lagged(_)) => true,
+                    Err(RecvError::Closed) => return,
+                },
+            };
+            if !should_check {
+                continue;
+            }
+            // Coalesce burst task transitions before reading the store.
+            tokio::time::sleep(std::time::Duration::from_millis(60)).await;
+            while let Ok(_) | Err(TryRecvError::Lagged(_)) = events.try_recv() {}
             let Ok(mut runs) = store::list(&state.db).await else {
                 continue;
             };
@@ -190,6 +352,55 @@ pub(super) fn is_candidate_exhausted(exhausted: &[String], spec: &ReviewerSpec) 
     false
 }
 
+pub(super) fn is_self_machine(state: &AppState, machine: Option<&str>) -> bool {
+    crate::fleet::manifest::is_self(
+        machine,
+        &state.config.server_id,
+        &state.config.label,
+        &state.peers.selectors(),
+    )
+}
+
+fn dispatch_cwd_for_machine(
+    state: &AppState,
+    local_cwd: &str,
+    machine: Option<&str>,
+    review_only: bool,
+) -> Option<String> {
+    if is_self_machine(state, machine) {
+        return Some(local_cwd.to_string());
+    }
+    if review_only {
+        // Remote Reviewer receives full diff/evidence in its prompt; let the peer
+        // open in its own default/home directory so cross-OS paths never fail.
+        return None;
+    }
+    if local_cwd.starts_with('~') {
+        return Some(local_cwd.to_string());
+    }
+    if let Some(home) = dirs::home_dir().and_then(|h| h.canonicalize().ok()) {
+        let canonical = std::path::Path::new(local_cwd)
+            .canonicalize()
+            .unwrap_or_else(|_| std::path::PathBuf::from(local_cwd));
+        if let Ok(rel) = canonical.strip_prefix(&home) {
+            let rel_str = rel.to_string_lossy();
+            return Some(if rel_str.is_empty() {
+                "~".to_string()
+            } else {
+                format!("~/{rel_str}")
+            });
+        }
+    }
+    None
+}
+
+fn peer_supports_isolated_session(agent: &str) -> bool {
+    matches!(
+        agent.trim().to_ascii_lowercase().as_str(),
+        "claude" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
+    )
+}
+
 /// Returns `Err((reason, agent_wide))` if the candidate is disconnected, missing
 /// required MCP tools, or has exhausted its account/model rate window.
 pub(super) async fn check_candidate_quota(
@@ -197,8 +408,53 @@ pub(super) async fn check_candidate_quota(
     spec: &ReviewerSpec,
     require_mcp: bool,
 ) -> Result<(), (String, bool)> {
-    if spec.machine.is_some() {
-        return Ok(());
+    if let Some(ref machine) = spec.machine {
+        if !is_self_machine(state, Some(machine.as_str())) {
+            if !peer_supports_isolated_session(&spec.agent) {
+                return Err((
+                    format!(
+                        "agent `{}` cannot run isolated sessions on remote computer `{machine}`",
+                        spec.agent
+                    ),
+                    true,
+                ));
+            }
+            let Some(peer) = state.peers.resolve(machine).await else {
+                return Err((format!("computer `{machine}` is not linked"), true));
+            };
+            match state.peers.reachability(&peer, now_ms()) {
+                Some(false) => {
+                    return Err((format!("computer `{machine}` is unreachable"), true));
+                }
+                None => {
+                    state.peers.refresh_later(state, peer.clone());
+                }
+                Some(true) => {}
+            }
+            if let Some(manifest) = state.peers.manifest_of(&peer).await {
+                if let Some(agents) = manifest.get("agents").and_then(|v| v.as_array()) {
+                    if !agents.is_empty()
+                        && !agents.iter().any(|a| {
+                            let id_ok = a
+                                .get("id")
+                                .and_then(|v| v.as_str())
+                                .is_some_and(|id| id.eq_ignore_ascii_case(&spec.agent));
+                            let status_ok = a
+                                .get("status")
+                                .and_then(|v| v.as_str())
+                                .is_none_or(|st| matches!(st, "connected" | "reachable"));
+                            id_ok && status_ok
+                        })
+                    {
+                        return Err((
+                            format!("agent `{}` is not available on `{machine}`", spec.agent),
+                            true,
+                        ));
+                    }
+                }
+            }
+            return Ok(());
+        }
     }
     let Some(manager) = state.agent_runtime.manager_for_agent(&spec.agent).await else {
         return Err((format!("agent `{}` is not connected", spec.agent), true));
@@ -221,6 +477,22 @@ pub(super) async fn check_candidate_quota(
     Ok(())
 }
 
+pub(super) fn fallback_preference_rank(agent: &str) -> u8 {
+    match agent.to_ascii_lowercase().as_str() {
+        "codex" => 0,
+        "opencode" => 1,
+        "antigravity" => 2,
+        "claude" => 3,
+        "cursor" => 4,
+        "copilot" => 5,
+        "fx" => 6,
+        "deepseek" => 7,
+        "pi" => 8,
+        "qoder" => 9,
+        _ => 10,
+    }
+}
+
 pub(super) async fn select_fallback_candidate(
     state: &AppState,
     pool: &[ReviewerSpec],
@@ -228,8 +500,38 @@ pub(super) async fn select_fallback_candidate(
     avoid_agent: Option<&str>,
     require_mcp: bool,
 ) -> Option<ReviewerSpec> {
+    let dynamic_pool: Vec<ReviewerSpec>;
+    let candidates: &[ReviewerSpec] = if !pool.is_empty() {
+        pool
+    } else {
+        let mut ranked: Vec<(u8, u8, ReviewerSpec)> = Vec::new();
+        for mgr in state.agent_runtime.all_managers().await {
+            let kind = mgr.agent().kind().to_string();
+            let low_quota_tier = match mgr.account_limits(false).await {
+                Ok(limits) => match super::account_limits_min_remaining_pct(&limits, None) {
+                    Some(pct) if pct < 5.0 => 1,
+                    _ => 0,
+                },
+                Err(_) => 0,
+            };
+            ranked.push((
+                low_quota_tier,
+                fallback_preference_rank(&kind),
+                ReviewerSpec {
+                    agent: kind,
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+            ));
+        }
+        ranked.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        dynamic_pool = ranked.into_iter().map(|(_, _, spec)| spec).collect();
+        &dynamic_pool
+    };
+
     for prefer_different in [true, false] {
-        for candidate in pool {
+        for candidate in candidates {
             let same_as_avoided =
                 avoid_agent.is_some_and(|a| a.eq_ignore_ascii_case(candidate.agent.as_str()));
             if prefer_different && same_as_avoided {
@@ -569,7 +871,7 @@ async fn collect_deliverables(
                                     continue;
                                 }
                                 let chunk = format!("\n--- {}\n{}", item.path, item.patch);
-                                if patches.len() + chunk.len() > 8000 {
+                                if patches.len() + chunk.len() > 24000 {
                                     break;
                                 }
                                 patches.push_str(&chunk);
@@ -695,6 +997,10 @@ async fn reconcile_pipeline(
         }
     }
     let root_task = tasks.iter().find(|t| t.task_id == root).cloned();
+    let coder_root_task = root_task.as_ref().filter(|rt| {
+        run.state.reviewer_task_id.as_deref() != Some(rt.task_id.as_str())
+            && !is_internal_step_task(rt, &run.task_ref())
+    });
     let active_coder_task = run
         .state
         .steps
@@ -704,12 +1010,16 @@ async fn reconcile_pipeline(
         .and_then(|s| s.task_id.as_deref())
         .and_then(|tid| tasks.iter().find(|t| t.task_id == tid))
         .cloned()
-        .or_else(|| root_task.clone());
+        .or_else(|| coder_root_task.cloned());
 
     let mut active_coder = run.effective_coder();
-    let max_failovers = run.request.agent_pool.len().min(6) as u8;
-    let auto_failover = run.auto_failover_enabled() && !run.request.agent_pool.is_empty();
-    let requires_mcp = run.request.reviewer.is_none();
+    let max_failovers = if run.request.agent_pool.is_empty() {
+        4
+    } else {
+        run.request.agent_pool.len().min(6) as u8
+    };
+    let auto_failover = run.auto_failover_enabled();
+    let requires_mcp = run.request.reviewer.is_none() && run.request.auto_review.is_none();
 
     if let Some(ref ct) = active_coder_task {
         if let Some((_, ref asid)) = agent_asid(&ct.binding) {
@@ -727,7 +1037,7 @@ async fn reconcile_pipeline(
             }
         }
     }
-    if let Some(ref rt) = root_task {
+    if let Some(rt) = coder_root_task {
         if let Some((_, ref asid)) = agent_asid(&rt.binding) {
             if run.state.coder_asid.is_none() {
                 run.state.coder_asid = Some(asid.clone());
@@ -795,8 +1105,15 @@ async fn reconcile_pipeline(
                     }
                     run.state.failover_count = run.state.failover_count.saturating_add(1);
                     let fo_num = run.state.failover_count;
+                    let prev_asid = run.state.coder_asid.take();
+                    let prev_partial = if let Some(ref pasid) = prev_asid {
+                        latest_assistant_text(state, &active_coder.agent, pasid)
+                            .await
+                            .map(|t| concise_excerpt(&t, 900))
+                    } else {
+                        None
+                    };
                     run.state.active_coder = Some(next_coder.clone());
-                    run.state.coder_asid = None;
                     let round = run.state.round;
                     run.state.steps.push(PipelineStep {
                         kind: "failover".into(),
@@ -825,7 +1142,14 @@ async fn reconcile_pipeline(
                         server_id: None,
                     };
                     let is_rework_round = round > 1;
-                    let failover_goal = if run.request.reviewer.is_some() {
+                    let partial_block = prev_partial
+                        .as_deref()
+                        .filter(|p| !p.trim().is_empty())
+                        .map(|p| format!("\n\nPrevious agent partial progress:\n{p}"))
+                        .unwrap_or_default();
+                    let failover_goal = if run.request.reviewer.is_some()
+                        || run.request.auto_review == Some(false)
+                    {
                         if is_rework_round {
                             let feedback =
                                 run.state.review_summary.as_deref().unwrap_or(
@@ -835,7 +1159,7 @@ async fn reconcile_pipeline(
                             format!(
                                 "[MAO Automated Rework · Round {round}/{}]\n\n\
                                  Previous agent ({prev_label}) reached a quota/rate limit during rework. \
-                                 Inspect any partial workspace changes and finish addressing all review feedback for task:\n{}\n\n\
+                                 Inspect `git status` / `git diff` in the workspace so completed edits are preserved, and finish addressing all review feedback for task:\n{}{partial_block}\n\n\
                                  Review feedback:\n{feedback}{issues_block}\n\n\
                                  Fix every raised issue, re-run verification checks, and summarize your changes.",
                                 run.state.max_rounds,
@@ -843,19 +1167,27 @@ async fn reconcile_pipeline(
                             )
                         } else {
                             format!(
-                                "Previous agent ({prev_label}) reached a quota/rate limit. Inspect any partial changes already in the workspace and complete the user goal:\n\n{}",
+                                "Previous agent ({prev_label}) reached a quota/rate limit. Inspect `git status` / `git diff` in the workspace for any partial changes already made, avoid redoing completed work, and finish the user goal:\n\n{}{partial_block}",
                                 run.request.goal.trim()
                             )
                         }
                     } else {
                         run.prompt()
                     };
-                    let extra_inst = run
-                        .request
-                        .reviewer
-                        .is_some()
-                        .then(|| pool_instruction_for(run))
-                        .flatten();
+                    let extra_inst = (run.request.reviewer.is_some()
+                        || run.request.auto_review == Some(false))
+                    .then(|| pool_instruction_for(run))
+                    .flatten();
+                    let target_machine = next_coder
+                        .machine
+                        .clone()
+                        .or_else(|| run.request.machine.clone());
+                    let target_cwd = dispatch_cwd_for_machine(
+                        state,
+                        &run.request.cwd,
+                        target_machine.as_deref(),
+                        false,
+                    );
                     let delegated = state
                         .tasks
                         .delegate_in_session(
@@ -863,7 +1195,7 @@ async fn reconcile_pipeline(
                             by,
                             DelegateRequest {
                                 goal: failover_goal,
-                                cwd: Some(run.request.cwd.clone()),
+                                cwd: target_cwd,
                                 agent_id: Some(next_coder.agent.clone()),
                                 model: next_coder.model.clone(),
                                 variant: next_coder.variant.clone(),
@@ -872,10 +1204,7 @@ async fn reconcile_pipeline(
                                 delivery: Some(Delivery::Session),
                                 computer_ids: run.request.computer_ids.clone(),
                                 mode: run.request.mode.clone(),
-                                machine: next_coder
-                                    .machine
-                                    .clone()
-                                    .or_else(|| run.request.machine.clone()),
+                                machine: target_machine,
                                 mentions: run.request.mentions.clone(),
                                 session_id: None,
                                 attachments: vec![],
@@ -975,11 +1304,21 @@ async fn reconcile_pipeline(
     }
     active_coder = run.effective_coder();
 
-    if run.request.auto_review == Some(false) {
-        let coder_settled = active_coder_task
-            .as_ref()
-            .is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::IdleUnconfirmed));
-        if run.state.mao_phase == "coding" && coder_settled {
+    let has_active_subtasks = tasks.iter().any(|t| {
+        t.task_id != root
+            && !is_internal_step_task(t, &run.task_ref())
+            && matches!(
+                t.state,
+                TaskState::Queued | TaskState::Dispatching | TaskState::Working
+            )
+    });
+
+    if run.request.auto_review == Some(false) && run.state.mao_phase == "coding" {
+        let coder_settled = !has_active_subtasks
+            && active_coder_task
+                .as_ref()
+                .is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::IdleUnconfirmed));
+        if coder_settled {
             if let Some(step) = run
                 .state
                 .steps
@@ -1042,9 +1381,10 @@ async fn reconcile_pipeline(
             return Ok(());
         }
     } else if let Some(mut rev_spec) = run.effective_reviewer() {
-        let coder_settled = active_coder_task
-            .as_ref()
-            .is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::IdleUnconfirmed));
+        let coder_settled = !has_active_subtasks
+            && active_coder_task
+                .as_ref()
+                .is_some_and(|t| matches!(t.state, TaskState::Done | TaskState::IdleUnconfirmed));
         if run.state.mao_phase == "coding"
             && coder_settled
             && run.state.reviewed_round < run.state.round
@@ -1215,6 +1555,12 @@ async fn reconcile_pipeline(
                 server_id: None,
             };
             let client_ref = format!("{}:review:{round}", run.task_ref());
+            let rev_machine = rev_spec
+                .machine
+                .clone()
+                .or_else(|| run.request.machine.clone());
+            let rev_cwd =
+                dispatch_cwd_for_machine(state, &run.request.cwd, rev_machine.as_deref(), true);
             let mut delegated = state
                 .tasks
                 .delegate_in_session(
@@ -1222,7 +1568,7 @@ async fn reconcile_pipeline(
                     by.clone(),
                     DelegateRequest {
                         goal: prompt.clone(),
-                        cwd: Some(run.request.cwd.clone()),
+                        cwd: rev_cwd.clone(),
                         agent_id: Some(rev_spec.agent.clone()),
                         model: rev_spec.model.clone(),
                         variant: rev_spec.variant.clone(),
@@ -1231,10 +1577,7 @@ async fn reconcile_pipeline(
                         delivery: Some(Delivery::Session),
                         computer_ids: run.request.computer_ids.clone(),
                         mode: None,
-                        machine: rev_spec
-                            .machine
-                            .clone()
-                            .or_else(|| run.request.machine.clone()),
+                        machine: rev_machine.clone(),
                         mentions: run.request.mentions.clone(),
                         session_id: None,
                         attachments: vec![],
@@ -1256,7 +1599,7 @@ async fn reconcile_pipeline(
                         by.clone(),
                         DelegateRequest {
                             goal: prompt.clone(),
-                            cwd: Some(run.request.cwd.clone()),
+                            cwd: rev_cwd,
                             agent_id: Some(rev_spec.agent.clone()),
                             model: rev_spec.model.clone(),
                             variant: rev_spec.variant.clone(),
@@ -1265,10 +1608,7 @@ async fn reconcile_pipeline(
                             delivery: Some(Delivery::Session),
                             computer_ids: run.request.computer_ids.clone(),
                             mode: None,
-                            machine: rev_spec
-                                .machine
-                                .clone()
-                                .or_else(|| run.request.machine.clone()),
+                            machine: rev_machine,
                             mentions: run.request.mentions.clone(),
                             session_id: None,
                             attachments: vec![],
@@ -1310,6 +1650,16 @@ async fn reconcile_pipeline(
                             time_ms: now,
                         });
                         rev_spec = next_rev;
+                        let fo_machine = rev_spec
+                            .machine
+                            .clone()
+                            .or_else(|| run.request.machine.clone());
+                        let fo_cwd = dispatch_cwd_for_machine(
+                            state,
+                            &run.request.cwd,
+                            fo_machine.as_deref(),
+                            true,
+                        );
                         delegated = state
                             .tasks
                             .delegate_in_session(
@@ -1317,7 +1667,7 @@ async fn reconcile_pipeline(
                                 by,
                                 DelegateRequest {
                                     goal: prompt,
-                                    cwd: Some(run.request.cwd.clone()),
+                                    cwd: fo_cwd,
                                     agent_id: Some(rev_spec.agent.clone()),
                                     model: rev_spec.model.clone(),
                                     variant: rev_spec.variant.clone(),
@@ -1329,10 +1679,7 @@ async fn reconcile_pipeline(
                                     delivery: Some(Delivery::Session),
                                     computer_ids: run.request.computer_ids.clone(),
                                     mode: None,
-                                    machine: rev_spec
-                                        .machine
-                                        .clone()
-                                        .or_else(|| run.request.machine.clone()),
+                                    machine: fo_machine,
                                     mentions: run.request.mentions.clone(),
                                     session_id: None,
                                     attachments: vec![],
@@ -1453,7 +1800,7 @@ async fn reconcile_pipeline(
                                 task_id: Some(rt.task_id.clone()),
                                 time_ms: now,
                             });
-                        } else if round < run.state.max_rounds {
+                        } else if run.auto_review_enabled() && round < run.state.max_rounds {
                             let next_round = round + 1;
                             run.state.round = next_round;
                             run.state.mao_phase = "coding".into();
@@ -1667,6 +2014,16 @@ async fn reconcile_pipeline(
                                     name: None,
                                     server_id: None,
                                 };
+                                let fo_machine = next_rev
+                                    .machine
+                                    .clone()
+                                    .or_else(|| run.request.machine.clone());
+                                let fo_cwd = dispatch_cwd_for_machine(
+                                    state,
+                                    &run.request.cwd,
+                                    fo_machine.as_deref(),
+                                    true,
+                                );
                                 let delegated = state
                                     .tasks
                                     .delegate_in_session(
@@ -1674,7 +2031,7 @@ async fn reconcile_pipeline(
                                         by,
                                         DelegateRequest {
                                             goal: prompt,
-                                            cwd: Some(run.request.cwd.clone()),
+                                            cwd: fo_cwd,
                                             agent_id: Some(next_rev.agent.clone()),
                                             model: next_rev.model.clone(),
                                             variant: next_rev.variant.clone(),
@@ -1686,10 +2043,7 @@ async fn reconcile_pipeline(
                                             delivery: Some(Delivery::Session),
                                             computer_ids: run.request.computer_ids.clone(),
                                             mode: None,
-                                            machine: next_rev
-                                                .machine
-                                                .clone()
-                                                .or_else(|| run.request.machine.clone()),
+                                            machine: fo_machine,
                                             mentions: run.request.mentions.clone(),
                                             session_id: None,
                                             attachments: vec![],
@@ -1859,9 +2213,7 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
         run = fresh;
     }
     let root = run.task_id.clone().unwrap_or(root);
-    let mut tasks = state
-        .tasks
-        .tree(&TaskId(root.clone()), None, 1000)
+    let mut tasks = load_orchestration_tasks(state, &run, &root)
         .await
         .map_err(internal)?;
     reconcile_pipeline(state, &mut run, &mut tasks, &root).await?;
@@ -2030,8 +2382,12 @@ async fn start(
     let requires_mcp = request.reviewer.is_none() && request.auto_review.is_none();
     let auto_failover = request
         .auto_failover
-        .unwrap_or(!request.agent_pool.is_empty())
-        && !request.agent_pool.is_empty();
+        .unwrap_or(!request.agent_pool.is_empty());
+    let start_max_failovers = if request.agent_pool.is_empty() {
+        4usize
+    } else {
+        request.agent_pool.len().min(6)
+    };
     let primary_coder = ReviewerSpec {
         agent: request.coordinator.clone(),
         model: request.model.clone(),
@@ -2097,8 +2453,12 @@ async fn start(
             None
         };
 
-    // If we stayed on primary, verify coordinator is actually connected (and MCP-capable if required).
-    if !switched {
+    // If we stayed on primary and it targets this computer, verify coordinator is connected.
+    let coder_target_machine = effective_coder
+        .machine
+        .clone()
+        .or_else(|| request.machine.clone());
+    if !switched && is_self_machine(&state, coder_target_machine.as_deref()) {
         let manager = state
             .agent_runtime
             .manager_for_agent(&effective_coder.agent)
@@ -2243,22 +2603,50 @@ async fn start(
     } else {
         run.prompt()
     };
-    // Deliver a compact (~35 token) invisible Advisor/Coordinator hint ONCE
+    // Resolve linked computers so the Lead Coordinator can start remote sessions / commands across the fleet.
+    let mut resolved_mentions = request.mentions.clone();
+    let mut online_peer_names: Vec<String> = Vec::new();
+    if let Ok(peers) = state.peers.list().await {
+        let now = now_ms();
+        for peer in peers {
+            if request.computer_ids.is_empty()
+                && state.peers.reachability(&peer, now) != Some(false)
+            {
+                online_peer_names.push(format!("{}(machine={})", peer.name, peer.server_id));
+            }
+            if request
+                .computer_ids
+                .iter()
+                .any(|cid| cid == &peer.server_id || cid == &peer.peer_id || cid == &peer.name)
+                && !resolved_mentions
+                    .iter()
+                    .any(|m| m.eq_ignore_ascii_case(&peer.name))
+            {
+                resolved_mentions.push(peer.name);
+            }
+        }
+    }
+    // Deliver a compact (~35-60 token) invisible Advisor/Coordinator hint ONCE
     // before turn 1 of a non-trivial session (never re-inject on warm follow-ups or lightweight Q&A).
     let extra_pool_inst = if !already_briefed
         && !decision.skip_review
         && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
-        && (!run.request.agent_pool.is_empty() || decision.candidates.len() >= 2)
+        && (!run.request.agent_pool.is_empty()
+            || decision.candidates.len() >= 2
+            || !online_peer_names.is_empty())
     {
-        let inst = super::router::format_advisor_coordinator_instruction(
+        let inst = super::router::format_advisor_coordinator_instruction_with_peers(
             &decision.candidates,
             run.effective_reviewer().as_ref(),
+            &online_peer_names,
         );
         (!inst.is_empty()).then_some(inst)
     } else {
         None
     };
     let start_auto_approve = request.auto_approve.unwrap_or(true);
+    let dispatch_cwd =
+        dispatch_cwd_for_machine(&state, &cwd, coder_target_machine.as_deref(), false);
     let mut delegated = state
         .tasks
         .delegate_in_session(
@@ -2266,7 +2654,7 @@ async fn start(
             by.clone(),
             DelegateRequest {
                 goal: dispatch_goal.clone(),
-                cwd: Some(cwd.clone()),
+                cwd: dispatch_cwd,
                 agent_id: Some(effective_coder.agent.clone()),
                 model: effective_coder.model.clone(),
                 variant: effective_coder.variant.clone(),
@@ -2275,11 +2663,8 @@ async fn start(
                 delivery: Some(Delivery::Session),
                 computer_ids: request.computer_ids.clone(),
                 mode: request.mode.clone(),
-                machine: effective_coder
-                    .machine
-                    .clone()
-                    .or_else(|| request.machine.clone()),
-                mentions: request.mentions.clone(),
+                machine: coder_target_machine,
+                mentions: resolved_mentions.clone(),
                 session_id: None,
                 attachments: request.attachments.clone(),
             },
@@ -2292,7 +2677,7 @@ async fn start(
     if let Err(ref error) = delegated {
         let err_msg = error.to_string();
         if auto_failover
-            && (run.state.failover_count as usize) < request.agent_pool.len().min(6)
+            && (run.state.failover_count as usize) < start_max_failovers
             && is_quota_or_capacity_error(&err_msg)
         {
             mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
@@ -2331,6 +2716,11 @@ async fn start(
                     }
                 }
                 effective_coder = fallback;
+                let fo_machine = effective_coder
+                    .machine
+                    .clone()
+                    .or_else(|| request.machine.clone());
+                let fo_cwd = dispatch_cwd_for_machine(&state, &cwd, fo_machine.as_deref(), false);
                 delegated = state
                     .tasks
                     .delegate_in_session(
@@ -2338,7 +2728,7 @@ async fn start(
                         by,
                         DelegateRequest {
                             goal: dispatch_goal,
-                            cwd: Some(cwd),
+                            cwd: fo_cwd,
                             agent_id: Some(effective_coder.agent.clone()),
                             model: effective_coder.model.clone(),
                             variant: effective_coder.variant.clone(),
@@ -2347,11 +2737,8 @@ async fn start(
                             delivery: Some(Delivery::Session),
                             computer_ids: request.computer_ids,
                             mode: request.mode,
-                            machine: effective_coder
-                                .machine
-                                .clone()
-                                .or_else(|| request.machine.clone()),
-                            mentions: request.mentions,
+                            machine: fo_machine,
+                            mentions: resolved_mentions,
                             session_id: None,
                             attachments: request.attachments,
                         },
@@ -2406,6 +2793,502 @@ struct ReworkBody {
     feedback: Option<String>,
     #[serde(default)]
     selected_findings: Option<Vec<usize>>,
+}
+
+#[derive(Deserialize, Default)]
+struct TriggerReviewBody {
+    #[serde(default)]
+    reviewer: Option<ReviewerSpec>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    focus: Option<String>,
+}
+
+#[derive(Deserialize)]
+struct AuditStartBody {
+    client_ref: String,
+    cwd: String,
+    coordinator: String,
+    #[serde(default)]
+    model: Option<String>,
+    #[serde(default)]
+    variant: Option<String>,
+    #[serde(default)]
+    asid: Option<String>,
+    #[serde(default)]
+    goal: Option<String>,
+    #[serde(default)]
+    reviewer: Option<ReviewerSpec>,
+    #[serde(default)]
+    scope: Option<String>,
+    #[serde(default)]
+    focus: Option<String>,
+    #[serde(default)]
+    max_review_rounds: Option<u8>,
+    #[serde(default)]
+    agent_pool: Vec<ReviewerSpec>,
+    #[serde(default)]
+    auto_failover: Option<bool>,
+}
+
+async fn collect_audit_deliverables(
+    state: &AppState,
+    run: &Run,
+    coder_agent: &str,
+    coder_summary: &str,
+    scope: Option<&str>,
+    tasks: &[TaskView],
+) -> (Vec<ChangedFile>, String) {
+    let dir = run.request.cwd.trim().to_string();
+    let goal_owned = run.request.goal.clone();
+    let branch_scope = scope.is_some_and(|s| s.trim().eq_ignore_ascii_case("branch"));
+    let bases = if branch_scope {
+        let dir_for_mb = dir.clone();
+        let goal_for_mb = goal_owned.clone();
+        tokio::task::spawn_blocking(move || {
+            super::capture_branch_base_commits(&dir_for_mb, &goal_for_mb)
+        })
+        .await
+        .unwrap_or_default()
+    } else {
+        run.state.base_commits.clone()
+    };
+    // Empty fingerprint map ensures ALL uncommitted working changes (or full branch changes)
+    // are audited, including work done in earlier turns before Audit was clicked.
+    let empty_fps = std::collections::BTreeMap::new();
+    let root_ref = run.task_id.as_deref().unwrap_or("");
+    let task_ref = run.task_ref();
+    collect_deliverables(
+        state,
+        coder_agent,
+        run.state.coder_asid.as_deref(),
+        &run.request.cwd,
+        &run.request.goal,
+        coder_summary,
+        if branch_scope {
+            None
+        } else {
+            run.state.base_commit.as_deref()
+        },
+        &bases,
+        &empty_fps,
+        tasks,
+        root_ref,
+        &task_ref,
+    )
+    .await
+}
+
+async fn dispatch_on_demand_review(
+    state: &AppState,
+    run: &mut Run,
+    owner: &str,
+    requested_reviewer: Option<ReviewerSpec>,
+    scope: Option<&str>,
+    focus: Option<&str>,
+) -> Result<(), (StatusCode, Json<Value>)> {
+    let active_coder = run.effective_coder();
+    let mut rev_spec = match requested_reviewer.or_else(|| run.effective_reviewer()) {
+        Some(spec) => spec,
+        None => select_fallback_candidate(
+            state,
+            &run.request.agent_pool,
+            &run.state.exhausted_candidates,
+            Some(&active_coder.agent),
+            false,
+        )
+        .await
+        .ok_or_else(|| {
+            api_error(
+                StatusCode::CONFLICT,
+                "reviewer_unavailable",
+                "No healthy reviewer agent is currently available",
+            )
+        })?,
+    };
+    let auto_failover = run.auto_failover_enabled();
+    let max_failovers = if run.request.agent_pool.is_empty() {
+        4
+    } else {
+        run.request.agent_pool.len().min(6) as u8
+    };
+    let now = now_ms();
+    let round = run.state.round.max(1);
+    run.state.round = round;
+    run.state.reviewed_round = round;
+    run.state.accepted = false;
+
+    if auto_failover && run.state.failover_count < max_failovers {
+        if let Err((reason, agent_wide)) = check_candidate_quota(state, &rev_spec, false).await {
+            mark_candidate_exhausted(&mut run.state.exhausted_candidates, &rev_spec, agent_wide);
+            if let Some(next_rev) = select_fallback_candidate(
+                state,
+                &run.request.agent_pool,
+                &run.state.exhausted_candidates,
+                Some(&active_coder.agent),
+                false,
+            )
+            .await
+            {
+                let prev_label = candidate_display(&rev_spec);
+                let next_label = candidate_display(&next_rev);
+                run.state.failover_count = run.state.failover_count.saturating_add(1);
+                run.state.steps.push(PipelineStep {
+                    kind: "failover".into(),
+                    round,
+                    title: format!("Auto-switched Reviewer: {prev_label} → {next_label}"),
+                    detail: concise_excerpt(&reason, 220),
+                    status: "warning".into(),
+                    asid: None,
+                    task_id: None,
+                    time_ms: now,
+                });
+                rev_spec = next_rev;
+                run.state.reviewer_asid = None;
+            }
+        }
+    }
+    run.state.active_reviewer = Some(rev_spec.clone());
+
+    let coder_summary = if let Some(ref asid) = run.state.coder_asid {
+        latest_assistant_text(state, &active_coder.agent, asid)
+            .await
+            .or_else(|| run.state.coder_summary.clone())
+            .unwrap_or_else(|| "(On-demand workspace audit requested by user.)".into())
+    } else {
+        run.state
+            .coder_summary
+            .clone()
+            .unwrap_or_else(|| "(On-demand workspace audit requested by user.)".into())
+    };
+    run.state.coder_summary = Some(concise_excerpt(&coder_summary, 600));
+
+    let existing_tasks = if let Some(ref root) = run.task_id {
+        load_orchestration_tasks(state, run, root)
+            .await
+            .unwrap_or_default()
+    } else {
+        Vec::new()
+    };
+    let (files, diff_summary) = collect_audit_deliverables(
+        state,
+        run,
+        &active_coder.agent,
+        &coder_summary,
+        scope,
+        &existing_tasks,
+    )
+    .await;
+    if !files.is_empty() {
+        run.state.files = files;
+    }
+
+    let session_goals = collect_session_user_goals(
+        state,
+        &active_coder.agent,
+        run.state.coder_asid.as_deref(),
+        &run.request.goal,
+    )
+    .await;
+    let prompt = run.build_review_prompt(
+        round,
+        run.state.max_rounds,
+        &coder_summary,
+        &diff_summary,
+        focus,
+        true,
+        Some(&session_goals),
+    );
+    let by = Requested {
+        forwarding: ForwardingContext::Unknown,
+        by: TaskPrincipal {
+            kind: PrincipalKind::Device,
+            id: owner.to_string(),
+        },
+        origin: TaskOrigin::Device,
+        parent: run.task_id.clone().map(TaskId),
+        name: None,
+        server_id: None,
+    };
+    let rev_machine = rev_spec
+        .machine
+        .clone()
+        .or_else(|| run.request.machine.clone());
+    let rev_cwd = dispatch_cwd_for_machine(state, &run.request.cwd, rev_machine.as_deref(), true);
+    let client_ref = format!("{}:review:{round}:audit:{now}", run.task_ref());
+    let mut delegated = state
+        .tasks
+        .delegate_in_session(
+            state,
+            by.clone(),
+            DelegateRequest {
+                goal: prompt.clone(),
+                cwd: rev_cwd.clone(),
+                agent_id: Some(rev_spec.agent.clone()),
+                model: rev_spec.model.clone(),
+                variant: rev_spec.variant.clone(),
+                client_ref: Some(client_ref.clone()),
+                label: Some(format!("Audit #{round}")),
+                delivery: Some(Delivery::Session),
+                computer_ids: run.request.computer_ids.clone(),
+                mode: None,
+                machine: rev_machine.clone(),
+                mentions: run.request.mentions.clone(),
+                session_id: None,
+                attachments: vec![],
+            },
+            run.state.reviewer_asid.as_deref(),
+            Some(&format!("MAO Code Audit #{round}")),
+            true,
+            None,
+        )
+        .await;
+    if delegated.is_err() && run.state.reviewer_asid.is_some() {
+        run.state.reviewer_asid = None;
+        delegated = state
+            .tasks
+            .delegate_in_session(
+                state,
+                by,
+                DelegateRequest {
+                    goal: prompt,
+                    cwd: rev_cwd,
+                    agent_id: Some(rev_spec.agent.clone()),
+                    model: rev_spec.model.clone(),
+                    variant: rev_spec.variant.clone(),
+                    client_ref: Some(format!("{client_ref}:fresh")),
+                    label: Some(format!("Audit #{round}")),
+                    delivery: Some(Delivery::Session),
+                    computer_ids: run.request.computer_ids.clone(),
+                    mode: None,
+                    machine: rev_machine,
+                    mentions: run.request.mentions.clone(),
+                    session_id: None,
+                    attachments: vec![],
+                },
+                None,
+                Some(&format!("MAO Code Audit #{round}")),
+                true,
+                None,
+            )
+            .await;
+    }
+    let task = delegated.map_err(|err| {
+        api_error(
+            StatusCode::CONFLICT,
+            "reviewer_dispatch_failed",
+            &format!("Could not dispatch code audit: {err}"),
+        )
+    })?;
+    if run.task_id.is_none() {
+        run.task_id = Some(task.task_id.clone());
+        let _ = store::set_task_id(&state.db, run.id.clone(), task.task_id.clone()).await;
+    }
+    if let Some((_, asid)) = agent_asid(&task.binding) {
+        run.state.reviewer_asid = Some(asid);
+    }
+    run.state.reviewer_task_id = Some(task.task_id.clone());
+    run.state.mao_phase = "reviewing".into();
+    run.state.steps.push(PipelineStep {
+        kind: "review".into(),
+        round,
+        title: format!("Code audit #{round} · {}", candidate_display(&rev_spec)),
+        detail: if diff_summary.trim().is_empty() {
+            "Auditing workspace implementation…".into()
+        } else {
+            concise_excerpt(&diff_summary, 220)
+        },
+        status: "running".into(),
+        asid: run.state.reviewer_asid.clone(),
+        task_id: Some(task.task_id),
+        time_ms: now,
+    });
+    store::save_state(&state.db, run.id.clone(), run.state.clone())
+        .await
+        .map_err(internal)?;
+    Ok(())
+}
+
+/// Start an immediate Read-Only Strong-Model Audit (`POST /api/orchestrations/audit`)
+/// on an existing coding session or workspace without sending a new coding turn first.
+async fn start_audit(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    body: Result<Json<AuditStartBody>, axum::extract::rejection::JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let owner = require_device(&state, &headers)?;
+    let Json(req) = body.map_err(|_| {
+        api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid audit request",
+        )
+    })?;
+    use crate::tasks::service::{task_directory, valid_name};
+    let reviewer_valid = req.reviewer.as_ref().is_none_or(|rev| {
+        valid_name(&rev.agent)
+            && rev.model.as_deref().is_none_or(valid_name)
+            && rev.variant.as_deref().is_none_or(valid_name)
+            && rev.machine.as_deref().is_none_or(valid_name)
+    });
+    let pool_valid = req.agent_pool.len() <= 12
+        && req.agent_pool.iter().all(|item| {
+            valid_name(&item.agent)
+                && item.model.as_deref().is_none_or(valid_name)
+                && item.variant.as_deref().is_none_or(valid_name)
+                && item.machine.as_deref().is_none_or(valid_name)
+        });
+    if !valid_name(&req.client_ref)
+        || !valid_name(&req.coordinator)
+        || req.model.as_deref().is_some_and(|v| !valid_name(v))
+        || req.variant.as_deref().is_some_and(|v| !valid_name(v))
+        || req.asid.as_deref().is_some_and(|v| !valid_name(v))
+        || !reviewer_valid
+        || !pool_valid
+    {
+        return Err(api_error(
+            StatusCode::BAD_REQUEST,
+            "invalid_request",
+            "Invalid audit parameters",
+        ));
+    }
+    if let Some(existing) = store::by_ref(&state.db, owner.clone(), req.client_ref.clone())
+        .await
+        .map_err(internal)?
+    {
+        return view(&state, existing).await;
+    }
+    let expanded =
+        crate::agents::directories::expand_directory_param(Some(&req.cwd)).unwrap_or_default();
+    let cwd = task_directory(&expanded)
+        .map_err(|_| {
+            api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_directory",
+                "An existing absolute working directory is required",
+            )
+        })?
+        .to_string_lossy()
+        .into_owned();
+
+    let mut inferred_title: Option<String> = None;
+    if let Some(asid) = req.asid.as_deref() {
+        if let Some(manager) = state
+            .agent_runtime
+            .manager_for_agent(&req.coordinator)
+            .await
+        {
+            if let Ok(info) = manager.sessions().get_session(asid).await {
+                let t = info.title.trim();
+                if !t.is_empty() && t != asid && !t.starts_with("[MAO ") {
+                    inferred_title = Some(t.to_string());
+                }
+            }
+        }
+    }
+    let goal = req
+        .goal
+        .as_deref()
+        .map(str::trim)
+        .filter(|g| !g.is_empty())
+        .map(str::to_string)
+        .or_else(|| inferred_title.clone())
+        .unwrap_or_else(|| {
+            "Audit current workspace changes for correctness, edge cases, regressions, and security."
+                .to_string()
+        });
+
+    let start_req = Start {
+        client_ref: req.client_ref,
+        goal,
+        cwd,
+        coordinator: req.coordinator,
+        model: req.model,
+        variant: req.variant,
+        asid: req.asid.clone(),
+        attachments: Vec::new(),
+        mode: None,
+        reviewer: req.reviewer.clone(),
+        max_review_rounds: Some(req.max_review_rounds.unwrap_or(2).clamp(1, 5)),
+        computer_ids: Vec::new(),
+        mentions: Vec::new(),
+        machine: None,
+        auto_approve: Some(true),
+        agent_pool: req.agent_pool,
+        auto_failover: Some(req.auto_failover.unwrap_or(true)),
+        auto_review: Some(false),
+    };
+    let (mut run, fresh) = store::reserve(&state.db, owner.clone(), start_req)
+        .await
+        .map_err(internal)?;
+    if !fresh {
+        return view(&state, run).await;
+    }
+    run.state.coder_asid = req.asid;
+    run.state.original_coder_title = inferred_title;
+    if let Some(first) = run.state.steps.first_mut() {
+        first.status = "completed".into();
+        first.title = format!("Workspace ready · {}", run.request.coordinator);
+        first.detail = "Auditing session changes with configured Reviewer…".into();
+    }
+    dispatch_on_demand_review(
+        &state,
+        &mut run,
+        &owner,
+        req.reviewer,
+        req.scope.as_deref(),
+        req.focus.as_deref(),
+    )
+    .await?;
+    view(&state, run).await
+}
+
+/// Trigger an on-demand Strong-Model Review & Audit (`POST /api/orchestrations/{id}/review`)
+/// on an existing orchestration run (e.g., after coding in model-led / manual-review mode).
+async fn trigger_review(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Option<Json<Option<TriggerReviewBody>>>,
+) -> ApiResult<Json<Value>> {
+    let owner = require_device(&state, &headers)?;
+    let lock = reconcile_lock(&id);
+    let guard = lock.lock().await;
+    let mut run = load_run_for_action(&state, id, &owner).await?;
+    if run.state.mao_phase == "reviewing" {
+        return Err(api_error(
+            StatusCode::CONFLICT,
+            "review_busy",
+            "A code review is already running for this orchestration",
+        ));
+    }
+    let req_body = body.and_then(|Json(b)| b).unwrap_or_default();
+    if let Some(ref rev) = req_body.reviewer {
+        use crate::tasks::service::valid_name;
+        if !valid_name(&rev.agent)
+            || rev.model.as_deref().is_some_and(|v| !valid_name(v))
+            || rev.variant.as_deref().is_some_and(|v| !valid_name(v))
+            || rev.machine.as_deref().is_some_and(|v| !valid_name(v))
+        {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Invalid reviewer specification",
+            ));
+        }
+    }
+    dispatch_on_demand_review(
+        &state,
+        &mut run,
+        &owner,
+        req_body.reviewer,
+        req_body.scope.as_deref(),
+        req_body.focus.as_deref(),
+    )
+    .await?;
+    drop(guard);
+    view(&state, run).await
 }
 
 #[derive(Deserialize, Default)]

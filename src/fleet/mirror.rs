@@ -56,11 +56,12 @@ const ADOPT_WITHIN: Duration = Duration::from_secs(120);
 /// dispatching mirror whose task over there is still to be found
 /// (`remote_task_id` empty): the next read of the peer finds it, or fails
 /// the mirror after [`ADOPT_WITHIN`].
-pub(crate) async fn delegate(
+pub(crate) async fn delegate_with_auto_approve(
     state: &AppState,
     by: Requested,
     peer: Peer,
     request: DelegateRequest,
+    auto_approve: Option<bool>,
 ) -> Result<TaskView, TaskError> {
     let name = peer.name.clone();
     let Some(peer) = state.peers.checked(state, peer).await else {
@@ -113,6 +114,9 @@ pub(crate) async fn delegate(
         if let Some(value) = value {
             body[key] = json!(value);
         }
+    }
+    if let Some(enabled) = auto_approve {
+        body["auto_approve"] = json!(enabled);
     }
     let created = match PeerClient::for_peer(&peer) {
         Ok(client) => client.create_task(&body).await,

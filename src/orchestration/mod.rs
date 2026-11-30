@@ -12,6 +12,7 @@ pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
 pub(crate) const MODEL_LED_CAPABILITY: &str = "agent_orchestration_model_led_v1";
+pub(crate) const AUDIT_CAPABILITY: &str = "agent_orchestration_audit_v1";
 
 use serde::{Deserialize, Serialize};
 
@@ -317,8 +318,32 @@ fn antigravity_model_group(model: &str) -> Option<&'static str> {
     }
 }
 
+fn cursor_window_applies(window_id: &str, target_model: Option<&str>) -> bool {
+    let wid = window_id.trim().to_ascii_lowercase();
+    if wid != "cursor-api" && wid != "cursor-auto" {
+        return true;
+    }
+    let Some(raw) = target_model.map(bare_model_name).filter(|m| !m.is_empty()) else {
+        return true;
+    };
+    let bare = raw.to_ascii_lowercase();
+    let is_auto = bare == "auto" || bare.starts_with("auto[") || bare.starts_with("composer");
+    if wid == "cursor-auto" {
+        is_auto
+    } else {
+        !is_auto
+    }
+}
+
 fn bucket_exhausted_reason(
     limit: &crate::agents::domain::account_limits::AccountLimit,
+) -> Option<String> {
+    bucket_exhausted_reason_for_model(limit, None)
+}
+
+fn bucket_exhausted_reason_for_model(
+    limit: &crate::agents::domain::account_limits::AccountLimit,
+    target_model: Option<&str>,
 ) -> Option<String> {
     if limit.spend_control_reached == Some(true) {
         return Some(
@@ -356,7 +381,11 @@ fn bucket_exhausted_reason(
     {
         return Some("account credits exhausted".into());
     }
+    let is_cursor_bucket = limit.id.eq_ignore_ascii_case("cursor");
     for w in &limit.windows {
+        if is_cursor_bucket && !cursor_window_applies(&w.id, target_model) {
+            continue;
+        }
         let label = w.label.as_deref().unwrap_or(&w.id);
         if w.remaining.is_some_and(|r| r <= 0.0) {
             return Some(format!("rate window `{label}` exhausted"));
@@ -371,6 +400,67 @@ fn bucket_exhausted_reason(
         }
     }
     None
+}
+
+/// Minimum remaining percentage `[0.0, 100.0]` across relevant rate windows for `target_model`.
+/// Used during zero-config auto-discovery and fallback sorting so nearly-exhausted agents
+/// (e.g. <= 5% left) are preserved rather than chosen ahead of healthy agents.
+pub fn account_limits_min_remaining_pct(
+    limits: &crate::agents::domain::account_limits::AccountLimits,
+    target_model: Option<&str>,
+) -> Option<f64> {
+    if limits.status != "available" {
+        return None;
+    }
+    if limits.ordinary_usage_allowed == Some(false) {
+        return Some(0.0);
+    }
+    let mut min_pct: Option<f64> = None;
+    let mut observe = |pct: f64| {
+        let clamped = pct.clamp(0.0, 100.0);
+        min_pct = Some(match min_pct {
+            Some(cur) => cur.min(clamped),
+            None => clamped,
+        });
+    };
+    for limit in &limits.limits {
+        if let Some(group) = target_model.and_then(antigravity_model_group) {
+            if let Some(bg) = antigravity_bucket_group(&limit.id) {
+                if bg != group {
+                    continue;
+                }
+            }
+        }
+        if let Some(pct) = limit
+            .individual_limit
+            .as_ref()
+            .and_then(|il| il.remaining_percent)
+        {
+            observe(pct);
+        }
+        let is_cursor_bucket = limit.id.eq_ignore_ascii_case("cursor");
+        for w in &limit.windows {
+            if is_cursor_bucket && !cursor_window_applies(&w.id, target_model) {
+                continue;
+            }
+            if w.unit.eq_ignore_ascii_case("percent") {
+                if let Some(rem) = w.remaining {
+                    observe(rem);
+                } else if let Some(used) = w.used {
+                    observe(100.0 - used);
+                }
+            } else if let (Some(rem), Some(cap)) = (w.remaining, w.limit) {
+                if cap > 0.0 {
+                    observe((rem / cap) * 100.0);
+                }
+            } else if let (Some(used), Some(cap)) = (w.used, w.limit) {
+                if cap > 0.0 {
+                    observe(((cap - used) / cap) * 100.0);
+                }
+            }
+        }
+    }
+    min_pct
 }
 
 pub fn is_account_limits_exhausted(
@@ -473,8 +563,9 @@ pub fn is_account_limits_exhausted(
                 continue;
             }
         }
-        let agent_wide = model_scoped.is_none();
-        if let Some(reason) = bucket_exhausted_reason(limit) {
+        let is_cursor_split = limit.id.eq_ignore_ascii_case("cursor") && target_model.is_some();
+        let agent_wide = model_scoped.is_none() && !is_cursor_split;
+        if let Some(reason) = bucket_exhausted_reason_for_model(limit, target_model) {
             return Some((reason, agent_wide));
         }
     }
@@ -517,6 +608,7 @@ pub fn diff_fingerprint(files: &[ChangedFile], diff_summary: &str) -> String {
 
 fn run_git_cmd(dir: &std::path::Path, args: &[&str]) -> Option<String> {
     let out = std::process::Command::new("git")
+        .arg("--no-optional-locks")
         .arg("-C")
         .arg(dir)
         .args(args)
@@ -647,6 +739,43 @@ pub fn capture_base_commits(cwd: &str, goal: &str) -> std::collections::BTreeMap
     map
 }
 
+pub fn capture_branch_base_commits(
+    cwd: &str,
+    goal: &str,
+) -> std::collections::BTreeMap<String, String> {
+    let mut map = std::collections::BTreeMap::new();
+    for repo in discover_git_repos(cwd, goal) {
+        let mut chosen: Option<String> = None;
+        for candidate in [
+            "origin/HEAD",
+            "origin/main",
+            "origin/master",
+            "main",
+            "master",
+        ] {
+            if let Some(mb) = run_git_cmd(&repo, &["merge-base", "HEAD", candidate]) {
+                let sha = mb.trim().to_string();
+                if !sha.is_empty() {
+                    chosen = Some(sha);
+                    break;
+                }
+            }
+        }
+        if chosen.is_none() {
+            if let Some(sha) = run_git_cmd(&repo, &["rev-parse", "--verify", "HEAD"]) {
+                let sha = sha.trim().to_string();
+                if !sha.is_empty() {
+                    chosen = Some(sha);
+                }
+            }
+        }
+        if let Some(sha) = chosen {
+            map.insert(repo.to_string_lossy().into_owned(), sha);
+        }
+    }
+    map
+}
+
 pub fn collect_local_repos_diff(
     cwd: &str,
     goal: &str,
@@ -691,7 +820,7 @@ pub fn collect_local_repos_diff_since(
 
     let mut all_files: Vec<ChangedFile> = Vec::new();
     let mut combined = String::new();
-    let total_budget = 8_000usize;
+    let total_budget = 24_000usize;
 
     for (idx, repo_dir) in repos.iter().enumerate() {
         let key = repo_dir.to_string_lossy();
@@ -818,6 +947,12 @@ pub fn collect_local_repos_diff_since(
                 combined.push_str("\nGit diff excerpt:\n");
                 combined.push_str(&raw[..cut]);
                 combined.push('\n');
+                if cut < raw.len() {
+                    combined.push_str(&format!(
+                        "\n[Diff excerpt truncated at {cut}/{} bytes — read full changed files directly in the workspace before issuing a verdict.]\n",
+                        raw.len()
+                    ));
+                }
             }
         }
     }
@@ -1410,6 +1545,39 @@ impl Run {
         coder_summary: &str,
         diff_summary: &str,
     ) -> String {
+        self.review_prompt_with_focus(round, max_rounds, coder_summary, diff_summary, None)
+    }
+
+    fn review_prompt_with_focus(
+        &self,
+        round: u8,
+        max_rounds: u8,
+        coder_summary: &str,
+        diff_summary: &str,
+        focus: Option<&str>,
+    ) -> String {
+        self.build_review_prompt(
+            round,
+            max_rounds,
+            coder_summary,
+            diff_summary,
+            focus,
+            false,
+            None,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn build_review_prompt(
+        &self,
+        round: u8,
+        max_rounds: u8,
+        coder_summary: &str,
+        diff_summary: &str,
+        focus: Option<&str>,
+        on_demand_audit: bool,
+        session_goals: Option<&str>,
+    ) -> String {
         let diff_block = if diff_summary.trim().is_empty() {
             "(No local git diff returned directly; check remote/MCP task evidence, session tool logs, or workspace files before concluding.)"
         } else {
@@ -1420,15 +1588,32 @@ impl Run {
         } else {
             ""
         };
+        let audit_scope_rule = if on_demand_audit {
+            "- Multi-turn developer audit: The developer may have added features across multiple turns or edited files directly after the initial prompt. Audit ALL changed code thoroughly for correctness, security vulnerabilities, race conditions, edge cases, and regressions; NEVER ask to delete legitimate new code solely because it goes beyond the very first prompt.\n"
+        } else {
+            ""
+        };
+        let focus_block = focus
+            .map(str::trim)
+            .filter(|f| !f.is_empty())
+            .map(|f| format!("Audit focus requested by user:\n{f}\n\n"))
+            .unwrap_or_default();
+        let goal_block = match session_goals.map(str::trim).filter(|g| !g.is_empty()) {
+            Some(goals) => goals.to_string(),
+            None => self.request.goal.clone(),
+        };
         format!(
-            "You are the designated **Read-Only Code Reviewer** in an automated Coder ⇄ Reviewer pipeline (Review Round {round}/{max_rounds}).\n\n\
+            "You are the designated **Read-Only Code Reviewer & Security/Quality Auditor** in a Coder ⇄ Strong Reviewer workflow (Review Round {round}/{max_rounds}).\n\n\
              STRICT RULES:\n\
              - Read-only verifier: NEVER edit, write, delete, or commit workspace source files. Only inspect diffs/files/task outputs and run read-only verification checks or tests.\n\
+             - Full-context inspection: Whenever a diff hunk is truncated or touches public APIs, state transitions, concurrency, or security boundaries, read the full modified source files and callers in the workspace before concluding.\n\
              - Tasks in Muqun may modify single/multiple local git repos, external filesystem paths, OR remote linked computers via Muqun MCP (`tasks.delegate`, `exec.run`). NEVER assume no work happened just because local `git diff` is empty when MCP/remote execution evidence or tool logs show real changes or test results.\n\
              - NEVER ask interactive questions or wait for user confirmation; make a decisive verdict from the evidence and read-only checks.\n\
              {cross_repo_rule}\
+             {audit_scope_rule}\
              - Focus on correctness bugs, edge cases, regressions, security flaws, missing tests, or rule violations.\n\n\
-             User task goal:\n{}\n\n\
+             Session / Task context:\n{goal_block}\n\n\
+             {focus_block}\
              Coder summary:\n{coder_summary}\n\n\
              Changed files / Execution evidence:\n{diff_block}\n\n\
              Output format:\n\
@@ -1437,8 +1622,7 @@ impl Run {
                `MAO_ISSUE: [HIGH|MEDIUM|LOW] path:line | clear issue description and expected fix`\n\
              - Your final line MUST start with exactly one of:\n\
                - `MAO_VERDICT: APPROVED` — if clean and ready.\n\
-               - `MAO_VERDICT: CHANGES_REQUESTED` — if issues must be fixed.",
-            self.request.goal
+               - `MAO_VERDICT: CHANGES_REQUESTED` — if issues must be fixed."
         )
     }
 

@@ -190,6 +190,8 @@ struct CreateBody {
     /// `task_ledger_delivery`.
     #[serde(default)]
     delivery: Option<String>,
+    #[serde(default)]
+    auto_approve: Option<bool>,
 }
 
 /// How many attachments one task's goal may carry.
@@ -452,6 +454,25 @@ async fn create(
             "Forwarded tasks cannot add computer references",
         ));
     }
+    let requested_auto_approve = body.auto_approve;
+    let is_local_desktop = crate::platform::local_client::caller(&headers).is_some();
+    if requested_auto_approve == Some(true)
+        && !state.config.allow_remote_auto_approve
+        && !is_local_desktop
+    {
+        return Err(api_error(
+            StatusCode::FORBIDDEN,
+            "auto_approve_disabled",
+            "Switching an agent into a mode that stops asking is off for devices on this computer; set allow_remote_auto_approve to true in the gateway's config.json to allow it",
+        ));
+    }
+    let effective_auto_approve = match requested_auto_approve {
+        Some(v) => v && (state.config.allow_remote_auto_approve || is_local_desktop),
+        // Delegations arriving from another paired computer have no interactive UI
+        // attached here; enable native session bypass when the owner allows it.
+        None if caller.kind == DeviceKind::Gateway => state.config.allow_remote_auto_approve,
+        None => false,
+    };
     let request = body.request(previous_cwd.as_deref(), &state.peers.names())?;
     // A delivery the device named needs an agent that can do it: a session
     // adapter attached for `session` (`ledger_deliveries`). A pane is no
@@ -484,7 +505,15 @@ async fn create(
     };
     let task = state
         .tasks
-        .delegate(&state, by, request)
+        .delegate_in_session(
+            &state,
+            by,
+            request,
+            None,
+            None,
+            effective_auto_approve,
+            None,
+        )
         .await
         .map_err(create_failed)?;
     let mut answer = json!(task);

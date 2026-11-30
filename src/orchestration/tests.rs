@@ -1786,3 +1786,329 @@ fn antigravity_model_group_buckets_scope_exhaustion_per_family() {
         .expect("exhausted 3p group should report model-scoped exhaustion");
     assert!(!claude_hit.1, "single-group hit must not be agent-wide");
 }
+
+#[tokio::test]
+async fn zero_config_auto_failover_switches_exhausted_coder_to_connected_healthy_agent() {
+    let state = state();
+    let claude = FakeAgent::new("claude").with_sessions(&[("claude_s1", 1)]);
+    let codex = FakeAgent::new("codex").with_sessions(&[("codex_s1", 1)]);
+    let codex_prompts = codex.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+
+    let mut req = request();
+    req.client_ref = "zero-cfg-fo-1".into();
+    req.coordinator = "claude".into();
+    req.auto_review = Some(false);
+    req.auto_failover = Some(true);
+    req.agent_pool = Vec::new(); // Empty pool: should auto-discover connected healthy agents!
+
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let run_id = started["run"]["id"].as_str().unwrap().to_string();
+    let root_tid = started["run"]["task_id"].as_str().unwrap().to_string();
+
+    SqliteTaskStore::new(state.db.clone())
+        .transition(
+            &TaskId(root_tid),
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Failed,
+                source: "test".into(),
+                note: Some("HTTP 429 rate_limit_error: quota exhausted".into()),
+                summary: Some("HTTP 429 rate_limit_error: quota exhausted".into()),
+                exit_code: None,
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, after_fo) = call(
+        &state,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{after_fo}");
+    assert_eq!(after_fo["coder"]["agent"], "codex");
+    assert_eq!(after_fo["failover_count"], 1);
+    assert_eq!(after_fo["mao_phase"], "coding");
+    let prompts = codex_prompts.lock().unwrap();
+    assert_eq!(prompts.len(), 1);
+    assert!(
+        prompts[0].contains("git status"),
+        "failover handoff should tell fallback coder to inspect existing workspace diff: {}",
+        prompts[0]
+    );
+}
+
+#[tokio::test]
+async fn active_child_subtask_prevents_premature_coder_settlement() {
+    let state = state();
+    let now = crate::tasks::domain::now_ms();
+    let claude = FakeAgent::new("claude").with_sessions(&[("lead_s1", now)]);
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+
+    let mut req = request();
+    req.client_ref = "barrier-subtask-1".into();
+    req.coordinator = "claude".into();
+    req.asid = Some("lead_s1".into());
+    req.auto_review = Some(false);
+
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    let run_id = started["run"]["id"].as_str().unwrap().to_string();
+    let root_tid = started["run"]["task_id"].as_str().unwrap().to_string();
+
+    // Insert an active child sub-task (e.g. delegated to a remote machine or subagent).
+    let child_id = TaskId("t_child_remote_work_0001".into());
+    let task_store = SqliteTaskStore::new(state.db.clone());
+    task_store
+        .insert(&crate::tasks::domain::Task {
+            id: child_id.clone(),
+            kind: crate::tasks::domain::TaskKind::Delegation,
+            goal: "Run remote build on mini".into(),
+            cwd: None,
+            binding: crate::tasks::domain::TaskBinding::Peer {
+                peer_id: "p_mini".into(),
+                peer_server_id: "srv_mini".into(),
+                remote_task_id: "t_remote_1".into(),
+                peer_name: "mini".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: crate::tasks::domain::TaskPrincipal {
+                kind: crate::tasks::domain::PrincipalKind::Device,
+                id: "dev_test".into(),
+            },
+            created_ms: now,
+            updated_ms: now,
+            seq: 0,
+            parent: Some(TaskId(root_tid.clone())),
+            origin: crate::tasks::domain::TaskOrigin::Agent,
+            label: Some("mini build".into()),
+            requester_name: None,
+            session_title: None,
+            mentions: Vec::new(),
+            client_ref: Some("subtask-mini-1".into()),
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await
+        .unwrap();
+
+    // Parent session pauses (`IdleUnconfirmed`) waiting for child notice.
+    task_store
+        .transition(
+            &TaskId(root_tid.clone()),
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::IdleUnconfirmed,
+                source: "test".into(),
+                note: None,
+                summary: Some("Waiting for mini build...".into()),
+                exit_code: None,
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, mid) = call(
+        &state,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{mid}");
+    assert_eq!(
+        mid["mao_phase"], "coding",
+        "must remain coding while child task on mini is still Working"
+    );
+    assert_eq!(mid["accepted"], false);
+
+    // Once the child task finishes, reconciliation settles cleanly.
+    task_store
+        .transition(
+            &child_id,
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Done,
+                source: "test".into(),
+                note: None,
+                summary: Some("Remote build passed on mini".into()),
+                exit_code: Some(0),
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, done) = call(
+        &state,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{done}");
+    assert_eq!(done["mao_phase"], "approved");
+    assert_eq!(done["accepted"], true);
+}
+
+#[tokio::test]
+async fn on_demand_audit_reviews_existing_session_and_pauses_findings_for_user_rework() {
+    let state = state();
+    let now = crate::tasks::domain::now_ms();
+    let repo_dir = crate::state_dir()
+        .unwrap()
+        .join(format!("audit-repo-{}", uuid::Uuid::new_v4()));
+    std::fs::create_dir_all(&repo_dir).unwrap();
+    let run_git = |args: &[&str]| {
+        assert!(std::process::Command::new("git")
+            .arg("-C")
+            .arg(&repo_dir)
+            .args(args)
+            .status()
+            .unwrap()
+            .success());
+    };
+    run_git(&["init"]);
+    run_git(&["config", "user.email", "dev@example.com"]);
+    run_git(&["config", "user.name", "Dev"]);
+    std::fs::write(repo_dir.join("service.rs"), "pub fn calc() -> i32 { 1 }\n").unwrap();
+    run_git(&["add", "service.rs"]);
+    run_git(&["commit", "-m", "init"]);
+    // Simulate uncommitted coding changes made earlier in an ordinary session!
+    std::fs::write(
+        repo_dir.join("service.rs"),
+        "pub fn calc() -> i32 { 1 / 0 }\n",
+    )
+    .unwrap();
+
+    let claude = FakeAgent::new("claude").with_sessions(&[("coder_warm", now)]);
+    let codex = FakeAgent::new("codex").with_sessions(&[("auditor_s1", now)]);
+    let claude_prompts = claude.prompts.clone();
+    let codex_prompts = codex.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+
+    let (status, audited) = call(
+        &state,
+        "token",
+        "POST",
+        "/api/orchestrations/audit",
+        json!({
+            "client_ref": "audit-now-1",
+            "cwd": repo_dir.display().to_string(),
+            "coordinator": "claude",
+            "asid": "coder_warm",
+            "reviewer": {
+                "agent": "codex",
+                "model": "gpt-5-codex",
+                "variant": "high"
+            },
+            "scope": "working",
+            "focus": "Check arithmetic safety"
+        }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{audited}");
+    assert_eq!(audited["mao_phase"], "reviewing");
+    assert_eq!(audited["coder"]["asid"], "coder_warm");
+    assert!(
+        claude_prompts.lock().unwrap().is_empty(),
+        "Audit must NOT send a coding prompt to the warm coder session"
+    );
+    {
+        let rev_prompts = codex_prompts.lock().unwrap();
+        assert_eq!(rev_prompts.len(), 1);
+        assert!(
+            rev_prompts[0].contains("1 / 0"),
+            "Auditor must receive the existing uncommitted workspace diff: {}",
+            rev_prompts[0]
+        );
+        assert!(rev_prompts[0].contains("Check arithmetic safety"));
+    }
+
+    let run_id = audited["run"]["id"].as_str().unwrap().to_string();
+    let rev_tid = audited["run"]["state"]["reviewer_task_id"]
+        .as_str()
+        .unwrap()
+        .to_string();
+    SqliteTaskStore::new(state.db.clone())
+        .transition(
+            &TaskId(rev_tid),
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Done,
+                source: "test".into(),
+                note: None,
+                summary: Some(
+                    "Division by zero found.\nMAO_ISSUE: [HIGH] service.rs:1 | Guard against zero divisor\nMAO_VERDICT: CHANGES_REQUESTED"
+                        .into(),
+                ),
+                exit_code: Some(0),
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let (status, paused) = call(
+        &state,
+        "token",
+        "GET",
+        &format!("/api/orchestrations/{run_id}"),
+        Value::Null,
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{paused}");
+    assert_eq!(
+        paused["mao_phase"], "changes_requested",
+        "On-demand audit must pause with structured findings for developer review instead of editing silently"
+    );
+    assert_eq!(
+        paused["deliverables"]["findings"].as_array().unwrap().len(),
+        1
+    );
+    assert!(claude_prompts.lock().unwrap().is_empty());
+
+    // Developer clicks "Fix selected" -> dispatches rework straight into `coder_warm`!
+    let (status, reworked) = call(
+        &state,
+        "token",
+        "POST",
+        &format!("/api/orchestrations/{run_id}/rework"),
+        json!({ "selected_findings": [0] }),
+    )
+    .await;
+    assert_eq!(status, StatusCode::OK, "{reworked}");
+    assert_eq!(reworked["mao_phase"], "coding");
+    assert_eq!(claude_prompts.lock().unwrap().len(), 1);
+    assert!(claude_prompts.lock().unwrap()[0].contains("service.rs:1"));
+}

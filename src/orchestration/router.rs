@@ -219,9 +219,23 @@ pub(super) async fn probe_pool(
         push_unique(rev.clone());
     }
     if request.agent_pool.is_empty() {
+        let mut discovered: Vec<(u8, u8, String)> = Vec::new();
         for mgr in state.agent_runtime.all_managers().await {
+            let kind = mgr.agent().kind().to_string();
+            let low_quota_tier = match mgr.account_limits(false).await {
+                Ok(limits) => match super::account_limits_min_remaining_pct(&limits, None) {
+                    Some(pct) if pct < 5.0 => 1,
+                    _ => 0,
+                },
+                Err(_) => 0,
+            };
+            let rank = super::routes::fallback_preference_rank(&kind);
+            discovered.push((low_quota_tier, rank, kind));
+        }
+        discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, kind) in discovered {
             push_unique(ReviewerSpec {
-                agent: mgr.agent().kind().to_string(),
+                agent: kind,
                 model: None,
                 variant: None,
                 machine: None,
@@ -570,13 +584,21 @@ pub fn format_advisor_coordinator_instruction(
     candidates: &[CandidateStatus],
     reviewer: Option<&ReviewerSpec>,
 ) -> String {
+    format_advisor_coordinator_instruction_with_peers(candidates, reviewer, &[])
+}
+
+pub fn format_advisor_coordinator_instruction_with_peers(
+    candidates: &[CandidateStatus],
+    reviewer: Option<&ReviewerSpec>,
+    peer_labels: &[String],
+) -> String {
     let healthy: Vec<String> = candidates
         .iter()
         .filter(|c| c.health == "healthy")
         .take(8)
         .map(|c| candidate_display(&c.spec))
         .collect();
-    if healthy.is_empty() {
+    if healthy.is_empty() && peer_labels.is_empty() {
         return String::new();
     }
     let exhausted: Vec<String> = candidates
@@ -593,8 +615,16 @@ pub fn format_advisor_coordinator_instruction(
     let rev_note = reviewer
         .map(|r| format!(" Designated reviewer: {}.", candidate_display(r)))
         .unwrap_or_default();
+    let peers_note = if peer_labels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Linked computers: [{}] (use tasks.delegate(machine=...) to start remote agent sessions or exec.run(machine=...) to run remote commands).",
+            peer_labels.iter().take(6).cloned().collect::<Vec<_>>().join(", ")
+        )
+    };
     format!(
-        "Lead Advisor mode — Healthy: [{}].{skip_note}{rev_note} Keep simple work local; delegate parallel or remote subtasks via Muqun MCP tools when helpful.",
+        "Lead Advisor mode — Healthy: [{}].{skip_note}{rev_note}{peers_note} Keep simple work local; delegate parallel or remote subtasks via Muqun MCP tools when helpful.",
         healthy.join(", ")
     )
 }

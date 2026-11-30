@@ -1314,6 +1314,7 @@ impl TaskService {
     /// The task is recorded before the session exists, so a store that
     /// refuses the task leaves no session behind; once the session exists,
     /// any later failure interrupts it (best effort) and fails the task.
+    #[cfg(test)]
     pub(crate) async fn delegate(
         &self,
         state: &AppState,
@@ -1350,7 +1351,14 @@ impl TaskService {
                 return Err(TaskError::UnknownMachine { wanted, known });
             };
             self.allow_forwarding(&by, &peer.name).await?;
-            return crate::fleet::mirror::delegate(state, by, peer, request).await;
+            return crate::fleet::mirror::delegate_with_auto_approve(
+                state,
+                by,
+                peer,
+                request,
+                auto_approve.then_some(true),
+            )
+            .await;
         }
         if let Some(id) = request.session_id.as_deref() {
             if !state.config.sessions.iter().any(|session| session.id == id) {

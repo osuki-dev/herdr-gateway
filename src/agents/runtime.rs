@@ -2879,9 +2879,9 @@ fn deepseek_features(
 fn opencode_features(
     supports_reasoning: bool,
     has_models: bool,
-    has_active_rate_limit: bool,
+    _has_active_rate_limit: bool,
 ) -> crate::discovery::AgentFeatures {
-    let mut extra = std::collections::BTreeMap::from([
+    let extra = std::collections::BTreeMap::from([
         ("sessionPagination".into(), serde_json::json!(true)),
         ("timelineEarlier".into(), serde_json::json!(true)),
         ("sessionRename".into(), serde_json::json!(true)),
@@ -2889,10 +2889,8 @@ fn opencode_features(
         ("sessionFork".into(), serde_json::json!(false)),
         // `GET …/permissions/saved` lists what "always" agreed to.
         ("savedPermissions".into(), serde_json::json!(true)),
+        ("accountLimits".into(), serde_json::json!(true)),
     ]);
-    if has_active_rate_limit {
-        extra.insert("accountLimits".into(), serde_json::json!(true));
-    }
     crate::discovery::AgentFeatures {
         streaming: true,
         reasoning_effort: supports_reasoning,

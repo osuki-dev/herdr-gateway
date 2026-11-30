@@ -101,6 +101,13 @@ impl AcpProvider for CursorProvider {
     fn safe_error_message(error: &Value) -> Option<&'static str> {
         safe_error_message(error)
     }
+    fn account_limits<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Box::pin(async move { Ok(super::account_limits::read_account_limits(stop, None).await) })
+    }
 }
 pub type CursorDriver = AcpDriver<CursorProvider>;
 

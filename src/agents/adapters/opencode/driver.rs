@@ -184,6 +184,8 @@ pub struct OpencodeDriver {
     context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
     rate_limit: Mutex<Option<ObservedOpencodeRateLimit>>,
     limits_epoch: AtomicU64,
+    #[cfg(test)]
+    limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
 }
 
 /// The newest messages of a session delivered so far. OpenCode's message
@@ -221,7 +223,17 @@ impl OpencodeDriver {
             context_usage: Mutex::new(HashMap::new()),
             rate_limit: Mutex::new(None),
             limits_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            limits_test: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits_test_overrides(
+        &self,
+        overrides: super::account_limits::TestOverrides,
+    ) {
+        *self.limits_test.lock().unwrap_or_else(|p| p.into_inner()) = Some(overrides);
     }
 
     pub(crate) fn note_error(&self, error: Option<&crate::agents::domain::AgentErrorInfo>) {
@@ -665,8 +677,31 @@ impl AgentPort for OpencodeDriver {
     fn account_limits(
         &self,
     ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
-        let result = self.account_limits_at(crate::tasks::domain::now_ms());
-        Box::pin(async move { result })
+        let now_ms = crate::tasks::domain::now_ms();
+        let cooldown = self.account_limits_at(now_ms).ok();
+        #[cfg(test)]
+        let overrides = self
+            .limits_test
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        #[cfg(not(test))]
+        let overrides: Option<super::account_limits::TestOverrides> = None;
+
+        Box::pin(async move {
+            let remote = super::account_limits::read_account_limits(overrides.as_ref()).await;
+            match (cooldown, remote) {
+                (Some(mut cd), Some(mut rem)) if rem.status == "available" => {
+                    cd.limits.append(&mut rem.limits);
+                    rem.limits = cd.limits;
+                    rem.ordinary_usage_allowed = Some(false);
+                    Ok(rem)
+                }
+                (Some(cd), _) => Ok(cd),
+                (None, Some(rem)) => Ok(rem),
+                (None, None) => Err(AgentError::Unsupported("OpenCode account limits".into())),
+            }
+        })
     }
 
     fn account_limits_cache_key(&self) -> Option<u64> {
@@ -2102,6 +2137,10 @@ mod tests {
             password: None,
             version: Some("2.0.27".into()),
             pid: None,
+        });
+        driver.set_limits_test_overrides(super::super::account_limits::TestOverrides {
+            store_only: true,
+            ..Default::default()
         });
         assert!(!driver.has_active_account_limits());
         assert!(matches!(

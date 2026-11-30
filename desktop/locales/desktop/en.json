@@ -1514,5 +1514,17 @@
   "Documents": "Documents",
   "Downloads": "Downloads",
   "External disk": "External disk",
-  "Desktop folder": "Desktop"
+  "Desktop folder": "Desktop",
+  "Audit": "Audit",
+  "Auditing…": "Auditing…",
+  "Audit changes now": "Audit changes now",
+  "Audit changes with configured Reviewer": "Audit changes with configured Reviewer",
+  "Code audit started": "Code audit started",
+  "Failed to start code audit": "Failed to start code audit",
+  "Switch & continue": "Switch & continue",
+  "Switched to backup agent": "Switched to backup agent",
+  "No backup agent available": "No backup agent available",
+  "Ready to continue": "Ready to continue",
+  "Workspace ready": "Workspace ready",
+  "Remote computer sessions require Claude, Cursor, Antigravity, Copilot, Qoder, or FX": "Remote computer sessions require Claude, Cursor, Antigravity, Copilot, Qoder, or FX"
 }

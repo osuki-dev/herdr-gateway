@@ -1255,6 +1255,20 @@ fn changes_tab_view(
         .child(el().grow(1.0));
 
     if total_files > 0 {
+        if super::orchestration::plugin_enabled(s) && !asid.is_empty() && !asid.starts_with("new-")
+        {
+            let audit_asid = asid.to_string();
+            let audit_scope = gp.diff_mode.as_str();
+            toolbar = toolbar.child(small_btn(
+                k,
+                t("Audit"),
+                ButtonVariant::Neutral,
+                format!("git-audit-changes-{asid}"),
+                move |s| {
+                    super::orchestration::audit_session(s, &audit_asid, Some(audit_scope));
+                },
+            ));
+        }
         let diff_asid = asid.to_string();
         toolbar = toolbar.child(small_btn(
             k,

@@ -491,7 +491,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             .as_ref()
             .and_then(|i| i.directory.clone())
             .unwrap_or_default();
-        super::orchestration::dispatch_gateway_start(
+        super::orchestration::dispatch_gateway_start_with_computers(
             s,
             &asid,
             token,
@@ -502,6 +502,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             coder_mode.as_deref(),
             Some(&asid),
             &attachments,
+            &computer_ids,
         )
     } else {
         false

@@ -864,8 +864,61 @@ impl SessionHub for RemoteHub {
                             obj.remove("auto_review");
                         }
                     }
+                    if !self
+                        .has_capability("agent_computer_context_v1")
+                        .await
+                        .unwrap_or(false)
+                    {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("computer_ids");
+                            obj.remove("mentions");
+                        }
+                    }
                     self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
                         .await
+                }
+                super::OrchestrationRequest::AuditStart(body) => {
+                    if !self.has_capability("agent_orchestration_audit_v1").await? {
+                        return Err(HubError::Agent(AgentError::Unsupported(
+                            "This Gateway needs the on-demand code audit update".into(),
+                        )));
+                    }
+                    self.call(
+                        Method::POST,
+                        &["api", "orchestrations", "audit"],
+                        &[],
+                        Some(body),
+                    )
+                    .await
+                }
+                super::OrchestrationRequest::TriggerReview {
+                    run,
+                    reviewer,
+                    scope,
+                    focus,
+                } => {
+                    if !self.has_capability("agent_orchestration_audit_v1").await? {
+                        return Err(HubError::Agent(AgentError::Unsupported(
+                            "This Gateway needs the on-demand code audit update".into(),
+                        )));
+                    }
+                    let mut map = serde_json::Map::new();
+                    if let Some(rev) = reviewer {
+                        map.insert("reviewer".into(), rev);
+                    }
+                    if let Some(sc) = scope.filter(|s| !s.trim().is_empty()) {
+                        map.insert("scope".into(), json!(sc));
+                    }
+                    if let Some(fc) = focus.filter(|s| !s.trim().is_empty()) {
+                        map.insert("focus".into(), json!(fc));
+                    }
+                    self.call(
+                        Method::POST,
+                        &["api", "orchestrations", &run, "review"],
+                        &[],
+                        Some(Value::Object(map)),
+                    )
+                    .await
                 }
                 super::OrchestrationRequest::AskAdvisor {
                     run,

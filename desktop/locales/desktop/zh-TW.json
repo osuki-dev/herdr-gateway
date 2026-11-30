@@ -1514,5 +1514,17 @@
   "Documents": "文件",
   "Downloads": "下載",
   "External disk": "外接磁碟",
-  "Desktop folder": "桌面"
+  "Desktop folder": "桌面",
+  "Audit": "程式碼審查",
+  "Auditing…": "正在審查…",
+  "Audit changes now": "立即審查當前改動",
+  "Audit changes with configured Reviewer": "使用已配置的審查 Agent 進行程式碼審查",
+  "Code audit started": "已啟動程式碼審查",
+  "Failed to start code audit": "啟動程式碼審查失敗",
+  "Switch & continue": "切換並繼續",
+  "Switched to backup agent": "已切換至備用 Agent 繼續",
+  "No backup agent available": "暫無可用的備用 Agent",
+  "Ready to continue": "可無縫接續",
+  "Workspace ready": "工作區就緒",
+  "Remote computer sessions require Claude, Cursor, Antigravity, Copilot, Qoder, or FX": "跨電腦會話需使用 Claude、Cursor、Antigravity、Copilot、Qoder 或 FX"
 }

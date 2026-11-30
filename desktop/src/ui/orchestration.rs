@@ -376,6 +376,7 @@ pub struct View {
     pub synced_computers: HashSet<String>,
     pub enabled_sessions: HashSet<String>,
     pub gateway_start_tokens: HashMap<u64, (String, u64)>,
+    pub pending_audit_tickets: HashMap<u64, String>,
     pub pending_start_runs: HashMap<String, (String, u64)>,
     pub preserved_titles: HashMap<String, String>,
     pub last_gateway_poll_ms: u64,
@@ -388,6 +389,7 @@ pub struct View {
     pub expanded_details: HashMap<String, bool>,
     pub expanded_turns: HashSet<String>,
     pub dismissed_runs: HashSet<String>,
+    pub dismissed_quota_banners: HashSet<String>,
     pub next_seq: u64,
 }
 
@@ -456,6 +458,7 @@ impl Default for View {
             synced_computers: HashSet::new(),
             enabled_sessions,
             gateway_start_tokens: HashMap::new(),
+            pending_audit_tickets: HashMap::new(),
             pending_start_runs: HashMap::new(),
             preserved_titles: HashMap::new(),
             last_gateway_poll_ms: 0,
@@ -468,6 +471,7 @@ impl Default for View {
             expanded_details: HashMap::new(),
             expanded_turns: HashSet::new(),
             dismissed_runs: HashSet::new(),
+            dismissed_quota_banners: HashSet::new(),
             next_seq,
         }
     }
@@ -900,9 +904,10 @@ pub fn effective_reviewer_for(s: &UiState, coder_agent: &str, asid: Option<&str>
         if valid {
             let model = match cfg.model.as_ref() {
                 Some(m) if !model_in_options(s, &cfg.agent, &m.model_id) => {
-                    preferred_cheap_model(s, &cfg.agent)
+                    preferred_strong_reviewer_model(s, &cfg.agent)
                 }
-                other => other.cloned(),
+                Some(m) => Some(m.clone()),
+                None => preferred_strong_reviewer_model(s, &cfg.agent),
             };
             return MaoRole {
                 agent: cfg.agent.clone(),
@@ -911,9 +916,11 @@ pub fn effective_reviewer_for(s: &UiState, coder_agent: &str, asid: Option<&str>
             };
         }
     }
+    let default_agent = default_reviewer_agent(s, coder_agent);
+    let default_model = preferred_strong_reviewer_model(s, &default_agent);
     MaoRole {
-        agent: default_reviewer_agent(s, coder_agent),
-        model: None,
+        agent: default_agent,
+        model: default_model,
         machine: None,
     }
 }
@@ -977,10 +984,10 @@ pub fn on_catalog(s: &mut UiState, request: u64, agent: &str, view: Arc<CatalogV
                         .as_ref()
                         .is_some_and(|m| !model_in_options(s, &key, &m.model_id)))
         }) {
-            if let Some(cheap) = preferred_cheap_model(s, &key) {
+            if let Some(strong) = preferred_strong_reviewer_model(s, &key) {
                 let mut next = s.cfg.ui.mao.clone();
                 if let Some(rev) = next.reviewer.as_mut() {
-                    rev.model = Some(cheap);
+                    rev.model = Some(strong);
                 }
                 save_mao_prefs(s, next);
             }
@@ -993,6 +1000,7 @@ fn model_in_options(s: &UiState, agent_id: &str, model_id: &str) -> bool {
     opts.is_empty() || opts.iter().any(|(_, id, _, _)| id == model_id)
 }
 
+#[cfg(test)]
 fn cheap_model_score(id: &str, name: &str) -> u8 {
     let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
     if hay.contains("nano") {
@@ -1024,6 +1032,7 @@ fn cheap_model_score(id: &str, name: &str) -> u8 {
     }
 }
 
+#[cfg(test)]
 pub fn preferred_cheap_model(s: &UiState, agent_id: &str) -> Option<ModelRef> {
     let mut options = model_options(s, agent_id);
     if options.is_empty() {
@@ -1036,6 +1045,69 @@ pub fn preferred_cheap_model(s: &UiState, agent_id: &str) -> Option<ModelRef> {
         .find(|tier| variants.iter().any(|v| v.eq_ignore_ascii_case(tier)))
         .map(|s| s.to_string())
         .or_else(|| variants.first().cloned());
+    Some(ModelRef {
+        provider_id,
+        model_id,
+        variant,
+    })
+}
+
+fn strong_reviewer_model_score(id: &str, name: &str) -> u8 {
+    let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let is_light = hay.contains("nano")
+        || hay.contains("mini")
+        || hay.contains("haiku")
+        || hay.contains("flash")
+        || hay.contains("lite")
+        || hay.contains("small")
+        || hay.contains("spark");
+    if hay.contains("nano") {
+        6
+    } else if hay.contains("mini") || hay.contains("haiku") || hay.contains("flash") {
+        5
+    } else if is_light || hay.contains("luna") {
+        4
+    } else if hay.contains("opus")
+        || hay.contains("fable")
+        || hay.contains("astra")
+        || hay.contains("orchestrator")
+        || hay.contains("gpt-6")
+        || hay.contains("gpt-5.4")
+        || hay.contains("gpt-5.3")
+        || hay.contains("gpt-5.2")
+        || hay.contains("codex")
+        || hay.contains("o3")
+    {
+        0
+    } else if hay.contains("pro")
+        || hay.contains("carbon")
+        || hay.contains("max")
+        || hay.contains("sonnet")
+        || hay.contains("sol")
+        || hay.contains("gpt-5")
+    {
+        1
+    } else if hay.contains("terra") || hay.contains("reasoner") || hay.contains("r1") {
+        2
+    } else {
+        3
+    }
+}
+
+/// Default Reviewer/Auditor model when the user has not explicitly picked a model:
+/// prefers the strongest reasoning/auditing model in the catalog with `high` effort.
+pub fn preferred_strong_reviewer_model(s: &UiState, agent_id: &str) -> Option<ModelRef> {
+    let mut options = model_options(s, agent_id);
+    if options.is_empty() {
+        return None;
+    }
+    options.sort_by_key(|(_, id, name, _)| strong_reviewer_model_score(id, name));
+    let (provider_id, model_id, _, variants) = options.into_iter().next()?;
+    let variant = ["high", "xhigh", "max", "medium"]
+        .into_iter()
+        .find(|tier| variants.iter().any(|v| v.eq_ignore_ascii_case(tier)))
+        .map(|s| s.to_string())
+        .or_else(|| variants.last().cloned());
     Some(ModelRef {
         provider_id,
         model_id,
@@ -1097,11 +1169,11 @@ fn resolved_reviewer_model<'a>(
             return (Some(m.clone()), display);
         }
     }
-    if let Some(cheap) = preferred_cheap_model(s, &role.agent) {
+    if let Some(strong) = preferred_strong_reviewer_model(s, &role.agent) {
         let display = catalog_for_agent(s, &role.agent)
-            .and_then(|v| catalog_model_info(v, &cheap))
+            .and_then(|v| catalog_model_info(v, &strong))
             .map(|i| i.name.as_str());
-        return (Some(cheap), display);
+        return (Some(strong), display);
     }
     if let Some(view) = catalog_for_agent(s, &role.agent) {
         if let Some(def) = view.catalog.defaults.model.as_ref() {
@@ -2997,7 +3069,9 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
         .flex_wrap()
         .child(toggle);
 
-    if enabled {
+    let has_session_run = slot == Slot::Session
+        && asid.is_some_and(|id| s.orchestration.run_for_session(id).is_some());
+    if enabled || has_session_run {
         let anchor = match slot {
             Slot::Start => MaoMenuAnchor::StartComposer,
             Slot::Session => MaoMenuAnchor::SessionComposer,
@@ -3013,6 +3087,49 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
             Placement::TopStart,
         );
         bar = bar.child(reviewer_menu);
+    }
+
+    if slot == Slot::Session {
+        if let Some(id) = asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) {
+            let active_review = s
+                .orchestration
+                .run_for_session(id)
+                .filter(|r| matches!(r.phase, MaoPhase::Reviewing { .. }))
+                .map(|r| r.id.clone());
+            let audit_target = id.to_string();
+            let rev_short = s.agent_name(&reviewer.agent);
+            let audit_label = if active_review.is_some() {
+                tr(language, "Auditing…")
+            } else {
+                tr(language, "Audit")
+            };
+            let audit_btn = Button::new(audit_label)
+                .variant(if active_review.is_some() {
+                    ButtonVariant::Neutral
+                } else {
+                    ButtonVariant::GhostMuted
+                })
+                .control_size(ControlSize::Small)
+                .help(format!(
+                    "{} ({rev_short})",
+                    tr_ref(language, "Audit changes with configured Reviewer")
+                ))
+                .on_press(move |s: &mut UiState| {
+                    if let Some(ref run_id) = active_review {
+                        open_run_inspector(s, run_id);
+                    } else {
+                        audit_session(s, &audit_target, None);
+                    }
+                })
+                .build(k)
+                .key("mao-audit-session")
+                .h(28.0)
+                .px(10.0)
+                .py(0.0)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_02.alpha(0.65));
+            bar = bar.child(audit_btn);
+        }
     }
 
     bar
@@ -3358,8 +3475,21 @@ fn reviewer_config_menu(
 
     let effective_failover = effective_auto_failover(s, current_asid);
     let effective_review = effective_auto_review(s, current_asid);
+    menu = menu.separator();
+    if slot == Slot::Session {
+        if let Some(id) = current_asid.filter(|id| !id.is_empty() && !id.starts_with("new-")) {
+            let audit_id = id.to_string();
+            menu = menu.item(
+                MenuItem::new(tr_ref(language, "Audit changes now")).on_select(
+                    move |s: &mut UiState| {
+                        s.menu = None;
+                        audit_session(s, &audit_id, None);
+                    },
+                ),
+            );
+        }
+    }
     menu = menu
-        .separator()
         .item(
             MenuItem::new(tr_ref(language, "Auto code review"))
                 .checked(effective_review)
@@ -3814,6 +3944,554 @@ pub fn session_banner(s: &UiState, k: &Kit) -> Option<El> {
     session_banner_for(s, k, current_asid, false)
 }
 
+fn cursor_window_applies_bare(window_id: &str, target_bare: Option<&str>) -> bool {
+    let wid = window_id.trim().to_ascii_lowercase();
+    if wid != "cursor-api" && wid != "cursor-auto" {
+        return true;
+    }
+    let Some(bare) = target_bare.map(str::trim).filter(|m| !m.is_empty()) else {
+        return true;
+    };
+    let is_auto = bare == "auto" || bare.starts_with("auto[") || bare.starts_with("composer");
+    if wid == "cursor-auto" {
+        is_auto
+    } else {
+        !is_auto
+    }
+}
+
+fn bucket_json_exhausted_reason(
+    bucket: &serde_json::Value,
+    target_bare: Option<&str>,
+) -> Option<String> {
+    if bucket
+        .get("spend_control_reached")
+        .and_then(|v| v.as_bool())
+        == Some(true)
+    {
+        return Some(
+            bucket
+                .get("limit_reached_reason")
+                .and_then(|v| v.as_str())
+                .map(str::to_string)
+                .unwrap_or_else(|| "spend control limit reached".into()),
+        );
+    }
+    if let Some(reason) = bucket
+        .get("limit_reached_reason")
+        .and_then(|v| v.as_str())
+        .map(str::trim)
+        .filter(|r| !r.is_empty())
+    {
+        return Some(reason.to_string());
+    }
+    if bucket
+        .pointer("/individual_limit/remaining_percent")
+        .and_then(|v| v.as_f64())
+        .is_some_and(|pct| pct <= 0.5)
+    {
+        return Some("individual quota exhausted".into());
+    }
+    let is_cursor = bucket
+        .get("id")
+        .and_then(|v| v.as_str())
+        .is_some_and(|id| id.eq_ignore_ascii_case("cursor"));
+    if let Some(windows) = bucket.get("windows").and_then(|v| v.as_array()) {
+        for w in windows {
+            let wid = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
+            if is_cursor && !cursor_window_applies_bare(wid, target_bare) {
+                continue;
+            }
+            let label = w
+                .get("label")
+                .and_then(|v| v.as_str())
+                .or_else(|| (!wid.is_empty()).then_some(wid))
+                .unwrap_or("quota");
+            if w.get("remaining")
+                .and_then(|v| v.as_f64())
+                .is_some_and(|r| r <= 0.0)
+            {
+                return Some(format!("rate window `{label}` exhausted"));
+            }
+            if let (Some(used), Some(cap)) = (
+                w.get("used").and_then(|v| v.as_f64()),
+                w.get("limit").and_then(|v| v.as_f64()),
+            ) {
+                if cap > 0.0 && used >= cap {
+                    return Some(format!("rate window `{label}` reached 100%"));
+                }
+            }
+            if w.get("unit")
+                .and_then(|v| v.as_str())
+                .is_some_and(|u| u.eq_ignore_ascii_case("percent"))
+                && w.get("used")
+                    .and_then(|v| v.as_f64())
+                    .is_some_and(|u| u >= 99.5)
+            {
+                return Some(format!("rate window `{label}` reached 100%"));
+            }
+        }
+    }
+    None
+}
+
+fn agent_min_remaining_pct(s: &UiState, agent_id: &str, model: Option<&ModelRef>) -> Option<f64> {
+    let raw = s.account_limits.get(agent_id)?.as_ref()?;
+    if raw.get("status").and_then(|v| v.as_str()) != Some("available") {
+        return None;
+    }
+    if raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool()) == Some(false) {
+        return Some(0.0);
+    }
+    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
+    let target_bare = model
+        .map(|m| {
+            m.model_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&m.model_id)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|m| !m.is_empty());
+    let mut min_pct: Option<f64> = None;
+    let mut observe = |pct: f64| {
+        let clamped = pct.clamp(0.0, 100.0);
+        min_pct = Some(match min_pct {
+            Some(cur) => cur.min(clamped),
+            None => clamped,
+        });
+    };
+    for bucket in buckets {
+        if let Some(pct) = bucket
+            .pointer("/individual_limit/remaining_percent")
+            .and_then(|v| v.as_f64())
+        {
+            observe(pct);
+        }
+        let is_cursor = bucket
+            .get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.eq_ignore_ascii_case("cursor"));
+        if let Some(windows) = bucket.get("windows").and_then(|v| v.as_array()) {
+            for w in windows {
+                let wid = w.get("id").and_then(|v| v.as_str()).unwrap_or("");
+                if is_cursor && !cursor_window_applies_bare(wid, target_bare.as_deref()) {
+                    continue;
+                }
+                if w.get("unit")
+                    .and_then(|v| v.as_str())
+                    .is_some_and(|u| u.eq_ignore_ascii_case("percent"))
+                {
+                    if let Some(rem) = w.get("remaining").and_then(|v| v.as_f64()) {
+                        observe(rem);
+                    } else if let Some(used) = w.get("used").and_then(|v| v.as_f64()) {
+                        observe(100.0 - used);
+                    }
+                }
+            }
+        }
+    }
+    min_pct
+}
+
+fn agent_limits_exhausted(s: &UiState, agent_id: &str, model: Option<&ModelRef>) -> Option<String> {
+    let raw = s.account_limits.get(agent_id)?.as_ref()?;
+    if raw.get("status").and_then(|v| v.as_str()) != Some("available") {
+        return None;
+    }
+    if raw.get("ordinary_usage_allowed").and_then(|v| v.as_bool()) == Some(false) {
+        return Some("account usage limit reached".into());
+    }
+    let buckets = raw.get("limits").and_then(|v| v.as_array())?;
+    if buckets.is_empty() {
+        return None;
+    }
+    let target_bare = model
+        .map(|m| {
+            m.model_id
+                .rsplit('/')
+                .next()
+                .unwrap_or(&m.model_id)
+                .trim()
+                .to_ascii_lowercase()
+        })
+        .filter(|m| !m.is_empty());
+    let all_agy = buckets.iter().all(|b| {
+        b.get("id")
+            .and_then(|v| v.as_str())
+            .is_some_and(|id| id.starts_with("antigravity-"))
+    });
+    if all_agy {
+        if let Some(ref bare) = target_bare {
+            let group = if bare.starts_with("gemini") || bare.starts_with("orchestrator") {
+                Some("antigravity-gemini")
+            } else if bare.starts_with("claude") || bare.starts_with("gpt") {
+                Some("antigravity-3p")
+            } else {
+                None
+            };
+            if let Some(prefix) = group {
+                let matching: Vec<_> = buckets
+                    .iter()
+                    .filter(|b| {
+                        b.get("id").and_then(|v| v.as_str()).is_some_and(|id| {
+                            id.starts_with(prefix)
+                                || (prefix == "antigravity-3p"
+                                    && id.starts_with("antigravity-claude"))
+                        })
+                    })
+                    .collect();
+                if matching.is_empty() {
+                    return None;
+                }
+                let reasons: Vec<_> = matching
+                    .iter()
+                    .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
+                    .collect();
+                return (reasons.len() == matching.len())
+                    .then(|| reasons.into_iter().next())
+                    .flatten();
+            }
+        }
+        let reasons: Vec<_> = buckets
+            .iter()
+            .filter_map(|b| bucket_json_exhausted_reason(b, target_bare.as_deref()))
+            .collect();
+        return (reasons.len() == buckets.len())
+            .then(|| reasons.into_iter().next())
+            .flatten();
+    }
+
+    for bucket in buckets {
+        if let (Some(limit_model), Some(target)) = (
+            bucket
+                .get("model_id")
+                .and_then(|v| v.as_str())
+                .map(|m| {
+                    m.rsplit('/')
+                        .next()
+                        .unwrap_or(m)
+                        .trim()
+                        .to_ascii_lowercase()
+                })
+                .filter(|m| !m.is_empty()),
+            target_bare.as_deref(),
+        ) {
+            if limit_model != target
+                && !limit_model.contains(target)
+                && !target.contains(&limit_model)
+            {
+                continue;
+            }
+        }
+        if let Some(reason) = bucket_json_exhausted_reason(bucket, target_bare.as_deref()) {
+            return Some(reason);
+        }
+    }
+    None
+}
+
+fn session_quota_exhausted_reason(s: &UiState, asid: &str) -> Option<String> {
+    if asid.is_empty() || asid.starts_with("new-") {
+        return None;
+    }
+    let info = s.session_by_id(asid)?;
+    if let Some(reason) = agent_limits_exhausted(s, &info.agent_id, info.model.as_ref()) {
+        return Some(reason);
+    }
+    if info.status == AgentSessionStatus::Failed {
+        if let Some((_, last_text)) = latest_assistant_entry(&s.timelines, asid) {
+            if muqun_gateway::orchestration::is_quota_or_capacity_error(&last_text) {
+                return Some(concise_excerpt(&last_text, 120));
+            }
+        }
+    }
+    None
+}
+
+fn desktop_fallback_rank(agent: &str) -> u8 {
+    match agent.trim().to_ascii_lowercase().as_str() {
+        "codex" => 0,
+        "opencode" => 1,
+        "antigravity" => 2,
+        "claude" => 3,
+        "cursor" => 4,
+        "copilot" => 5,
+        "fx" => 6,
+        "deepseek" => 7,
+        "pi" => 8,
+        "qoder" => 9,
+        _ => 10,
+    }
+}
+
+pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
+    for prefer_different in [true, false] {
+        for entry in &s.cfg.ui.mao.agent_pool {
+            if entry.agent.trim().is_empty() {
+                continue;
+            }
+            let same = entry.agent.eq_ignore_ascii_case(current_agent);
+            if prefer_different && same {
+                continue;
+            }
+            if !prefer_different && !same {
+                continue;
+            }
+            if entry.machine.is_none()
+                && !s.agents.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case(&entry.agent) && Standing::of(a) == Standing::Usable
+                })
+            {
+                continue;
+            }
+            if entry.machine.is_none()
+                && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
+            {
+                continue;
+            }
+            return Some(MaoRole {
+                agent: entry.agent.clone(),
+                model: entry.model.clone(),
+                machine: entry.machine.clone(),
+            });
+        }
+    }
+    let mut candidates: Vec<(u8, u8, String)> = Vec::new();
+    for agent in usable_agents(s) {
+        if agent.id.eq_ignore_ascii_case(current_agent) {
+            continue;
+        }
+        if agent_limits_exhausted(s, &agent.id, None).is_some() {
+            continue;
+        }
+        let low_tier = match agent_min_remaining_pct(s, &agent.id, None) {
+            Some(pct) if pct < 5.0 => 1,
+            _ => 0,
+        };
+        candidates.push((low_tier, desktop_fallback_rank(&agent.id), agent.id));
+    }
+    candidates.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+    candidates.into_iter().next().map(|(_, _, agent)| MaoRole {
+        agent,
+        model: None,
+        machine: None,
+    })
+}
+
+pub fn switch_session_to_fallback(s: &mut UiState, asid: &str) {
+    let Some(info) = s.session_by_id(asid).cloned() else {
+        return;
+    };
+    let Some(fallback) = next_healthy_fallback_role(s, &info.agent_id) else {
+        s.notify(
+            ToastLevel::Warning,
+            tr(s.cfg.general.language, "No backup agent available"),
+            None,
+        );
+        return;
+    };
+    let cwd = info.directory.clone().unwrap_or_default();
+    let prev_name = s.agent_name(&info.agent_id);
+    let next_name = s.agent_name(&fallback.agent);
+    let orig_goal = s
+        .timelines
+        .get(asid)
+        .and_then(|tl| {
+            tl.items.iter().find_map(|item| {
+                if item.role == TimelineRole::User {
+                    if let AgentPart::Text { text } = &item.part {
+                        let t = text.trim();
+                        if !t.is_empty() {
+                            return Some(concise_excerpt(t, 800));
+                        }
+                    }
+                }
+                None
+            })
+        })
+        .unwrap_or_else(|| {
+            let t = info.title.trim();
+            if t.is_empty() {
+                "Continue current development task".to_string()
+            } else {
+                t.to_string()
+            }
+        });
+    let prev_summary = latest_assistant_entry(&s.timelines, asid)
+        .map(|(_, t)| {
+            format!(
+                "\n\nLatest progress from {prev_name}:\n{}",
+                concise_excerpt(&t, 900)
+            )
+        })
+        .unwrap_or_default();
+    let handoff_prompt = format!(
+        "Previous agent ({prev_name}) reached its quota/usage limit. Inspect `git status` and `git diff` in this workspace so all completed edits are preserved, avoid redoing finished work, and continue the task:\n\n{orig_goal}{prev_summary}"
+    );
+
+    s.orchestration
+        .dismissed_quota_banners
+        .insert(asid.to_string());
+    let token = s.token(Slot::Start);
+    let pending_asid = format!("new-{token}");
+    let title = if info.title.trim().is_empty() {
+        concise_excerpt(&orig_goal, 40)
+    } else {
+        info.title.clone()
+    };
+    if let Ok(pending_info) = serde_json::from_value(serde_json::json!({
+        "asid": pending_asid,
+        "agent_id": fallback.agent,
+        "title": title,
+        "directory": cwd,
+        "status": "idle",
+        "updated_ms": now_ms(),
+    })) {
+        s.sessions.insert(0, pending_info);
+    }
+    s.echo_sent(&pending_asid, token, handoff_prompt.clone(), &[], None);
+    let use_gateway_mao = (is_session_mao_enabled(s, asid) || fallback.machine.is_some())
+        && !cwd.trim().is_empty()
+        && dispatch_gateway_start_with_computers(
+            s,
+            &pending_asid,
+            token,
+            &handoff_prompt,
+            &cwd,
+            &fallback.agent,
+            fallback.model.as_ref(),
+            info.mode.as_deref(),
+            None,
+            &[],
+            &[],
+        );
+    s.pending_start = Some((pending_asid.clone(), token));
+    s.open_session_current(&pending_asid);
+    s.timelines
+        .entry(pending_asid)
+        .or_default()
+        .earlier_exhausted = true;
+    if !use_gateway_mao {
+        s.send(Command::Compose(ComposeCommand::Submit {
+            token,
+            target: Target::New {
+                agent: fallback.agent,
+                cwd: PathBuf::from(cwd),
+                model: fallback.model,
+                mode: info.mode,
+                worktree: false,
+            },
+            deliver: Deliver::Prompt(handoff_prompt),
+            attachments: Vec::new(),
+            computer_ids: Vec::new(),
+            delivery: None,
+            auto_approve: is_session_mao_enabled(s, asid),
+        }));
+    }
+    s.notify(
+        ToastLevel::Info,
+        tr(s.cfg.general.language, "Switched to backup agent"),
+        Some(format!("{prev_name} → {next_name}")),
+    );
+}
+
+fn quota_exhausted_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Option<El> {
+    if s.orchestration.dismissed_quota_banners.contains(asid) {
+        return None;
+    }
+    let reason = session_quota_exhausted_reason(s, asid)?;
+    let info = s.session_by_id(asid)?;
+    let fallback = next_healthy_fallback_role(s, &info.agent_id)?;
+    let language = s.cfg.general.language;
+    let cur_name = s.agent_name(&info.agent_id);
+    let next_name = s.agent_name(&fallback.agent);
+    let next_target = match fallback
+        .model
+        .as_ref()
+        .map(|m| format_model_name(m, "Default", None))
+    {
+        Some(m) if !compact => format!("{next_name} ({m})"),
+        _ => next_name.clone(),
+    };
+    let (p_fill, _, p_ink) = gate_status_colors(k, "warning");
+    let pill = row()
+        .key("mao-quota-pill")
+        .h(22.0)
+        .px(8.0)
+        .center_y()
+        .gap(5.0)
+        .radius(k.radius.md)
+        .fill(p_fill)
+        .child(el().size(6.0, 6.0).radius(3.0).fill(k.c.warning.icon))
+        .child(agents::mark(&info.agent_id, 11.0, s.dark))
+        .child(
+            text(format!(
+                "{cur_name} · {}",
+                tr_ref(language, "Quota limited")
+            ))
+            .font(k.ty.small_medium)
+            .color(p_ink)
+            .single_line(),
+        );
+    let detail = if compact {
+        format!("→ {next_target}")
+    } else {
+        format!(
+            "{} → {next_target} ({})",
+            tr_ref(language, "Ready to continue"),
+            clean_one_line(&reason)
+        )
+    };
+    let switch_id = asid.to_string();
+    let dismiss_id = asid.to_string();
+    let switch_label = if compact {
+        tr(language, "Switch")
+    } else {
+        format!("{} · {next_name}", tr_ref(language, "Switch & continue"))
+    };
+    Some(
+        row()
+            .key("mao-quota-switch-banner")
+            .w_full()
+            .h(34.0)
+            .px(if compact { 10.0 } else { 14.0 })
+            .gap(8.0)
+            .center_y()
+            .fill(k.c.layer_01.mix(k.c.warning.icon, 0.08).alpha(0.80))
+            .child(pill)
+            .child(
+                text(detail)
+                    .font(k.ty.small)
+                    .color(k.c.warning.fg)
+                    .single_line()
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(24.0),
+            )
+            .child(
+                Button::new(switch_label)
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| switch_session_to_fallback(s, &switch_id))
+                    .build(k)
+                    .key("mao-quota-switch-btn"),
+            )
+            .child(
+                super::icons::header_button(k.glyph.close, tr_ref(language, "Dismiss"))
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| {
+                        s.orchestration
+                            .dismissed_quota_banners
+                            .insert(dismiss_id.clone());
+                    })
+                    .build(k)
+                    .key("mao-quota-dismiss"),
+            ),
+    )
+}
+
 /// Ultra-slim single-row (~34px) per-session / per-tile MAO live status strip.
 /// Never echoes the prompt or internal routing/cache logs inside the chat area;
 /// detailed orchestration inspection opens cleanly in the MAO Inspector window.
@@ -3821,9 +4499,11 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
     if !plugin_enabled(s) {
         return None;
     }
-    let run = s.orchestration.run_for_session(asid)?;
+    let Some(run) = s.orchestration.run_for_session(asid) else {
+        return quota_exhausted_banner_for(s, k, asid, compact);
+    };
     if !run.is_active() && s.orchestration.dismissed_runs.contains(&run.id) {
-        return None;
+        return quota_exhausted_banner_for(s, k, asid, compact);
     }
     let language = s.cfg.general.language;
     let is_reviewer_view = run.reviewer_asid.as_deref() == Some(asid);
@@ -4115,6 +4795,32 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
                             .key("mao-banner-rework"),
                     );
             }
+        }
+        MaoPhase::Approved { .. } if !compact && !run.coder_asid.starts_with("new-") => {
+            let audit_target = run.coder_asid.clone();
+            right_actions = right_actions.child(
+                Button::new(tr_ref(language, "Audit"))
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(tr(language, "Audit changes with configured Reviewer"))
+                    .on_press(move |s: &mut UiState| audit_session(s, &audit_target, None))
+                    .build(k)
+                    .key("mao-banner-audit"),
+            );
+        }
+        MaoPhase::Failed { error }
+            if muqun_gateway::orchestration::is_quota_or_capacity_error(error)
+                && next_healthy_fallback_role(s, &run.coder.agent).is_some() =>
+        {
+            let switch_asid = run.coder_asid.clone();
+            right_actions = right_actions.child(
+                Button::new(tr_ref(language, "Switch & continue"))
+                    .variant(ButtonVariant::Submit)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| switch_session_to_fallback(s, &switch_asid))
+                    .build(k)
+                    .key("mao-banner-switch-quota"),
+            );
         }
         _ => {}
     }
@@ -6454,6 +7160,82 @@ fn remove_pool_entry(s: &mut UiState, idx: usize) {
     }
 }
 
+fn cycle_pool_entry_effort(s: &mut UiState, idx: usize) {
+    let Some(entry) = s.cfg.ui.mao.agent_pool.get(idx).cloned() else {
+        return;
+    };
+    let Some(mut model) = entry.model else {
+        return;
+    };
+    let tiers = variants_for_model(s, &entry.agent, Some(&model));
+    if tiers.is_empty() {
+        return;
+    }
+    let next_variant = match model.variant.as_deref() {
+        None => tiers.first().cloned(),
+        Some(cur) => {
+            let pos = tiers.iter().position(|t| t == cur);
+            match pos {
+                Some(p) if p + 1 < tiers.len() => Some(tiers[p + 1].clone()),
+                _ => None,
+            }
+        }
+    };
+    model.variant = next_variant;
+    let mut next = s.cfg.ui.mao.clone();
+    if let Some(slot) = next.agent_pool.get_mut(idx) {
+        slot.model = Some(model);
+        save_mao_prefs(s, next);
+    }
+}
+
+fn agent_supports_remote_peer_session(agent: &str) -> bool {
+    matches!(
+        agent.trim().to_ascii_lowercase().as_str(),
+        "claude" | "cursor" | "antigravity" | "copilot" | "qoder" | "fx"
+    )
+}
+
+fn cycle_pool_entry_machine(s: &mut UiState, idx: usize) {
+    let remote_names: Vec<String> = s
+        .peers
+        .iter()
+        .filter(|p| !p.current && !p.name.trim().is_empty())
+        .map(|p| p.name.clone())
+        .collect();
+    if remote_names.is_empty() {
+        return;
+    }
+    let mut next = s.cfg.ui.mao.clone();
+    let Some(slot) = next.agent_pool.get_mut(idx) else {
+        return;
+    };
+    if !agent_supports_remote_peer_session(&slot.agent) {
+        slot.machine = None;
+        save_mao_prefs(s, next);
+        s.notify(
+            ToastLevel::Info,
+            tr(
+                s.cfg.general.language,
+                "Remote computer sessions require Claude, Cursor, Antigravity, Copilot, Qoder, or FX",
+            ),
+            None,
+        );
+        return;
+    }
+    slot.machine = match slot.machine.as_deref() {
+        None => remote_names.first().cloned(),
+        Some(cur) => {
+            let pos = remote_names.iter().position(|n| n == cur);
+            match pos {
+                Some(p) if p + 1 < remote_names.len() => Some(remote_names[p + 1].clone()),
+                _ => None,
+            }
+        }
+    };
+    save_mao_prefs(s, next);
+}
+
 fn pool_add_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let open = s.menu == Some(OpenMenu::MaoPoolAdd);
@@ -6659,42 +7441,77 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 sub_label.push_str(" · ");
                 sub_label.push_str(tr_ref(language, "Quota limited"));
             }
+            let effort_tiers = variants_for_model(s, &item.agent, item.model.as_ref());
+            let has_remote_peers = s.peers.iter().any(|p| !p.current);
+            let effort_badge = item
+                .model
+                .as_ref()
+                .and_then(|m| m.variant.as_deref())
+                .map(readable_catalog_id)
+                .unwrap_or_else(|| tr(language, "Default"));
+            let machine_badge = item
+                .machine
+                .clone()
+                .unwrap_or_else(|| tr(language, "This computer"));
+            let mut row_el = row()
+                .key(format!("settings-mao-pool-row-{idx}"))
+                .w_full()
+                .px(10.0)
+                .py(6.0)
+                .gap(8.0)
+                .center_y()
+                .radius(k.radius.md)
+                .fill(k.c.layer_01)
+                .border(1.0, k.c.border_weak)
+                .child(
+                    Badge::new(format!("#{}", idx + 1))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                )
+                .child(el().size(6.0, 6.0).radius(3.0).fill(health_dot))
+                .child(agents::mark(&item.agent, 14.0, s.dark))
+                .child(
+                    text(agent_name)
+                        .font(k.ty.small_medium)
+                        .color(k.c.text_base)
+                        .single_line(),
+                )
+                .child(
+                    text(sub_label)
+                        .font(k.ty.small)
+                        .color(if live_health == Some("exhausted") {
+                            k.c.warning.fg
+                        } else {
+                            k.c.text_muted
+                        })
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
+                );
+            if !effort_tiers.is_empty() {
+                row_el = row_el.child(
+                    Button::new(effort_badge)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help(tr(language, "Reasoning effort"))
+                        .on_press(move |s: &mut UiState| cycle_pool_entry_effort(s, idx))
+                        .build(k)
+                        .key(format!("settings-mao-pool-effort-{idx}")),
+                );
+            }
+            if has_remote_peers {
+                row_el = row_el.child(
+                    Button::new(machine_badge)
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .help(tr(language, "Computer"))
+                        .on_press(move |s: &mut UiState| cycle_pool_entry_machine(s, idx))
+                        .build(k)
+                        .key(format!("settings-mao-pool-machine-{idx}")),
+                );
+            }
             pool_list = pool_list.child(
-                row()
-                    .key(format!("settings-mao-pool-row-{idx}"))
-                    .w_full()
-                    .px(10.0)
-                    .py(6.0)
-                    .gap(8.0)
-                    .center_y()
-                    .radius(k.radius.md)
-                    .fill(k.c.layer_01)
-                    .border(1.0, k.c.border_weak)
-                    .child(
-                        Badge::new(format!("#{}", idx + 1))
-                            .variant(BadgeVariant::Subtle)
-                            .build(k),
-                    )
-                    .child(el().size(6.0, 6.0).radius(3.0).fill(health_dot))
-                    .child(agents::mark(&item.agent, 14.0, s.dark))
-                    .child(
-                        text(agent_name)
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .single_line(),
-                    )
-                    .child(
-                        text(sub_label)
-                            .font(k.ty.small)
-                            .color(if live_health == Some("exhausted") {
-                                k.c.warning.fg
-                            } else {
-                                k.c.text_muted
-                            })
-                            .truncate()
-                            .grow(1.0)
-                            .min_w(0.0),
-                    )
+                row_el
                     .child(
                         Button::new("↑")
                             .variant(ButtonVariant::GhostMuted)
@@ -7061,38 +7878,8 @@ fn format_gateway_model_id(model: &ModelRef) -> String {
     }
 }
 
-#[allow(clippy::too_many_arguments)]
-pub fn dispatch_gateway_start(
-    s: &mut UiState,
-    pending_or_asid: &str,
-    token: u64,
-    prompt: &str,
-    cwd: &str,
-    coder_agent: &str,
-    coder_model: Option<&ModelRef>,
-    coder_mode: Option<&str>,
-    existing_asid: Option<&str>,
-    attachments: &[String],
-) -> bool {
-    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
-        return false;
-    }
-    let computer = s.current_computer().to_string();
-    if computer.is_empty() || computer == "all" {
-        return false;
-    }
-    let trimmed_cwd = cwd.trim();
-    if trimmed_cwd.is_empty() {
-        return false;
-    }
-    let reviewer = effective_reviewer_for(s, coder_agent, existing_asid);
-    ensure_reviewer_catalog(s, &reviewer.agent);
-    let max_rounds = effective_max_rounds(s, existing_asid);
-    let auto_failover = effective_auto_failover(s, existing_asid);
-    let auto_review = effective_auto_review(s, existing_asid);
-    let now = now_ms();
-    let client_ref = format!("desktop-{token}-{now}");
-    let (resolved_rev_model, _) = resolved_reviewer_model(s, &reviewer);
+fn build_reviewer_spec_json(s: &UiState, reviewer: &MaoRole) -> serde_json::Value {
+    let (resolved_rev_model, _) = resolved_reviewer_model(s, reviewer);
     let dispatch_rev_model = reviewer.model.as_ref().or(resolved_rev_model.as_ref());
     let mut rev_obj = serde_json::json!({
         "agent": reviewer.agent,
@@ -7106,9 +7893,11 @@ pub fn dispatch_gateway_start(
     if let Some(machine) = reviewer.machine.as_deref() {
         rev_obj["machine"] = serde_json::json!(machine);
     }
+    rev_obj
+}
 
-    let pool_json: Vec<serde_json::Value> = s
-        .cfg
+fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
+    s.cfg
         .ui
         .mao
         .agent_pool
@@ -7128,7 +7917,276 @@ pub fn dispatch_gateway_start(
             }
             item
         })
-        .collect();
+        .collect()
+}
+
+fn start_local_audit_fallback(s: &mut UiState, asid: &str) {
+    let Some(info) = s.session_by_id(asid).cloned() else {
+        return;
+    };
+    let cwd = info.directory.clone().unwrap_or_default();
+    if cwd.trim().is_empty() {
+        return;
+    }
+    preserve_session_title(s, asid);
+    let coder_agent = info.agent_id.clone();
+    let reviewer = effective_reviewer_for(s, &coder_agent, Some(asid));
+    ensure_reviewer_catalog(s, &reviewer.agent);
+    let max_rounds = effective_max_rounds(s, Some(asid));
+    let seq = {
+        s.orchestration.next_seq += 1;
+        s.orchestration.next_seq
+    };
+    let id = format!("mao-{seq}");
+    let now = now_ms();
+    let goal = if info.title.trim().is_empty() {
+        "Audit current workspace changes".to_string()
+    } else {
+        info.title.trim().to_string()
+    };
+    let lang = s.cfg.general.language;
+    let coder_name = s.agent_name(&coder_agent);
+    s.orchestration.runs.push(MaoRun {
+        id: id.clone(),
+        computer: s.current_computer().to_string(),
+        goal: goal.clone(),
+        cwd: cwd.clone(),
+        coder: MaoRole {
+            agent: coder_agent,
+            model: info.model,
+            machine: None,
+        },
+        reviewer,
+        coder_asid: asid.to_string(),
+        pending_review_diff: true,
+        round: 1,
+        max_rounds,
+        phase: MaoPhase::Coding { round: 1 },
+        steps: vec![MaoStep {
+            kind: MaoStepKind::Coding,
+            round: 1,
+            title: format!("{} · {coder_name}", tr_ref(lang, "Workspace ready")),
+            detail: concise_excerpt(&goal, 180),
+            status: "completed",
+            asid: Some(asid.to_string()),
+            time_ms: now,
+        }],
+        created_ms: now,
+        updated_ms: now,
+        ..Default::default()
+    });
+    s.orchestration.selected_run = Some(id.clone());
+    s.send(Command::MaoPrepareReview {
+        run_id: id,
+        coder_asid: asid.to_string(),
+        cwd,
+        goal,
+        base_commit: None,
+        base_commits: std::collections::BTreeMap::new(),
+    });
+    s.notify(ToastLevel::Info, tr(lang, "Code audit started"), None);
+    s.sync_watch();
+    persist_runs(s);
+}
+
+/// Trigger a 1-click Strong-Model Review & Audit on any coding session `asid`,
+/// using the user's configured Reviewer (`agent` + `model` + `effort` + `machine`).
+pub fn audit_session(s: &mut UiState, asid: &str, scope: Option<&str>) {
+    if !plugin_enabled(s) || asid.is_empty() || asid.starts_with("new-") {
+        return;
+    }
+    if let Some(existing) = s
+        .orchestration
+        .runs
+        .iter()
+        .rfind(|r| r.coder_asid == asid && matches!(r.phase, MaoPhase::Reviewing { .. }))
+    {
+        let id = existing.id.clone();
+        open_run_inspector(s, &id);
+        return;
+    }
+
+    let info = s.session_by_id(asid).cloned();
+    let coder_agent = info
+        .as_ref()
+        .map(|i| i.agent_id.clone())
+        .unwrap_or_else(|| s.start_agent.clone());
+    let coder_model = info.as_ref().and_then(|i| i.model.clone());
+    let cwd = info
+        .as_ref()
+        .and_then(|i| i.directory.clone())
+        .unwrap_or_default();
+    let reviewer = effective_reviewer_for(s, &coder_agent, Some(asid));
+    ensure_reviewer_catalog(s, &reviewer.agent);
+    let rev_name = s.agent_name(&reviewer.agent);
+    let rev_obj = build_reviewer_spec_json(s, &reviewer);
+    let scope_owned = scope.map(str::to_string);
+
+    if gateway_dispatch_available(s) {
+        let computer = s.current_computer().to_string();
+        if !computer.is_empty() && computer != "all" {
+            if let Some(existing_gw_id) = s
+                .orchestration
+                .runs
+                .iter()
+                .rfind(|r| r.id.starts_with("o_") && r.coder_asid == asid)
+                .map(|r| r.id.clone())
+            {
+                s.orchestration.dismissed_runs.remove(&existing_gw_id);
+                let ticket = s.next_token;
+                s.next_token += 1;
+                s.orchestration
+                    .pending_audit_tickets
+                    .insert(ticket, asid.to_string());
+                s.send(Command::Orchestration {
+                    computer,
+                    ticket,
+                    request: crate::hub::OrchestrationRequest::TriggerReview {
+                        run: existing_gw_id,
+                        reviewer: Some(rev_obj),
+                        scope: scope_owned,
+                        focus: None,
+                    },
+                });
+                s.notify(
+                    ToastLevel::Info,
+                    tr(s.cfg.general.language, "Code audit started"),
+                    Some(rev_name),
+                );
+                return;
+            }
+            if !cwd.trim().is_empty() {
+                preserve_session_title(s, asid);
+                let now = now_ms();
+                let ticket = s.next_token;
+                s.next_token += 1;
+                let client_ref = format!("desktop-audit-{ticket}-{now}");
+                let goal = s
+                    .timelines
+                    .get(asid)
+                    .and_then(|tl| {
+                        tl.items.iter().rev().find_map(|item| {
+                            if item.role == TimelineRole::User {
+                                if let AgentPart::Text { text } = &item.part {
+                                    let t = text.trim();
+                                    if !t.is_empty() {
+                                        return Some(concise_excerpt(t, 800));
+                                    }
+                                }
+                            }
+                            None
+                        })
+                    })
+                    .or_else(|| {
+                        info.as_ref()
+                            .map(|i| i.title.trim().to_string())
+                            .filter(|t| !t.is_empty() && t != asid)
+                    });
+                let pool_json = build_pool_json(s);
+                let mut body = serde_json::json!({
+                    "client_ref": client_ref,
+                    "cwd": cwd.trim(),
+                    "coordinator": coder_agent,
+                    "model": coder_model.as_ref().map(format_gateway_model_id),
+                    "variant": coder_model.as_ref().and_then(|m| m.variant.clone()),
+                    "asid": asid,
+                    "reviewer": rev_obj,
+                    "max_review_rounds": effective_max_rounds(s, Some(asid)),
+                    "auto_failover": effective_auto_failover(s, Some(asid)),
+                });
+                if let Some(g) = goal {
+                    body["goal"] = serde_json::json!(g);
+                }
+                if let Some(sc) = scope_owned {
+                    body["scope"] = serde_json::json!(sc);
+                }
+                if !pool_json.is_empty() {
+                    body["agent_pool"] = serde_json::Value::Array(pool_json);
+                }
+                s.orchestration
+                    .pending_audit_tickets
+                    .insert(ticket, asid.to_string());
+                s.send(Command::Orchestration {
+                    computer,
+                    ticket,
+                    request: crate::hub::OrchestrationRequest::AuditStart(body),
+                });
+                s.notify(
+                    ToastLevel::Info,
+                    tr(s.cfg.general.language, "Code audit started"),
+                    Some(rev_name),
+                );
+                return;
+            }
+        }
+    }
+
+    start_local_audit_fallback(s, asid);
+}
+
+#[cfg(test)]
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gateway_start(
+    s: &mut UiState,
+    pending_or_asid: &str,
+    token: u64,
+    prompt: &str,
+    cwd: &str,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+    coder_mode: Option<&str>,
+    existing_asid: Option<&str>,
+    attachments: &[String],
+) -> bool {
+    dispatch_gateway_start_with_computers(
+        s,
+        pending_or_asid,
+        token,
+        prompt,
+        cwd,
+        coder_agent,
+        coder_model,
+        coder_mode,
+        existing_asid,
+        attachments,
+        &[],
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn dispatch_gateway_start_with_computers(
+    s: &mut UiState,
+    pending_or_asid: &str,
+    token: u64,
+    prompt: &str,
+    cwd: &str,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+    coder_mode: Option<&str>,
+    existing_asid: Option<&str>,
+    attachments: &[String],
+    computer_ids: &[String],
+) -> bool {
+    if !plugin_enabled(s) || !gateway_dispatch_available(s) {
+        return false;
+    }
+    let computer = s.current_computer().to_string();
+    if computer.is_empty() || computer == "all" {
+        return false;
+    }
+    let trimmed_cwd = cwd.trim();
+    if trimmed_cwd.is_empty() {
+        return false;
+    }
+    let reviewer = effective_reviewer_for(s, coder_agent, existing_asid);
+    ensure_reviewer_catalog(s, &reviewer.agent);
+    let max_rounds = effective_max_rounds(s, existing_asid);
+    let auto_failover = effective_auto_failover(s, existing_asid);
+    let auto_review = effective_auto_review(s, existing_asid);
+    let now = now_ms();
+    let client_ref = format!("desktop-{token}-{now}");
+    let rev_obj = build_reviewer_spec_json(s, &reviewer);
+    let pool_json = build_pool_json(s);
 
     let mut body = serde_json::json!({
         "client_ref": client_ref,
@@ -7144,6 +8202,9 @@ pub fn dispatch_gateway_start(
         "auto_failover": auto_failover,
         "auto_review": auto_review,
     });
+    if !computer_ids.is_empty() {
+        body["computer_ids"] = serde_json::json!(computer_ids);
+    }
     if !pool_json.is_empty() {
         body["agent_pool"] = serde_json::Value::Array(pool_json);
     }
@@ -7308,9 +8369,23 @@ pub fn on_gateway_orchestration(
     result: Result<serde_json::Value, crate::hub::OrchestrationError>,
 ) {
     let pending_start = s.orchestration.gateway_start_tokens.remove(&ticket);
+    let pending_audit_asid = s.orchestration.pending_audit_tickets.remove(&ticket);
     let payload = match result {
         Ok(payload) => payload,
         Err(err) => {
+            if let Some(audit_asid) = pending_audit_asid {
+                let lower = err.message.to_ascii_lowercase();
+                if lower.contains("needs the") || lower.contains("unsupported") {
+                    start_local_audit_fallback(s, &audit_asid);
+                } else {
+                    s.notify(
+                        ToastLevel::Error,
+                        tr(s.cfg.general.language, "Failed to start code audit"),
+                        Some(err.message),
+                    );
+                }
+                return;
+            }
             if let Some((pending_asid, token)) = pending_start {
                 s.echo_submitted(token, false);
                 if s.pending_start.as_ref().is_some_and(|(_, t)| *t == token) {
@@ -7328,6 +8403,16 @@ pub fn on_gateway_orchestration(
             return;
         }
     };
+    if pending_audit_asid.is_some() {
+        if let Some(run_id) = payload
+            .pointer("/run/id")
+            .and_then(|v| v.as_str())
+            .filter(|id| !id.is_empty())
+        {
+            s.orchestration.selected_run = Some(run_id.to_string());
+            s.orchestration.dismissed_runs.remove(run_id);
+        }
+    }
     let computer = if computer.is_empty() || computer == "self" {
         "local"
     } else {
@@ -8213,12 +9298,36 @@ MAO_VERDICT: CHANGES_REQUESTED";
             ..Default::default()
         };
 
-        let picked = preferred_cheap_model(&s, "codex").expect("cheap model");
-        assert_eq!(picked.model_id, "gpt-5.6-luna");
-        assert_eq!(picked.variant.as_deref(), Some("low"));
+        let picked_cheap = preferred_cheap_model(&s, "codex").expect("cheap model");
+        assert_eq!(picked_cheap.model_id, "gpt-5.6-luna");
+        assert_eq!(picked_cheap.variant.as_deref(), Some("low"));
+
+        // Default / stale-model Reviewer fallback must pick the strongest reasoning model (`high` effort).
+        let picked_strong = preferred_strong_reviewer_model(&s, "codex").expect("strong model");
+        assert_eq!(picked_strong.model_id, "gpt-6.2-astra");
+        assert_eq!(picked_strong.variant.as_deref(), Some("high"));
 
         let eff = effective_reviewer(&s, "claude");
-        assert_eq!(eff.model.as_ref().unwrap().model_id, "gpt-5.6-luna");
+        assert_eq!(eff.model.as_ref().unwrap().model_id, "gpt-6.2-astra");
+        assert_eq!(eff.model.as_ref().unwrap().variant.as_deref(), Some("high"));
+
+        // Explicit user-configured valid model & effort must always be honored verbatim!
+        s.cfg.ui.mao.reviewer = Some(MaoRoleConfig {
+            agent: "codex".into(),
+            model: Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.1-terra".into(),
+                variant: Some("medium".into()),
+            }),
+            machine: Some("mini".into()),
+        });
+        let user_eff = effective_reviewer(&s, "claude");
+        assert_eq!(user_eff.model.as_ref().unwrap().model_id, "gpt-6.1-terra");
+        assert_eq!(
+            user_eff.model.as_ref().unwrap().variant.as_deref(),
+            Some("medium")
+        );
+        assert_eq!(user_eff.machine.as_deref(), Some("mini"));
 
         on_start_submitted(&mut s, "new-1", "Persist check", "/tmp/repo", "codex", None);
         let json = serde_json::to_string(&s.orchestration.runs).unwrap();
@@ -9572,5 +10681,142 @@ MAO_VERDICT: CHANGES_REQUESTED";
             },
         ];
         assert!(candidate_health_strip(&s, &k, &candidates, "test").is_some());
+    }
+
+    #[test]
+    fn on_demand_audit_and_cross_computer_ids_dispatch_cleanly() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.demo = false;
+        s.hub_label = "This computer".into();
+        s.agents = vec![
+            test_agent("claude", "Claude Code"),
+            test_agent("codex", "Codex"),
+        ];
+        let mut sess = test_session("sess-dev-1", "claude", "Implement feature X");
+        sess.directory = Some("/tmp/repo".into());
+        s.sessions = vec![sess];
+        s.cfg.ui.mao.reviewer = Some(MaoRoleConfig {
+            agent: "codex".into(),
+            model: Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-5-codex".into(),
+                variant: Some("high".into()),
+            }),
+            machine: Some("mini".into()),
+        });
+
+        // 1. Cross-computer `computer_ids` flow through `dispatch_gateway_start_with_computers`.
+        let computer_ids = vec!["srv_mini_1".to_string()];
+        assert!(dispatch_gateway_start_with_computers(
+            &mut s,
+            "sess-dev-1",
+            42,
+            "Build on @mini and verify",
+            "/tmp/repo",
+            "claude",
+            None,
+            None,
+            Some("sess-dev-1"),
+            &[],
+            &computer_ids,
+        ));
+        let mut saw_computer_ids = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Orchestration {
+                request: crate::hub::OrchestrationRequest::Start(body),
+                ..
+            } = cmd
+            {
+                assert_eq!(body["computer_ids"], serde_json::json!(["srv_mini_1"]));
+                assert_eq!(body["reviewer"]["agent"], "codex");
+                assert_eq!(body["reviewer"]["model"], "openai/gpt-5-codex");
+                assert_eq!(body["reviewer"]["variant"], "high");
+                assert_eq!(body["reviewer"]["machine"], "mini");
+                saw_computer_ids = true;
+            }
+        }
+        assert!(saw_computer_ids);
+
+        // 2. 1-click `audit_session` emits `AuditStart` with user-configured Reviewer & scope.
+        audit_session(&mut s, "sess-dev-1", Some("branch"));
+        let mut saw_audit = false;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Orchestration {
+                request: crate::hub::OrchestrationRequest::AuditStart(body),
+                ..
+            } = cmd
+            {
+                assert_eq!(body["asid"], "sess-dev-1");
+                assert_eq!(body["scope"], "branch");
+                assert_eq!(body["reviewer"]["agent"], "codex");
+                assert_eq!(body["reviewer"]["model"], "openai/gpt-5-codex");
+                assert_eq!(body["reviewer"]["variant"], "high");
+                assert_eq!(body["reviewer"]["machine"], "mini");
+                saw_audit = true;
+            }
+        }
+        assert!(saw_audit);
+    }
+
+    #[test]
+    fn quota_exhausted_session_renders_banner_and_switches_to_user_configured_fallback() {
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.agents = vec![
+            test_agent("claude", "Claude Code"),
+            test_agent("cursor", "Cursor"),
+            test_agent("codex", "Codex"),
+        ];
+        let mut sess = test_session("sess-q1", "claude", "Refactor auth");
+        sess.directory = Some("/tmp/auth-repo".into());
+        s.sessions = vec![sess];
+        s.selected = Some("sess-q1".into());
+        // User explicitly configured `codex` (gpt-5-codex · high) ahead of `cursor` in pool.
+        s.cfg.ui.mao.agent_pool = vec![MaoRoleConfig {
+            agent: "codex".into(),
+            model: Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-5-codex".into(),
+                variant: Some("high".into()),
+            }),
+            machine: None,
+        }];
+        s.account_limits.insert(
+            "claude".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "observed_at_ms": 1,
+                "ordinary_usage_allowed": false,
+                "limits": []
+            })),
+        );
+
+        let k = Kit::neutral(true);
+        assert!(
+            session_banner_for(&s, &k, "sess-q1", false).is_some(),
+            "quota-exhausted ordinary session must surface 1-click switch banner"
+        );
+
+        switch_session_to_fallback(&mut s, "sess-q1");
+        let mut submitted_agent = None;
+        let mut submitted_model = None;
+        while let Ok(cmd) = rx.try_recv() {
+            if let Command::Compose(ComposeCommand::Submit {
+                target: Target::New { agent, model, .. },
+                deliver: Deliver::Prompt(prompt),
+                ..
+            }) = cmd
+            {
+                assert!(prompt.contains("git status"));
+                submitted_agent = Some(agent);
+                submitted_model = model;
+            }
+        }
+        assert_eq!(submitted_agent.as_deref(), Some("codex"));
+        assert_eq!(
+            submitted_model.as_ref().map(|m| m.model_id.as_str()),
+            Some("gpt-5-codex")
+        );
     }
 }

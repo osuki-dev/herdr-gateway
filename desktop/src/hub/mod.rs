@@ -342,6 +342,13 @@ pub enum OrchestrationRequest {
     List,
     Read(String),
     Start(serde_json::Value),
+    AuditStart(serde_json::Value),
+    TriggerReview {
+        run: String,
+        reviewer: Option<serde_json::Value>,
+        scope: Option<String>,
+        focus: Option<String>,
+    },
     AskAdvisor {
         run: String,
         question: Option<String>,

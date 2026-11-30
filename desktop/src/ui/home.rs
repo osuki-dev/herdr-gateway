@@ -124,7 +124,7 @@ pub fn submit_start(s: &mut UiState) {
     let gateway_mao = mao_active
         && !worktree
         && is_prompt
-        && super::orchestration::dispatch_gateway_start(
+        && super::orchestration::dispatch_gateway_start_with_computers(
             s,
             &pending_asid,
             token,
@@ -135,6 +135,7 @@ pub fn submit_start(s: &mut UiState) {
             mode.as_deref(),
             None,
             &attachments,
+            &computer_ids,
         );
     if !gateway_mao && is_prompt {
         super::orchestration::on_start_submitted(

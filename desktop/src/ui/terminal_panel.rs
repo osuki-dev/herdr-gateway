@@ -784,6 +784,33 @@ fn nvim_workspace_socket(workspace: &std::path::Path) -> String {
         .into_owned()
 }
 
+/// Return a user-private (`0700` on Unix) directory for Neovim RPC sockets,
+/// preferring `$XDG_RUNTIME_DIR/muqun-nvim` over world-writable `/tmp`.
+fn nvim_socket_dir() -> PathBuf {
+    let base = dirs::runtime_dir()
+        .map(|d| d.join("muqun-nvim"))
+        .unwrap_or_else(|| {
+            #[cfg(unix)]
+            {
+                let uid = unsafe { libc::geteuid() };
+                std::env::temp_dir().join(format!("muqun-nvim-{uid}"))
+            }
+            #[cfg(not(unix))]
+            {
+                std::env::temp_dir().join("muqun-nvim")
+            }
+        });
+    if std::fs::create_dir_all(&base).is_ok() {
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt as _;
+            let _ = std::fs::set_permissions(&base, std::fs::Permissions::from_mode(0o700));
+        }
+        return base;
+    }
+    std::env::temp_dir()
+}
+
 /// Allocate a fresh, guaranteed-unused Neovim RPC socket path for a new editor
 /// tab so an orphaned, external, or unrestored Neovim instance can never cause
 /// `nvim: Failed to --listen: address already in use`.
@@ -791,7 +818,7 @@ fn nvim_unique_socket(workspace: &std::path::Path) -> String {
     static NEXT_SOCKET_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(1);
     let hash = fnv1a_64(workspace.to_string_lossy().as_bytes());
     let pid = std::process::id();
-    let dir = std::env::temp_dir();
+    let dir = nvim_socket_dir();
     for _ in 0..64 {
         let seq = NEXT_SOCKET_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
         let sock = dir
@@ -820,13 +847,19 @@ fn nvim_socket_alive(sock: &str) -> bool {
     }
 }
 
+fn path_has_control_chars(path: &str) -> bool {
+    path.chars().any(char::is_control)
+}
+
 fn vim_fnameescape(path: &str) -> String {
     let mut out = String::with_capacity(path.len() + 8);
     for ch in path.chars() {
+        if ch.is_control() {
+            continue;
+        }
         if matches!(
             ch,
             '\\' | ' '
-                | '\t'
                 | '#'
                 | '%'
                 | '"'
@@ -1012,6 +1045,9 @@ impl UiState {
         self.close_viewer();
         // The session's folder is a place on the file's computer only when
         // the session runs there.
+        if remote_path.trim().is_empty() || path_has_control_chars(remote_path) {
+            return;
+        }
         let same_computer = self.active_session_computer() == computer;
         let workspace = self
             .current()
@@ -5613,5 +5649,20 @@ mod tests {
 
         assert!(rt.state.term.tabs.is_empty());
         assert!(!rt.state.term.open);
+    }
+
+    #[test]
+    fn vim_fnameescape_strips_control_chars_and_rejects_injected_remote_paths() {
+        assert!(path_has_control_chars("foo\r:!id\r"));
+        assert!(path_has_control_chars("foo\nbar"));
+        assert!(path_has_control_chars("foo\x1b:q"));
+        assert!(!path_has_control_chars("/home/user/src/测试 file.rs"));
+
+        let escaped = vim_fnameescape("a b|c\r\n\x1b;d");
+        assert!(!escaped.chars().any(char::is_control));
+        assert_eq!(escaped, r"a\ b\|c\;d");
+
+        let sock = nvim_unique_socket(std::path::Path::new("/tmp/project"));
+        assert!(sock.contains("muqun-nvim"));
     }
 }

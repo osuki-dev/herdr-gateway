@@ -988,7 +988,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("nav-plugins");
     // Measure localized labels at the active text scale; each pair wraps
     // to one column when its two complete labels no longer fit.
-    let cell_width = ["Plugins", "Inbox", "Tasks", "MAO", "Settings"]
+    let cell_width = ["Plugins", "Inbox", "Tasks", "Shepherd", "Settings"]
         .iter()
         .map(|label| {
             rune::text::measure(super::copy::tr_ref(language, label), &[], k.ty.ui, None).0 + 64.0
@@ -1000,7 +1000,12 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     for (id, label, glyph, mode) in [
         ("inbox", "Inbox", &INBOX, Mode::Inbox),
         ("tasks", "Tasks", &TASK, Mode::Tasks),
-        ("mao", "MAO", &super::parts::glyphs::WORKFLOW, Mode::Mao),
+        (
+            "mao",
+            "Shepherd",
+            &super::parts::glyphs::WORKFLOW,
+            Mode::Mao,
+        ),
         ("settings", "Settings", &SETTINGS, Mode::Settings),
     ] {
         if crate::plugin::is_enabled(id, &s.cfg.plugins_disabled) {

@@ -330,7 +330,7 @@ pub fn entries(s: &UiState) -> Vec<Entry> {
         (tr_ref(language, "Home"), Mode::Home, Action::Home),
         (tr_ref(language, "Inbox"), Mode::Inbox, Action::Inbox),
         (tr_ref(language, "Tasks"), Mode::Tasks, Action::Tasks),
-        (tr_ref(language, "MAO"), Mode::Mao, Action::Mao),
+        (tr_ref(language, "Shepherd"), Mode::Mao, Action::Mao),
     ] {
         if s.plugins.mode_enabled(mode, &s.cfg.plugins_disabled) {
             out.push(action(

@@ -636,15 +636,15 @@ impl View {
         let run = self.run_for_session(asid)?;
         let label = match &run.phase {
             MaoPhase::Coding { round } => {
-                format!("{} #{}", tr_ref(language, "MAO · Coding"), round)
+                format!("{} #{}", tr_ref(language, "Shepherd · Coding"), round)
             }
             MaoPhase::Reviewing { round } => {
-                format!("{} #{}", tr_ref(language, "MAO · Reviewing"), round)
+                format!("{} #{}", tr_ref(language, "Shepherd · Reviewing"), round)
             }
-            MaoPhase::Approved { .. } => tr(language, "MAO · Approved"),
-            MaoPhase::ChangesRequested { .. } => tr(language, "MAO · Changes requested"),
-            MaoPhase::Failed { .. } => tr(language, "MAO · Failed"),
-            MaoPhase::Cancelled => tr(language, "MAO · Stopped"),
+            MaoPhase::Approved { .. } => tr(language, "Shepherd · Approved"),
+            MaoPhase::ChangesRequested { .. } => tr(language, "Shepherd · Changes requested"),
+            MaoPhase::Failed { .. } => tr(language, "Shepherd · Failed"),
+            MaoPhase::Cancelled => tr(language, "Shepherd · Stopped"),
         };
         Some(label)
     }
@@ -1592,7 +1592,9 @@ pub fn preserve_session_title(s: &mut UiState, asid: &str) {
     if let Some(title) = s
         .session_by_id(asid)
         .map(|info| info.title.trim().to_string())
-        .filter(|t| !t.is_empty() && t != asid && !t.starts_with("[MAO "))
+        .filter(|t| {
+            !t.is_empty() && t != asid && !t.starts_with("[Shepherd ") && !t.starts_with("[MAO ")
+        })
     {
         s.orchestration
             .preserved_titles
@@ -2088,7 +2090,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
                                 &run.findings,
                             );
                             let echo = format!(
-                                "[MAO · Review Round {round} Feedback from {reviewer_name}]\n\n{}{}",
+                                "[Shepherd · Review Round {round} Feedback from {reviewer_name}]\n\n{}{}",
                                 concise_excerpt(&feedback, 600),
                                 format_findings_block(&run.findings)
                             );
@@ -2179,7 +2181,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
                 persist_runs(s);
                 s.notify(
                     ToastLevel::Success,
-                    tr(lang, "MAO review approved"),
+                    tr(lang, "Shepherd review approved"),
                     Some(format!("{reviewer_name} · #{round}")),
                 );
             }
@@ -2217,7 +2219,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
                 }
                 s.notify(
                     ToastLevel::Info,
-                    tr(lang, "MAO rework dispatched"),
+                    tr(lang, "Shepherd rework dispatched"),
                     Some(format!("{reviewer_name} → #{round}")),
                 );
             }
@@ -2229,7 +2231,7 @@ pub fn on_session_status(s: &mut UiState, asid: &str, status: AgentSessionStatus
                 persist_runs(s);
                 s.notify(
                     ToastLevel::Warning,
-                    tr(lang, "MAO review requested changes"),
+                    tr(lang, "Shepherd review requested changes"),
                     Some(format!("{reviewer_name} · #{round}")),
                 );
             }
@@ -2378,7 +2380,7 @@ pub fn on_review_ready(
         persist_runs(s);
         s.notify(
             ToastLevel::Success,
-            tr(lang, "MAO review approved"),
+            tr(lang, "Shepherd review approved"),
             Some(tr(lang, "Skipped review (no code changes)")),
         );
         return;
@@ -2416,7 +2418,7 @@ pub fn on_review_ready(
         persist_runs(s);
         s.notify(
             ToastLevel::Warning,
-            tr(lang, "MAO review requested changes"),
+            tr(lang, "Shepherd review requested changes"),
             Some(format!("{reviewer_name} · #{round}")),
         );
         return;
@@ -2471,7 +2473,7 @@ pub fn on_review_ready(
         s.echo_sent(
             &rev_asid,
             token,
-            format!("[MAO · Code Review Round {round}/{max_rounds}]\n\n{diff_summary}"),
+            format!("[Shepherd · Code Review Round {round}/{max_rounds}]\n\n{diff_summary}"),
             &[],
             None,
         );
@@ -2590,7 +2592,7 @@ fn build_rework_prompt(
 ) -> String {
     let issues_block = format_findings_block(findings);
     format!(
-        "[MAO Automated Rework · Round {round}/{max_rounds}]\n\n\
+        "[Shepherd Automated Rework · Round {round}/{max_rounds}]\n\n\
          Code Reviewer ({reviewer_name}) requested the following changes for task:\n{goal}\n\n\
          Review feedback:\n{feedback}{issues_block}\n\n\
          Please address every issue raised above, re-run verification/tests to confirm they pass, and summarize the fixes."
@@ -2652,7 +2654,7 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
             });
             s.notify(
                 ToastLevel::Info,
-                tr(s.cfg.general.language, "MAO rework dispatched"),
+                tr(s.cfg.general.language, "Shepherd rework dispatched"),
                 None,
             );
         }
@@ -2717,7 +2719,7 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
             &chosen_findings,
         );
         let echo = format!(
-            "[MAO · Manual Rework Round {next_round}]\n\n{}{}",
+            "[Shepherd · Manual Rework Round {next_round}]\n\n{}{}",
             concise_excerpt(&feedback, 600),
             format_findings_block(&chosen_findings)
         );
@@ -2746,7 +2748,7 @@ pub fn continue_rework(s: &mut UiState, run_id: &str) {
     }));
     s.notify(
         ToastLevel::Info,
-        tr(lang, "MAO rework dispatched"),
+        tr(lang, "Shepherd rework dispatched"),
         Some(format!("{reviewer_name} → #{next_round}")),
     );
     s.sync_watch();
@@ -3023,14 +3025,14 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
         k.c.icon_muted
     };
     let text_accent = k.c.text_accent;
-    let toggle = Button::new(tr_ref(language, "MAO"))
+    let toggle = Button::new(tr_ref(language, "Shepherd"))
         .label_with(move |font, ink| {
             let tint = if enabled { text_accent } else { ink };
             row()
                 .gap(5.0)
                 .center_y()
                 .child(icon(&glyphs::WORKFLOW, 13.0).color(icon_color))
-                .child(text(tr_ref(language, "MAO")).font(font).color(tint))
+                .child(text(tr_ref(language, "Shepherd")).font(font).color(tint))
         })
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
@@ -3520,7 +3522,7 @@ fn reviewer_config_menu(
         );
     }
     menu = menu.separator().item(
-        MenuItem::new(tr_ref(language, "Open MAO dashboard"))
+        MenuItem::new(tr_ref(language, "Open Shepherd dashboard"))
             .icon(&glyphs::WORKFLOW)
             .badge(if s.orchestration.runs.is_empty() {
                 String::new()
@@ -3695,7 +3697,11 @@ fn session_display_title(s: &UiState, run: &MaoRun) -> String {
         }
         if let Some(info) = s.session_by_id(&run.coder_asid) {
             let t = info.title.trim();
-            if !t.is_empty() && t != run.coder_asid && !t.starts_with("[MAO ") {
+            if !t.is_empty()
+                && t != run.coder_asid
+                && !t.starts_with("[Shepherd ")
+                && !t.starts_with("[MAO ")
+            {
                 return t.to_string();
             }
         }
@@ -4834,7 +4840,7 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         })
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .help(tr(language, "Open MAO Inspector"))
+        .help(tr(language, "Open Shepherd Inspector"))
         .on_press(move |s: &mut UiState| open_run_inspector(s, &inspect_id))
         .build(k)
         .key("mao-banner-window"),
@@ -4940,7 +4946,7 @@ fn phase_summary_line(
             format!("{reviewer_name} · #{round}: {feedback}")
         }
         MaoPhase::Failed { error } => error.clone(),
-        MaoPhase::Cancelled => tr(language, "MAO orchestration stopped."),
+        MaoPhase::Cancelled => tr(language, "Shepherd stopped."),
     }
 }
 
@@ -5095,7 +5101,7 @@ pub fn page_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .h_full()
                     .center()
                     .child(
-                        text(tr_ref(language, "No matching MAO run"))
+                        text(tr_ref(language, "No matching Shepherd run"))
                             .font(k.ty.small)
                             .color(k.c.text_faint),
                     ),
@@ -5186,7 +5192,7 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
                                 })
                                 .color(k.c.text_base),
                         )
-                        .child(Badge::new("MAO").variant(BadgeVariant::Subtle).build(k)),
+                        .child(Badge::new("Shepherd").variant(BadgeVariant::Subtle).build(k)),
                 )
                 .child(
                     text(tr_ref(
@@ -7558,7 +7564,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .center_y()
                 .child(icon(&glyphs::WORKFLOW, 16.0).color(k.c.text_accent))
                 .child(
-                    text(tr_ref(language, "MAO · Orchestration"))
+                    text(tr_ref(language, "Shepherd · Orchestration"))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .grow(1.0)
@@ -7567,9 +7573,9 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 )
                 .child(
                     Button::new(if enabled {
-                        tr_ref(language, "MAO enabled")
+                        tr_ref(language, "Shepherd enabled")
                     } else {
-                        tr_ref(language, "Enable MAO")
+                        tr_ref(language, "Enable Shepherd")
                     })
                     .variant(if enabled {
                         ButtonVariant::Submit
@@ -7662,7 +7668,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                     .key("settings-mao-failover-toggle"),
                 )
                 .child(
-                    Button::new(tr_ref(language, "Open MAO dashboard"))
+                    Button::new(tr_ref(language, "Open Shepherd dashboard"))
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
                         .on_press(|s: &mut UiState| s.go(Mode::Mao))
@@ -7717,9 +7723,9 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
     };
     let enabled = is_slot_enabled(s, toggle_slot);
     Button::new(if enabled {
-        tr_ref(language, "MAO enabled")
+        tr_ref(language, "Shepherd enabled")
     } else {
-        tr_ref(language, "Enable MAO")
+        tr_ref(language, "Enable Shepherd")
     })
     .variant(if enabled {
         ButtonVariant::Submit

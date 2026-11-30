@@ -1157,7 +1157,7 @@ async fn reconcile_pipeline(
                                 );
                             let issues_block = format_findings_for_rework(&run.state.findings);
                             format!(
-                                "[MAO Automated Rework · Round {round}/{}]\n\n\
+                                "[Shepherd Automated Rework · Round {round}/{}]\n\n\
                                  Previous agent ({prev_label}) reached a quota/rate limit during rework. \
                                  Inspect `git status` / `git diff` in the workspace so completed edits are preserved, and finish addressing all review feedback for task:\n{}{partial_block}\n\n\
                                  Review feedback:\n{feedback}{issues_block}\n\n\
@@ -1583,7 +1583,7 @@ async fn reconcile_pipeline(
                         attachments: vec![],
                     },
                     run.state.reviewer_asid.as_deref(),
-                    Some(&format!("MAO Code Review #{round}")),
+                    Some(&format!("Shepherd Code Review #{round}")),
                     run.request.auto_approve.unwrap_or(true),
                     None,
                 )
@@ -1614,7 +1614,7 @@ async fn reconcile_pipeline(
                             attachments: vec![],
                         },
                         None,
-                        Some(&format!("MAO Code Review #{round}")),
+                        Some(&format!("Shepherd Code Review #{round}")),
                         run.request.auto_approve.unwrap_or(true),
                         None,
                     )
@@ -1685,7 +1685,7 @@ async fn reconcile_pipeline(
                                     attachments: vec![],
                                 },
                                 None,
-                                Some(&format!("MAO Code Review #{round}")),
+                                Some(&format!("Shepherd Code Review #{round}")),
                                 run.request.auto_approve.unwrap_or(true),
                                 None,
                             )
@@ -1806,7 +1806,7 @@ async fn reconcile_pipeline(
                             run.state.mao_phase = "coding".into();
                             let issues_block = format_findings_for_rework(&run.state.findings);
                             let rework_goal = format!(
-                                "[MAO Automated Rework · Round {next_round}/{}]\n\n\
+                                "[Shepherd Automated Rework · Round {next_round}/{}]\n\n\
                                  Reviewer ({}) requested changes for task:\n{}\n\n\
                                  Review feedback:\n{excerpt}{issues_block}\n\n\
                                  Fix every raised issue, re-run verification checks, and summarize your changes.",
@@ -1851,7 +1851,7 @@ async fn reconcile_pipeline(
                                         attachments: vec![],
                                     },
                                     run.state.coder_asid.as_deref(),
-                                    Some(&format!("MAO Rework #{next_round}")),
+                                    Some(&format!("Shepherd Rework #{next_round}")),
                                     run.request.auto_approve.unwrap_or(true),
                                     None,
                                 )
@@ -2049,7 +2049,7 @@ async fn reconcile_pipeline(
                                             attachments: vec![],
                                         },
                                         None,
-                                        Some(&format!("MAO Code Review #{round}")),
+                                        Some(&format!("Shepherd Code Review #{round}")),
                                         run.request.auto_approve.unwrap_or(true),
                                         None,
                                     )
@@ -2408,6 +2408,7 @@ async fn start(
                 let existing_title = info.title.trim();
                 if !existing_title.is_empty()
                     && existing_title != asid
+                    && !existing_title.starts_with("[Shepherd ")
                     && !existing_title.starts_with("[MAO ")
                 {
                     original_coder_title = Some(existing_title.to_string());
@@ -2512,6 +2513,7 @@ async fn start(
             let existing_title = info.title.trim();
             if !existing_title.is_empty()
                 && existing_title != asid
+                && !existing_title.starts_with("[Shepherd ")
                 && !existing_title.starts_with("[MAO ")
             {
                 original_coder_title = Some(existing_title.to_string());
@@ -3039,7 +3041,7 @@ async fn dispatch_on_demand_review(
                 attachments: vec![],
             },
             run.state.reviewer_asid.as_deref(),
-            Some(&format!("MAO Code Audit #{round}")),
+            Some(&format!("Shepherd Code Audit #{round}")),
             true,
             None,
         )
@@ -3068,7 +3070,7 @@ async fn dispatch_on_demand_review(
                     attachments: vec![],
                 },
                 None,
-                Some(&format!("MAO Code Audit #{round}")),
+                Some(&format!("Shepherd Code Audit #{round}")),
                 true,
                 None,
             )
@@ -3181,7 +3183,11 @@ async fn start_audit(
         {
             if let Ok(info) = manager.sessions().get_session(asid).await {
                 let t = info.title.trim();
-                if !t.is_empty() && t != asid && !t.starts_with("[MAO ") {
+                if !t.is_empty()
+                    && t != asid
+                    && !t.starts_with("[Shepherd ")
+                    && !t.starts_with("[MAO ")
+                {
                     inferred_title = Some(t.to_string());
                 }
             }
@@ -3416,7 +3422,7 @@ async fn ask_advisor(
                 attachments: vec![],
             },
             run.state.advisor_asid.as_deref(),
-            Some("MAO Advisor"),
+            Some("Shepherd Advisor"),
             true,
             None,
         )
@@ -3556,7 +3562,7 @@ async fn rework(
     };
     let issues_block = format_findings_for_rework(&chosen_findings);
     let rework_goal = format!(
-        "[MAO Manual Rework · Round {next_round}/{}]\n\nGoal:\n{}\n\nFeedback:\n{feedback}{issues_block}",
+        "[Shepherd Manual Rework · Round {next_round}/{}]\n\nGoal:\n{}\n\nFeedback:\n{feedback}{issues_block}",
         run.state.max_rounds, run.request.goal
     );
     let by = Requested {
@@ -3597,7 +3603,7 @@ async fn rework(
             by.clone(),
             make_rework_req(""),
             run.state.coder_asid.as_deref(),
-            Some(&format!("MAO Rework #{next_round}")),
+            Some(&format!("Shepherd Rework #{next_round}")),
             run.request.auto_approve.unwrap_or(true),
             None,
         )
@@ -3611,7 +3617,7 @@ async fn rework(
                 by,
                 make_rework_req(":fresh"),
                 None,
-                Some(&format!("MAO Rework #{next_round}")),
+                Some(&format!("Shepherd Rework #{next_round}")),
                 run.request.auto_approve.unwrap_or(true),
                 None,
             )

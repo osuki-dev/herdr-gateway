@@ -621,7 +621,7 @@ fn page_title(s: &UiState) -> String {
         Mode::Home => tr(language, "New session"),
         Mode::Inbox => tr(language, "Inbox"),
         Mode::Tasks => tr(language, "Tasks"),
-        Mode::Mao => tr(language, "MAO · Orchestration"),
+        Mode::Mao => tr(language, "Shepherd · Orchestration"),
         Mode::Settings => tr(language, "Settings"),
         Mode::Session => s
             .current()

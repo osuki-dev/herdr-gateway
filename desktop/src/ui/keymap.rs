@@ -361,7 +361,7 @@ pub static ENTRIES: &[Entry] = &[
     e(A::Home, G::Global, "mod+shift+h", "Home"),
     e(A::Inbox, G::Global, "mod+shift+i", "Inbox"),
     e(A::Tasks, G::Global, "mod+alt+t", "Tasks"),
-    e(A::Mao, G::Global, "mod+shift+o", "MAO"),
+    e(A::Mao, G::Global, "mod+shift+o", "Shepherd"),
     e(A::Settings, G::Global, "mod+comma", "Settings"),
     e(
         A::Back,

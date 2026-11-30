@@ -1885,7 +1885,7 @@ impl DesktopPlugin for MaoPlugin {
     }
 
     fn title(&self, lang: Language) -> String {
-        tr_ref(lang, "MAO").to_string()
+        tr_ref(lang, "Shepherd").to_string()
     }
 
     fn icon(&self) -> &'static Icon {
@@ -1915,7 +1915,7 @@ impl DesktopPlugin for MaoPlugin {
     }
 
     fn window_title(&self, s: &UiState) -> Option<String> {
-        Some(tr_ref(s.cfg.general.language, "MAO · Orchestration").to_string())
+        Some(tr_ref(s.cfg.general.language, "Shepherd · Orchestration").to_string())
     }
 
     fn window_actions(&self, s: &UiState, k: &Kit) -> Option<El> {
@@ -1925,14 +1925,14 @@ impl DesktopPlugin for MaoPlugin {
     fn commands(&self) -> Vec<PluginCommand> {
         vec![PluginCommand {
             id: "mao.open",
-            title: "Open MAO".to_string(),
+            title: "Open Shepherd".to_string(),
             shortcut: Some("Ctrl+Shift+O"),
         }]
     }
 
     fn on_command(&self, s: &mut UiState, command_id: &str) -> bool {
         match command_id {
-            "mao.open" => {
+            "mao.open" | "shepherd.open" => {
                 s.go(Mode::Mao);
                 true
             }

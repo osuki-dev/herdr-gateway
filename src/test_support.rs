@@ -144,6 +144,7 @@ pub(crate) fn peer_router(state: AppState) -> Router {
     let app = crate::agents::ws_routes::mount(app);
     let app = crate::fleet::routes::mount(app);
     let app = crate::fleet::peer_routes::mount(app);
+    let app = crate::mcp::transfer::mount(app);
     crate::tasks::routes::mount(app)
         .layer(axum::middleware::from_fn(
             crate::platform::server::envelope_compression_gate,

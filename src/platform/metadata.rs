@@ -73,6 +73,8 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     "agent_mcp",
     crate::mcp::files::CAPABILITY,
     crate::mcp::hub::CAPABILITY,
+    crate::mcp::transfer::TRANSFER_CAPABILITY,
+    crate::mcp::transfer::GIT_SYNC_CAPABILITY,
     "agent_models",
     "agent_permissions",
     "agent_sessions",

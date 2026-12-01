@@ -117,9 +117,10 @@ fn require_protected_transport(base: &str, sealed: bool) -> Result<(), PeerError
     }
 }
 
-/// The most a peer's answer may weigh. A sealed page of 200 task views is
-/// well under it; anything larger is not a gateway answering.
-const MAX_ANSWER_BYTES: usize = 4 << 20;
+/// The most a peer's answer may weigh. A sealed 2 MiB `files.transfer` pull
+/// chunk expands to ~4.74 MiB after JSON + encrypted envelope framing; 8 MiB
+/// gives headroom while still rejecting runaway responses.
+const MAX_ANSWER_BYTES: usize = 8 << 20;
 /// The longest error code kept from a peer's refusal.
 const MAX_CODE_LEN: usize = 64;
 

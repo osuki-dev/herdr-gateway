@@ -952,6 +952,8 @@ pub(crate) fn plaintext_body_limit(path: &str) -> usize {
         super::uploads::MAX_UPLOAD_BODY_BYTES
     } else if super::chunked_uploads::is_chunk_path(path) {
         super::chunked_uploads::CHUNK_BYTES
+    } else if crate::mcp::transfer::is_large_transfer_path(path) {
+        crate::mcp::transfer::MAX_TRANSFER_REQUEST_BYTES
     } else if crate::platform::config::takes_large_body(path) {
         crate::MAX_PROMPT_BODY_BYTES
     } else {

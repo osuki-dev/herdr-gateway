@@ -98,11 +98,11 @@ Minimize turns, cold-start latency, and polling tokens when coordinating multipl
     BuiltinSkill {
         name: "cross-machine-work",
         title: "Muqun Cross-Machine Delegation & File Sharing",
-        description: "Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, and files.present.",
+        description: "Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, files.present, files.transfer, and git.sync.",
         body: "\
 ---
 name: cross-machine-work
-description: Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, and files.present.
+description: Coordinate work across linked computers safely: mentions, one-hop limits, unknown timeouts, files.present, files.transfer, and git.sync.
 ---
 
 # Muqun Cross-Machine Delegation & File Sharing
@@ -111,14 +111,18 @@ Follow these rules whenever a task spans multiple linked computers.
 
 ## 1. Check mentions and target machine
 - Call `tasks.read()` (without `task_id`) to see if your current session is working on a Muqun task and which linked computers the user named (`mentions`).
-- Pass `machine` (peer name or ID from `fleet.describe`) on `exec.run`, `tasks.delegate`, or `files.present`.
+- Pass `machine` (peer name or ID from `fleet.describe`) on `exec.run`, `tasks.delegate`, `files.present`, `files.transfer`, or `git.sync`.
 
 ## 2. Handle uncertain network responses safely
 - If `tasks.delegate(machine=...)` returns a `note` saying the peer did not answer in time, **do not delegate again**: wait on or read the returned `task_id` while the mirror reconciles.
-- Work handed over is one hop. A session started for a task another computer sent can only read and complete its own task: `exec.run`, `tasks.delegate` and `fleet.*` answer `not_permitted` there. If the work needs another computer, finish with `tasks.complete(outcome=\"blocked\", ...)` explaining what needs it.
+- Work handed over is one hop. A session started for a task another computer sent can only read and complete its own task: `exec.run`, `tasks.delegate`, `files.transfer`, `git.sync` and `fleet.*` answer `not_permitted` there. If the work needs another computer, finish with `tasks.complete(outcome=\"blocked\", ...)` explaining what needs it.
 - `delegation_scope_unsupported` from `tasks.delegate(machine=...)`: the agent there shares one credential across its sessions (or that computer runs an older gateway); name `claude`, `cursor`, `antigravity`, `copilot`, `qoder` or `fx`, or leave `agent_id` out.
 
-## 3. Share outputs without dumping huge payloads
+## 3. Transfer files and sync Git state without SSH
+- Use `files.transfer(direction=\"push\"|\"pull\", machine, local_path, remote_path, overwrite?, resume?)` to copy artifacts or large files directly over Muqun's encrypted peer channel with chunked breakpoint resume and SHA-256 verification.
+- Use `git.sync(direction=\"push\"|\"pull\", machine, local_cwd, remote_cwd, include_uncommitted?, allow_dirty_target?)` to sync Git commits (incremental `git bundle`) and optional uncommitted binary diffs across linked computers without SSH. Keep `allow_dirty_target=false` unless you intend to discard uncommitted work on the destination.
+
+## 4. Share outputs without dumping huge payloads
 - Use `files.present(path, machine=...)` to show images, logs, builds, or documents to the user in Muqun Desktop/App rather than pasting raw file dumps into chat.
 ",
     },

@@ -397,6 +397,42 @@ pub(crate) struct PresentFileArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct TransferFileArgs {
+    /// Transfer direction: "push" (this computer -> machine) or "pull" (machine -> this computer).
+    pub direction: String,
+    /// Linked computer name or ID (from fleet.describe).
+    pub machine: String,
+    /// Path on this computer (absolute or ~/).
+    pub local_path: String,
+    /// Path on the linked computer (absolute or ~/).
+    pub remote_path: String,
+    /// Replace an existing destination file (default false; refuses with already_exists otherwise).
+    #[serde(default)]
+    pub overwrite: Option<bool>,
+    /// Resume from an existing partial transfer if present (default true).
+    #[serde(default)]
+    pub resume: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct GitSyncArgs {
+    /// Sync direction: "push" (this computer -> machine) or "pull" (machine -> this computer).
+    pub direction: String,
+    /// Linked computer name or ID (from fleet.describe).
+    pub machine: String,
+    /// Git repository working directory on this computer (absolute or ~/).
+    pub local_cwd: String,
+    /// Git repository working directory on the linked computer (absolute or ~/).
+    pub remote_cwd: String,
+    /// Also transfer tracked staged/unstaged binary diff (`git diff HEAD --binary`, default true).
+    #[serde(default)]
+    pub include_uncommitted: Option<bool>,
+    /// Discard uncommitted changes on the destination repo before syncing (default false; refuses with target_dirty otherwise).
+    #[serde(default)]
+    pub allow_dirty_target: Option<bool>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct ExecRunArgs {
     /// Absolute working directory on this computer; with machine, a directory on that computer inside its home ("~" allowed).
     pub cwd: String,
@@ -707,8 +743,10 @@ pub(crate) struct MuqunMcp {
 const BUILTIN_TOOL_ALIASES: &[(&str, &str)] = &[
     ("exec.run", "exec_run"),
     ("files.present", "files_present"),
+    ("files.transfer", "files_transfer"),
     ("fleet.describe", "fleet_describe"),
     ("fleet.list", "fleet_list"),
+    ("git.sync", "git_sync"),
     ("hub.call_tool", "hub_call_tool"),
     ("hub.search_tools", "hub_search_tools"),
     ("skills.read", "skills_read"),
@@ -979,6 +1017,122 @@ impl MuqunMcp {
             Ok(value) if value["server_id"].as_str() == Some(peer.server_id.as_str()) => ok(value),
             Ok(_) => fail("identity_mismatch", "Computer identity did not match"),
             Err(_) => fail("unavailable", "File unavailable; check the computer connection, permissions and Gateway version"),
+        })
+    }
+
+    #[tool(
+        name = "files.transfer",
+        description = "Transfer a file between this computer and a linked machine over Muqun's encrypted peer transport with chunked resumable upload/download and SHA-256 verification (no SSH required)."
+    )]
+    async fn files_transfer(
+        &self,
+        Parameters(args): Parameters<TransferFileArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let direction = match super::transfer::Direction::parse(&args.direction) {
+            Ok(dir) => dir,
+            Err(err) => return Ok(fail(&err.code, &err.message)),
+        };
+        let machine = args.machine.trim();
+        let config = &self.state.config;
+        if machine.is_empty()
+            || is_self(
+                Some(machine),
+                &config.server_id,
+                &config.label,
+                &self.state.peers.selectors(),
+            )
+        {
+            return Ok(invalid(
+                "machine must name a linked computer, not this computer",
+            ));
+        }
+        let call = lineage::Call {
+            tool: "files.transfer",
+            args: vec![
+                ("direction", &args.direction),
+                ("machine", machine),
+                ("local_path", &args.local_path),
+                ("remote_path", &args.remote_path),
+            ],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let request = super::transfer::TransferRequest {
+            direction,
+            local_path: args.local_path,
+            remote_path: args.remote_path,
+            overwrite: args.overwrite.unwrap_or(false),
+            resume: args.resume.unwrap_or(true),
+        };
+        Ok(match super::transfer::transfer_file(&peer, request).await {
+            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+            Err(err) => fail(&err.code, &err.message),
+        })
+    }
+
+    #[tool(
+        name = "git.sync",
+        description = "Sync Git commits (via incremental git bundle) and optional uncommitted diffs between this computer and a linked machine over Muqun's encrypted peer transport (no SSH required)."
+    )]
+    async fn git_sync(
+        &self,
+        Parameters(args): Parameters<GitSyncArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let direction = match super::transfer::Direction::parse(&args.direction) {
+            Ok(dir) => dir,
+            Err(err) => return Ok(fail(&err.code, &err.message)),
+        };
+        let machine = args.machine.trim();
+        let config = &self.state.config;
+        if machine.is_empty()
+            || is_self(
+                Some(machine),
+                &config.server_id,
+                &config.label,
+                &self.state.peers.selectors(),
+            )
+        {
+            return Ok(invalid(
+                "machine must name a linked computer, not this computer",
+            ));
+        }
+        let call = lineage::Call {
+            tool: "git.sync",
+            args: vec![
+                ("direction", &args.direction),
+                ("machine", machine),
+                ("local_cwd", &args.local_cwd),
+                ("remote_cwd", &args.remote_cwd),
+            ],
+        };
+        let by = match lineage::requested_for_forwarding(&self.state, &self.session, &call).await {
+            Ok(by) => by,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Err(error) = self.state.tasks.allow_forwarding(&by, machine).await {
+            return Ok(task_error(error));
+        }
+        let Some(peer) = self.state.peers.resolve(machine).await else {
+            return Ok(fail("unknown_machine", "Computer is not linked"));
+        };
+        let request = super::transfer::GitSyncRequest {
+            direction,
+            local_cwd: args.local_cwd,
+            remote_cwd: args.remote_cwd,
+            include_uncommitted: args.include_uncommitted.unwrap_or(true),
+            allow_dirty_target: args.allow_dirty_target.unwrap_or(false),
+        };
+        Ok(match super::transfer::git_sync(&peer, request).await {
+            Ok(outcome) => ok(serde_json::to_value(outcome).unwrap_or_else(|_| json!({}))),
+            Err(err) => fail(&err.code, &err.message),
         })
     }
 
@@ -2942,8 +3096,10 @@ mod tests {
             [
                 "exec.run",
                 "files.present",
+                "files.transfer",
                 "fleet.describe",
                 "fleet.list",
+                "git.sync",
                 "hub.call_tool",
                 "hub.search_tools",
                 "skills.read",

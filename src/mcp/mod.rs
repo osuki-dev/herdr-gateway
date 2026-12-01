@@ -23,6 +23,7 @@ pub(crate) mod token_routes;
 pub(crate) mod tokens;
 pub(crate) mod tokens_sqlite;
 pub(crate) mod tools;
+pub(crate) mod transfer;
 
 use std::net::SocketAddr;
 use std::sync::Arc;
@@ -362,11 +363,11 @@ pub(crate) fn local_url(listen: &str) -> String {
 }
 
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    hub::mount(files::mount(token_routes::mount(
+    transfer::mount(hub::mount(files::mount(token_routes::mount(
         router
             .route(MCP_PATH, any(serve))
             .route("/mcp/identity", axum::routing::post(identity)),
-    )))
+    ))))
 }
 
 /// The request reaches rmcp unread, so axum's `DefaultBodyLimit` does not
@@ -1350,6 +1351,24 @@ mod tests {
             ("fleet.list", json!({})),
             ("fleet.describe", json!({ "machine": "mini" })),
             ("files.present", json!({ "path": "/etc/hostname" })),
+            (
+                "files.transfer",
+                json!({
+                    "direction": "push",
+                    "machine": "mini",
+                    "local_path": "/tmp/a",
+                    "remote_path": "/tmp/b"
+                }),
+            ),
+            (
+                "git.sync",
+                json!({
+                    "direction": "push",
+                    "machine": "mini",
+                    "local_cwd": "/tmp/repo-a",
+                    "remote_cwd": "/tmp/repo-b"
+                }),
+            ),
             ("tasks.cancel", json!({ "task_id": other.task_id })),
             (
                 "tasks.wait",

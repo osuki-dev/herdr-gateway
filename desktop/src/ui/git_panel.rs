@@ -1110,24 +1110,98 @@ fn file_row_view(
         .child(actions)
 }
 
-fn commit_changes(s: &mut UiState, asid: &str, push: bool, stage_all: bool) {
-    let msg = s.git_commit_msg.text.trim().to_string();
-    if msg.is_empty() || asid.is_empty() {
+fn agent_commit_prompt(language: crate::config::Language, push: bool, staged_only: bool) -> String {
+    use crate::config::Language;
+    match (language, push, staged_only) {
+        (Language::ZhCn, false, false) => {
+            "请检查当前 Git 改动，生成合适的提交信息并执行 commit。".into()
+        }
+        (Language::ZhCn, true, false) => {
+            "请检查当前 Git 改动，生成合适的提交信息，执行 commit 并 push 到远端。".into()
+        }
+        (Language::ZhCn, false, true) => {
+            "请检查当前已暂存（staged）的 Git 改动，生成合适的提交信息并仅提交已暂存内容（不要暂存其他未暂存文件）。"
+                .into()
+        }
+        (Language::ZhCn, true, true) => {
+            "请检查当前已暂存（staged）的 Git 改动，生成合适的提交信息，仅提交已暂存内容（不要暂存其他未暂存文件）并 push 到远端。"
+                .into()
+        }
+        (Language::ZhTw, false, false) => {
+            "請檢查目前 Git 變動，產生合適的提交訊息並執行 commit。".into()
+        }
+        (Language::ZhTw, true, false) => {
+            "請檢查目前 Git 變動，產生合適的提交訊息，執行 commit 並 push 到遠端。".into()
+        }
+        (Language::ZhTw, false, true) => {
+            "請檢查目前已暫存（staged）的 Git 變動，產生合適的提交訊息並僅提交已暫存內容（不要暫存其他未暫存檔案）。"
+                .into()
+        }
+        (Language::ZhTw, true, true) => {
+            "請檢查目前已暫存（staged）的 Git 變動，產生合適的提交訊息，僅提交已暫存內容（不要暫存其他未暫存檔案）並 push 到遠端。"
+                .into()
+        }
+        (_, false, false) => {
+            "Review the current git changes, write an appropriate commit message following repository conventions, and commit."
+                .into()
+        }
+        (_, true, false) => {
+            "Review the current git changes, write an appropriate commit message following repository conventions, commit, and push."
+                .into()
+        }
+        (_, false, true) => {
+            "Review the currently staged git changes, write an appropriate commit message following repository conventions, and commit only the staged changes without staging unstaged files."
+                .into()
+        }
+        (_, true, true) => {
+            "Review the currently staged git changes, write an appropriate commit message following repository conventions, commit only the staged changes without staging unstaged files, and push."
+                .into()
+        }
+    }
+}
+
+fn ask_agent_to_commit(s: &mut UiState, asid: &str, push: bool, staged_only: bool) {
+    if asid.is_empty() || asid.starts_with("new-") {
         return;
     }
-    s.git_commit_msg.clear();
-    let mode = {
-        let gp = s.git_panel_mut(asid);
-        gp.busy_action = Some(if push { "commit_push" } else { "commit" }.into());
-        gp.diff_mode.as_str().to_string()
+    if s.pending_submit.is_some()
+        || s.pending_start
+            .as_ref()
+            .is_some_and(|(pending, _)| pending == asid)
+    {
+        return;
+    }
+    if s.selected.as_deref() != Some(asid) {
+        if let Some(tile_idx) = s.tile_of(asid) {
+            s.focus_tile(tile_idx);
+        }
+    }
+    if s.mode != Mode::Session {
+        s.mode = Mode::Session;
+    }
+    let prompt = agent_commit_prompt(s.cfg.general.language, push, staged_only);
+    let busy = if s.selected.as_deref() == Some(asid) {
+        s.busy() || !s.queue.is_empty()
+    } else {
+        s.session_busy(asid)
     };
-    s.send(Command::VcsCommit {
-        asid: AgentSessionId(asid.to_string()),
-        message: msg,
-        stage_all,
-        push,
-        mode,
-    });
+    let session_agent = s
+        .session_by_id(asid)
+        .map(|i| i.agent_id.as_str())
+        .unwrap_or(s.start_agent.as_str());
+    let delivery = busy.then(|| super::echo::default_busy_delivery(session_agent));
+    let token = s.token(super::Slot::Session);
+    s.status = "Sending…".into();
+    s.echo_sent(asid, token, prompt.clone(), &[], delivery);
+    s.send(Command::Compose(ComposeCommand::Submit {
+        token,
+        target: crate::model::compose::Target::Session(AgentSessionId(asid.to_string())),
+        deliver: crate::model::compose::Deliver::Prompt(prompt),
+        attachments: Vec::new(),
+        computer_ids: Vec::new(),
+        delivery: None,
+        auto_approve: false,
+    }));
 }
 
 fn git_tab_button(
@@ -1200,7 +1274,6 @@ fn changes_tab_view(
     asid: &str,
     files_list: &[GitChangedFile],
     has_gateway_ops: bool,
-    is_remote: bool,
 ) -> El {
     let language = s.cfg.general.language;
     let t = |en: &'static str| tr_ref(language, en);
@@ -1497,65 +1570,51 @@ fn changes_tab_view(
         .child(toolbar)
         .child(scroll);
 
-    if total_files > 0 && gp.diff_mode == GitDiffMode::Working && (has_gateway_ops || !is_remote) {
-        let stage_all = staged_count == 0;
-        let commit_label = if stage_all {
-            format!("{} ({})", t("Commit All"), total_files)
-        } else {
-            format!("{} ({})", t("Commit Staged"), staged_count)
-        };
-        let has_msg = !s.git_commit_msg.text.trim().is_empty();
-        let busy = gp.busy_action.is_some();
-        let sub_asid = asid.to_string();
+    if total_files > 0
+        && gp.diff_mode == GitDiffMode::Working
+        && !asid.is_empty()
+        && !asid.starts_with("new-")
+    {
+        let staged_only = staged_count > 0 && staged_count < total_files;
+        let send_blocked = s.pending_submit.is_some()
+            || s.pending_start
+                .as_ref()
+                .is_some_and(|(pending, _)| pending == asid);
         let btn_asid = asid.to_string();
         let push_asid = asid.to_string();
-        let commit_input = TextInput::new(&s.git_commit_msg)
-            .placeholder(t("Commit message…"))
-            .label(t("Commit message"))
-            .on_edit(|s: &mut UiState| &mut s.git_commit_msg)
-            .on_submit(move |s: &mut UiState, _: &mut Tx| {
-                commit_changes(s, &sub_asid, false, stage_all)
-            })
-            .build(k)
-            .key(format!("git-commit-msg-field-{asid}"))
-            .w_full();
         pane = pane
             .child(el().w_full().h(1.0).fill(k.c.border_muted).a11y_hidden())
             .child(
-                col()
+                row()
                     .key(format!("git-commit-box-{asid}"))
                     .w_full()
                     .px(12.0)
                     .py(8.0)
                     .gap(6.0)
-                    .child(commit_input)
+                    .center_y()
                     .child(
-                        row()
-                            .w_full()
-                            .gap(6.0)
-                            .center_y()
-                            .child(
-                                Button::new(commit_label)
-                                    .variant(ButtonVariant::Neutral)
-                                    .control_size(ControlSize::Regular)
-                                    .disabled(!has_msg || busy)
-                                    .on_press(move |s: &mut UiState| {
-                                        commit_changes(s, &btn_asid, false, stage_all)
-                                    })
-                                    .build(k)
-                                    .key(format!("git-commit-btn-{asid}")),
-                            )
-                            .child(
-                                Button::new(t("Commit & Push"))
-                                    .variant(ButtonVariant::Submit)
-                                    .control_size(ControlSize::Regular)
-                                    .disabled(!has_msg || busy)
-                                    .on_press(move |s: &mut UiState| {
-                                        commit_changes(s, &push_asid, true, stage_all)
-                                    })
-                                    .build(k)
-                                    .key(format!("git-commit-push-btn-{asid}")),
-                            ),
+                        Button::new(t("Commit"))
+                            .variant(ButtonVariant::Neutral)
+                            .control_size(ControlSize::Regular)
+                            .disabled(send_blocked)
+                            .on_press(move |s: &mut UiState| {
+                                ask_agent_to_commit(s, &btn_asid, false, staged_only)
+                            })
+                            .build(k)
+                            .key(format!("git-commit-btn-{asid}"))
+                            .grow(1.0),
+                    )
+                    .child(
+                        Button::new(t("Commit & Push"))
+                            .variant(ButtonVariant::Submit)
+                            .control_size(ControlSize::Regular)
+                            .disabled(send_blocked)
+                            .on_press(move |s: &mut UiState| {
+                                ask_agent_to_commit(s, &push_asid, true, staged_only)
+                            })
+                            .build(k)
+                            .key(format!("git-commit-push-btn-{asid}"))
+                            .grow(1.0),
                     ),
             );
     }
@@ -2516,9 +2575,7 @@ pub(crate) fn view_for_session(
 
     // ---- 3. Active Tab Content (Independent Scroll + Auto Load-More) ----
     let tab_content = match gp.active_tab {
-        GitPanelTab::Changes => {
-            changes_tab_view(s, k, asid, &files_list, has_gateway_ops, is_remote)
-        }
+        GitPanelTab::Changes => changes_tab_view(s, k, asid, &files_list, has_gateway_ops),
         GitPanelTab::PullRequests => pull_requests_tab_view(s, k, asid, remote_url.as_deref()),
         GitPanelTab::Commits => commits_tab_view(s, k, asid, has_gateway_ops),
         GitPanelTab::Worktrees => worktrees_tab_view(
@@ -2715,5 +2772,70 @@ mod tests {
             gp.next_commits_auto_load_offset(t0 + Duration::from_secs(2)),
             Some(1)
         );
+    }
+
+    #[test]
+    fn commit_buttons_delegate_to_session_agent_and_preserve_draft() {
+        use crate::config::Language;
+        use crate::model::compose::{ComposerUpdate, Deliver, Target};
+
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.general.language = Language::ZhCn;
+        s.selected = Some("ses-git-1".into());
+        s.mode = Mode::Session;
+        s.draft = super::super::composer::fresh("unsent draft stays intact");
+        while rx.try_recv().is_ok() {}
+
+        // 1. Commit (all current changes)
+        ask_agent_to_commit(&mut s, "ses-git-1", false, false);
+        let token1 = s.pending_submit.expect("pending submit 1").0;
+        let cmd1 = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("commit submit command");
+        match cmd1 {
+            Command::Compose(ComposeCommand::Submit {
+                target: Target::Session(asid),
+                deliver: Deliver::Prompt(prompt),
+                delivery,
+                ..
+            }) => {
+                assert_eq!(asid.0, "ses-git-1");
+                assert!(prompt.contains("commit"));
+                assert!(!prompt.contains("push"));
+                assert!(!prompt.contains("staged"));
+                assert_eq!(delivery, None);
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert_eq!(s.echoes_of("ses-git-1").len(), 1);
+        assert_eq!(s.draft.text, "unsent draft stays intact");
+        s.on_composer(ComposerUpdate::Submitted {
+            token: token1,
+            ok: true,
+        });
+        assert!(s.pending_submit.is_none());
+        assert_eq!(s.draft.text, "unsent draft stays intact");
+
+        // 2. Commit & Push (staged subset only, English locale)
+        s.cfg.general.language = Language::En;
+        ask_agent_to_commit(&mut s, "ses-git-1", true, true);
+        let cmd2 = std::iter::from_fn(|| rx.try_recv().ok())
+            .find(|c| matches!(c, Command::Compose(ComposeCommand::Submit { .. })))
+            .expect("commit & push submit command");
+        match cmd2 {
+            Command::Compose(ComposeCommand::Submit {
+                target: Target::Session(asid),
+                deliver: Deliver::Prompt(prompt),
+                ..
+            }) => {
+                assert_eq!(asid.0, "ses-git-1");
+                assert!(prompt.contains("staged"));
+                assert!(prompt.contains("push"));
+            }
+            other => panic!("unexpected command: {other:?}"),
+        }
+        assert_eq!(s.echoes_of("ses-git-1").len(), 2);
+        assert_eq!(s.draft.text, "unsent draft stays intact");
     }
 }

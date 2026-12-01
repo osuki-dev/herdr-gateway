@@ -564,7 +564,6 @@ fn diff(s: &mut UiState) {
     diff_stat(s);
     s.show_diff = true;
     s.open_git_panel();
-    s.git_commit_msg = rune::TextEdit::new("feat: update greeting copy");
     s.demo = true;
 }
 

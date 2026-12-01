@@ -473,9 +473,8 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
     }
     let body = words(&echo.text).to_string();
     if !body.is_empty() {
-        let bubble = col()
+        let mut bubble = col()
             .key("user")
-            .max_w(620.0)
             .min_w(0.0)
             .shrink()
             .px(14.0)
@@ -483,6 +482,9 @@ pub fn view(cx: &Tcx, echo: &Echo) -> El {
             .radius(k.radius.lg)
             .fill(k.c.layer_02)
             .child(super::parts::message::rich_text(cx, &key, &body));
+        if !cx.s.has_multiple_visible_tiles() {
+            bubble = bubble.max_w(620.0);
+        }
         let bubble = match echo.state {
             EchoState::Sending => bubble.opacity(0.7),
             EchoState::Failed => bubble.border(1.0, k.c.danger.border),

@@ -351,7 +351,7 @@ pub fn prose(cx: &Tcx, key: &str, body: &str) -> El {
         .map(|(range, paint)| (vec![range], paint))
         .collect();
     highlights.extend(search_highlights(cx, body));
-    Markdown::new(body)
+    let md = Markdown::new(body)
         .highlights(highlights)
         .style(message_style(cx.k))
         .selectable(true)
@@ -359,8 +359,12 @@ pub fn prose(cx: &Tcx, key: &str, body: &str) -> El {
             open_markdown_link(s, url, tx);
         })
         .build(cx.k)
-        .key(format!("md-{key}"))
-        .max_w(760.0)
+        .key(format!("md-{key}"));
+    if cx.s.has_multiple_visible_tiles() {
+        md.w_full()
+    } else {
+        md.max_w(760.0)
+    }
 }
 
 pub fn more_lines(cx: &Tcx, hidden: usize) -> El {

@@ -814,8 +814,8 @@ pub fn parse_review_verdict(reply: &str) -> ReviewVerdict {
         }
     }
 
-    let summary = clean_review_summary(trimmed, 420);
-    let feedback = clean_review_summary(trimmed, 1600);
+    let summary = clean_review_summary(trimmed, 2400);
+    let feedback = clean_review_summary(trimmed, 3200);
     let findings = parse_review_findings(trimmed);
     let low_only = !findings.is_empty() && findings.iter().all(|f| f.severity == "low");
     match explicit {
@@ -1336,7 +1336,30 @@ fn variants_for_model(s: &UiState, agent_id: &str, model: Option<&ModelRef>) -> 
 }
 
 fn save_mao_prefs(s: &mut UiState, prefs: MaoPrefs) {
+    let sync_start = s.cfg.ui.mao.shepherd_pool != prefs.shepherd_pool
+        || (!s.cfg.ui.mao.enabled && prefs.enabled);
     s.edit(ConfigEdit::Mao(prefs));
+    if sync_start && is_start_enabled(s) {
+        if let Some(lead) = first_healthy_shepherd_entry(s) {
+            let agent_changed = !s.start_agent.eq_ignore_ascii_case(&lead.agent);
+            if agent_changed {
+                if !s.start_cwd_explicit {
+                    s.start_cwd = rune::TextEdit::new(
+                        s.start_default_directory(&lead.agent).display().to_string(),
+                    );
+                }
+                s.completions.clear();
+                s.send(Command::LoadProjects {
+                    agent: lead.agent.clone(),
+                });
+                s.start_agent = lead.agent.clone();
+                s.start_mode = None;
+                s.start_catalog = None;
+                s.refresh_start_catalog();
+            }
+            s.start_model = lead.model;
+        }
+    }
 }
 
 /// Whether the built-in MAO plugin is enabled in Settings → Plugins.
@@ -2474,13 +2497,13 @@ pub fn on_review_ready(
     };
 
     let recorded_coder_reply = latest_assistant_entry(&s.timelines, &coder_asid)
-        .map(|(_, text)| concise_excerpt(&text, 2200));
+        .map(|(_, text)| concise_excerpt(&text, 4000));
 
     if skip_review {
         let msg = tr(lang, "No code changes detected; skipped code review.");
         let run = &mut s.orchestration.runs[idx];
         if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 600);
+            run.coder_summary = concise_excerpt(&reply, 4000);
         }
         run.phase = MaoPhase::Approved {
             round,
@@ -2517,7 +2540,7 @@ pub fn on_review_ready(
         };
         let run = &mut s.orchestration.runs[idx];
         if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 600);
+            run.coder_summary = concise_excerpt(&reply, 4000);
         }
         run.phase = MaoPhase::ChangesRequested {
             round,
@@ -2570,7 +2593,7 @@ pub fn on_review_ready(
         run.phase = MaoPhase::Reviewing { round };
         run.snapshot_retries = 0;
         if let Some(reply) = recorded_coder_reply {
-            run.coder_summary = concise_excerpt(&reply, 600);
+            run.coder_summary = concise_excerpt(&reply, 4000);
         }
         run.pre_review_msg_id = pre_msg_id;
         run.steps.push(MaoStep {
@@ -3665,17 +3688,22 @@ fn inspect_agent_live(
         }
     }
 
-    let is_busy = matches!(
-        session_status,
-        Some(AgentSessionStatus::Busy | AgentSessionStatus::Retry)
-    ) || is_active_role
-        || running_headline.is_some();
+    let waiting_attention = is_active_role && waiting_attention;
+    if !is_active_role {
+        running_headline = None;
+    }
+    let is_busy = is_active_role
+        && (matches!(
+            session_status,
+            Some(AgentSessionStatus::Busy | AgentSessionStatus::Retry)
+        ) || running_headline.is_some()
+            || session_status.is_none());
 
     let status_label = if waiting_attention {
         tr(language, "Waiting for approval")
-    } else if matches!(session_status, Some(AgentSessionStatus::Failed)) {
+    } else if is_active_role && matches!(session_status, Some(AgentSessionStatus::Failed)) {
         tr(language, "Failed")
-    } else if matches!(session_status, Some(AgentSessionStatus::Interrupted)) {
+    } else if is_active_role && matches!(session_status, Some(AgentSessionStatus::Interrupted)) {
         tr(language, "Stopped")
     } else if is_busy {
         tr(language, "Running")
@@ -3940,20 +3968,65 @@ fn advisor_box_el(
             .border(1.0, k.c.info.icon.alpha(0.35))
             .child(header)
             .child(
-                text(if run.advisor_running && run.advisor_summary.is_empty() {
-                    tr(language, "Advisor consulting…")
+                if run.advisor_running && run.advisor_summary.trim().is_empty() {
+                    text(tr(language, "Advisor consulting…"))
+                        .font(k.ty.small)
+                        .color(k.c.text_muted)
+                        .wrap()
+                        .w_full()
                 } else {
-                    run.advisor_summary.clone()
-                })
-                .font(k.ty.small)
-                .color(k.c.text_muted)
-                .wrap()
-                .w_full(),
+                    mao_summary_markdown(
+                        k,
+                        &format!("mao-advisor-md-{key_prefix}"),
+                        run.advisor_summary.trim(),
+                    )
+                },
             ),
     )
 }
 
-// ---- Session Pipeline Banner --------------------------------------------------------------
+fn mao_summary_markdown(k: &Kit, key: &str, body: &str) -> El {
+    let highlights: Vec<_> = super::parts::prose_accents(body, k)
+        .into_iter()
+        .map(|(range, paint)| (vec![range], paint))
+        .collect();
+    let style = super::parts::message_style(k)
+        .body_font(k.ty.small.lh(k.ty.small.size * 1.62))
+        .table_cell_padding(10.0, 7.0)
+        .table_margin(10.0, 12.0)
+        .code_block(k.c.layer_02, k.c.border_muted.alpha(0.45))
+        .code_block_padding(12.0, 10.0)
+        .code_margin(8.0, 8.0);
+    rune_kit::Markdown::new(body)
+        .highlights(highlights)
+        .style(style)
+        .selectable(true)
+        .on_link_tx(|s: &mut UiState, url: &str, tx: &mut rune::Tx| {
+            super::parts::open_markdown_link(s, url, tx);
+        })
+        .build(k)
+        .key(key.to_string())
+        .w_full()
+}
+
+fn full_or_saved_coder_summary<'a>(s: &'a UiState, run: &'a MaoRun) -> std::borrow::Cow<'a, str> {
+    let saved = run.coder_summary.trim();
+    if !run.is_active() && (saved.ends_with('…') || saved.ends_with("...")) {
+        let prefix = saved
+            .trim_end_matches('…')
+            .trim_end_matches("...")
+            .trim_end();
+        if prefix.chars().count() >= 40 {
+            if let Some((_, full)) = latest_assistant_entry(&s.timelines, &run.coder_asid) {
+                let full_trimmed = full.trim();
+                if full_trimmed.starts_with(prefix) && full_trimmed.len() > saved.len() {
+                    return std::borrow::Cow::Owned(concise_excerpt(full_trimmed, 4000));
+                }
+            }
+        }
+    }
+    std::borrow::Cow::Borrowed(saved)
+}
 
 fn format_elapsed_short(created_ms: u64, now: u64) -> Option<String> {
     if created_ms == 0 || now <= created_ms {
@@ -7099,13 +7172,15 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
             row().key("mao-summaries").w_full().gap(10.0).flex_wrap()
         };
         if has_lead_summary {
+            let lead_md = full_or_saved_coder_summary(s, run);
             container = container.child(
                 col()
+                    .key("mao-coder-summary-card")
                     .grow(1.0)
                     .min_w(if compact { 0.0 } else { 220.0 })
                     .w_full()
                     .padding(14.0)
-                    .gap(6.0)
+                    .gap(8.0)
                     .radius(k.radius.lg)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_weak)
@@ -7114,23 +7189,22 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                             .font(k.ty.small_medium)
                             .color(k.c.text_faint),
                     )
-                    .child(
-                        text(run.coder_summary.clone())
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full(),
-                    ),
+                    .child(mao_summary_markdown(
+                        k,
+                        &format!("mao-coder-summary-md-{}", run.id),
+                        &lead_md,
+                    )),
             );
         }
         if has_review_summary {
             container = container.child(
                 col()
+                    .key("mao-review-summary-card")
                     .grow(1.0)
                     .min_w(if compact { 0.0 } else { 220.0 })
                     .w_full()
                     .padding(14.0)
-                    .gap(6.0)
+                    .gap(8.0)
                     .radius(k.radius.lg)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_weak)
@@ -7139,13 +7213,11 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                             .font(k.ty.small_medium)
                             .color(k.c.text_faint),
                     )
-                    .child(
-                        text(clean_rev_summary.to_string())
-                            .font(k.ty.small)
-                            .color(k.c.text_base)
-                            .wrap()
-                            .w_full(),
-                    ),
+                    .child(mao_summary_markdown(
+                        k,
+                        &format!("mao-review-summary-md-{}", run.id),
+                        clean_rev_summary,
+                    )),
             );
         }
         container
@@ -8612,27 +8684,7 @@ fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
     build_role_slice_json(&s.cfg.ui.mao.agent_pool)
 }
 
-fn resolve_shepherd_lead_for_new_start(
-    s: &UiState,
-    coder_agent: &str,
-    coder_model: Option<&ModelRef>,
-) -> Option<MaoRoleConfig> {
-    if s.cfg.ui.mao.shepherd_pool.is_empty() {
-        return None;
-    }
-    // If the user's currently selected composer agent/model is already in `shepherd_pool`
-    // and is healthy, keep their exact selection.
-    let current_in_shepherd_pool = s.cfg.ui.mao.shepherd_pool.iter().any(|entry| {
-        entry.agent.eq_ignore_ascii_case(coder_agent)
-            && match (&entry.model, coder_model) {
-                (Some(em), Some(cm)) => em.model_id.eq_ignore_ascii_case(&cm.model_id),
-                (None, _) => true,
-                _ => false,
-            }
-    });
-    if current_in_shepherd_pool && agent_limits_exhausted(s, coder_agent, coder_model).is_none() {
-        return None;
-    }
+fn first_healthy_shepherd_entry(s: &UiState) -> Option<MaoRoleConfig> {
     s.cfg
         .ui
         .mao
@@ -8646,6 +8698,45 @@ fn resolve_shepherd_lead_for_new_start(
                 && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_none()
         })
         .cloned()
+}
+
+pub(super) fn shepherd_model_for_agent<'a>(s: &'a UiState, agent_id: &str) -> Option<&'a ModelRef> {
+    s.cfg
+        .ui
+        .mao
+        .shepherd_pool
+        .iter()
+        .find(|entry| {
+            entry.agent.eq_ignore_ascii_case(agent_id)
+                && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_none()
+        })
+        .and_then(|entry| entry.model.as_ref())
+}
+
+pub(super) fn resolve_shepherd_lead_for_new_start(
+    s: &UiState,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+) -> Option<MaoRoleConfig> {
+    if s.cfg.ui.mao.shepherd_pool.is_empty() {
+        return None;
+    }
+    // If the user's currently selected composer agent/model/effort is already in
+    // `shepherd_pool` and is healthy, keep their exact selection.
+    let current_in_shepherd_pool = s.cfg.ui.mao.shepherd_pool.iter().any(|entry| {
+        entry.agent.eq_ignore_ascii_case(coder_agent)
+            && match (&entry.model, coder_model) {
+                (Some(em), Some(cm)) => {
+                    em.model_id.eq_ignore_ascii_case(&cm.model_id) && em.variant == cm.variant
+                }
+                (None, _) => true,
+                _ => false,
+            }
+    });
+    if current_in_shepherd_pool && agent_limits_exhausted(s, coder_agent, coder_model).is_none() {
+        return None;
+    }
+    first_healthy_shepherd_entry(s)
 }
 
 fn start_local_audit_fallback(s: &mut UiState, asid: &str) {
@@ -11719,5 +11810,87 @@ MAO_VERDICT: CHANGES_REQUESTED";
         assert_eq!(visible.len(), 1);
         assert_eq!(visible[0].path, "desktop/src/ui/orchestration.rs");
         assert!(is_session_mao_enabled(&s, "sess-main-11"));
+
+        // Shepherd lead promotion enforces configured reasoning effort (`variant`) even when model_id matches.
+        let mut custom = s.cfg.ui.mao.clone();
+        custom.enabled = true;
+        custom.shepherd_pool = vec![MaoRoleConfig {
+            agent: "codex".into(),
+            model: Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-6.2-astra".into(),
+                variant: Some("medium".into()),
+            }),
+            machine: None,
+        }];
+        save_mao_prefs(&mut s, custom);
+        assert_eq!(s.start_agent, "codex");
+        assert_eq!(
+            s.start_model.as_ref().and_then(|m| m.variant.as_deref()),
+            Some("medium")
+        );
+        let stale_low = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-6.2-astra".into(),
+            variant: Some("low".into()),
+        };
+        let promoted =
+            resolve_shepherd_lead_for_new_start(&s, "codex", Some(&stale_low)).expect("promote");
+        assert_eq!(
+            promoted.model.as_ref().and_then(|m| m.variant.as_deref()),
+            Some("medium")
+        );
+
+        // Completed Shepherd roles never stay stuck on "Running · Active tool" from an unclosed
+        // historical shell/tool call, and truncated summaries expand from the loaded timeline.
+        let stale_tool: muqun_gateway::agents::TimelineItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "t-stale",
+                "message_id": "m-1",
+                "role": "assistant",
+                "part": {
+                    "type": "shell",
+                    "shell_id": "sh-1",
+                    "command": "rg -n foo",
+                    "output": "",
+                    "status": "running"
+                },
+                "updated_ms": 1u64,
+                "seq": 1u64,
+            }))
+            .unwrap();
+        let full_reply_text = "#968 建议先改卡片再开工。对照 Osuki 主分支和 `venue-mini`，**有两处可以直接纠正现状描述**。\n\n| 卡片条目 | 建议怎么改 |\n|---|---|\n| **§3 取消原因** | 补齐小程序入口 [订单 API](/tmp/api.ts:450) |";
+        let full_reply: muqun_gateway::agents::TimelineItem =
+            serde_json::from_value(serde_json::json!({
+                "id": "m-full",
+                "message_id": "m-2",
+                "role": "assistant",
+                "part": {
+                    "type": "text",
+                    "text": full_reply_text
+                },
+                "updated_ms": 2u64,
+                "seq": 2u64,
+            }))
+            .unwrap();
+        s.timelines
+            .entry("sess-main-11".into())
+            .or_default()
+            .replace(vec![stale_tool, full_reply]);
+        let kit = rune_kit::Kit::neutral(true);
+        let snap = inspect_agent_live(
+            &s,
+            &kit,
+            Some("sess-main-11"),
+            false,
+            crate::config::Language::En,
+        );
+        assert_eq!(snap.status_label, "Completed");
+        assert!(!snap.activity_line.contains("Active tool"));
+
+        s.orchestration.runs.last_mut().unwrap().coder_summary =
+            concise_excerpt(full_reply_text, 48);
+        let recovered = full_or_saved_coder_summary(&s, s.orchestration.runs.last().unwrap());
+        assert_eq!(recovered.as_ref(), full_reply_text);
     }
 }

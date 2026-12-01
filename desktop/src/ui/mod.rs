@@ -583,13 +583,16 @@ pub struct UiState {
     /// Echoed submits the gateway has not answered yet (their echo may
     /// already be gone, its row arrived first).
     pub echo_tokens: HashSet<u64>,
+    /// Staged Codex `(computer, asid) -> ModelRef` overrides awaiting the next
+    /// `turn/start` acceptance, so background metadata/runtime updates do not
+    /// snap the composer pill back to the previous turn's model.
+    pub staged_session_models: HashMap<(String, String), ModelRef>,
 
     pub diff_stat: DiffStat,
     pub diff: Option<DiffState>,
     pub show_diff: bool,
     pub diff_active_file: usize,
     pub revert_staged: bool,
-    pub git_commit_msg: TextEdit,
     pub git_branch_query: TextEdit,
 
     pub tasks: Vec<TaskRow>,
@@ -830,6 +833,7 @@ impl UiState {
                 .unwrap_or_default(),
         );
         let start_agent = cfg.general.last_agent.clone().unwrap_or_default();
+        let prompt_history = cfg.ui.prompt_history.clone();
         let start_cwd_text = if !matches!(cfg.current_computer.as_str(), "" | "self" | "local") {
             "~".to_owned()
         } else if !start_agent.is_empty() {
@@ -915,12 +919,12 @@ impl UiState {
             echoes: HashMap::new(),
             echo_rev: 0,
             echo_tokens: HashSet::new(),
+            staged_session_models: HashMap::new(),
             diff_stat: DiffStat::default(),
             diff: None,
             show_diff: false,
             diff_active_file: 0,
             revert_staged: false,
-            git_commit_msg: TextEdit::new(""),
             git_branch_query: TextEdit::new(""),
             tasks: Vec::new(),
             task_cwd: None,
@@ -1008,7 +1012,7 @@ impl UiState {
             images: None,
             splash: None,
             last_selected: None,
-            prompt_history: Vec::new(),
+            prompt_history,
             prompt_history_cursor: None,
             prompt_history_draft_stash: None,
             composer_history_open: false,
@@ -2304,12 +2308,18 @@ impl UiState {
 
     /// Record a non-empty submitted prompt into history.
     pub fn record_prompt_history(&mut self, text: &str) {
+        const MAX_PROMPT_HISTORY: usize = 50;
         let t = text.trim();
         if t.is_empty() {
             return;
         }
         if self.prompt_history.last().map(|s| s.as_str()) != Some(t) {
             self.prompt_history.push(t.to_string());
+            if self.prompt_history.len() > MAX_PROMPT_HISTORY {
+                let drop_count = self.prompt_history.len() - MAX_PROMPT_HISTORY;
+                self.prompt_history.drain(0..drop_count);
+            }
+            self.edit(ConfigEdit::PromptHistory(self.prompt_history.clone()));
         }
         self.prompt_history_cursor = None;
         self.prompt_history_draft_stash = None;
@@ -3391,6 +3401,13 @@ impl UiState {
                     TileContent::Custom { .. } | TileContent::Terminal
                 )
             })
+    }
+
+    /// Multiple tiles are simultaneously visible (not zoomed to a single tile),
+    /// so message content and composers use 100% tile width with horizontal padding
+    /// instead of centering at `FEED_MAX_W`.
+    pub fn has_multiple_visible_tiles(&self) -> bool {
+        self.tiles.len() >= 2 && self.zoomed_tile.is_none()
     }
 
     pub fn tile_of(&self, asid: &str) -> Option<usize> {
@@ -4997,10 +5014,19 @@ impl UiState {
     }
 
     fn merge_sessions(&mut self, incoming: Vec<AgentSessionInfo>) {
+        let computer = self.current_computer().to_string();
         for mut info in incoming {
             if let Some(preserved) = self.orchestration.preserved_titles.get(&info.asid.0) {
                 if !preserved.trim().is_empty() {
                     info.title = preserved.clone();
+                }
+            }
+            let model_key = (computer.clone(), info.asid.0.clone());
+            if let Some(staged) = self.staged_session_models.get(&model_key).cloned() {
+                if info.model.as_ref() == Some(&staged) {
+                    self.staged_session_models.remove(&model_key);
+                } else {
+                    info.model = Some(staged);
                 }
             }
             self.remember_session_lineage(&info);
@@ -5106,7 +5132,7 @@ impl UiState {
         }
     }
 
-    fn apply_event(&mut self, event: AgentDomainEvent) {
+    pub(super) fn apply_event(&mut self, event: AgentDomainEvent) {
         let current =
             |s: &Self, asid: &AgentSessionId| s.selected.as_deref() == Some(asid.0.as_str());
         match event {
@@ -5152,8 +5178,15 @@ impl UiState {
                 error,
                 ..
             } => {
+                let mut started_new_turn = false;
                 if let Some(slot) = self.sessions.iter_mut().find(|s| s.asid == asid) {
+                    started_new_turn = slot.status != AgentSessionStatus::Busy
+                        && status == AgentSessionStatus::Busy;
                     slot.status = status;
+                }
+                if started_new_turn {
+                    let key = (self.current_computer().to_string(), asid.0.clone());
+                    self.staged_session_models.remove(&key);
                 }
                 orchestration::on_session_status(self, &asid.0, status);
                 if let Some(err) = error {
@@ -5354,6 +5387,10 @@ impl UiState {
                 if let Some(info) = self.session_by_id(&asid.0).cloned() {
                     self.request_session_catalog(&info);
                 }
+            }
+            ComposerUpdate::ModelSwitchFailed(asid) => {
+                let key = (self.current_computer().to_string(), asid.0);
+                self.staged_session_models.remove(&key);
             }
             ComposerUpdate::Catalog {
                 request,
@@ -5654,7 +5691,6 @@ impl UiState {
             &self.start_draft,
             &self.search,
             &self.folder_query,
-            &self.git_commit_msg,
             &self.git_branch_query,
             &self.model_query,
             &self.task_goal,

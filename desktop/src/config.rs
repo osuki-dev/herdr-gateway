@@ -768,6 +768,9 @@ pub struct UiPrefs {
     /// The command palette's recent commands, newest first.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_commands: Vec<String>,
+    /// Recent submitted prompts for Up/Down composer recall across restarts.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_history: Vec<String>,
     /// Bounded lineage evidence for sessions opened through a parent. This keeps
     /// incomplete metadata after reconnect from promoting a child to a root row.
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -925,6 +928,7 @@ impl Default for UiPrefs {
             terminal_open_mode: TerminalOpenMode::default(),
             projects: BTreeMap::new(),
             recent_commands: Vec::new(),
+            prompt_history: Vec::new(),
             subagent_contexts: Vec::new(),
             tiles: Vec::new(),
             tile_layout: None,
@@ -978,6 +982,8 @@ pub enum ConfigEdit {
     FlatToolCalls(bool),
     /// The command palette's recent commands, newest first.
     RecentCommands(Vec<String>),
+    /// Submitted composer prompts for Up/Down recall, oldest first.
+    PromptHistory(Vec<String>),
     RememberSubagent(SubagentContext),
     Voice(VoiceConfig),
     EditorCommand(Option<String>),
@@ -1105,6 +1111,7 @@ impl ConfigEdit {
             | Self::Welcomed
             | Self::AnnouncedDesktopUpdate(_)
             | Self::RecentCommands(_)
+            | Self::PromptHistory(_)
             | Self::RememberSubagent(_)
             | Self::Remember { .. }
             | Self::RememberRecentModel { .. }
@@ -1198,6 +1205,14 @@ impl DesktopConfig {
             ConfigEdit::CloseToTray(on) => self.general.close_to_tray = on,
             ConfigEdit::FlatToolCalls(on) => self.general.flat_tool_calls = on,
             ConfigEdit::RecentCommands(list) => self.ui.recent_commands = list,
+            ConfigEdit::PromptHistory(mut list) => {
+                const MAX_PROMPT_HISTORY: usize = 50;
+                if list.len() > MAX_PROMPT_HISTORY {
+                    let drop_count = list.len() - MAX_PROMPT_HISTORY;
+                    list.drain(0..drop_count);
+                }
+                self.ui.prompt_history = list;
+            }
             ConfigEdit::RememberSubagent(context) => {
                 if context.asid.trim().is_empty()
                     || context.ancestor.as_deref() == Some(context.asid.as_str())
@@ -1561,6 +1576,8 @@ pub struct UiStatePrefs {
     pub projects: BTreeMap<String, ProjectPrefs>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub recent_commands: Vec<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub prompt_history: Vec<String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub subagent_contexts: Vec<SubagentContext>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
@@ -1581,6 +1598,7 @@ impl Default for UiStatePrefs {
             terminal_width: UiPrefs::TERMINAL_DEFAULT,
             projects: BTreeMap::new(),
             recent_commands: Vec::new(),
+            prompt_history: Vec::new(),
             subagent_contexts: Vec::new(),
             tiles: Vec::new(),
             tile_layout: None,
@@ -2013,6 +2031,7 @@ impl DesktopConfig {
                 terminal_open_mode: user.general.terminal_open_mode,
                 projects: ui_state.ui.projects,
                 recent_commands: ui_state.ui.recent_commands,
+                prompt_history: ui_state.ui.prompt_history,
                 subagent_contexts,
                 tiles: ui_state.ui.tiles,
                 tile_layout: ui_state.ui.tile_layout,
@@ -2087,6 +2106,7 @@ impl DesktopConfig {
                 terminal_width: self.ui.terminal_width,
                 projects: self.ui.projects.clone(),
                 recent_commands: self.ui.recent_commands.clone(),
+                prompt_history: self.ui.prompt_history.clone(),
                 subagent_contexts: self.ui.subagent_contexts.clone(),
                 tiles: self.ui.tiles.clone(),
                 tile_layout: self.ui.tile_layout.clone(),

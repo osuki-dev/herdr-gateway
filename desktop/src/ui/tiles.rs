@@ -941,11 +941,11 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         .pb(8.0)
         .child(editor)
         .child(actions);
-    let mut deck = col()
-        .key("composer-deck")
-        .w_full()
-        .max_w(super::timeline::FEED_MAX_W)
-        .gap(6.0);
+    let full_width = s.has_multiple_visible_tiles();
+    let mut deck = col().key("composer-deck").w_full().gap(6.0);
+    if !full_width {
+        deck = deck.max_w(super::timeline::FEED_MAX_W);
+    }
     if !asid.is_empty() {
         if let Some(cards) = composer::session_pending_cards(s, k, look, asid) {
             deck = deck.child(cards);
@@ -981,7 +981,11 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<
         .key("composer")
         .w_full()
         .items_center()
-        .px(16.0)
+        .px(if full_width {
+            super::timeline::MULTI_TILE_FEED_PAD_X
+        } else {
+            16.0
+        })
         .pt(6.0)
         .pb(8.0)
         .child(deck)
@@ -3625,6 +3629,127 @@ mod tests {
             "left composer height/top must not jump on refocus: focused={:?}, refocused={:?}",
             focused_rect,
             refocused_rect
+        );
+    }
+
+    #[test]
+    fn single_tile_centers_feed_while_multiple_tiles_expand_full_width() {
+        use muqun_gateway::agents::{AgentSessionInfo, TimelineItem};
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::ui::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.appearance.reduced_motion = true;
+        let s1: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s1",
+            "agent_id": "antigravity",
+            "title": "First Tile",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        let s2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s2",
+            "agent_id": "codex",
+            "title": "Second Tile",
+            "status": "idle",
+            "updated_ms": 2000u64,
+        }))
+        .unwrap();
+        s.sessions = vec![s1, s2];
+        s.open_session("s1");
+        s.splash = None;
+        for (asid, id) in [("s1", "m-s1"), ("s2", "m-s2")] {
+            let item: TimelineItem = serde_json::from_value(serde_json::json!({
+                "id": id,
+                "message_id": id,
+                "role": "assistant",
+                "part": {
+                    "type": "text",
+                    "text": "Full width message content across wide split tiles."
+                },
+                "updated_ms": 1u64,
+                "seq": 1u64,
+            }))
+            .unwrap();
+            s.timelines
+                .entry(asid.into())
+                .or_default()
+                .replace(vec![item]);
+        }
+
+        let mut rt = Runtime::new(s, crate::ui::view, (2800.0, 1000.0), Env::new(true, 1.0));
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(!rt.state.has_multiple_visible_tiles());
+        let single_col_w = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tl-column"))
+            .expect("single-tile tl-column")
+            .rect[2];
+        assert!(
+            (single_col_w - super::super::timeline::FEED_MAX_W).abs() < 1.0,
+            "single tile must keep centered FEED_MAX_W ({}), got {single_col_w}",
+            super::super::timeline::FEED_MAX_W
+        );
+
+        // Open a second tile on the wide 2800px window (each tile = 1266px wide).
+        rt.state.open_in_tile("s2");
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        assert!(rt.state.has_multiple_visible_tiles());
+        let mut cols: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|n| n.key.as_deref() == Some("tl-column"))
+            .collect();
+        cols.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+        assert!(cols.len() >= 2, "both tiles should render tl-column rows");
+        for col_node in &cols {
+            assert!(
+                (col_node.rect[2] - 1218.0).abs() < 1.0,
+                "multi-tile tl-column should expand to 100% tile width minus 2*24px padding (1218.0), got {:?}",
+                col_node.rect
+            );
+        }
+        let mut decks: Vec<_> = rt
+            .elements()
+            .into_iter()
+            .filter(|n| n.key.as_deref() == Some("composer-deck"))
+            .collect();
+        decks.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+        assert_eq!(decks.len(), 2);
+        assert!(
+            (decks[0].rect[2] - cols[0].rect[2]).abs() < 1.0,
+            "composer-deck width ({}) must align with tl-column width ({})",
+            decks[0].rect[2],
+            cols[0].rect[2]
+        );
+
+        // Zooming a single tile restores the centered FEED_MAX_W column.
+        rt.state.toggle_tile_zoom();
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(!rt.state.has_multiple_visible_tiles());
+        let zoomed_col_w = rt
+            .elements()
+            .into_iter()
+            .find(|n| n.key.as_deref() == Some("tl-column"))
+            .expect("zoomed tl-column")
+            .rect[2];
+        assert!(
+            (zoomed_col_w - super::super::timeline::FEED_MAX_W).abs() < 1.0,
+            "zoomed single tile must restore centered FEED_MAX_W, got {zoomed_col_w}"
         );
     }
 }

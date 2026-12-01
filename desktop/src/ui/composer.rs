@@ -1283,7 +1283,10 @@ pub(super) fn session_chips(
             .as_ref()
             .and_then(|id| queue.iter().position(|q| &q.id == id))
             .unwrap_or(queue.len() - 1);
-        let mut deck = col().key("queue-deck").w_full().max_w(600.0).gap(6.0);
+        let mut deck = col().key("queue-deck").w_full().gap(6.0);
+        if !s.has_multiple_visible_tiles() {
+            deck = deck.max_w(600.0);
+        }
         if queue.len() > 1 {
             let next = queue[(page + 1) % queue.len()].id.clone();
             deck = deck.child(
@@ -2180,8 +2183,16 @@ pub(super) fn choose_model(
 }
 
 fn apply_session_model(s: &mut UiState, asid: String, model: ModelRef) {
+    let mut is_codex = false;
     if let Some(info) = s.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+        is_codex = info.agent_id == "codex";
         info.model = Some(model.clone());
+    }
+    if is_codex {
+        s.staged_session_models.insert(
+            (s.current_computer().to_string(), asid.clone()),
+            model.clone(),
+        );
     }
     s.send(Command::Compose(ComposeCommand::SwitchModel {
         asid: AgentSessionId(asid),
@@ -2911,10 +2922,13 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .on_drop_files(|s: &mut UiState, files, _| attach_dropped_files(s, files))
         .on_drop_hover(|s: &mut UiState, over, _| s.drop_hover = over);
 
-    // The messages' reading column: as wide and as centred as they are on
-    // a wide window, the whole width on a narrow one.
-    let column = super::timeline::FEED_MAX_W;
-    let mut deck = col().key("composer-deck").w_full().max_w(column).gap(6.0);
+    // Single tile: centered reading column (`FEED_MAX_W`). Multiple tiles:
+    // 100% tile width with comfortable horizontal padding matching the feed.
+    let full_width = s.has_multiple_visible_tiles();
+    let mut deck = col().key("composer-deck").w_full().gap(6.0);
+    if !full_width {
+        deck = deck.max_w(super::timeline::FEED_MAX_W);
+    }
     if let Some(asid) = s.selected.as_deref() {
         if let Some(cards) = session_pending_cards(s, k, &look, asid) {
             deck = deck.child(cards);
@@ -2937,7 +2951,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .key("composer")
         .w_full()
         .items_center()
-        .px(16.0)
+        .px(if full_width {
+            super::timeline::MULTI_TILE_FEED_PAD_X
+        } else {
+            16.0
+        })
         .pt(6.0)
         .pb(8.0)
         .child(deck)
@@ -4071,6 +4089,117 @@ mod tests {
         apply_pick(&mut s, Slot::Start, &q, "/compact", PickKind::Plain);
         assert_eq!(s.start_draft.text, "/compact rest");
         assert_eq!(draft_caret(&s.start_draft), "/compact ".len());
+    }
+
+    #[test]
+    fn codex_staged_model_survives_interim_updates_until_next_turn_starts_or_fails() {
+        use muqun_gateway::agents::{
+            AgentDomainEvent, AgentSessionInfo, AgentSessionStatus, ModelRef,
+        };
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let old_model = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-6.2-sol".into(),
+            variant: Some("low".into()),
+        };
+        let staged_model = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-5.4".into(),
+            variant: Some("high".into()),
+        };
+        let normalized_model = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-5.4".into(),
+            variant: Some("medium".into()),
+        };
+        let mut base_info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "codex-1",
+            "agent_id": "codex",
+            "title": "Codex Session",
+            "directory": "/tmp",
+            "status": "busy",
+            "updated_ms": 1
+        }))
+        .unwrap();
+        base_info.model = Some(old_model.clone());
+        s.sessions.push(base_info.clone());
+        s.selected = Some("codex-1".into());
+
+        // Switch model mid-turn on Codex.
+        apply_session_model(&mut s, "codex-1".into(), staged_model.clone());
+        assert_eq!(
+            s.session_by_id("codex-1").unwrap().model.as_ref(),
+            Some(&staged_model)
+        );
+
+        // Interim SessionUpdated carrying the previous turn's model must not snap back.
+        s.apply_event(AgentDomainEvent::SessionUpdated {
+            asid: AgentSessionId("codex-1".into()),
+            info: Box::new(base_info.clone()),
+            seq: 2,
+        });
+        assert_eq!(
+            s.session_by_id("codex-1").unwrap().model.as_ref(),
+            Some(&staged_model)
+        );
+
+        // Turn 1 ends (Busy -> Idle): staged selection still waits for Turn 2.
+        s.apply_event(AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId("codex-1".into()),
+            status: AgentSessionStatus::Idle,
+            error: None,
+            seq: 3,
+        });
+        s.apply_event(AgentDomainEvent::SessionUpdated {
+            asid: AgentSessionId("codex-1".into()),
+            info: Box::new(AgentSessionInfo {
+                status: AgentSessionStatus::Idle,
+                ..base_info.clone()
+            }),
+            seq: 4,
+        });
+        assert_eq!(
+            s.session_by_id("codex-1").unwrap().model.as_ref(),
+            Some(&staged_model)
+        );
+
+        // Turn 2 starts (Idle -> Busy): staged override yields to Turn 2's authoritative snapshot.
+        s.apply_event(AgentDomainEvent::StatusChanged {
+            asid: AgentSessionId("codex-1".into()),
+            status: AgentSessionStatus::Busy,
+            error: None,
+            seq: 5,
+        });
+        s.apply_event(AgentDomainEvent::SessionUpdated {
+            asid: AgentSessionId("codex-1".into()),
+            info: Box::new(AgentSessionInfo {
+                model: Some(normalized_model.clone()),
+                status: AgentSessionStatus::Busy,
+                ..base_info.clone()
+            }),
+            seq: 6,
+        });
+        assert_eq!(
+            s.session_by_id("codex-1").unwrap().model.as_ref(),
+            Some(&normalized_model)
+        );
+
+        // Failed model switch clears staged override so rollback snapshot wins.
+        apply_session_model(&mut s, "codex-1".into(), staged_model);
+        s.on_composer(crate::model::compose::ComposerUpdate::ModelSwitchFailed(
+            AgentSessionId("codex-1".into()),
+        ));
+        s.apply_event(AgentDomainEvent::SessionUpdated {
+            asid: AgentSessionId("codex-1".into()),
+            info: Box::new(base_info),
+            seq: 7,
+        });
+        assert_eq!(
+            s.session_by_id("codex-1").unwrap().model.as_ref(),
+            Some(&old_model)
+        );
     }
 }
 

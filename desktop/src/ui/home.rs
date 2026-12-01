@@ -51,16 +51,25 @@ pub fn submit_start(s: &mut UiState) {
     } else {
         PathBuf::from(typed)
     };
-    let (agent, worktree) = (
+    let mao_active = super::orchestration::is_start_enabled(s);
+    let (mut agent, worktree) = (
         s.start_agent.clone(),
         s.start_worktree && s.current_computer() == "local",
     );
-    let (model, mode) = (s.start_model.clone(), s.start_mode.clone());
-    if model.is_some() || mode.is_some() {
+    let (mut model, mode) = (
+        s.start_model.clone().or_else(|| {
+            mao_active
+                .then(|| super::orchestration::shepherd_model_for_agent(s, &agent).cloned())
+                .flatten()
+        }),
+        s.start_mode.clone(),
+    );
+    if s.start_model.is_some() || mode.is_some() {
         s.edit(ConfigEdit::Remember {
             agent: agent.clone(),
             cwd: cwd.display().to_string(),
-            model: model
+            model: s
+                .start_model
                 .as_ref()
                 .map(|m| format!("{}/{}", m.provider_id, m.model_id)),
             mode: mode.clone(),
@@ -83,6 +92,14 @@ pub fn submit_start(s: &mut UiState) {
         Vec::new()
     };
     let is_prompt = matches!(&deliver, crate::model::compose::Deliver::Prompt(_));
+    if mao_active && is_prompt {
+        if let Some(promoted) =
+            super::orchestration::resolve_shepherd_lead_for_new_start(s, &agent, model.as_ref())
+        {
+            agent = promoted.agent;
+            model = promoted.model;
+        }
+    }
     let skill_args = match &deliver {
         crate::model::compose::Deliver::Skill { args, .. } if !args.is_empty() => {
             Some(args.clone())
@@ -105,14 +122,17 @@ pub fn submit_start(s: &mut UiState) {
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_millis() as u64)
         .unwrap_or(0);
-    if let Ok(pending_info) = serde_json::from_value(serde_json::json!({
-        "asid": pending_asid,
-        "agent_id": agent,
-        "title": pending_title,
-        "directory": cwd,
-        "status": "idle",
-        "updated_ms": now_ms,
-    })) {
+    if let Ok(mut pending_info) =
+        serde_json::from_value::<muqun_gateway::agents::AgentSessionInfo>(serde_json::json!({
+            "asid": pending_asid,
+            "agent_id": agent,
+            "title": pending_title,
+            "directory": cwd,
+            "status": "idle",
+            "updated_ms": now_ms,
+        }))
+    {
+        pending_info.model = model.clone();
         s.sessions.insert(0, pending_info);
     }
 
@@ -120,7 +140,6 @@ pub fn submit_start(s: &mut UiState) {
     if is_prompt && (!prompt.trim().is_empty() || !staged_files.is_empty()) {
         s.echo_sent(&pending_asid, token, prompt.clone(), &staged_files, None);
     }
-    let mao_active = super::orchestration::is_start_enabled(s);
     let gateway_mao = mao_active
         && !worktree
         && is_prompt
@@ -574,6 +593,11 @@ fn start_pills(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
     let picked = s
         .start_model
         .as_ref()
+        .or_else(|| {
+            super::orchestration::is_start_enabled(s)
+                .then(|| super::orchestration::shepherd_model_for_agent(s, &s.start_agent))
+                .flatten()
+        })
         .or_else(|| defaults.and_then(|d| d.model.as_ref()));
     let mut line = row().key("start-pills").gap(8.0).center_y();
     let mut any = false;

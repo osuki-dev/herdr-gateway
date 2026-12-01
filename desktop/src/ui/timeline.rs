@@ -61,9 +61,11 @@ const PAGE_PAUSE: std::time::Duration = std::time::Duration::from_millis(700);
 
 /// Rows a list estimates before it has measured them.
 const ROW_ESTIMATE: f32 = 64.0;
-/// Readable line length on a wide window; tiles are narrower anyway. The
-/// session composer shares it, so the two line up.
+/// Readable line length when a single tile fills the workspace. The session
+/// composer shares it so the two line up.
 pub const FEED_MAX_W: f32 = 860.0;
+/// Left/right breathing room when multiple tiles are visible and content uses 100% width.
+pub const MULTI_TILE_FEED_PAD_X: f32 = 24.0;
 
 /// An item's change, parsed the first time a card draws it: a long session
 /// of whole-file edits would otherwise diff every one of them on open.
@@ -718,20 +720,33 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                     Some(Row::Working) | None => working_row(&cx),
                 };
                 // Rows space themselves with padding: virtual rows take no gaps.
-                let mut column = col().key("tl-column").w_full().max_w(FEED_MAX_W);
+                let full_width = s.has_multiple_visible_tiles();
+                let mut column = col().key("tl-column").w_full();
+                if !full_width {
+                    column = column.max_w(FEED_MAX_W);
+                }
                 if lit {
                     column = column.child(super::search::flash(s, &kit));
                 }
                 col()
                     .w_full()
                     .items_center()
-                    .px(16.0)
+                    .px(if full_width {
+                        MULTI_TILE_FEED_PAD_X
+                    } else {
+                        16.0
+                    })
                     .py(3.0)
                     .streaming(tail)
                     .child(column.child(body.w_full()))
             },
         )
-        .virtual_rows_version((tl.rev, s.echo_rev, s.session_busy(asid)))
+        .virtual_rows_version((
+            tl.rev,
+            s.echo_rev,
+            s.session_busy(asid),
+            s.has_multiple_visible_tiles(),
+        ))
         .on_visible_rows(move |s: &mut UiState, range: std::ops::Range<usize>| {
             // Near the top with more history upstream: ask for the next page.
             if range.start > 2 {
@@ -847,12 +862,21 @@ fn latest_pill(s: &UiState, k: &Kit, asid: &str, unseen: usize) -> El {
         .motion(rune::Spring::new(0.3, 0.2))
     };
     // On the reading column's right edge, wherever the column sits.
+    let full_width = s.has_multiple_visible_tiles();
+    let mut inner = row().w_full().justify_end().child(pill);
+    if !full_width {
+        inner = inner.max_w(FEED_MAX_W);
+    }
     row()
         .key(format!("latest-band-{asid}"))
         .pin(Some(0.0), None, Some(0.0), Some(12.0))
         .justify_center()
-        .px(16.0)
-        .child(row().w_full().max_w(FEED_MAX_W).justify_end().child(pill))
+        .px(if full_width {
+            MULTI_TILE_FEED_PAD_X
+        } else {
+            16.0
+        })
+        .child(inner)
 }
 
 /// Floating in-session search bar pinned at the top of the timeline feed.
@@ -951,12 +975,21 @@ fn timeline_search_bar(s: &UiState, k: &Kit, asid: &str) -> El {
         bar = bar.box_shadow(shadow);
     }
 
+    let full_width = s.has_multiple_visible_tiles();
+    let mut inner = row().w_full().justify_end().child(bar);
+    if !full_width {
+        inner = inner.max_w(FEED_MAX_W);
+    }
     row()
         .key(format!("search-band-{asid}"))
         .pin(Some(0.0), Some(12.0), Some(0.0), None)
         .justify_center()
-        .px(16.0)
-        .child(row().w_full().max_w(FEED_MAX_W).justify_end().child(bar))
+        .px(if full_width {
+            MULTI_TILE_FEED_PAD_X
+        } else {
+            16.0
+        })
+        .child(inner)
 }
 
 impl UiState {
@@ -1105,9 +1138,8 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
             wrap = wrap.child(g.justify_end().key("user-imgs"));
         }
         if !body.is_empty() {
-            let bubble = col()
+            let mut bubble = col()
                 .key("user")
-                .max_w(620.0)
                 .min_w(0.0)
                 .shrink()
                 .px(14.0)
@@ -1115,6 +1147,9 @@ fn item_row(cx: &Tcx, it: &TimelineItem) -> El {
                 .radius(cx.k.radius.lg)
                 .fill(cx.k.c.layer_02)
                 .child(parts::message::rich_text(cx, &it.id, &body));
+            if !cx.s.has_multiple_visible_tiles() {
+                bubble = bubble.max_w(620.0);
+            }
             // The actions sit beside the bubble, where they cover none of it.
             wrap = wrap.hover_group().child(
                 row()

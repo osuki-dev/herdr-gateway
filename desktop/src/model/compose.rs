@@ -541,6 +541,7 @@ pub enum ComposerUpdate {
         hits: Vec<FileHit>,
     },
     SessionCatalogChanged(AgentSessionId),
+    ModelSwitchFailed(AgentSessionId),
     Catalog {
         request: u64,
         asid: Option<AgentSessionId>,
@@ -706,7 +707,10 @@ pub async fn run(
                     push(&inbox, ComposerUpdate::SessionCatalogChanged(asid));
                     None
                 }
-                Err(err) => Some(err),
+                Err(err) => {
+                    push(&inbox, ComposerUpdate::ModelSwitchFailed(asid));
+                    Some(err)
+                }
             }
         }
         ComposeCommand::SwitchMode { asid, mode } => hub.switch_mode(&asid, &mode).await.err(),

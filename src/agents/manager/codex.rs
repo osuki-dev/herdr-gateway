@@ -547,7 +547,7 @@ impl Context {
             }
             "thread/deleted" => {
                 self.driver.clear_usage(thread).await;
-                self.driver.clear_inbox(thread);
+                self.driver.clear_inbox(thread).await;
                 self.clear_requests(thread, None).await;
                 self.driver.forget_thread(thread).await;
                 self.threads.lock().await.remove(thread);
@@ -930,6 +930,7 @@ impl AgentManager {
             let context = context.clone();
             let cancel = client.cancel_token();
             tokio::spawn(async move {
+                context.driver.ensure_inbox_loaded().await;
                 loop {
                     tokio::select! {
                         biased;

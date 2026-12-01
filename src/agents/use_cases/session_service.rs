@@ -364,6 +364,15 @@ impl SessionService {
         if !permissions.is_empty() || !forms.is_empty() {
             self.mirror_pending(asid, permissions, forms).await;
         }
+        if let Some(memory) = &self.memory {
+            if memory.inbox(asid).await.is_empty() {
+                if let Ok(inbox) = self.agent.get_inbox(&asid.0).await {
+                    if !inbox.is_empty() {
+                        memory.set_inbox(asid, inbox).await;
+                    }
+                }
+            }
+        }
 
         if let Some(mut snapshot) = self.mirror.get_snapshot(asid).await {
             self.observe_runtime(&mut snapshot.info).await;
@@ -419,12 +428,17 @@ impl SessionService {
         let timeline = prepared.items;
         let permissions = self.agent.get_pending_permissions(&asid.0).await?;
         let forms = self.agent.get_pending_forms(&asid.0).await?;
+        let inbox = if memory.inbox(asid).await.is_empty() {
+            self.agent.get_inbox(&asid.0).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let snapshot = AgentSessionSnapshot {
             info,
             timeline,
             permissions,
             forms,
-            inbox: Vec::new(),
+            inbox,
             seq: 0,
         };
         memory

@@ -661,7 +661,7 @@ struct Session {
     /// A token refresh is waiting to read (`refresh_tokens`).
     usage_refresh: AtomicBool,
     /// Prompts sent while a turn runs, handed over when it ends normally.
-    inbox: StdMutex<Inbox<QueuedPrompt>>,
+    inbox: Arc<StdMutex<Inbox<QueuedPrompt>>>,
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
@@ -683,7 +683,7 @@ impl Session {
 }
 
 /// A prompt validated for its session, ready to start a turn.
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueuedPrompt {
     prepared: operations::PreparedPrompt,
     attachments: bool,
@@ -830,8 +830,10 @@ pub struct AcpDriver<P: AcpProvider> {
     /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
     /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
-    /// The shared store: launch-bypass flags and selected session models.
+    /// The shared store: launch-bypass flags, selected session models and queued prompts.
     store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
+    /// Driver-wide prompt queue shared with loaded sessions and persisted in `store`.
+    inbox: Arc<StdMutex<Inbox<QueuedPrompt>>>,
     /// App-facing asid → current ACP `sessionId` after an empty launch-bypass
     /// rebind. Later `session/load`s must use the native id; the App keeps
     /// the original asid.
@@ -1013,6 +1015,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
             store: std::sync::OnceLock::new(),
+            inbox: Arc::new(StdMutex::new(Inbox::default())),
             native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
             scoped_servers: StdMutex::new(HashMap::new()),
@@ -1042,10 +1045,26 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.owned.lock().unwrap() = OwnedSessions::load(path);
     }
 
-    /// Keep per-session choices (selected models, launch-bypass flags) in
-    /// `db` from now on, and load the launch-bypass flags a previous run left.
+    fn queue(&self) -> std::sync::MutexGuard<'_, Inbox<QueuedPrompt>> {
+        self.inbox.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn has_queued(&self, id: &str) -> bool {
+        !self.queue().is_empty(id)
+    }
+
+    /// Keep per-session choices (selected models, launch-bypass flags, queued
+    /// prompts) in `db` from now on, and load what a previous run left.
     pub(crate) async fn attach_store(&self, db: Arc<crate::platform::store::sqlite::SqliteStore>) {
         let _ = self.store.set(db.clone());
+        let restored_inboxes =
+            crate::agents::adapters::inbox::load_agent_inboxes::<QueuedPrompt>(&db, P::KIND).await;
+        if !restored_inboxes.is_empty() {
+            let mut queue = self.queue();
+            for (session_id, items) in restored_inboxes {
+                queue.restore_if_empty(&session_id, items);
+            }
+        }
         if P::LAUNCH_BYPASS.is_none() {
             return;
         }
@@ -2723,7 +2742,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             timeline: Vec::new(),
             permissions: Vec::new(),
             forms: Vec::new(),
-            inbox: Vec::new(),
+            inbox: self.queue().items(id),
             seq: 0,
         };
         if self
@@ -3335,7 +3354,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .collect(),
             permissions: Vec::new(),
             forms: Vec::new(),
-            inbox: Vec::new(),
+            inbox: self.queue().items(&id),
             seq: 0,
         };
         // No other generation of this session runs while it loads, so what
@@ -3393,7 +3412,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             retirement: Mutex::new(()),
             usage_read: Mutex::new(()),
             usage_refresh: AtomicBool::new(false),
-            inbox: StdMutex::new(Inbox::default()),
+            inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
         });
         self.sessions
@@ -4170,12 +4189,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             })?),
         };
         // Prompts left queued by a turn that did not end normally (stopped,
-        // failed) still go first: a new one waits behind them.
-        let queued = queued.or_else(|| {
-            self.retained(id)
-                .is_some_and(|session| session.queue().next(id).is_some())
-                .then_some(Delivery::Queue)
-        });
+        // failed, or across a Gateway restart) still go first: a new one waits behind them.
+        let queued = queued.or_else(|| self.has_queued(id).then_some(Delivery::Queue));
         if let Some(delivery) = queued {
             if self
                 .enqueue(id, text, attachments, native_command, delivery)
@@ -4222,8 +4237,8 @@ impl<P: AcpProvider> AcpDriver<P> {
         })
     }
 
-    /// Queue a prompt behind the running turn. `Ok(false)`: no turn runs,
-    /// nothing was queued.
+    /// Queue a prompt behind the running turn (or behind prompts restored
+    /// from disk). `Ok(false)`: no turn runs and nothing was queued.
     async fn enqueue(
         &self,
         id: &str,
@@ -4232,8 +4247,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         native_command: bool,
         delivery: Delivery,
     ) -> Result<bool, AgentError> {
-        let Some(session) = self.retained(id) else {
-            return Ok(false);
+        let session = match self.retained(id) {
+            Some(session) => session,
+            None if self.has_queued(id) => self.ensure_loaded(id).await?,
+            None => return Ok(false),
         };
         let prompt = Self::prepare(&session, text, attachments, native_command).await?;
         let gate = session.turn_gate.lock().await;
@@ -4290,19 +4307,36 @@ impl<P: AcpProvider> AcpDriver<P> {
         result
     }
 
-    async fn publish_inbox(
-        session: &Session,
+    async fn publish_inbox_for(
+        inbox: &StdMutex<Inbox<QueuedPrompt>>,
+        store: Option<&Arc<crate::platform::store::sqlite::SqliteStore>>,
         mirror: &MemoryMirror,
         tx: &broadcast::Sender<AgentDomainEvent>,
+        asid: AgentSessionId,
     ) {
-        let asid = session.state.lock().await.info.asid.clone();
-        let items = session.queue().items(&asid.0);
+        let (items, serialized) = {
+            let queue = inbox.lock().unwrap_or_else(|p| p.into_inner());
+            (queue.items(&asid.0), queue.serialized_thread(&asid.0))
+        };
+        if let Some(db) = store {
+            crate::agents::adapters::inbox::save_serialized_inbox(db, P::KIND, &asid.0, serialized)
+                .await;
+        }
         let (seq, items) = mirror.set_inbox(&asid, items).await;
         Self::emit(
             mirror,
             tx,
             AgentDomainEvent::InboxChanged { asid, items, seq },
         );
+    }
+
+    async fn publish_inbox(
+        session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+    ) {
+        let asid = session.state.lock().await.info.asid.clone();
+        Self::publish_inbox_for(&session.inbox, session.store.as_ref(), mirror, tx, asid).await;
     }
 
     /// A queued prompt left the queue: published, and when its delivery
@@ -5065,9 +5099,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             session.connected.store(false, Ordering::Release);
             Self::clear_permissions(&session, &mirror, &tx).await;
-            {
-                // Nothing waits for a process that is gone; the gate lets a
-                // queueing in progress finish first.
+            if matches!(dormant_kind, DormantKind::Unexpected) {
+                // Only an unexpected child exit drops queued prompts; intentional
+                // Gateway stops and idle/relaunch parking preserve the inbox.
                 let _gate = session.turn_gate.lock().await;
                 let id = session.state.lock().await.info.asid.0.clone();
                 if session.queue().clear(&id) {
@@ -5927,8 +5961,10 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.launch_bypass.lock().unwrap().remove(id);
             let mapped_native = self.native_ids.lock().unwrap().remove(id);
             self.save_launch_bypass(id, false).await;
+            let _ = self.queue().clear(id);
             if let Some(db) = self.store.get() {
                 session_models::forget(db, P::KIND, id).await;
+                crate::agents::adapters::inbox::save_serialized_inbox(db, P::KIND, id, None).await;
             }
             if let Some(native) = mapped_native.filter(|n| n != id) {
                 self.launch_bypass.lock().unwrap().remove(&native);
@@ -5941,25 +5977,27 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         })
     }
     fn get_inbox<'a>(&'a self, id: &'a str) -> AgentFuture<'a, Vec<Value>> {
-        Box::pin(async move {
-            Ok(self
-                .retained(id)
-                .map(|session| session.queue().items(id))
-                .unwrap_or_default())
-        })
+        Box::pin(async move { Ok(self.queue().items(id)) })
     }
     fn cancel_inbox_item<'a>(&'a self, id: &'a str, inbox_id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
-            let session = self
-                .retained(id)
-                .ok_or_else(|| inbox_item_not_found(inbox_id))?;
-            // Waits for an in-flight delivery: a delivered item is not cancelled.
-            let _gate = session.turn_gate.lock().await;
-            session
-                .queue()
+            let session = self.retained(id);
+            // Waits for an in-flight delivery when the session is loaded.
+            let _gate = match &session {
+                Some(session) => Some(session.turn_gate.lock().await),
+                None => None,
+            };
+            self.queue()
                 .remove(id, inbox_id)
                 .ok_or_else(|| inbox_item_not_found(inbox_id))?;
-            Self::publish_inbox(&session, &self.mirror, &self.tx).await;
+            Self::publish_inbox_for(
+                &self.inbox,
+                self.store.get(),
+                &self.mirror,
+                &self.tx,
+                AgentSessionId(id.to_owned()),
+            )
+            .await;
             Ok(())
         })
     }
@@ -5975,9 +6013,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             let delivery = Delivery::parse(delivery).ok_or_else(|| {
                 AgentError::InvalidRequest("delivery must be steer or queue".into())
             })?;
-            let session = self
-                .retained(id)
-                .ok_or_else(|| inbox_item_not_found(inbox_id))?;
+            if delivery == Delivery::Queue && self.retained(id).is_none() {
+                if !self.queue().set_delivery(id, inbox_id, Delivery::Queue) {
+                    return Err(inbox_item_not_found(inbox_id));
+                }
+                Self::publish_inbox_for(
+                    &self.inbox,
+                    self.store.get(),
+                    &self.mirror,
+                    &self.tx,
+                    AgentSessionId(id.to_owned()),
+                )
+                .await;
+                return Ok(());
+            }
+            let session = match self.retained(id) {
+                Some(session) => session,
+                None if self.queue().get(id, inbox_id).is_some() => self.ensure_loaded(id).await?,
+                None => return Err(inbox_item_not_found(inbox_id)),
+            };
             let _gate = session.turn_gate.lock().await;
             let item = session
                 .queue()
@@ -7327,6 +7381,95 @@ mod inbox_tests {
         assert_eq!(mirrored.status, AgentSessionStatus::Idle);
         assert_eq!(mirrored.mode.as_deref(), Some("plan"));
         driver.shutdown().await;
+    }
+
+    #[tokio::test]
+    async fn queued_prompts_survive_gateway_restart_and_drain_in_order() {
+        use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
+
+        let fixture = Fixture::new().await;
+        let db_path = fixture.directory.join("gateway.sqlite3");
+        let db = SqliteStore::open(&db_path, None, ALL_MIGRATIONS).unwrap();
+        let driver = fixture.driver.clone();
+        driver.attach_store(db.clone()).await;
+
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.clone();
+        driver
+            .send_prompt(&id, "approval", &[], None)
+            .await
+            .unwrap();
+        until("permission asked", async || {
+            !driver
+                .get_pending_permissions(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+
+        for (text, delivery) in [
+            ("queued-1", "queue"),
+            ("queued-cancel", "queue"),
+            ("queued-next", "steer"),
+        ] {
+            driver
+                .send_prompt(&id, text, &[], Some(delivery))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            texts(&driver.get_inbox(&id).await.unwrap()),
+            ["queued-1", "queued-cancel", "queued-next"]
+        );
+
+        // Simulate graceful Gateway restart (`systemctl restart`): stops the ACP
+        // driver without wiping persisted queues, then attaches a fresh driver.
+        driver.shutdown().await;
+        drop(db);
+
+        let reopened_db = SqliteStore::open(&db_path, None, ALL_MIGRATIONS).unwrap();
+        let (tx, _) = broadcast::channel(256);
+        let restarted = AcpDriver::<crate::agents::adapters::fx::driver::FxProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        restarted.set_session_store(|| None);
+        restarted.attach_store(reopened_db).await;
+
+        // Cold read before any child process is spawned returns the full restored queue.
+        let cold_inbox = restarted.get_inbox(&id).await.unwrap();
+        assert_eq!(
+            texts(&cold_inbox),
+            ["queued-1", "queued-cancel", "queued-next"]
+        );
+        let cancel_id = cold_inbox[1]["id"].as_str().unwrap().to_owned();
+        restarted.cancel_inbox_item(&id, &cancel_id).await.unwrap();
+        assert_eq!(
+            texts(&restarted.get_inbox(&id).await.unwrap()),
+            ["queued-1", "queued-next"]
+        );
+
+        // Sending a new prompt loads the session and drains restored prompts first.
+        restarted
+            .send_prompt(&id, "after-restart", &[], None)
+            .await
+            .unwrap();
+        until("restored queue drained in order", async || {
+            received(&fixture, &id).len() == 4 && restarted.get_inbox(&id).await.unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            received(&fixture, &id),
+            ["approval", "queued-next", "queued-1", "after-restart"]
+        );
+        restarted.shutdown().await;
     }
 }
 

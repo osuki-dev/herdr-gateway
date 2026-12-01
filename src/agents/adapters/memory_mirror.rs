@@ -2212,6 +2212,9 @@ impl MemoryMirror {
             .iter()
             .map(|p| (p.id.clone(), p.clone()))
             .collect();
+        if state.inbox.is_empty() && !snapshot.inbox.is_empty() {
+            state.inbox = snapshot.inbox;
+        }
         let seq = state.next_seq();
         state.event_log.clear();
         state.event_log_bytes = 0;

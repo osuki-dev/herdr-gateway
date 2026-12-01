@@ -25,11 +25,12 @@ pub(crate) struct PromptCapabilities {
     pub embedded_context: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedPrompt {
     pub content: Vec<Value>,
     pub transcript: String,
     /// The uploads as an inbox item lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Value>,
 }
 

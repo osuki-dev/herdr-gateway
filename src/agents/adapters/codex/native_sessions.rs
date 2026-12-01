@@ -35,6 +35,10 @@ impl NativeSessions {
         Arc::new(Self { db })
     }
 
+    pub(crate) fn db(&self) -> &Arc<SqliteStore> {
+        &self.db
+    }
+
     fn key(home: &Path, id: &str) -> anyhow::Result<(String, String)> {
         anyhow::ensure!(home.is_absolute(), "Codex home must be absolute");
         uuid::Uuid::parse_str(id)?;

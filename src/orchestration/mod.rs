@@ -7,12 +7,13 @@ mod store;
 mod tests;
 
 pub(crate) use routes::{mount, spawn_reconciler};
-pub(crate) use store::MIGRATION;
+pub(crate) use store::{all_session_parents, record_session_parent, MIGRATION};
 pub(crate) const CAPABILITY: &str = "agent_orchestration_preview_v1";
 pub(crate) const POOL_CAPABILITY: &str = "agent_orchestration_pool_v1";
 pub(crate) const ROUTER_CAPABILITY: &str = "agent_orchestration_router_v1";
 pub(crate) const MODEL_LED_CAPABILITY: &str = "agent_orchestration_model_led_v1";
 pub(crate) const AUDIT_CAPABILITY: &str = "agent_orchestration_audit_v1";
+pub(crate) const SHEPHERD_V2_CAPABILITY: &str = "shepherd_orchestration_v2";
 
 use serde::{Deserialize, Serialize};
 
@@ -54,7 +55,11 @@ struct Start {
     pub(crate) machine: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_approve: Option<bool>,
+    /// Ordered Strong Shepherd pool (Lead Architect + Reviewer tier) for same-tier quota rotation.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub(crate) shepherd_pool: Vec<ReviewerSpec>,
+    /// Ordered Fast / High-Quota Worker pool for delegated execution and worker-tier quota rotation.
+    #[serde(default, alias = "worker_pool", skip_serializing_if = "Vec::is_empty")]
     pub(crate) agent_pool: Vec<ReviewerSpec>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) auto_failover: Option<bool>,
@@ -135,6 +140,8 @@ pub struct RunState {
     pub original_coder_title: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub route_decision: Option<router::RouteDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_statuses: Vec<router::CandidateStatus>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub advisor_agent: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -174,6 +181,7 @@ impl Default for RunState {
             failover_count: 0,
             original_coder_title: None,
             route_decision: None,
+            worker_statuses: Vec::new(),
             advisor_agent: None,
             advisor_asid: None,
             advisor_task_id: None,
@@ -1167,8 +1175,38 @@ pub fn normalize_changed_path(cwd: &str, path: &str) -> String {
     clean.trim_start_matches("./").to_string()
 }
 
+pub fn is_ephemeral_scratch_path(cwd: &str, raw_path: &str) -> bool {
+    let norm = normalize_changed_path(cwd, raw_path);
+    if norm.is_empty() {
+        return true;
+    }
+    // Relative paths inside `cwd` are real workspace files even if `cwd` itself is under `/tmp`.
+    if !norm.starts_with('/') && !norm.starts_with("~/") {
+        return false;
+    }
+    let lower = norm.to_ascii_lowercase();
+    const SCRATCH_PATTERNS: &[&str] = &[
+        "/.gemini/",
+        "/.claude/",
+        "/.codex/",
+        "/.cursor/",
+        "/.opencode/",
+        "/.cache/",
+        "/.local/share/muqun-",
+    ];
+    if SCRATCH_PATTERNS.iter().any(|pat| lower.contains(pat)) {
+        return true;
+    }
+    lower.starts_with("/tmp/")
+        || lower.starts_with("/var/tmp/")
+        || lower.starts_with("/private/tmp/")
+}
+
 pub fn merge_changed_files(cwd: &str, target: &mut Vec<ChangedFile>, incoming: Vec<ChangedFile>) {
     for item in incoming {
+        if is_ephemeral_scratch_path(cwd, &item.path) {
+            continue;
+        }
         let norm = normalize_changed_path(cwd, &item.path);
         if norm.is_empty() {
             continue;
@@ -1521,10 +1559,18 @@ impl Run {
             .or_else(|| self.request.reviewer.clone())
     }
 
+    fn lead_failover_pool(&self) -> &[ReviewerSpec] {
+        if !self.request.shepherd_pool.is_empty() {
+            &self.request.shepherd_pool
+        } else {
+            &self.request.agent_pool
+        }
+    }
+
     fn auto_failover_enabled(&self) -> bool {
-        self.request
-            .auto_failover
-            .unwrap_or(!self.request.agent_pool.is_empty())
+        self.request.auto_failover.unwrap_or(
+            !self.request.shepherd_pool.is_empty() || !self.request.agent_pool.is_empty(),
+        )
     }
 
     fn auto_review_enabled(&self) -> bool {

@@ -406,6 +406,8 @@ pub(crate) enum TaskError {
     /// A completion summary that is empty (where one is required) or larger
     /// than [`MAX_SUMMARY_BYTES`].
     InvalidSummary,
+    /// Invalid arguments for `tasks.send` or HTTP task operations.
+    InvalidRequest(String),
     Store(anyhow::Error),
     Agent(AgentError),
     Backend(String),
@@ -456,6 +458,7 @@ impl std::fmt::Display for TaskError {
             Self::InvalidAttachment(why) => write!(f, "{why}"),
             Self::NoTimeline => write!(f, "only a delegated task has a timeline"),
             Self::InvalidSummary => write!(f, "summary must be non-empty and at most 32 KiB"),
+            Self::InvalidRequest(why) => write!(f, "{why}"),
             Self::NotConfirmable => write!(
                 f,
                 "only a paused or waiting task the device opened can be confirmed"
@@ -2235,6 +2238,143 @@ impl TaskService {
             Ok(task)
         } else {
             Err(TaskError::NotYours)
+        }
+    }
+
+    /// Deliver an instruction update or review rework message directly into a
+    /// running (`steer` / `queue`) or settled warm Worker session (`tasks.send`).
+    pub(crate) async fn send_to_task(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        allow_local_assistant: bool,
+        id: &TaskId,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<TaskView, TaskError> {
+        let clean = message.trim();
+        if clean.is_empty() || clean.len() > 32 * 1024 {
+            return Err(TaskError::InvalidRequest(
+                "message must be non-empty and at most 32 KiB".into(),
+            ));
+        }
+        let delivery_mode = match delivery.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("steer") => "steer",
+            Some("queue") => "queue",
+            Some(_) => {
+                return Err(TaskError::InvalidRequest(
+                    "delivery must be 'steer' or 'queue'".into(),
+                ))
+            }
+        };
+        let task = self.store.get(id).await?.ok_or(TaskError::NotFound)?;
+        let authorized = by.kind == PrincipalKind::Device
+            || task.created_by == *by
+            || (allow_local_assistant && task.origin != TaskOrigin::Peer);
+        if !authorized {
+            return Err(TaskError::NotYours);
+        }
+        if task.state == TaskState::Cancelled {
+            return Err(TaskError::InvalidRequest(
+                "cannot send a message to a cancelled task".into(),
+            ));
+        }
+        match &task.binding {
+            TaskBinding::Peer { .. } => {
+                crate::fleet::mirror::forward_send(state, &task, clean, Some(delivery_mode))
+                    .await?;
+                let updated = if matches!(task.state, TaskState::Done | TaskState::Failed) {
+                    self.reopen_with_note(
+                        &task,
+                        Some("message sent to peer session".into()),
+                        Some(now_ms()),
+                    )
+                    .await
+                    .unwrap_or(task)
+                } else if matches!(task.state, TaskState::IdleUnconfirmed | TaskState::Waiting) {
+                    self.store()
+                        .transition(&task.id, change(TaskState::Working))
+                        .await
+                        .unwrap_or(task)
+                } else {
+                    task
+                };
+                self.note_progress(state, &updated.id, "Sent update to remote session")
+                    .await;
+                Ok(self.present(&updated).await)
+            }
+            TaskBinding::AgentSession { agent_id, asid } => {
+                if task.origin == TaskOrigin::Peer && task.state.is_terminal() {
+                    return Err(TaskError::InvalidRequest(
+                        "remote peer task has already finished; delegate a new task for follow-up"
+                            .into(),
+                    ));
+                }
+                let manager = session_manager(state, agent_id, asid).await?;
+                let session_id = AgentSessionId(asid.clone());
+                if matches!(
+                    task.state,
+                    TaskState::Queued
+                        | TaskState::Dispatching
+                        | TaskState::Working
+                        | TaskState::Waiting
+                ) {
+                    manager
+                        .prompts()
+                        .send_prompt_with_display(
+                            &session_id,
+                            clean,
+                            clean,
+                            &[],
+                            Some(delivery_mode),
+                        )
+                        .await
+                        .map_err(TaskError::from)?;
+                    let updated = if task.state == TaskState::Waiting {
+                        self.store()
+                            .transition(&task.id, change(TaskState::Working))
+                            .await
+                            .unwrap_or(task)
+                    } else {
+                        task
+                    };
+                    self.note_progress(
+                        state,
+                        &updated.id,
+                        &format!("Message delivered ({delivery_mode})"),
+                    )
+                    .await;
+                    Ok(self.present(&updated).await)
+                } else {
+                    if state.config.allow_remote_auto_approve && task.origin != TaskOrigin::Peer {
+                        let _ = manager.agent().set_auto_approve(asid, true).await;
+                    }
+                    let reopened = if task.state.is_terminal() {
+                        self.reopen_with_note(
+                            &task,
+                            Some("resumed via tasks.send".into()),
+                            Some(now_ms()),
+                        )
+                        .await?
+                    } else {
+                        self.store()
+                            .transition(&task.id, change(TaskState::Working))
+                            .await?
+                    };
+                    self.bind_session(asid, &reopened.id);
+                    manager
+                        .prompts()
+                        .send_prompt_with_display(&session_id, clean, clean, &[], None)
+                        .await
+                        .map_err(TaskError::from)?;
+                    Ok(self
+                        .present(&self.settle_if_finished(state, reopened).await)
+                        .await)
+                }
+            }
+            _ => Err(TaskError::InvalidRequest(
+                "tasks.send requires an agent session task".into(),
+            )),
         }
     }
 

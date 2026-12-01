@@ -245,6 +245,7 @@ fn task_error(error: TaskError) -> CallToolResult {
         ),
         TaskError::NoTimeline => invalid("Only a delegated task has a timeline."),
         TaskError::InvalidSummary => invalid("summary must be non-empty and at most 32 KiB"),
+        TaskError::InvalidRequest(why) => invalid(&why),
         TaskError::ChildrenOpen(which) => fail("children_open", &which),
         TaskError::NoTerminal => fail(
             "no_terminal",
@@ -639,6 +640,20 @@ pub(crate) struct CompleteArgs {
 }
 
 #[derive(Debug, Deserialize, JsonSchema)]
+pub(crate) struct SendArgs {
+    /// Target worker task_id returned by tasks.delegate.
+    pub task_id: String,
+    /// Message to deliver into that worker's session (mid-turn requirement update, steering correction, or code-review rework instructions).
+    pub message: String,
+    /// When the target session is currently working: "steer" (default, inject into the active turn at the next tool boundary) or "queue" (deliver right after the current turn). When idle/completed, resumes the same warm session immediately.
+    #[serde(default)]
+    pub delivery: Option<String>,
+    /// Optional barrier group key (<=128 chars) for wakeup coalescing when the target settles.
+    #[serde(default)]
+    pub barrier_group: Option<String>,
+}
+
+#[derive(Debug, Deserialize, JsonSchema)]
 pub(crate) struct HubSearchToolsArgs {
     /// Optional keywords to search across upstream MCP tool names, servers, and descriptions. Omit to list available servers and top tools.
     #[serde(default)]
@@ -701,6 +716,7 @@ const BUILTIN_TOOL_ALIASES: &[(&str, &str)] = &[
     ("tasks.complete", "tasks_complete"),
     ("tasks.delegate", "tasks_delegate"),
     ("tasks.read", "tasks_read"),
+    ("tasks.send", "tasks_send"),
     ("tasks.wait", "tasks_wait"),
 ];
 
@@ -1162,6 +1178,7 @@ impl MuqunMcp {
             lineage::requested(&self.state, &self.session, &call).await
         };
         let caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        let caller_parent_asid = lineage::caller_asid(&self.state, &self.session, &call).await;
         let view = if let Some(reuse_id) = reuse_task_id {
             if remote {
                 return Ok(invalid(
@@ -1210,6 +1227,42 @@ impl MuqunMcp {
                 Err(error) => return Ok(task_error(error)),
             }
         };
+        if let (
+            Some(parent_asid),
+            TaskBinding::AgentSession {
+                agent_id: child_agent,
+                asid: child_asid,
+            },
+        ) = (&caller_parent_asid, &view.binding)
+        {
+            if child_asid != parent_asid {
+                let _ = crate::orchestration::record_session_parent(
+                    &self.state.db,
+                    child_asid.clone(),
+                    parent_asid.clone(),
+                    Some(view.task_id.clone()),
+                    crate::tasks::domain::now_ms(),
+                )
+                .await;
+                if let Some(child_mgr) = self
+                    .state
+                    .agent_runtime
+                    .manager_for_agent(child_agent)
+                    .await
+                {
+                    let _ = child_mgr
+                        .mirror()
+                        .merge_session_fields(
+                            &crate::agents::domain::AgentSessionId(child_asid.clone()),
+                            crate::agents::adapters::memory_mirror::SessionPatch {
+                                parent_id: Some(parent_asid.clone()),
+                                ..Default::default()
+                            },
+                        )
+                        .await;
+                }
+            }
+        }
         let id = TaskId(view.task_id.clone());
         if let Some(caller) = caller {
             self.state
@@ -1225,6 +1278,9 @@ impl MuqunMcp {
             self.state.tasks.waits_on(&parent, &child).await;
         }
         let mut body = json!(view);
+        if let Some(ref p_asid) = caller_parent_asid {
+            body["parent_asid"] = json!(p_asid);
+        }
         if let Some(group) = barrier_group {
             body["barrier_group"] = json!(group);
         }
@@ -1242,6 +1298,65 @@ impl MuqunMcp {
                      Do not delegate it again."
                 ));
             }
+        }
+        Ok(ok(body))
+    }
+
+    #[tool(
+        name = "tasks.send",
+        description = "Send a message directly to a delegated worker session by task_id (mid-turn steering update while it is working, or review rework / follow-up instructions to resume its warm session without losing context). Works across local and linked computers."
+    )]
+    async fn tasks_send(
+        &self,
+        Parameters(args): Parameters<SendArgs>,
+    ) -> Result<CallToolResult, ErrorData> {
+        let tid = args.task_id.trim();
+        if tid.is_empty() {
+            return Ok(invalid("task_id must not be empty"));
+        }
+        let barrier_group = match args.barrier_group.as_deref() {
+            Some(raw) => {
+                let trimmed = raw.trim();
+                if !crate::tasks::domain::valid_barrier_group(trimmed) {
+                    return Ok(invalid(
+                        "barrier_group must be non-empty, at most 128 bytes, and contain no control characters",
+                    ));
+                }
+                Some(trimmed.to_owned())
+            }
+            None => None,
+        };
+        let call = lineage::Call {
+            tool: "tasks.send",
+            args: vec![("task_id", tid)],
+        };
+        let caller = lineage::caller_session(&self.state, &self.session, &call).await;
+        let id = TaskId(tid.to_owned());
+        let view = match self
+            .state
+            .tasks
+            .send_to_task(
+                &self.state,
+                &self.by(),
+                !self.task_session,
+                &id,
+                &args.message,
+                args.delivery.as_deref(),
+            )
+            .await
+        {
+            Ok(view) => view,
+            Err(error) => return Ok(task_error(error)),
+        };
+        if let Some(caller) = caller {
+            self.state
+                .tasks
+                .notify_with_barrier(&id, &caller, barrier_group.as_deref())
+                .await;
+        }
+        let mut body = json!(view);
+        if let Some(group) = barrier_group {
+            body["barrier_group"] = json!(group);
         }
         Ok(ok(body))
     }
@@ -2828,6 +2943,7 @@ mod tests {
                 "tasks.complete",
                 "tasks.delegate",
                 "tasks.read",
+                "tasks.send",
                 "tasks.wait"
             ]
         );

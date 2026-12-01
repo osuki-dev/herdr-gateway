@@ -905,6 +905,31 @@ fn drop_missing_directory_sessions(
     sessions.retain(|s| !session_directory_is_missing(s));
 }
 
+async fn apply_session_parent_links(
+    state: &AppState,
+    sessions: &mut [crate::agents::domain::AgentSessionInfo],
+) {
+    if sessions.is_empty() {
+        return;
+    }
+    if let Ok(links) = crate::orchestration::all_session_parents(&state.db).await {
+        if links.is_empty() {
+            return;
+        }
+        for info in sessions {
+            let has_parent = info
+                .parent_id
+                .as_deref()
+                .is_some_and(|p| !p.trim().is_empty() && p.trim() != "null");
+            if !has_parent {
+                if let Some(parent) = links.get(&info.asid.0) {
+                    info.parent_id = Some(parent.clone());
+                }
+            }
+        }
+    }
+}
+
 async fn do_list_agent_sessions(
     state: &AppState,
     query: &SessionQuery,
@@ -967,6 +992,7 @@ async fn do_list_agent_sessions(
     // Hide dead sessions whose working directory no longer exists on disk
     // (e.g. deleted temporary worktrees or /tmp folders that cannot spawn ACP).
     drop_missing_directory_sessions(&mut sessions, query.directory.as_deref());
+    apply_session_parent_links(state, &mut sessions).await;
 
     // Sort newest first
     sessions.sort_by_key(|b| std::cmp::Reverse(b.updated_ms));
@@ -2621,6 +2647,7 @@ async fn list_agent_sessions_page(
         .await
         .map_err(agent_error)?;
     drop_missing_directory_sessions(&mut page.data, query.directory.as_deref());
+    apply_session_parent_links(&state, &mut page.data).await;
     for session in &page.data {
         state
             .agent_runtime

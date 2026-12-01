@@ -32,6 +32,9 @@ pub struct CandidateStatus {
     pub health: String,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reason: Option<String>,
+    /// Live minimum remaining quota percentage `[0, 100]` when reported by `account_limits`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<u8>,
 }
 
 #[derive(Clone, Debug, PartialEq, Eq, Serialize, Deserialize)]
@@ -189,8 +192,59 @@ pub fn is_lightweight_query(goal: &str) -> bool {
         .any(|p| lower.starts_with(p) || trimmed.starts_with(p))
 }
 
-/// Probe live health and real-time account quotas for the user's configured pool,
-/// automatically discovering connected agents when `agent_pool` is empty.
+async fn candidate_remaining_pct(state: &AppState, spec: &ReviewerSpec) -> Option<u8> {
+    if spec
+        .machine
+        .as_deref()
+        .is_some_and(|m| !super::routes::is_self_machine(state, Some(m)))
+    {
+        return None;
+    }
+    let mgr = state
+        .agent_runtime
+        .request_manager_for_agent(&spec.agent)
+        .await?;
+    let limits = mgr.account_limits(false).await.ok()?;
+    super::account_limits_min_remaining_pct(&limits, spec.model.as_deref())
+        .map(|pct| pct.round().clamp(0.0, 100.0) as u8)
+}
+
+async fn probe_specs(
+    state: &AppState,
+    specs: Vec<ReviewerSpec>,
+    require_mcp: bool,
+) -> Vec<CandidateStatus> {
+    let mut out = Vec::with_capacity(specs.len());
+    for spec in specs {
+        let remaining_pct = candidate_remaining_pct(state, &spec).await;
+        match check_candidate_quota(state, &spec, require_mcp).await {
+            Ok(()) => out.push(CandidateStatus {
+                spec,
+                health: "healthy".into(),
+                reason: None,
+                remaining_pct,
+            }),
+            Err((reason, _)) => {
+                let health = if reason.contains("not connected") || reason.contains("no Muqun MCP")
+                {
+                    "unavailable"
+                } else {
+                    "exhausted"
+                };
+                out.push(CandidateStatus {
+                    spec,
+                    health: health.into(),
+                    reason: Some(reason),
+                    remaining_pct,
+                });
+            }
+        }
+    }
+    out
+}
+
+/// Probe live health and real-time account quotas for the Lead Shepherd tier
+/// (`shepherd_pool` when configured, else `agent_pool` / auto-discovered connected agents).
 pub(super) async fn probe_pool(
     state: &AppState,
     request: &Start,
@@ -204,7 +258,12 @@ pub(super) async fn probe_pool(
         }
     };
 
-    for item in &request.agent_pool {
+    let configured_lead_pool = if !request.shepherd_pool.is_empty() {
+        &request.shepherd_pool
+    } else {
+        &request.agent_pool
+    };
+    for item in configured_lead_pool {
         if !item.agent.trim().is_empty() {
             push_unique(item.clone());
         }
@@ -215,10 +274,12 @@ pub(super) async fn probe_pool(
         variant: request.variant.clone(),
         machine: request.machine.clone(),
     });
-    if let Some(ref rev) = request.reviewer {
-        push_unique(rev.clone());
+    if request.shepherd_pool.is_empty() {
+        if let Some(ref rev) = request.reviewer {
+            push_unique(rev.clone());
+        }
     }
-    if request.agent_pool.is_empty() {
+    if configured_lead_pool.is_empty() {
         let mut discovered: Vec<(u8, u8, String)> = Vec::new();
         for mgr in state.agent_runtime.all_managers().await {
             let kind = mgr.agent().kind().to_string();
@@ -242,8 +303,6 @@ pub(super) async fn probe_pool(
             });
         }
     }
-    // Prune bare agent entries when a concrete model/variant entry already exists
-    // for the same agent (avoids duplicate "antigravity" + "antigravity (model)" chips).
     let agents_with_concrete_model: std::collections::HashSet<String> = specs
         .iter()
         .filter(|s| s.model.is_some() || s.variant.is_some())
@@ -256,30 +315,53 @@ pub(super) async fn probe_pool(
             || !agents_with_concrete_model.contains(&s.agent.to_ascii_lowercase())
     });
 
-    let mut out = Vec::with_capacity(specs.len());
-    for spec in specs {
-        match check_candidate_quota(state, &spec, require_mcp).await {
-            Ok(()) => out.push(CandidateStatus {
-                spec,
-                health: "healthy".into(),
-                reason: None,
-            }),
-            Err((reason, _)) => {
-                let health = if reason.contains("not connected") || reason.contains("no Muqun MCP")
-                {
-                    "unavailable"
-                } else {
-                    "exhausted"
-                };
-                out.push(CandidateStatus {
-                    spec,
-                    health: health.into(),
-                    reason: Some(reason),
-                });
-            }
+    probe_specs(state, specs, require_mcp).await
+}
+
+/// Probe live health and remaining quota % for the Fast / High-Quota Worker pool
+/// (`request.agent_pool` when configured, else healthy auto-discovered workers).
+pub(super) async fn probe_worker_pool(state: &AppState, request: &Start) -> Vec<CandidateStatus> {
+    fn push_unique(specs: &mut Vec<ReviewerSpec>, spec: ReviewerSpec) {
+        let key = candidate_key(&spec);
+        if !specs.iter().any(|s| candidate_key(s) == key) {
+            specs.push(spec);
         }
     }
-    out
+    let mut specs: Vec<ReviewerSpec> = Vec::new();
+    for item in &request.agent_pool {
+        if !item.agent.trim().is_empty() {
+            push_unique(&mut specs, item.clone());
+        }
+    }
+    if specs.is_empty() {
+        let mut discovered: Vec<(u8, u8, String)> = Vec::new();
+        for mgr in state.agent_runtime.all_managers().await {
+            let kind = mgr.agent().kind().to_string();
+            let low_quota_tier = match mgr.account_limits(false).await {
+                Ok(limits) => match super::account_limits_min_remaining_pct(&limits, None) {
+                    Some(pct) if pct < 5.0 => 1,
+                    _ => 0,
+                },
+                Err(_) => 0,
+            };
+            let rank = super::routes::fallback_preference_rank(&kind);
+            discovered.push((low_quota_tier, rank, kind));
+        }
+        discovered.sort_by(|a, b| a.0.cmp(&b.0).then_with(|| a.1.cmp(&b.1)));
+        for (_, _, kind) in discovered {
+            push_unique(
+                &mut specs,
+                ReviewerSpec {
+                    agent: kind,
+                    model: None,
+                    variant: None,
+                    machine: None,
+                },
+            );
+        }
+    }
+    // Workers do NOT require MCP injection themselves unless they need to sub-delegate.
+    probe_specs(state, specs, false).await
 }
 
 /// Run the 2-layer Signal Cascade (Hard Signals -> Optional Fail-Open System 1).
@@ -659,6 +741,66 @@ pub fn build_advisor_prompt(
     parts.join("\n\n")
 }
 
+/// Build the Turn-1 Shepherd Lead briefing with live Worker Pool quota percentages
+/// and `tasks.send` stateful worker communication instructions.
+pub fn format_shepherd_lead_instruction(
+    workers: &[CandidateStatus],
+    reviewer: Option<&ReviewerSpec>,
+    peer_labels: &[String],
+) -> String {
+    let healthy: Vec<String> = workers
+        .iter()
+        .filter(|c| c.health == "healthy")
+        .take(8)
+        .map(|c| {
+            let base = candidate_display(&c.spec);
+            match c.remaining_pct {
+                Some(pct) if pct < 10 => format!("{base} [{pct}% LOW]"),
+                Some(pct) => format!("{base} [{pct}%]"),
+                None => base,
+            }
+        })
+        .collect();
+    if healthy.is_empty() && peer_labels.is_empty() {
+        return String::new();
+    }
+    let exhausted: Vec<String> = workers
+        .iter()
+        .filter(|c| c.health == "exhausted")
+        .take(4)
+        .map(|c| candidate_display(&c.spec))
+        .collect();
+    let skip_note = if exhausted.is_empty() {
+        String::new()
+    } else {
+        format!(" Skip exhausted: [{}].", exhausted.join(", "))
+    };
+    let rev_note = reviewer
+        .map(|r| format!(" External reviewer: {}.", candidate_display(r)))
+        .unwrap_or_default();
+    let peers_note = if peer_labels.is_empty() {
+        String::new()
+    } else {
+        format!(
+            " Linked computers: [{}] (tasks.delegate(machine=...) or exec.run(machine=...)).",
+            peer_labels
+                .iter()
+                .take(6)
+                .cloned()
+                .collect::<Vec<_>>()
+                .join(", ")
+        )
+    };
+    format!(
+        "Shepherd Lead mode — You are the Architect, Dispatcher & Reviewer. \
+         Workers (live quota): [{}].{skip_note}{rev_note}{peers_note} \
+         Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
+         Delegate larger/noisy/remote coding to healthy Workers via tasks.delegate (retaining task_id; rotate to next healthy Worker if quota is exhausted or LOW). \
+         Use tasks.send(task_id, message, delivery=\"steer\") to push mid-turn user requirement updates into an active Worker, and inspect git diff yourself before finishing — sending rework fixes to that same task_id via tasks.send.",
+        healthy.join(", ")
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -685,6 +827,7 @@ mod tests {
                 },
                 health: "exhausted".into(),
                 reason: Some("rate limit".into()),
+                remaining_pct: Some(0),
             },
             CandidateStatus {
                 spec: ReviewerSpec {
@@ -695,6 +838,7 @@ mod tests {
                 },
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(85),
             },
             CandidateStatus {
                 spec: ReviewerSpec {
@@ -705,6 +849,7 @@ mod tests {
                 },
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(4),
             },
         ];
         let text = format_advisor_coordinator_instruction(&candidates, None);
@@ -715,5 +860,10 @@ mod tests {
         assert!(text.contains("cursor"));
         assert!(text.contains("claude (sonnet)"));
         assert!(text.contains("Avoid rate-limited: codex"));
+
+        let shepherd_text = format_shepherd_lead_instruction(&candidates, None, &[]);
+        assert!(shepherd_text.contains("cursor [85%]"));
+        assert!(shepherd_text.contains("claude (sonnet) [4% LOW]"));
+        assert!(shepherd_text.contains("tasks.send"));
     }
 }

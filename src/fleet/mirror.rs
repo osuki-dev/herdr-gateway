@@ -806,6 +806,59 @@ pub(crate) async fn forward_cancel(state: &AppState, mirror: &Task) {
     }
 }
 
+pub(crate) async fn forward_send(
+    state: &AppState,
+    mirror: &Task,
+    message: &str,
+    delivery: Option<&str>,
+) -> Result<(), TaskError> {
+    let TaskBinding::Peer {
+        peer_id,
+        peer_name,
+        remote_task_id,
+        ..
+    } = &mirror.binding
+    else {
+        return Err(TaskError::InvalidRequest("not a peer task".into()));
+    };
+    let Some(peer) = state.peers.get(peer_id).await else {
+        return Err(TaskError::UnknownMachine {
+            wanted: peer_name.clone(),
+            known: state.peers.names(),
+        });
+    };
+    let client = PeerClient::for_peer(&peer)
+        .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+    let remote_id = match remote_task_id.as_str() {
+        "" => {
+            let theirs = client
+                .own_tasks()
+                .await
+                .map_err(|_| TaskError::MachineUnreachable(peer_name.clone()))?;
+            theirs
+                .into_iter()
+                .find(|task| task.client_ref.is_some() && task.client_ref == mirror.client_ref)
+                .map(|task| task.task_id)
+                .ok_or(TaskError::NotFound)?
+        }
+        known => known.to_owned(),
+    };
+    client
+        .send_task(&remote_id, message, delivery)
+        .await
+        .map(|_| ())
+        .map_err(|e| match e {
+            PeerError::Unreachable(_) | PeerError::NoAnswer(_) => {
+                TaskError::MachineUnreachable(peer_name.clone())
+            }
+            PeerError::Unauthorized => TaskError::PeerUnauthorized(peer_name.clone()),
+            PeerError::Refused { code, .. } => TaskError::PeerRefused {
+                machine: peer_name.clone(),
+                code,
+            },
+        })
+}
+
 /// `peer_id` was unlinked here: its open mirrors fail (reason `peer_unlinked`).
 pub(crate) async fn lose(state: &AppState, peer_id: &str) {
     for mirror in open_mirrors(state, peer_id).await {

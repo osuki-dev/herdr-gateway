@@ -11,6 +11,11 @@ pub(crate) const MIGRATION: Migration = Migration {
         request TEXT NOT NULL, created_ms INTEGER NOT NULL, task_id TEXT,
         UNIQUE(owner, client_ref));",
         "ALTER TABLE orchestration_runs ADD COLUMN state_json TEXT;",
+        "CREATE TABLE IF NOT EXISTS session_parent_links (
+        child_asid TEXT PRIMARY KEY,
+        parent_asid TEXT NOT NULL,
+        task_id TEXT,
+        updated_ms INTEGER NOT NULL);",
     ],
 };
 
@@ -188,6 +193,52 @@ pub(super) async fn recover(db: &SqliteStore, run: Run) -> anyhow::Result<Run> {
             }
         }
         Ok(run)
+    })
+    .await
+}
+
+pub(crate) async fn record_session_parent(
+    db: &SqliteStore,
+    child_asid: String,
+    parent_asid: String,
+    task_id: Option<String>,
+    updated_ms: u64,
+) -> anyhow::Result<()> {
+    let child = child_asid.trim().to_string();
+    let parent = parent_asid.trim().to_string();
+    if child.is_empty() || parent.is_empty() || child == parent {
+        return Ok(());
+    }
+    db.call(move |db| {
+        db.execute(
+            "INSERT INTO session_parent_links(child_asid, parent_asid, task_id, updated_ms)
+             VALUES (?1, ?2, ?3, ?4)
+             ON CONFLICT(child_asid) DO UPDATE SET
+               parent_asid = excluded.parent_asid,
+               task_id = COALESCE(excluded.task_id, session_parent_links.task_id),
+               updated_ms = excluded.updated_ms",
+            params![child, parent, task_id, updated_ms as i64],
+        )?;
+        Ok(())
+    })
+    .await
+}
+
+pub(crate) async fn all_session_parents(
+    db: &SqliteStore,
+) -> anyhow::Result<std::collections::HashMap<String, String>> {
+    db.call(|db| {
+        let mut stmt =
+            db.prepare("SELECT child_asid, parent_asid FROM session_parent_links LIMIT 2000")?;
+        let rows = stmt.query_map([], |r| Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?)))?;
+        let mut map = std::collections::HashMap::new();
+        for item in rows {
+            let (child, parent) = item?;
+            if !child.is_empty() && !parent.is_empty() && child != parent {
+                map.insert(child, parent);
+            }
+        }
+        Ok(map)
     })
     .await
 }

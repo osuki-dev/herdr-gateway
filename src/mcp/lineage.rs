@@ -228,6 +228,59 @@ pub(crate) async fn caller_session(
     }
 }
 
+/// Resolve the calling agent session id (`asid`) when unambiguous, so child
+/// sessions started via `tasks.delegate` can be grouped under their parent
+/// session in the UI even when `TokenBinding::Runtime` is shared across sessions.
+pub(crate) async fn caller_asid(
+    state: &AppState,
+    session: &AssistantSession,
+    call: &Call<'_>,
+) -> Option<String> {
+    let agent_id = match &session.binding {
+        TokenBinding::Task { task_id } => {
+            let task = super::issue::task_authority(state, task_id).await.ok()??;
+            return match task.binding {
+                TaskBinding::AgentSession { asid, .. } => Some(asid),
+                _ => None,
+            };
+        }
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        TokenBinding::Pane { .. } => return None,
+    };
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let busy = state.tasks.busy_sessions();
+    if !busy.is_empty() {
+        let probes = busy.iter().map(|asid| async {
+            session_items(&manager, asid)
+                .await
+                .iter()
+                .any(|item| runs(item, call))
+        });
+        let running = join_all(probes).await;
+        let mut fits = busy
+            .into_iter()
+            .zip(running)
+            .filter_map(|(asid, ok)| ok.then_some(asid));
+        if let (Some(asid), None) = (fits.next(), fits.next()) {
+            return Some(asid);
+        }
+    }
+    // Fallback: if this agent currently has exactly one Busy session, it is
+    // unambiguously the session invoking this MCP call right now.
+    let list = manager
+        .sessions()
+        .list_sessions(&crate::agents::domain::SessionQuery::default())
+        .await
+        .ok()?;
+    let mut busy_sessions = list
+        .into_iter()
+        .filter(|s| !s.deleted && s.status == crate::agents::domain::AgentSessionStatus::Busy);
+    match (busy_sessions.next(), busy_sessions.next()) {
+        (Some(only), None) => Some(only.asid.0),
+        _ => None,
+    }
+}
+
 /// Whether `item` is `call` running right now.
 fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     let AgentPart::Tool(part) = &item.part else {

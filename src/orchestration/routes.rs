@@ -130,6 +130,8 @@ async fn load_orchestration_tasks(
             let lname = tc.name.to_ascii_lowercase();
             if lname.contains("tasks_delegate")
                 || lname.contains("tasks.delegate")
+                || lname.contains("tasks_send")
+                || lname.contains("tasks.send")
                 || lname.contains("exec_run")
                 || lname.contains("exec.run")
                 || lname.contains("tasks_wait")
@@ -297,6 +299,44 @@ pub(super) fn agent_asid(binding: &TaskBinding) -> Option<(String, String)> {
     }
 }
 
+async fn link_child_session(
+    state: &AppState,
+    parent_asid: Option<&str>,
+    child_agent: &str,
+    child_asid: Option<&str>,
+    task_id: Option<&str>,
+) {
+    let (Some(p_asid), Some(c_asid)) = (
+        parent_asid.map(str::trim).filter(|s| !s.is_empty()),
+        child_asid.map(str::trim).filter(|s| !s.is_empty()),
+    ) else {
+        return;
+    };
+    if p_asid == c_asid {
+        return;
+    }
+    let _ = store::record_session_parent(
+        &state.db,
+        c_asid.to_string(),
+        p_asid.to_string(),
+        task_id.map(str::to_string),
+        now_ms(),
+    )
+    .await;
+    if let Some(mgr) = state.agent_runtime.manager_for_agent(child_agent).await {
+        let _ = mgr
+            .mirror()
+            .merge_session_fields(
+                &AgentSessionId(c_asid.to_string()),
+                crate::agents::adapters::memory_mirror::SessionPatch {
+                    parent_id: Some(p_asid.to_string()),
+                    ..Default::default()
+                },
+            )
+            .await;
+    }
+}
+
 fn candidate_agent_key(spec: &ReviewerSpec) -> String {
     format!(
         "agent:{}|{}",
@@ -456,7 +496,11 @@ pub(super) async fn check_candidate_quota(
             return Ok(());
         }
     }
-    let Some(manager) = state.agent_runtime.manager_for_agent(&spec.agent).await else {
+    let Some(manager) = state
+        .agent_runtime
+        .request_manager_for_agent(&spec.agent)
+        .await
+    else {
         return Err((format!("agent `{}` is not connected", spec.agent), true));
     };
     if require_mcp
@@ -555,6 +599,16 @@ pub(super) async fn select_fallback_candidate(
 }
 
 fn pool_instruction_for(run: &Run) -> Option<String> {
+    if !run.state.worker_statuses.is_empty() {
+        let text = super::router::format_shepherd_lead_instruction(
+            &run.state.worker_statuses,
+            run.effective_reviewer().as_ref(),
+            &[],
+        );
+        if !text.is_empty() {
+            return Some(text);
+        }
+    }
     if let Some(ref rd) = run.state.route_decision {
         if !rd.candidates.is_empty() {
             let text = super::router::format_advisor_coordinator_instruction(
@@ -1013,10 +1067,11 @@ async fn reconcile_pipeline(
         .or_else(|| coder_root_task.cloned());
 
     let mut active_coder = run.effective_coder();
-    let max_failovers = if run.request.agent_pool.is_empty() {
+    let lead_pool_len = run.lead_failover_pool().len();
+    let max_failovers = if lead_pool_len == 0 {
         4
     } else {
-        run.request.agent_pool.len().min(6) as u8
+        lead_pool_len.min(6) as u8
     };
     let auto_failover = run.auto_failover_enabled();
     let requires_mcp = run.request.reviewer.is_none() && run.request.auto_review.is_none();
@@ -1085,7 +1140,7 @@ async fn reconcile_pipeline(
                 );
                 if let Some(next_coder) = select_fallback_candidate(
                     state,
-                    &run.request.agent_pool,
+                    run.lead_failover_pool(),
                     &run.state.exhausted_candidates,
                     Some(&active_coder.agent),
                     requires_mcp,
@@ -1361,14 +1416,11 @@ async fn reconcile_pipeline(
             run.state.mao_phase = "approved".into();
             run.state.accepted = true;
             run.state.verdict = Some("model_led".into());
-            run.state.review_summary = Some(
-                "Completed by Lead Model (model-led orchestration; use Ask Advisor anytime for a second opinion)."
-                    .into(),
-            );
+            run.state.review_summary = None;
             run.state.steps.push(PipelineStep {
                 kind: "verdict".into(),
                 round,
-                title: "Completed by Lead Model".into(),
+                title: "Completed by Shepherd".into(),
                 detail: concise_excerpt(&coder_summary, 220),
                 status: "completed".into(),
                 asid: coder_asid,
@@ -1516,7 +1568,7 @@ async fn reconcile_pipeline(
                     );
                     if let Some(next_rev) = select_fallback_candidate(
                         state,
-                        &run.request.agent_pool,
+                        run.lead_failover_pool(),
                         &run.state.exhausted_candidates,
                         Some(&active_coder.agent),
                         false,
@@ -1626,7 +1678,7 @@ async fn reconcile_pipeline(
                     mark_candidate_exhausted(&mut run.state.exhausted_candidates, &rev_spec, true);
                     if let Some(next_rev) = select_fallback_candidate(
                         state,
-                        &run.request.agent_pool,
+                        run.lead_failover_pool(),
                         &run.state.exhausted_candidates,
                         Some(&active_coder.agent),
                         false,
@@ -1701,6 +1753,14 @@ async fn reconcile_pipeline(
                     if let Some((_, asid)) = agent_asid(&task.binding) {
                         run.state.reviewer_asid = Some(asid);
                     }
+                    link_child_session(
+                        state,
+                        run.state.coder_asid.as_deref(),
+                        &rev_spec.agent,
+                        run.state.reviewer_asid.as_deref(),
+                        Some(&task.task_id),
+                    )
+                    .await;
                     run.state.reviewer_task_id = Some(task.task_id.clone());
                     run.state.steps.push(PipelineStep {
                         kind: "review".into(),
@@ -1931,7 +1991,7 @@ async fn reconcile_pipeline(
                             );
                             if let Some(next_rev) = select_fallback_candidate(
                                 state,
-                                &run.request.agent_pool,
+                                run.lead_failover_pool(),
                                 &run.state.exhausted_candidates,
                                 Some(&active_coder.agent),
                                 false,
@@ -2166,9 +2226,11 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
             "auto_review": run.auto_review_enabled(),
             "failover_count": run.state.failover_count,
             "skip_review": run.state.skip_review,
+            "shepherd_pool": run.request.shepherd_pool,
             "agent_pool": run.request.agent_pool,
             "route_decision": run.state.route_decision,
             "candidate_statuses": candidates,
+            "worker_statuses": run.state.worker_statuses,
             "exhausted_candidates": run.state.exhausted_candidates,
             "coder": {
                 "agent": eff_coder.agent,
@@ -2269,9 +2331,11 @@ async fn view(state: &AppState, run: Run) -> ApiResult<Json<Value>> {
         "auto_review": run.auto_review_enabled(),
         "failover_count": run.state.failover_count,
         "skip_review": run.state.skip_review,
+        "shepherd_pool": run.request.shepherd_pool,
         "agent_pool": run.request.agent_pool,
         "route_decision": run.state.route_decision,
         "candidate_statuses": candidates,
+        "worker_statuses": run.state.worker_statuses,
         "exhausted_candidates": run.state.exhausted_candidates,
         "coder": {
             "agent": eff_coder.agent,
@@ -2332,13 +2396,17 @@ async fn start(
             && rev.variant.as_deref().is_none_or(valid_name)
             && rev.machine.as_deref().is_none_or(valid_name)
     });
-    let pool_valid = request.agent_pool.len() <= 12
-        && request.agent_pool.iter().all(|item| {
-            valid_name(&item.agent)
-                && item.model.as_deref().is_none_or(valid_name)
-                && item.variant.as_deref().is_none_or(valid_name)
-                && item.machine.as_deref().is_none_or(valid_name)
-        });
+    let valid_pool_slice = |slice: &[ReviewerSpec]| {
+        slice.len() <= 12
+            && slice.iter().all(|item| {
+                valid_name(&item.agent)
+                    && item.model.as_deref().is_none_or(valid_name)
+                    && item.variant.as_deref().is_none_or(valid_name)
+                    && item.machine.as_deref().is_none_or(valid_name)
+            })
+    };
+    let pool_valid =
+        valid_pool_slice(&request.shepherd_pool) && valid_pool_slice(&request.agent_pool);
     let rounds_valid = request
         .max_review_rounds
         .is_none_or(|rounds| (1..=5).contains(&rounds));
@@ -2380,13 +2448,18 @@ async fn start(
         .to_string_lossy()
         .into_owned();
     let requires_mcp = request.reviewer.is_none() && request.auto_review.is_none();
+    let lead_pool = if !request.shepherd_pool.is_empty() {
+        &request.shepherd_pool
+    } else {
+        &request.agent_pool
+    };
     let auto_failover = request
         .auto_failover
-        .unwrap_or(!request.agent_pool.is_empty());
-    let start_max_failovers = if request.agent_pool.is_empty() {
+        .unwrap_or(!request.shepherd_pool.is_empty() || !request.agent_pool.is_empty());
+    let start_max_failovers = if lead_pool.is_empty() {
         4usize
     } else {
-        request.agent_pool.len().min(6)
+        lead_pool.len().min(6)
     };
     let primary_coder = ReviewerSpec {
         agent: request.coordinator.clone(),
@@ -2462,7 +2535,7 @@ async fn start(
     if !switched && is_self_machine(&state, coder_target_machine.as_deref()) {
         let manager = state
             .agent_runtime
-            .manager_for_agent(&effective_coder.agent)
+            .request_manager_for_agent(&effective_coder.agent)
             .await;
         if manager.is_none()
             || (requires_mcp
@@ -2628,17 +2701,20 @@ async fn start(
             }
         }
     }
-    // Deliver a compact (~35-60 token) invisible Advisor/Coordinator hint ONCE
-    // before turn 1 of a non-trivial session (never re-inject on warm follow-ups or lightweight Q&A).
+    let worker_statuses = super::router::probe_worker_pool(&state, &run.request).await;
+    run.state.worker_statuses = worker_statuses.clone();
+    // Deliver a compact Turn-1 Shepherd Lead briefing with live Worker Pool quota %
+    // and `tasks.send` stateful worker communication instructions (never re-injected on warm follow-ups).
     let extra_pool_inst = if !already_briefed
         && !decision.skip_review
         && (run.request.reviewer.is_some() || run.request.auto_review == Some(false))
         && (!run.request.agent_pool.is_empty()
-            || decision.candidates.len() >= 2
+            || !run.request.shepherd_pool.is_empty()
+            || worker_statuses.len() >= 2
             || !online_peer_names.is_empty())
     {
-        let inst = super::router::format_advisor_coordinator_instruction_with_peers(
-            &decision.candidates,
+        let inst = super::router::format_shepherd_lead_instruction(
+            &worker_statuses,
             run.effective_reviewer().as_ref(),
             &online_peer_names,
         );
@@ -2685,7 +2761,7 @@ async fn start(
             mark_candidate_exhausted(&mut run.state.exhausted_candidates, &effective_coder, true);
             if let Some(fallback) = select_fallback_candidate(
                 &state,
-                &request.agent_pool,
+                run.lead_failover_pool(),
                 &run.state.exhausted_candidates,
                 Some(&effective_coder.agent),
                 requires_mcp,
@@ -2829,6 +2905,8 @@ struct AuditStartBody {
     #[serde(default)]
     max_review_rounds: Option<u8>,
     #[serde(default)]
+    shepherd_pool: Vec<ReviewerSpec>,
+    #[serde(default)]
     agent_pool: Vec<ReviewerSpec>,
     #[serde(default)]
     auto_failover: Option<bool>,
@@ -2895,7 +2973,7 @@ async fn dispatch_on_demand_review(
         Some(spec) => spec,
         None => select_fallback_candidate(
             state,
-            &run.request.agent_pool,
+            run.lead_failover_pool(),
             &run.state.exhausted_candidates,
             Some(&active_coder.agent),
             false,
@@ -2910,10 +2988,11 @@ async fn dispatch_on_demand_review(
         })?,
     };
     let auto_failover = run.auto_failover_enabled();
-    let max_failovers = if run.request.agent_pool.is_empty() {
+    let lead_pool_len = run.lead_failover_pool().len();
+    let max_failovers = if lead_pool_len == 0 {
         4
     } else {
-        run.request.agent_pool.len().min(6) as u8
+        lead_pool_len.min(6) as u8
     };
     let now = now_ms();
     let round = run.state.round.max(1);
@@ -2926,7 +3005,7 @@ async fn dispatch_on_demand_review(
             mark_candidate_exhausted(&mut run.state.exhausted_candidates, &rev_spec, agent_wide);
             if let Some(next_rev) = select_fallback_candidate(
                 state,
-                &run.request.agent_pool,
+                run.lead_failover_pool(),
                 &run.state.exhausted_candidates,
                 Some(&active_coder.agent),
                 false,
@@ -3090,6 +3169,14 @@ async fn dispatch_on_demand_review(
     if let Some((_, asid)) = agent_asid(&task.binding) {
         run.state.reviewer_asid = Some(asid);
     }
+    link_child_session(
+        state,
+        run.state.coder_asid.as_deref(),
+        &rev_spec.agent,
+        run.state.reviewer_asid.as_deref(),
+        Some(&task.task_id),
+    )
+    .await;
     run.state.reviewer_task_id = Some(task.task_id.clone());
     run.state.mao_phase = "reviewing".into();
     run.state.steps.push(PipelineStep {
@@ -3134,13 +3221,16 @@ async fn start_audit(
             && rev.variant.as_deref().is_none_or(valid_name)
             && rev.machine.as_deref().is_none_or(valid_name)
     });
-    let pool_valid = req.agent_pool.len() <= 12
-        && req.agent_pool.iter().all(|item| {
-            valid_name(&item.agent)
-                && item.model.as_deref().is_none_or(valid_name)
-                && item.variant.as_deref().is_none_or(valid_name)
-                && item.machine.as_deref().is_none_or(valid_name)
-        });
+    let valid_pool_slice = |slice: &[ReviewerSpec]| {
+        slice.len() <= 12
+            && slice.iter().all(|item| {
+                valid_name(&item.agent)
+                    && item.model.as_deref().is_none_or(valid_name)
+                    && item.variant.as_deref().is_none_or(valid_name)
+                    && item.machine.as_deref().is_none_or(valid_name)
+            })
+    };
+    let pool_valid = valid_pool_slice(&req.shepherd_pool) && valid_pool_slice(&req.agent_pool);
     if !valid_name(&req.client_ref)
         || !valid_name(&req.coordinator)
         || req.model.as_deref().is_some_and(|v| !valid_name(v))
@@ -3221,6 +3311,7 @@ async fn start_audit(
         mentions: Vec::new(),
         machine: None,
         auto_approve: Some(true),
+        shepherd_pool: req.shepherd_pool,
         agent_pool: req.agent_pool,
         auto_failover: Some(req.auto_failover.unwrap_or(true)),
         auto_review: Some(false),
@@ -3438,6 +3529,14 @@ async fn ask_advisor(
     if let Some((_, asid)) = agent_asid(&delegated.binding) {
         run.state.advisor_asid = Some(asid);
     }
+    link_child_session(
+        &state,
+        run.state.coder_asid.as_deref(),
+        &advisor_spec.agent,
+        run.state.advisor_asid.as_deref(),
+        Some(&delegated.task_id),
+    )
+    .await;
     run.state.advisor_agent = Some(advisor_spec.agent.clone());
     run.state.advisor_task_id = Some(delegated.task_id.clone());
     run.state.steps.push(PipelineStep {

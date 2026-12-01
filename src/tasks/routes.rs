@@ -42,6 +42,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
         .route("/api/tasks/{id}", get(read).delete(delete))
         .route("/api/tasks/{id}/cancel", post(cancel))
         .route("/api/tasks/{id}/complete", post(complete))
+        .route("/api/tasks/{id}/send", post(send_message))
 }
 
 fn invalid_request() -> (StatusCode, Json<Value>) {
@@ -75,6 +76,9 @@ fn failed(error: TaskError) -> (StatusCode, Json<Value>) {
     match error {
         TaskError::NotFound | TaskError::NotYours => {
             api_error(StatusCode::NOT_FOUND, "task_not_found", "Task not found")
+        }
+        TaskError::InvalidRequest(why) => {
+            api_error(StatusCode::BAD_REQUEST, "invalid_request", &why)
         }
         error => {
             tracing::warn!(%error, "task request failed");
@@ -680,6 +684,37 @@ async fn cancel(
         .cancel(&state, &by, &TaskId(id))
         .await
         .map_err(failed)?;
+    Ok(Json(json!(task)))
+}
+
+#[derive(Debug, Default, Deserialize)]
+struct SendTaskBody {
+    #[serde(default)]
+    message: String,
+    #[serde(default)]
+    delivery: Option<String>,
+}
+
+async fn send_message(
+    State(state): State<AppState>,
+    headers: HeaderMap,
+    Path(id): Path<String>,
+    body: Result<Json<SendTaskBody>, JsonRejection>,
+) -> ApiResult<Json<Value>> {
+    let by = caller_principal(&require_device_or_peer(&state, &headers)?);
+    let Json(body) = body.map_err(|_| invalid_request())?;
+    let task = state
+        .tasks
+        .send_to_task(
+            &state,
+            &by,
+            false,
+            &TaskId(id),
+            &body.message,
+            body.delivery.as_deref(),
+        )
+        .await
+        .map_err(create_failed)?;
     Ok(Json(json!(task)))
 }
 

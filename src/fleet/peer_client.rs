@@ -613,6 +613,21 @@ impl PeerClient {
         remote(self.json(Method::POST, &path, Some(&json!({}))).await?)
     }
 
+    /// `POST /api/tasks/{id}/send`: steer or resume a delegated peer session.
+    pub(crate) async fn send_task(
+        &self,
+        id: &str,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<RemoteTask, PeerError> {
+        let path = format!("/api/tasks/{}/send", path_segment(id)?);
+        let mut body = json!({ "message": message });
+        if let Some(d) = delivery {
+            body["delivery"] = json!(d);
+        }
+        remote(self.json(Method::POST, &path, Some(&body)).await?)
+    }
+
     /// `GET /api/ws`, then `{"t":"subscribe_tasks"}`: answers once B has
     /// confirmed the subscription, so no change after this returns is missed.
     /// What changed before it is the feed's first item, a `Resync`.

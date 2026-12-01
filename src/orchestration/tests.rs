@@ -36,6 +36,7 @@ fn request() -> Start {
         mentions: vec![],
         machine: None,
         auto_approve: None,
+        shepherd_pool: vec![],
         agent_pool: vec![],
         auto_failover: None,
         auto_review: None,
@@ -580,16 +581,41 @@ fn extract_timeline_evidence_captures_mcp_and_tool_file_changes() {
     super::merge_changed_files(
         "/remote",
         &mut merged,
-        vec![super::ChangedFile {
-            path: String::new(),
-            additions: 99,
-            deletions: 99,
-        }],
+        vec![
+            super::ChangedFile {
+                path: String::new(),
+                additions: 99,
+                deletions: 99,
+            },
+            super::ChangedFile {
+                path: "/home/ryu/.gemini/antigravity-cli/brain/abc/scratch/e2e.py".into(),
+                additions: 492,
+                deletions: 20,
+            },
+            super::ChangedFile {
+                path: "/tmp/throwaway.py".into(),
+                additions: 10,
+                deletions: 0,
+            },
+        ],
     );
     assert_eq!(merged.len(), 1);
     assert_eq!(merged[0].path, "repo/app.ts");
     assert_eq!(merged[0].additions, 4);
     assert_eq!(merged[0].deletions, 1);
+
+    let mut tmp_repo_files = Vec::new();
+    super::merge_changed_files(
+        "/tmp/isolated-worktree",
+        &mut tmp_repo_files,
+        vec![super::ChangedFile {
+            path: "/tmp/isolated-worktree/src/main.rs".into(),
+            additions: 12,
+            deletions: 2,
+        }],
+    );
+    assert_eq!(tmp_repo_files.len(), 1);
+    assert_eq!(tmp_repo_files[0].path, "src/main.rs");
     assert!(summary.contains("Session Tool & MCP Execution Evidence"));
     assert!(summary.contains("muqun_tasks_delegate"));
     assert!(summary.contains("remoteReady"));
@@ -1243,8 +1269,8 @@ async fn pool_instruction_reaches_coder_on_turn_one_and_failover_skips_same_agen
         let turn1_prompts = claude_prompts.lock().unwrap();
         assert_eq!(turn1_prompts.len(), 1);
         assert!(
-            turn1_prompts[0].contains("Lead Advisor mode"),
-            "expected turn 1 prompt to carry compact Lead Advisor instruction: {}",
+            turn1_prompts[0].contains("Shepherd Lead mode"),
+            "expected turn 1 prompt to carry Shepherd Lead instruction: {}",
             turn1_prompts[0]
         );
     }
@@ -2111,4 +2137,256 @@ async fn on_demand_audit_reviews_existing_session_and_pauses_findings_for_user_r
     assert_eq!(reworked["mao_phase"], "coding");
     assert_eq!(claude_prompts.lock().unwrap().len(), 1);
     assert!(claude_prompts.lock().unwrap()[0].contains("service.rs:1"));
+}
+
+#[tokio::test]
+async fn dual_tier_shepherd_pool_rotates_within_strong_tier_and_injects_worker_quota_briefing() {
+    use crate::agents::domain::account_limits::{AccountLimit, AccountLimitWindow, AccountLimits};
+
+    let state = state();
+    let mut claude = FakeAgent::new("claude").with_sessions(&[("claude_lead", 1)]);
+    claude.account_limits = Some(AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(false),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "weekly".into(),
+            name: Some("7-day".into()),
+            plan_type: None,
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            limit_reached_reason: Some("quota_exhausted".into()),
+            windows: vec![AccountLimitWindow {
+                id: "7d".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(100.0),
+                limit: Some(100.0),
+                remaining: Some(0.0),
+                window_duration_minutes: Some(10_080),
+                resets_at_ms: None,
+            }],
+        }],
+    });
+    let mut codex = FakeAgent::new("codex").with_sessions(&[("codex_lead", 1)]);
+    codex.account_limits = Some(AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "5h".into(),
+            name: None,
+            plan_type: None,
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            limit_reached_reason: None,
+            windows: vec![AccountLimitWindow {
+                id: "5h".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(25.0),
+                limit: Some(100.0),
+                remaining: Some(75.0),
+                window_duration_minutes: Some(300),
+                resets_at_ms: None,
+            }],
+        }],
+    });
+    let mut opencode = FakeAgent::new("opencode").with_sessions(&[("worker_fast", 1)]);
+    opencode.account_limits = Some(AccountLimits {
+        status: "available",
+        reason: None,
+        observed_at_ms: 1,
+        ordinary_usage_allowed: Some(true),
+        reset_credits: None,
+        limits: vec![AccountLimit {
+            id: "monthly".into(),
+            name: None,
+            plan_type: None,
+            model_id: None,
+            credits: None,
+            individual_limit: None,
+            spend_control_reached: None,
+            limit_reached_reason: None,
+            windows: vec![AccountLimitWindow {
+                id: "m".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(15.0),
+                limit: Some(100.0),
+                remaining: Some(85.0),
+                window_duration_minutes: Some(43_200),
+                resets_at_ms: None,
+            }],
+        }],
+    });
+
+    let codex_prompts = codex.prompts.clone();
+    let opencode_prompts = opencode.prompts.clone();
+    state.agent_runtime.attach_for_test(claude.manager()).await;
+    state.agent_runtime.attach_for_test(codex.manager()).await;
+    state
+        .agent_runtime
+        .attach_for_test(opencode.manager())
+        .await;
+
+    let mut req = request();
+    req.client_ref = "shepherd-dual-pool-1".into();
+    req.goal = "Implement feature X and verify tests".into();
+    req.coordinator = "claude".into();
+    req.auto_review = Some(false);
+    req.shepherd_pool = vec![
+        ReviewerSpec {
+            agent: "claude".into(),
+            model: Some("claude-opus-4-7".into()),
+            variant: None,
+            machine: None,
+        },
+        ReviewerSpec {
+            agent: "codex".into(),
+            model: Some("openai/gpt-6.2-astra".into()),
+            variant: Some("high".into()),
+            machine: None,
+        },
+    ];
+    req.agent_pool = vec![ReviewerSpec {
+        agent: "opencode".into(),
+        model: Some("deepseek/deepseek-flash".into()),
+        variant: None,
+        machine: None,
+    }];
+
+    let (status, started) = call(&state, "token", "POST", "/api/orchestrations", json!(req)).await;
+    assert_eq!(status, StatusCode::OK, "{started}");
+    // Exhausted claude must rotate ONLY within shepherd_pool -> codex (NOT opencode worker!)
+    assert_eq!(started["coder"]["agent"], "codex");
+    assert_eq!(started["coder"]["model"], "openai/gpt-6.2-astra");
+    assert_eq!(started["failover_count"], 1);
+    assert!(
+        opencode_prompts.lock().unwrap().is_empty(),
+        "fast worker pool must not be promoted to Shepherd Lead"
+    );
+    let sent = codex_prompts.lock().unwrap();
+    assert_eq!(sent.len(), 1);
+    assert!(
+        sent[0].contains("Shepherd Lead mode")
+            && sent[0].contains("opencode (deepseek/deepseek-flash) [85%]")
+            && sent[0].contains("tasks.send"),
+        "Shepherd Lead Turn 1 must receive live Worker Pool quota % and tasks.send guidance: {}",
+        sent[0]
+    );
+}
+
+#[tokio::test]
+async fn tasks_send_steers_active_worker_and_resumes_settled_warm_worker_session() {
+    let state = state();
+    let now = crate::tasks::domain::now_ms();
+    let mut worker = FakeAgent::new("codex").with_sessions(&[("worker_warm_s1", now)]);
+    worker.sessions[0].status = crate::agents::AgentSessionStatus::Busy;
+    let prompts = worker.prompts.clone();
+    let deliveries = worker.deliveries.clone();
+    state.agent_runtime.attach_for_test(worker.manager()).await;
+
+    let by = TaskPrincipal {
+        kind: PrincipalKind::Device,
+        id: "owner".into(),
+    };
+    let tid = TaskId("t_worker_comm_00001".into());
+    let task_store = SqliteTaskStore::new(state.db.clone());
+    task_store
+        .insert(&Task {
+            id: tid.clone(),
+            kind: TaskKind::Delegation,
+            goal: "Build initial parser module".into(),
+            cwd: Some(std::env::temp_dir().to_string_lossy().into_owned()),
+            binding: TaskBinding::AgentSession {
+                agent_id: "codex".into(),
+                asid: "worker_warm_s1".into(),
+            },
+            state: TaskState::Working,
+            summary: None,
+            exit_code: None,
+            created_by: by.clone(),
+            created_ms: now,
+            updated_ms: now,
+            seq: 0,
+            parent: None,
+            origin: TaskOrigin::Agent,
+            label: Some("worker".into()),
+            requester_name: None,
+            session_title: Some("Parser worker".into()),
+            mentions: vec![],
+            client_ref: None,
+            requester_server_id: None,
+            reopened_ms: None,
+            reopen_count: 0,
+        })
+        .await
+        .unwrap();
+
+    // 1. Mid-turn steering while worker is actively running (`Working`).
+    let steered = state
+        .tasks
+        .send_to_task(
+            &state,
+            &by,
+            true,
+            &tid,
+            "User added requirement: support UTF-8 BOM at start of file.",
+            Some("steer"),
+        )
+        .await
+        .unwrap();
+    assert_eq!(steered.state, TaskState::Working);
+    assert_eq!(prompts.lock().unwrap().len(), 1);
+    assert!(prompts.lock().unwrap()[0].contains("UTF-8 BOM"));
+    assert_eq!(
+        deliveries.lock().unwrap().first().cloned().flatten(),
+        Some("steer".to_string())
+    );
+
+    // 2. Settle worker (`Done`), then send review rework instructions via `send_to_task` -> reopens warm session!
+    task_store
+        .transition(
+            &tid,
+            crate::tasks::domain::TaskChange {
+                reopen: false,
+                reopen_count: None,
+                reopened_ms: None,
+                expected_seq: None,
+                to: TaskState::Done,
+                source: "test".into(),
+                note: None,
+                summary: Some("Parser complete".into()),
+                exit_code: Some(0),
+                binding: None,
+                session_title: None,
+            },
+        )
+        .await
+        .unwrap();
+
+    let resumed = state
+        .tasks
+        .send_to_task(
+            &state,
+            &by,
+            true,
+            &tid,
+            "Shepherd Review: handle empty slice in parse_header without panicking.",
+            None,
+        )
+        .await
+        .unwrap();
+    assert_eq!(resumed.state, TaskState::Working);
+    assert_eq!(prompts.lock().unwrap().len(), 2);
+    assert!(prompts.lock().unwrap()[1].contains("parse_header"));
 }

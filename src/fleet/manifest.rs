@@ -72,6 +72,8 @@ pub(crate) struct CompactAgent {
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_health: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub quota_remaining_pct: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub quota_note: Option<String>,
 }
 
@@ -119,6 +121,7 @@ impl Manifest {
                         status: agent.status,
                         version: agent.version,
                         quota_health: None,
+                        quota_remaining_pct: None,
                         quota_note: None,
                     }
                 })
@@ -203,6 +206,9 @@ pub(crate) fn compact_json(full: Value) -> Value {
             }
             if agent["quotaHealth"].is_string() {
                 compact["quotaHealth"] = scalar(&agent["quotaHealth"]);
+            }
+            if agent["quotaRemainingPct"].is_number() {
+                compact["quotaRemainingPct"] = scalar(&agent["quotaRemainingPct"]);
             }
             if agent["quotaNote"].is_string() {
                 compact["quotaNote"] = scalar(&agent["quotaNote"]);
@@ -607,20 +613,35 @@ impl FleetService {
                 ) {
                     continue;
                 }
-                if let Some(manager) = state.agent_runtime.manager_for_agent(&agent.id).await {
+                if let Some(manager) = state
+                    .agent_runtime
+                    .request_manager_for_agent(&agent.id)
+                    .await
+                {
                     if let Ok(Ok(limits)) = tokio::time::timeout(
-                        Duration::from_millis(400),
-                        manager.agent().account_limits(),
+                        Duration::from_millis(1200),
+                        manager.account_limits(false),
                     )
                     .await
                     {
-                        if let Some((reason, _)) =
-                            crate::orchestration::is_account_limits_exhausted(&limits, None)
-                        {
-                            agent.quota_health = Some("exhausted".into());
-                            agent.quota_note = Some(reason);
-                        } else {
-                            agent.quota_health = Some("healthy".into());
+                        if limits.status == "available" {
+                            let rem_pct = crate::orchestration::account_limits_min_remaining_pct(
+                                &limits, None,
+                            )
+                            .map(|p| (p * 10.0).round() / 10.0);
+                            agent.quota_remaining_pct = rem_pct;
+                            if let Some((reason, _)) =
+                                crate::orchestration::is_account_limits_exhausted(&limits, None)
+                            {
+                                agent.quota_health = Some("exhausted".into());
+                                agent.quota_note = Some(reason);
+                            } else if rem_pct.is_some_and(|p| p < 10.0) {
+                                agent.quota_health = Some("low".into());
+                                agent.quota_note =
+                                    rem_pct.map(|p| format!("{p:.1}% quota remaining"));
+                            } else {
+                                agent.quota_health = Some("healthy".into());
+                            }
                         }
                     }
                 }

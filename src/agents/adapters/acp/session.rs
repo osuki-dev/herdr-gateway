@@ -190,6 +190,19 @@ pub trait AcpProvider: Send + Sync + 'static {
     }
     fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
     fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
+    /// Whether an error notice proves this ACP child's in-memory model catalog
+    /// lost the session's active model mapping (for example `agy acp`'s
+    /// `unknown model key MODEL_PLACEHOLDER_M*: model not found` after a failed
+    /// background `fetchAvailableModels` refresh), requiring the child process
+    /// to be parked and reloaded cleanly before the next turn.
+    fn is_poisoned_model_catalog_notice(_update: &Value) -> bool {
+        false
+    }
+    /// Optional provider-specific clarification of a cryptic native notice
+    /// before it is projected onto the user-facing timeline.
+    fn rewrite_notice(_update: &Value) -> Option<Value> {
+        None
+    }
     fn observe_turn_end(_store: &ObservedLimitsStore) {}
     fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
     fn account_limits<'a>(
@@ -632,6 +645,7 @@ struct Session {
     state: Mutex<SessionState>,
     busy: AtomicBool,
     connected: AtomicBool,
+    catalog_poisoned: AtomicBool,
     completions: mpsc::UnboundedSender<Result<Value, String>>,
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
@@ -2743,7 +2757,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             let _mutation = self.mutations.lock().await;
             if let Some(session) = self.retained(id) {
                 let retirement = session.retirement.lock().await;
-                if session.connected.load(Ordering::Acquire) {
+                if session.connected.load(Ordering::Acquire)
+                    && !session.catalog_poisoned.load(Ordering::Acquire)
+                {
                     if reserve_prompt
                         && session
                             .busy
@@ -3356,6 +3372,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             connected: AtomicBool::new(true),
+            catalog_poisoned: AtomicBool::new(false),
             completions,
             prompt_capabilities: PromptCapabilities {
                 images: capabilities
@@ -3647,7 +3664,12 @@ impl<P: AcpProvider> AcpDriver<P> {
             Some("usage_update") => {
                 P::observe_usage_update(&session.limits_store, &params["update"])
             }
-            Some("notice") => P::observe_notice(&session.limits_store, &params["update"]),
+            Some("notice") => {
+                P::observe_notice(&session.limits_store, &params["update"]);
+                if P::is_poisoned_model_catalog_notice(&params["update"]) {
+                    session.catalog_poisoned.store(true, Ordering::Release);
+                }
+            }
             _ => {}
         }
         if session.busy.load(Ordering::Acquire)
@@ -3660,7 +3682,13 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         let old_info = state.info.clone();
         let old_commands = state.catalog.commands.clone();
-        let reduced = Self::reduce(&mut state, &params["update"]);
+        let rewritten_notice = (params["update"]["sessionUpdate"].as_str() == Some("notice"))
+            .then(|| P::rewrite_notice(&params["update"]))
+            .flatten();
+        let reduced = Self::reduce(
+            &mut state,
+            rewritten_notice.as_ref().unwrap_or(&params["update"]),
+        );
         // A switch made inside the agent (Claude Code's `/model` typed as a
         // prompt) is the session's selection as much as one made here.
         if let (Ok(_), Some(db), Some(model)) = (&reduced, &session.store, &state.info.model) {
@@ -4988,11 +5016,30 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 }
                             } else { None };
                         }
-                        // Only a turn that ended normally sends what waits behind it.
-                        let id = session.state.lock().await.info.asid.0.clone();
-                        let next = (status == AgentSessionStatus::Idle).then(|| session.queue().next(&id).cloned()).flatten();
+                        // Only a turn that ended normally on a healthy catalog sends what waits behind it.
+                        let poisoned = session.catalog_poisoned.load(Ordering::Acquire);
+                        let (id, can_recycle_poisoned) = {
+                            let state = session.state.lock().await;
+                            (
+                                state.info.asid.0.clone(),
+                                poisoned
+                                    && !state.background_work
+                                    && state.permissions.is_empty()
+                                    && state.forms.is_empty(),
+                            )
+                        };
+                        let next = (status == AgentSessionStatus::Idle && !poisoned)
+                            .then(|| session.queue().next(&id).cloned())
+                            .flatten();
                         let Some(item) = next else {
                             session.busy.store(false, Ordering::Release);
+                            if can_recycle_poisoned && session.queue().next(&id).is_none() {
+                                (dormant_kind, ended) = (
+                                    DormantKind::Parked,
+                                    "ACP session process recycled after upstream model catalog refresh lost active model key",
+                                );
+                                break;
+                            }
                             continue;
                         };
                         // `busy` stays held: the next turn takes it over.

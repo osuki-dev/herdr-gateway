@@ -45,6 +45,22 @@ impl AcpProvider for AntigravityProvider {
     fn observe_notice(store: &ObservedLimitsStore, update: &Value) {
         observe_quota_text_from_notice(store, update, crate::tasks::domain::now_ms());
     }
+    fn is_poisoned_model_catalog_notice(update: &Value) -> bool {
+        extract_missing_placeholder_model_key(update).is_some()
+    }
+    fn rewrite_notice(update: &Value) -> Option<Value> {
+        let key = extract_missing_placeholder_model_key(update)?;
+        let mut rewritten = update.clone();
+        if let Some(obj) = rewritten.as_object_mut() {
+            obj.insert(
+                "title".into(),
+                Value::String(format!(
+                    "Antigravity temporarily lost the active model mapping during a background catalog refresh ({key}). Muqun has reset the Antigravity worker — send your message again to continue."
+                )),
+            );
+        }
+        Some(rewritten)
+    }
     fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
         let now = crate::tasks::domain::now_ms();
         for text in [
@@ -188,6 +204,20 @@ pub(crate) fn safe_error_message(error: &Value) -> Option<&'static str> {
         | (Some(-32800), Some("Sign-in was cancelled.")) => Some(NOT_SIGNED_IN),
         _ => None,
     }
+}
+
+fn extract_missing_placeholder_model_key(update: &Value) -> Option<String> {
+    let title = update.get("title").and_then(Value::as_str)?;
+    let lower = title.to_ascii_lowercase();
+    if !lower.contains("unknown model key") || !lower.contains("model not found") {
+        return None;
+    }
+    for token in title.split(|c: char| !(c.is_ascii_alphanumeric() || c == '_' || c == '-')) {
+        if token.starts_with("MODEL_PLACEHOLDER_") && token.len() <= 64 {
+            return Some(token.to_owned());
+        }
+    }
+    Some("MODEL_PLACEHOLDER".to_owned())
 }
 
 pub(crate) fn parse_quota_reset_duration_ms(text: &str) -> Option<u64> {
@@ -478,5 +508,31 @@ mod tests {
         assert_eq!(usage.cache_read, Some(24524));
         assert_eq!(usage.reasoning, Some(80));
         assert_eq!(usage.cache_write, None);
+    }
+
+    #[test]
+    fn detects_and_rewrites_poisoned_model_placeholder_catalog_notices() {
+        let notice = serde_json::json!({
+            "sessionUpdate": "notice",
+            "severity": "error",
+            "title": "agent executor error: generating and executing: unknown model key MODEL_PLACEHOLDER_M427: model not found"
+        });
+        assert!(AntigravityProvider::is_poisoned_model_catalog_notice(
+            &notice
+        ));
+        let rewritten = AntigravityProvider::rewrite_notice(&notice).expect("rewritten notice");
+        let title = rewritten["title"].as_str().unwrap();
+        assert!(title.contains("MODEL_PLACEHOLDER_M427"));
+        assert!(title.contains("reset the Antigravity worker"));
+
+        let unrelated = serde_json::json!({
+            "sessionUpdate": "notice",
+            "severity": "error",
+            "title": "Quota reached. Resets in 10m."
+        });
+        assert!(!AntigravityProvider::is_poisoned_model_catalog_notice(
+            &unrelated
+        ));
+        assert!(AntigravityProvider::rewrite_notice(&unrelated).is_none());
     }
 }

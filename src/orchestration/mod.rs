@@ -263,6 +263,7 @@ pub fn is_quota_or_capacity_error(text: &str) -> bool {
         "at capacity",
         "try again later",
         "cooldown",
+        "unknown model key model_placeholder_",
         "额度",
         "配额",
         "限流",

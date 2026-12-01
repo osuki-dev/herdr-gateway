@@ -795,7 +795,7 @@ pub fn format_shepherd_lead_instruction(
         "Shepherd Lead mode — You are the Architect, Dispatcher & Reviewer. \
          Workers (live quota): [{}].{skip_note}{rev_note}{peers_note} \
          Handle trivial Q&A or small edits (<~30 lines) directly to save tokens. \
-         Delegate larger/noisy/remote coding to healthy Workers via tasks.delegate (retaining task_id; rotate to next healthy Worker if quota is exhausted or LOW). \
+         Delegate larger/noisy/remote coding to healthy Workers via tasks.delegate (passing the Worker's configured agent_id, model, and variant; omit mode unless verified; retain task_id and rotate to next healthy Worker if quota is exhausted or LOW). \
          Use tasks.send(task_id, message, delivery=\"steer\") to push mid-turn user requirement updates into an active Worker, and inspect git diff yourself before finishing — sending rework fixes to that same task_id via tasks.send.",
         healthy.join(", ")
     )

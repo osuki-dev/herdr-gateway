@@ -2390,3 +2390,103 @@ async fn tasks_send_steers_active_worker_and_resumes_settled_warm_worker_session
     assert_eq!(prompts.lock().unwrap().len(), 2);
     assert!(prompts.lock().unwrap()[1].contains("parse_header"));
 }
+
+#[tokio::test]
+async fn worker_pool_defaults_apply_model_and_effort_to_tasks_delegate() {
+    let state = state();
+    let mut req = request();
+    req.client_ref = "worker-pool-defaults-1".into();
+    req.goal = "Implement #968".into();
+    req.coordinator = "codex".into();
+    req.model = Some("openai/gpt-6.2-astra".into());
+    req.variant = Some("medium".into());
+    req.shepherd_pool = vec![ReviewerSpec {
+        agent: "codex".into(),
+        model: Some("openai/gpt-6.2-astra".into()),
+        variant: Some("medium".into()),
+        machine: None,
+    }];
+    req.agent_pool = vec![
+        ReviewerSpec {
+            agent: "codex".into(),
+            model: Some("openai/gpt-6.2-sol".into()),
+            variant: Some("xhigh".into()),
+            machine: None,
+        },
+        ReviewerSpec {
+            agent: "opencode".into(),
+            model: Some("opencode-go/deepseek-v4.1-flash".into()),
+            variant: Some("max".into()),
+            machine: None,
+        },
+    ];
+    let (mut run, _) = super::store::reserve(&state.db, "owner".into(), req)
+        .await
+        .unwrap();
+    run.state.coder_asid = Some("shepherd-asid-1".into());
+    run.state.worker_statuses = vec![
+        super::router::CandidateStatus {
+            spec: run.request.agent_pool[0].clone(),
+            health: "healthy".into(),
+            reason: None,
+            remaining_pct: Some(50),
+        },
+        super::router::CandidateStatus {
+            spec: run.request.agent_pool[1].clone(),
+            health: "healthy".into(),
+            reason: None,
+            remaining_pct: Some(80),
+        },
+    ];
+    super::store::save_state(&state.db, run.id.clone(), run.state.clone())
+        .await
+        .unwrap();
+
+    // 1. Omitting agent_id/model/variant inherits Worker #1 (Codex · GPT-6.2-Sol · xhigh).
+    let mut bare = crate::tasks::service::DelegateRequest {
+        goal: "Subtask A".into(),
+        ..Default::default()
+    };
+    super::apply_worker_pool_defaults(&state.db, Some("shepherd-asid-1"), None, &mut bare, false)
+        .await;
+    assert_eq!(bare.agent_id.as_deref(), Some("codex"));
+    assert_eq!(bare.model.as_deref(), Some("openai/gpt-6.2-sol"));
+    assert_eq!(bare.variant.as_deref(), Some("xhigh"));
+
+    // 2. Naming agent_id="opencode" without model/variant inherits OpenCode's configured model & effort.
+    let mut by_agent = crate::tasks::service::DelegateRequest {
+        goal: "Subtask B".into(),
+        agent_id: Some("opencode".into()),
+        ..Default::default()
+    };
+    super::apply_worker_pool_defaults(
+        &state.db,
+        Some("shepherd-asid-1"),
+        None,
+        &mut by_agent,
+        false,
+    )
+    .await;
+    assert_eq!(
+        by_agent.model.as_deref(),
+        Some("opencode-go/deepseek-v4.1-flash")
+    );
+    assert_eq!(by_agent.variant.as_deref(), Some("max"));
+
+    // 3. Naming bare model="gpt-6.2-sol" without variant inherits Worker #1's variant="xhigh".
+    let mut bare_model = crate::tasks::service::DelegateRequest {
+        goal: "Subtask C".into(),
+        agent_id: Some("codex".into()),
+        model: Some("gpt-6.2-sol".into()),
+        ..Default::default()
+    };
+    super::apply_worker_pool_defaults(
+        &state.db,
+        Some("shepherd-asid-1"),
+        None,
+        &mut bare_model,
+        false,
+    )
+    .await;
+    assert_eq!(bare_model.variant.as_deref(), Some("xhigh"));
+}

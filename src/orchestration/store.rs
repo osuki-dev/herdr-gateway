@@ -129,11 +129,49 @@ pub(super) async fn session_has_run(db: &SqliteStore, asid: &str) -> anyhow::Res
         let count: i64 = db.query_row(
             "SELECT COUNT(1) FROM orchestration_runs
              WHERE json_extract(state_json, '$.coder_asid') = ?1
-                OR json_extract(request, '$.session_id') = ?1",
+                OR json_extract(request, '$.session_id') = ?1
+                OR json_extract(request, '$.asid') = ?1",
             params![asid],
             |r| r.get(0),
         )?;
         Ok(count > 0)
+    })
+    .await
+}
+
+pub(crate) async fn latest_for_caller(
+    db: &SqliteStore,
+    asid: Option<&str>,
+    parent_task_id: Option<&str>,
+) -> anyhow::Result<Option<Run>> {
+    let asid = asid
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    let task_id = parent_task_id
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .map(str::to_owned);
+    if asid.is_none() && task_id.is_none() {
+        return Ok(None);
+    }
+    db.call(move |db| {
+        Ok(db
+            .query_row(
+                "SELECT id,owner,request,created_ms,task_id,state_json
+                 FROM orchestration_runs
+                 WHERE (?1 IS NOT NULL AND task_id = ?1)
+                    OR (?2 IS NOT NULL AND (
+                        json_extract(state_json, '$.coder_asid') = ?2
+                        OR json_extract(request, '$.session_id') = ?2
+                        OR json_extract(request, '$.asid') = ?2
+                    ))
+                 ORDER BY created_ms DESC, id DESC
+                 LIMIT 1",
+                params![task_id, asid],
+                row,
+            )
+            .optional()?)
     })
     .await
 }

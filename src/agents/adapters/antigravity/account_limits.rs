@@ -40,6 +40,26 @@ const CLOUDCODE_QUOTA_SUMMARY_URL: &str =
     "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
 const DAILY_CLOUDCODE_QUOTA_URL: &str =
     "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuota";
+const DAILY_CLOUDCODE_QUOTA_SUMMARY_URL: &str =
+    "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary";
+
+const SEVEN_DAYS_MS: u64 = 7 * 24 * 60 * 60 * 1000;
+const SLIDING_RESET_TOLERANCE_MS: u64 = 15 * 60 * 1000;
+
+/// Versioned Antigravity User-Agent matching the official language server.
+/// Cloud Code Assist gates `Gemini Models` in `retrieveUserQuotaSummary` on a
+/// versioned `antigravity/<semver>` User-Agent; bare `"antigravity"` drops the
+/// Gemini group and returns only 3P models.
+fn antigravity_user_agent() -> &'static str {
+    match (std::env::consts::OS, std::env::consts::ARCH) {
+        ("macos", "aarch64") => "antigravity/2.36.0 darwin/arm64",
+        ("macos", _) => "antigravity/2.36.0 darwin/amd64",
+        ("windows", "aarch64") => "antigravity/2.36.0 windows/arm64",
+        ("windows", _) => "antigravity/2.36.0 windows/amd64",
+        (_, "aarch64") => "antigravity/2.36.0 linux/arm64",
+        _ => "antigravity/2.36.0 linux/amd64",
+    }
+}
 
 #[cfg_attr(not(test), allow(dead_code))]
 #[derive(Clone, Default)]
@@ -50,6 +70,7 @@ pub(crate) struct TestOverrides {
     pub load_code_assist_url: Option<String>,
     pub quota_summary_url: Option<String>,
     pub daily_quota_url: Option<String>,
+    pub daily_quota_summary_url: Option<String>,
     pub now_ms: Option<u64>,
     pub file_only: bool,
 }
@@ -517,7 +538,7 @@ async fn fetch_get_json(http: &Client, url: &str, token: &str) -> FetchOutcome {
         .get(url)
         .bearer_auth(token)
         .header(reqwest::header::ACCEPT, "application/json")
-        .header(reqwest::header::USER_AGENT, "antigravity")
+        .header(reqwest::header::USER_AGENT, antigravity_user_agent())
         .send()
         .await
     {
@@ -533,7 +554,7 @@ async fn fetch_post_json(http: &Client, url: &str, token: &str, body: &Value) ->
         .bearer_auth(token)
         .header(reqwest::header::ACCEPT, "application/json")
         .header(reqwest::header::CONTENT_TYPE, "application/json")
-        .header(reqwest::header::USER_AGENT, "antigravity")
+        .header(reqwest::header::USER_AGENT, antigravity_user_agent())
         .json(body)
         .send()
         .await
@@ -993,11 +1014,86 @@ fn map_model_buckets_fallback(
     out
 }
 
+fn is_sliding_untouched_weekly(win: &AccountLimitWindow, now_ms: u64) -> bool {
+    if win.window_duration_minutes != Some(10_080) || win.remaining.unwrap_or(0.0) < 99.99 {
+        return false;
+    }
+    let Some(resets_at_ms) = win.resets_at_ms else {
+        return false;
+    };
+    let expected = now_ms.saturating_add(SEVEN_DAYS_MS);
+    resets_at_ms.abs_diff(expected) <= SLIDING_RESET_TOLERANCE_MS
+}
+
+/// Merge grouped 5-hour and weekly summary windows from
+/// `daily-cloudcode-pa` (`v1internal:retrieveUserQuotaSummary`) into projected
+/// limits whenever daily reports strictly higher consumption than prod `aicode`
+/// (or supplies windows/groups missing from prod). Returns the set of group IDs
+/// for which `daily_summary` provided an explicit weekly window.
+fn merge_daily_quota_summary(
+    limits: &mut Vec<AccountLimit>,
+    daily_summary: &Value,
+    plan_type: &Option<String>,
+    credits: &Option<Credits>,
+) -> std::collections::HashSet<String> {
+    let mut daily_weekly_groups = std::collections::HashSet::new();
+    let daily_groups = map_quota_summary_groups(daily_summary, &None, &None);
+    for mut dg in daily_groups {
+        if dg
+            .windows
+            .iter()
+            .any(|w| w.window_duration_minutes == Some(10_080))
+        {
+            daily_weekly_groups.insert(dg.id.clone());
+        }
+        if let Some(group) = limits.iter_mut().find(|l| l.id == dg.id) {
+            for dw in dg.windows {
+                let matching = group.windows.iter_mut().find(|ew| {
+                    match (ew.window_duration_minutes, dw.window_duration_minutes) {
+                        (Some(a), Some(b)) => a == b,
+                        _ => ew.id == dw.id,
+                    }
+                });
+                if let Some(ew) = matching {
+                    if let Some(daily_rem) = dw.remaining {
+                        let existing = ew.remaining.unwrap_or(100.0);
+                        if daily_rem + 0.01 < existing {
+                            ew.remaining = Some(daily_rem);
+                            ew.used = dw.used;
+                            if dw.resets_at_ms.is_some() {
+                                ew.resets_at_ms = dw.resets_at_ms;
+                            }
+                        }
+                    }
+                } else {
+                    group.windows.push(dw);
+                    group.windows.sort_by_key(window_order_rank);
+                }
+            }
+            if windows_exhausted(&group.windows) {
+                group.limit_reached_reason = Some("quota_exhausted".into());
+            }
+        } else {
+            if limits.is_empty() {
+                dg.plan_type = plan_type.clone();
+                dg.credits = credits.clone();
+            }
+            limits.push(dg);
+        }
+    }
+    daily_weekly_groups
+}
+
 /// Merge live 5-hour model-bucket consumption from `daily-cloudcode-pa` into
 /// projected limits when it reports strictly higher consumption than the prod
 /// `aicode` summary (for example when `agy` runs against `daily-cloudcode-pa`
 /// while prod `aicode` stays at an untouched 100%).
-fn merge_daily_model_buckets(limits: &mut [AccountLimit], daily_quota: &Value) {
+fn merge_daily_model_buckets(
+    limits: &mut [AccountLimit],
+    daily_quota: &Value,
+    daily_weekly_groups: &std::collections::HashSet<String>,
+    now_ms: u64,
+) {
     let (gemini_min, third_party_min) = aggregate_model_buckets(daily_quota);
     for (group_id, entry) in [
         ("antigravity-gemini", gemini_min),
@@ -1011,6 +1107,7 @@ fn merge_daily_model_buckets(limits: &mut [AccountLimit], daily_quota: &Value) {
         let Some(group) = limits.iter_mut().find(|l| l.id == group_id) else {
             continue;
         };
+        let mut overrode_untouched_prod_5h = false;
         if let Some(win) = group
             .windows
             .iter_mut()
@@ -1018,6 +1115,9 @@ fn merge_daily_model_buckets(limits: &mut [AccountLimit], daily_quota: &Value) {
         {
             let existing = win.remaining.unwrap_or(100.0);
             if remaining + 0.01 < existing {
+                if existing >= 99.99 {
+                    overrode_untouched_prod_5h = true;
+                }
                 win.remaining = Some(remaining);
                 win.used = Some(used);
                 if resets_at_ms.is_some() {
@@ -1025,6 +1125,7 @@ fn merge_daily_model_buckets(limits: &mut [AccountLimit], daily_quota: &Value) {
                 }
             }
         } else if remaining < 99.99 {
+            overrode_untouched_prod_5h = true;
             group.windows.push(AccountLimitWindow {
                 id: format!("{group_id}-5h"),
                 label: None,
@@ -1036,6 +1137,16 @@ fn merge_daily_model_buckets(limits: &mut [AccountLimit], daily_quota: &Value) {
                 resets_at_ms,
             });
             group.windows.sort_by_key(window_order_rank);
+        }
+        // When prod `aicode` reported an untouched 100% 5h bucket while
+        // `daily-cloudcode-pa` reports active 5h consumption, any remaining
+        // untouched 100% weekly bucket with a sliding `now + 7d` reset comes
+        // from untouched prod rather than daily — drop that stale placeholder
+        // unless `daily_summary` confirmed a weekly bucket for this group.
+        if overrode_untouched_prod_5h && !daily_weekly_groups.contains(group_id) {
+            group
+                .windows
+                .retain(|w| !is_sliding_untouched_weekly(w, now_ms));
         }
         if windows_exhausted(&group.windows) {
             group.limit_reached_reason = Some("quota_exhausted".into());
@@ -1067,6 +1178,7 @@ pub(crate) fn project_remote_limits(
     load_code_assist: Option<&Value>,
     cloudcode_summary: Option<&Value>,
     daily_quota: Option<&Value>,
+    daily_summary: Option<&Value>,
     store: &ObservedLimitsStore,
     now_ms: u64,
 ) -> Option<AccountLimits> {
@@ -1079,11 +1191,30 @@ pub(crate) fn project_remote_limits(
         .filter(|v| v.is_object())
         .or(cloudcode_summary);
 
-    let reset_credits = quota_summary.and_then(extract_reset_credits);
+    let reset_credits = quota_summary
+        .and_then(extract_reset_credits)
+        .or_else(|| daily_summary.and_then(extract_reset_credits));
 
     let mut limits = quota_summary
         .map(|qs| map_quota_summary_groups(qs, &plan_type, &credits))
         .unwrap_or_default();
+
+    let mut daily_weekly_groups = std::collections::HashSet::new();
+    if let Some(ds) = daily_summary {
+        if limits.is_empty() {
+            limits = map_quota_summary_groups(ds, &plan_type, &credits);
+            for g in &limits {
+                if g.windows
+                    .iter()
+                    .any(|w| w.window_duration_minutes == Some(10_080))
+                {
+                    daily_weekly_groups.insert(g.id.clone());
+                }
+            }
+        } else {
+            daily_weekly_groups = merge_daily_quota_summary(&mut limits, ds, &plan_type, &credits);
+        }
+    }
 
     if limits.is_empty() {
         if let Some(ai) = aicode {
@@ -1095,7 +1226,7 @@ pub(crate) fn project_remote_limits(
         if limits.is_empty() {
             limits = map_model_buckets_fallback(daily, &plan_type, &credits);
         } else {
-            merge_daily_model_buckets(&mut limits, daily);
+            merge_daily_model_buckets(&mut limits, daily, &daily_weekly_groups, now_ms);
         }
     }
 
@@ -1213,15 +1344,20 @@ pub(crate) async fn read_account_limits(
         .quota_summary_url
         .as_deref()
         .unwrap_or(CLOUDCODE_QUOTA_SUMMARY_URL);
+    let has_custom_endpoints = ov.aicode_quota_url.is_some()
+        || ov.load_code_assist_url.is_some()
+        || ov.quota_summary_url.is_some()
+        || ov.daily_quota_url.is_some()
+        || ov.daily_quota_summary_url.is_some();
     let daily_quota_url = match ov.daily_quota_url.as_deref() {
         Some(url) => Some(url),
-        None if ov.aicode_quota_url.is_some()
-            || ov.load_code_assist_url.is_some()
-            || ov.quota_summary_url.is_some() =>
-        {
-            None
-        }
+        None if has_custom_endpoints => None,
         None => Some(DAILY_CLOUDCODE_QUOTA_URL),
+    };
+    let daily_quota_summary_url = match ov.daily_quota_summary_url.as_deref() {
+        Some(url) => Some(url),
+        None if has_custom_endpoints => None,
+        None => Some(DAILY_CLOUDCODE_QUOTA_SUMMARY_URL),
     };
 
     let load_body = json!({ "metadata": { "ideType": "ANTIGRAVITY" } });
@@ -1288,25 +1424,45 @@ pub(crate) async fn read_account_limits(
                     .is_some_and(|b| !b.is_empty())
         });
 
-    let cloudcode_summary_val = if !has_aicode_summary {
-        let project = load_val
-            .as_ref()
-            .and_then(extract_project_from_load)
-            .or_else(|| cred.project_id.clone());
-        let body = match project {
-            Some(p) => json!({ "project": p }),
-            None => json!({}),
-        };
-        let summary_fut = fetch_post_json(&http, summary_url, &cred.access_token, &body);
-        match tokio::select! {
-            _ = stop.cancelled() => FetchOutcome::Unavailable,
-            out = summary_fut => out,
-        } {
-            FetchOutcome::Json(v) => Some(v),
-            _ => None,
-        }
-    } else {
-        None
+    let resolved_project = load_val
+        .as_ref()
+        .and_then(extract_project_from_load)
+        .or_else(|| cred.project_id.clone());
+    let summary_body = match resolved_project {
+        Some(p) => json!({ "project": p }),
+        None => json!({}),
+    };
+
+    let fetch_summaries = async {
+        tokio::join!(
+            async {
+                if !has_aicode_summary {
+                    fetch_post_json(&http, summary_url, &cred.access_token, &summary_body).await
+                } else {
+                    FetchOutcome::Unavailable
+                }
+            },
+            async {
+                match daily_quota_summary_url {
+                    Some(url) => {
+                        fetch_post_json(&http, url, &cred.access_token, &summary_body).await
+                    }
+                    None => FetchOutcome::Unavailable,
+                }
+            },
+        )
+    };
+    let (cloudcode_summary_out, daily_summary_out) = tokio::select! {
+        _ = stop.cancelled() => (FetchOutcome::Unavailable, FetchOutcome::Unavailable),
+        pair = fetch_summaries => pair,
+    };
+    let cloudcode_summary_val = match cloudcode_summary_out {
+        FetchOutcome::Json(v) => Some(v),
+        _ => None,
+    };
+    let daily_summary_val = match daily_summary_out {
+        FetchOutcome::Json(v) => Some(v),
+        _ => None,
     };
 
     if let Some(projected) = project_remote_limits(
@@ -1314,6 +1470,7 @@ pub(crate) async fn read_account_limits(
         load_val.as_ref(),
         cloudcode_summary_val.as_ref(),
         daily_val.as_ref(),
+        daily_summary_val.as_ref(),
         store,
         now_ms,
     ) {
@@ -1840,6 +1997,242 @@ mod tests {
         assert_eq!(daily_only.limits.len(), 2);
         assert_eq!(daily_only.limits[0].id, "antigravity-gemini");
         assert!((daily_only.limits[0].windows[0].remaining.unwrap() - 89.27).abs() < 0.01);
+
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn merges_daily_quota_summary_weekly_and_5h_over_untouched_prod_aicode() {
+        let dir = tempfile::tempdir().unwrap();
+        let token_path = dir.path().join("antigravity-oauth-token");
+        std::fs::write(
+            &token_path,
+            serde_json::to_vec(&json!({
+                "token": {
+                    "access_token": "ya29.daily-weekly-token",
+                    "refresh_token": "1//refresh",
+                    "expiry": "2026-12-02T20:00:00Z"
+                }
+            }))
+            .unwrap(),
+        )
+        .unwrap();
+
+        let app = Router::new()
+            .route(
+                "/v1alpha:fetchQuotaStatus",
+                get(|headers: HeaderMap| async move {
+                    let ua = headers
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(
+                        ua.starts_with("antigravity/"),
+                        "expected versioned antigravity User-Agent, got {ua:?}"
+                    );
+                    Json(json!({
+                        "quotaSummary": {
+                            "groups": [
+                                {
+                                    "displayName": "Gemini Models",
+                                    "buckets": [
+                                        {
+                                            "bucketId": "gemini-weekly",
+                                            "refreshWindowLabel": "weekly",
+                                            "remainingFraction": 1.0,
+                                            "resetTime": "2026-12-08T13:04:05Z"
+                                        },
+                                        {
+                                            "bucketId": "gemini-5h",
+                                            "refreshWindowLabel": "5h",
+                                            "remainingFraction": 1.0,
+                                            "resetTime": "2026-12-01T18:04:05Z"
+                                        }
+                                    ]
+                                },
+                                {
+                                    "displayName": "Claude and GPT models",
+                                    "buckets": [
+                                        {
+                                            "bucketId": "3p-weekly",
+                                            "refreshWindowLabel": "weekly",
+                                            "remainingFraction": 1.0
+                                        },
+                                        {
+                                            "bucketId": "3p-5h",
+                                            "refreshWindowLabel": "5h",
+                                            "remainingFraction": 1.0
+                                        }
+                                    ]
+                                }
+                            ]
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/v1internal:loadCodeAssist",
+                post(|| async {
+                    Json(json!({
+                        "paidTier": { "id": "g1-ultra-lite-tier", "name": "Google AI Ultra" },
+                        "cloudaicompanionProject": "aicode-consumers"
+                    }))
+                }),
+            )
+            .route(
+                "/daily:retrieveUserQuota",
+                post(|| async {
+                    Json(json!({
+                        "buckets": [
+                            {
+                                "modelId": "gemini-4-hydrogen-sonar",
+                                "remainingFraction": 0.721,
+                                "resetTime": "2026-12-01T16:03:52Z"
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/daily:retrieveUserQuotaSummary",
+                post(|headers: HeaderMap, Json(body): Json<Value>| async move {
+                    let ua = headers
+                        .get("user-agent")
+                        .and_then(|v| v.to_str().ok())
+                        .unwrap_or("");
+                    assert!(
+                        ua.starts_with("antigravity/"),
+                        "expected versioned antigravity User-Agent, got {ua:?}"
+                    );
+                    assert_eq!(body["project"], "aicode-consumers");
+                    Json(json!({
+                        "groups": [
+                            {
+                                "displayName": "Gemini Models",
+                                "buckets": [
+                                    {
+                                        "bucketId": "gemini-weekly",
+                                        "window": "weekly",
+                                        "remainingFraction": 0.80,
+                                        "resetTime": "2026-12-08T06:04:00Z"
+                                    },
+                                    {
+                                        "bucketId": "gemini-5h",
+                                        "window": "5h",
+                                        "remainingFraction": 0.721,
+                                        "resetTime": "2026-12-01T16:03:52Z"
+                                    }
+                                ]
+                            },
+                            {
+                                "displayName": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "bucketId": "3p-weekly",
+                                        "window": "weekly",
+                                        "remainingFraction": 1.0
+                                    },
+                                    {
+                                        "bucketId": "3p-5h",
+                                        "window": "5h",
+                                        "remainingFraction": 1.0
+                                    }
+                                ]
+                            }
+                        ]
+                    }))
+                }),
+            )
+            .route(
+                "/daily:retrieveUserQuotaSummary3pOnly",
+                post(|| async {
+                    Json(json!({
+                        "groups": [
+                            {
+                                "displayName": "Claude and GPT models",
+                                "buckets": [
+                                    {
+                                        "bucketId": "3p-weekly",
+                                        "window": "weekly",
+                                        "remainingFraction": 1.0
+                                    },
+                                    {
+                                        "bucketId": "3p-5h",
+                                        "window": "5h",
+                                        "remainingFraction": 1.0
+                                    }
+                                ]
+                            }
+                        ]
+                    }))
+                }),
+            );
+
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let base = format!("http://{}", listener.local_addr().unwrap());
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let now_ms = ms_from_iso("2026-12-01T13:04:11Z").unwrap();
+        let store = ObservedLimitsStore::default();
+        let stop = CancellationToken::new();
+
+        // 1. Daily retrieveUserQuotaSummary reports real Gemini weekly (80%, resets in 6d 17h).
+        let with_daily_weekly = read_account_limits(
+            &store,
+            None,
+            &stop,
+            Some(&TestOverrides {
+                token_file: Some(token_path.clone()),
+                aicode_quota_url: Some(format!("{base}/v1alpha:fetchQuotaStatus")),
+                load_code_assist_url: Some(format!("{base}/v1internal:loadCodeAssist")),
+                daily_quota_url: Some(format!("{base}/daily:retrieveUserQuota")),
+                daily_quota_summary_url: Some(format!("{base}/daily:retrieveUserQuotaSummary")),
+                now_ms: Some(now_ms),
+                file_only: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        assert_eq!(with_daily_weekly.status, "available");
+        let gemini = &with_daily_weekly.limits[0];
+        assert_eq!(gemini.id, "antigravity-gemini");
+        assert_eq!(gemini.windows.len(), 2);
+        assert_eq!(gemini.windows[0].window_duration_minutes, Some(300));
+        assert!((gemini.windows[0].remaining.unwrap() - 72.1).abs() < 0.01);
+        assert_eq!(gemini.windows[1].window_duration_minutes, Some(10_080));
+        assert!((gemini.windows[1].remaining.unwrap() - 80.0).abs() < 0.01);
+        assert!((gemini.windows[1].used.unwrap() - 20.0).abs() < 0.01);
+        assert_eq!(
+            gemini.windows[1].resets_at_ms,
+            ms_from_iso("2026-12-08T06:04:00Z")
+        );
+
+        // 2. When daily retrieveUserQuotaSummary omits Gemini while daily retrieveUserQuota
+        // reports active 5h consumption, drop untouched sliding prod weekly (`100% in 6d 23h`)
+        // instead of showing a misleading 100% weekly bar.
+        let without_daily_gemini_weekly = read_account_limits(
+            &store,
+            None,
+            &stop,
+            Some(&TestOverrides {
+                token_file: Some(token_path),
+                aicode_quota_url: Some(format!("{base}/v1alpha:fetchQuotaStatus")),
+                load_code_assist_url: Some(format!("{base}/v1internal:loadCodeAssist")),
+                daily_quota_url: Some(format!("{base}/daily:retrieveUserQuota")),
+                daily_quota_summary_url: Some(format!(
+                    "{base}/daily:retrieveUserQuotaSummary3pOnly"
+                )),
+                now_ms: Some(now_ms),
+                file_only: true,
+                ..Default::default()
+            }),
+        )
+        .await;
+        let gemini2 = &without_daily_gemini_weekly.limits[0];
+        assert_eq!(gemini2.id, "antigravity-gemini");
+        assert_eq!(gemini2.windows.len(), 1);
+        assert_eq!(gemini2.windows[0].window_duration_minutes, Some(300));
+        assert!((gemini2.windows[0].remaining.unwrap() - 72.1).abs() < 0.01);
 
         server.abort();
     }

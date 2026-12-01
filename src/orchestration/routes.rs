@@ -1392,7 +1392,7 @@ async fn reconcile_pipeline(
             let coder_summary = coder_reply
                 .or_else(|| active_coder_task.as_ref().and_then(|t| t.summary.clone()))
                 .unwrap_or_else(|| "(No summary recorded yet.)".into());
-            run.state.coder_summary = Some(concise_excerpt(&coder_summary, 600));
+            run.state.coder_summary = Some(concise_excerpt(&coder_summary, 4000));
             let (files, _) = collect_deliverables(
                 state,
                 &active_coder.agent,
@@ -1459,7 +1459,7 @@ async fn reconcile_pipeline(
             let coder_summary = coder_reply
                 .or_else(|| active_coder_task.as_ref().and_then(|t| t.summary.clone()))
                 .unwrap_or_else(|| "(No summary recorded yet.)".into());
-            run.state.coder_summary = Some(concise_excerpt(&coder_summary, 600));
+            run.state.coder_summary = Some(concise_excerpt(&coder_summary, 4000));
 
             let (files, diff_summary) = collect_deliverables(
                 state,
@@ -3043,7 +3043,7 @@ async fn dispatch_on_demand_review(
             .clone()
             .unwrap_or_else(|| "(On-demand workspace audit requested by user.)".into())
     };
-    run.state.coder_summary = Some(concise_excerpt(&coder_summary, 600));
+    run.state.coder_summary = Some(concise_excerpt(&coder_summary, 4000));
 
     let existing_tasks = if let Some(ref root) = run.task_id {
         load_orchestration_tasks(state, run, root)

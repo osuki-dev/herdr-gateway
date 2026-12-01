@@ -811,9 +811,20 @@ impl AgentPort for OpencodeDriver {
     ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             let raw = self.client.create_session(directory, model, mode).await?;
-            let info = mapper::map_session(&raw).ok_or_else(|| {
+            let mut info = mapper::map_session(&raw).ok_or_else(|| {
                 AgentError::Protocol("Failed to parse created session".to_string())
             })?;
+            // Ensure an explicitly requested model/provider/variant is pinned even
+            // if OpenCode ignored `model` on creation or applied an agent/default
+            // model (e.g. a paid OpenRouter default or agent-configured model).
+            if let Some(requested_model) = model {
+                if info.model.as_ref() != Some(requested_model) {
+                    self.client
+                        .switch_model(&info.asid.0, requested_model)
+                        .await?;
+                    info.model = Some(requested_model.clone());
+                }
+            }
             // Done at birth so the first prompt with an attachment is not also
             // the first one to pay for two extra round trips.
             self.prime_uploads_permission(&info.asid.0).await;
@@ -2191,5 +2202,131 @@ mod tests {
         driver.clear_rate_limit();
         assert_eq!(driver.account_limits_cache_key(), Some(3));
         assert!(!driver.has_active_account_limits());
+    }
+
+    #[tokio::test]
+    async fn create_session_switches_model_when_upstream_ignores_or_overrides_requested_model() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let switched: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let switched_rec = switched.clone();
+        let app = Router::new()
+            .route(
+                "/api/session",
+                post(|| async {
+                    // Simulate OpenCode returning a session whose model was left
+                    // null or overridden by an agent default (e.g. paid openrouter).
+                    Json(serde_json::json!({
+                        "data": {
+                            "id": "ses_override_check",
+                            "title": "Worker",
+                            "agent": "explore",
+                            "model": {
+                                "providerID": "openrouter",
+                                "id": "~moonshotai/kimi-pro-latest"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/{id}/model",
+                post(move |Json(body): Json<Value>| {
+                    let switched_rec = switched_rec.clone();
+                    async move {
+                        switched_rec.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.4.3".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wanted = ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("max".into()),
+        };
+        let created = driver
+            .create_session(Some("/tmp"), Some(&wanted), Some("explore"))
+            .await
+            .unwrap();
+        assert_eq!(created.model.as_ref(), Some(&wanted));
+        let calls = switched.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["model"],
+            serde_json::json!({
+                "providerID": "opencode-go",
+                "id": "deepseek-v4.1-flash",
+                "variant": "max"
+            })
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_session_skips_switch_model_when_upstream_already_pinned_requested_model() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let switched: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let switched_rec = switched.clone();
+        let app = Router::new()
+            .route(
+                "/api/session",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "data": {
+                            "id": "ses_pinned_ok",
+                            "title": "Worker",
+                            "agent": "build",
+                            "model": {
+                                "providerID": "opencode-go",
+                                "id": "deepseek-v4.1-flash",
+                                "variant": "max"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/{id}/model",
+                post(move |Json(body): Json<Value>| {
+                    let switched_rec = switched_rec.clone();
+                    async move {
+                        switched_rec.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.4.3".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wanted = ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("max".into()),
+        };
+        let created = driver
+            .create_session(Some("/tmp"), Some(&wanted), Some("build"))
+            .await
+            .unwrap();
+        assert_eq!(created.model.as_ref(), Some(&wanted));
+        assert!(switched.lock().unwrap().is_empty());
+        server.abort();
     }
 }

@@ -118,6 +118,7 @@ pub struct CodexDriver {
     /// Prompts waiting for a thread's turn to end. Changed only while holding
     /// `mutations`, so a delivery and a cancel never race for one item.
     inbox: std::sync::Mutex<Inbox<super::presentation::PromptInput>>,
+    inbox_loaded: tokio::sync::OnceCell<()>,
     inbox_signals: Option<tokio::sync::mpsc::UnboundedSender<InboxSignal>>,
     /// Each thread's approval policy and sandbox, for the App's auto-approve
     /// switch: what Codex reported when the thread was opened here, and the
@@ -347,6 +348,7 @@ impl CodexDriver {
             history_preparations: Arc::new(tokio::sync::Semaphore::new(4)),
             slash_catalog: std::sync::atomic::AtomicBool::new(false),
             inbox: std::sync::Mutex::new(Inbox::default()),
+            inbox_loaded: tokio::sync::OnceCell::new(),
             inbox_signals: None,
             policies: std::sync::Mutex::new(HashMap::new()),
         }
@@ -367,8 +369,46 @@ impl CodexDriver {
         }
     }
 
+    /// Load persisted Codex session queues from SQLite once and publish them
+    /// onto the mirror/event stream.
+    pub(crate) async fn ensure_inbox_loaded(&self) {
+        self.inbox_loaded
+            .get_or_init(|| async {
+                let Some(sessions) = &self.native_sessions else {
+                    return;
+                };
+                let restored =
+                    super::inbox::load_agent_inboxes::<super::presentation::PromptInput>(
+                        sessions.db(),
+                        "codex",
+                    )
+                    .await;
+                let mut changed = Vec::new();
+                {
+                    let mut queue = self.queue();
+                    for (thread, items) in restored {
+                        if queue.restore_if_empty(&thread, items) {
+                            changed.push(thread);
+                        }
+                    }
+                }
+                for thread in changed {
+                    self.signal(InboxSignal::Changed(thread));
+                }
+            })
+            .await;
+    }
+
+    async fn persist_inbox(&self, thread: &str) {
+        let Some(sessions) = &self.native_sessions else {
+            return;
+        };
+        let serialized = self.queue().serialized_thread(thread);
+        super::inbox::save_serialized_inbox(sessions.db(), "codex", thread, serialized).await;
+    }
+
     /// Caller holds `mutations`; all queue receipts use one publication path.
-    fn enqueue_prompt(
+    async fn enqueue_prompt(
         &self,
         thread: &str,
         text: &str,
@@ -387,6 +427,7 @@ impl CodexDriver {
                 input,
             },
         )?;
+        self.persist_inbox(thread).await;
         self.signal(InboxSignal::Changed(thread.into()));
         Ok(())
     }
@@ -400,13 +441,14 @@ impl CodexDriver {
     }
 
     /// A deleted thread's queue goes with it, without publishing.
-    pub(crate) fn clear_inbox(&self, thread: &str) {
+    pub(crate) async fn clear_inbox(&self, thread: &str) {
         self.queue().clear(thread);
+        self.persist_inbox(thread).await;
     }
 
     /// Record a send attempt's outcome for a queued item. Called while still
     /// holding `mutations`, so no other delivery can pick the same item.
-    fn settle(
+    async fn settle(
         &self,
         thread: &str,
         id: &str,
@@ -415,6 +457,7 @@ impl CodexDriver {
         match result {
             Ok(()) => {
                 self.queue().remove(thread, id);
+                self.persist_inbox(thread).await;
                 self.signal(InboxSignal::Changed(thread.into()));
                 Ok(())
             }
@@ -431,6 +474,7 @@ impl CodexDriver {
                     "A queued Codex prompt may have been delivered; removed and not resent"
                 );
                 self.queue().remove(thread, id);
+                self.persist_inbox(thread).await;
                 self.signal(InboxSignal::Changed(thread.into()));
                 self.signal(InboxSignal::Uncertain(thread.into()));
                 Err(error)
@@ -449,6 +493,7 @@ impl CodexDriver {
     }
 
     async fn deliver_next(&self, thread: &str) {
+        self.ensure_inbox_loaded().await;
         let _guard = self.mutations.lock().await;
         // Another prompt (or another client) already started the next turn.
         if self.client.active_turn(thread).is_some() {
@@ -458,7 +503,7 @@ impl CodexDriver {
             return;
         };
         let result = self.start_turn_locked(thread, item.input).await;
-        let _ = self.settle(thread, &item.id, result);
+        let _ = self.settle(thread, &item.id, result).await;
     }
 
     /// Compaction postpones steering; it must not turn it into next-turn work.
@@ -467,6 +512,7 @@ impl CodexDriver {
         let thread = thread.to_owned();
         let turn = turn.to_owned();
         tokio::spawn(async move {
+            driver.ensure_inbox_loaded().await;
             let _guard = driver.mutations.lock().await;
             while !driver.client.is_compacting(&thread)
                 && driver.client.active_turn(&thread).as_deref() == Some(turn.as_str())
@@ -476,9 +522,9 @@ impl CodexDriver {
                 };
                 if item.delivery != Delivery::Steer {
                     break;
-                }
+                };
                 let result = driver.steer_locked(&thread, &turn, item.input).await;
-                if driver.settle(&thread, &item.id, result).is_err() {
+                if driver.settle(&thread, &item.id, result).await.is_err() {
                     break;
                 }
             }
@@ -487,6 +533,7 @@ impl CodexDriver {
 
     /// "Send now": steer it into the running turn, or start a turn with it.
     async fn send_queued_now(&self, thread: &str, id: &str) -> Result<(), AgentError> {
+        self.ensure_inbox_loaded().await;
         self.prepare_shared_interaction(thread).await?;
         let _guard = self.mutations.lock().await;
         let input = self
@@ -497,6 +544,7 @@ impl CodexDriver {
         if self.client.is_compacting(thread) {
             // Preserve the requested mode while compaction blocks delivery.
             self.queue().set_delivery(thread, id, Delivery::Steer);
+            self.persist_inbox(thread).await;
             self.signal(InboxSignal::Changed(thread.into()));
             return Ok(());
         }
@@ -504,7 +552,7 @@ impl CodexDriver {
             Some(turn) => self.steer_locked(thread, &turn, input).await,
             None => self.start_turn_locked(thread, input).await,
         };
-        self.settle(thread, id, result)
+        self.settle(thread, id, result).await
     }
 
     /// Steer an owned live turn. Caller holds `mutations`.
@@ -2785,6 +2833,7 @@ impl CodexDriver {
             // Validate uploads before any rejoin/resume or prompt mutation.
             let prepared = super::input::prepare(text, attachments).await?;
             let input = super::presentation::PromptInput::presented(prepared.input, text, display)?;
+            self.ensure_inbox_loaded().await;
             self.prepare_shared_interaction(id).await?;
             let _guard = self.mutations.lock().await;
             let Some(turn) = self.client.active_turn(id) else {
@@ -2808,13 +2857,9 @@ impl CodexDriver {
                 || self.client.is_compacting(id)
                 || !self.steer_queued_locked(id, &turn).await?
             {
-                return self.enqueue_prompt(
-                    id,
-                    display.unwrap_or(text),
-                    prepared.files,
-                    input,
-                    delivery,
-                );
+                return self
+                    .enqueue_prompt(id, display.unwrap_or(text), prepared.files, input, delivery)
+                    .await;
             }
             self.steer_locked(id, &turn, input)
                 .await
@@ -2838,7 +2883,7 @@ impl CodexDriver {
                 return Ok(true);
             };
             let result = self.steer_locked(thread, turn, item.input).await;
-            self.settle(thread, &item.id, result)?;
+            self.settle(thread, &item.id, result).await?;
         }
     }
 }
@@ -3103,13 +3148,6 @@ impl AgentPort for CodexDriver {
             let _guard = self.mutations.lock().await;
             self.require_native_interaction(id).await?;
             let thread = self.read_thread(id).await?;
-            if self.client.active_turn(id).is_some()
-                || mapper::status(&thread["status"]) == AgentSessionStatus::Busy
-            {
-                return Err(AgentError::InvalidRequest(
-                    "interrupt Codex before switching its model".into(),
-                ));
-            }
             self.validate_model(model).await?;
             if thread["modelProvider"] != model.provider_id {
                 return Err(AgentError::Unsupported(
@@ -3123,7 +3161,9 @@ impl AgentPort for CodexDriver {
                 ));
             }
             // Resume overrides are ignored for subscribed loaded threads.
-            // Stage a validated choice for real turn/start overrides instead;
+            // Stage a validated choice for real turn/start overrides (just like
+            // set_auto_approve stages approval/sandbox overrides), whether the
+            // thread is idle, has background activeFlags, or is mid-turn;
             // never publish a fabricated upstream model selection snapshot.
             choices.insert(
                 id.into(),
@@ -3215,7 +3255,7 @@ impl AgentPort for CodexDriver {
             drop(_history_read);
             self.forget_thread(id).await;
             self.clear_usage(id).await;
-            self.clear_inbox(id);
+            self.clear_inbox(id).await;
             Ok(())
         })
     }
@@ -3632,6 +3672,7 @@ impl AgentPort for CodexDriver {
     fn get_inbox<'a>(&'a self, session_id: &'a str) -> AgentFuture<'a, Vec<Value>> {
         Box::pin(async move {
             validate_id(session_id)?;
+            self.ensure_inbox_loaded().await;
             Ok(self.inbox_items(session_id))
         })
     }
@@ -3643,11 +3684,13 @@ impl AgentPort for CodexDriver {
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             validate_id(session_id)?;
+            self.ensure_inbox_loaded().await;
             // Waits for an in-flight delivery: a delivered item is not cancelled.
             let _guard = self.mutations.lock().await;
             self.queue()
                 .remove(session_id, inbox_id)
                 .ok_or_else(|| inbox_item_not_found(inbox_id))?;
+            self.persist_inbox(session_id).await;
             self.signal(InboxSignal::Changed(session_id.into()));
             Ok(())
         })
@@ -3661,6 +3704,7 @@ impl AgentPort for CodexDriver {
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             validate_id(session_id)?;
+            self.ensure_inbox_loaded().await;
             match Delivery::parse(delivery) {
                 Some(Delivery::Steer) => self.send_queued_now(session_id, inbox_id).await,
                 Some(Delivery::Queue) => {
@@ -3671,6 +3715,7 @@ impl AgentPort for CodexDriver {
                     {
                         return Err(inbox_item_not_found(inbox_id));
                     }
+                    self.persist_inbox(session_id).await;
                     self.signal(InboxSignal::Changed(session_id.into()));
                     Ok(())
                 }
@@ -5305,6 +5350,91 @@ mod model_page_tests {
         .await
         .unwrap();
         assert!(fixture.requests.try_recv().is_err());
+    }
+
+    #[tokio::test]
+    async fn codex_switch_model_succeeds_during_active_turn_and_active_status_and_applies_next_turn(
+    ) {
+        let turn_num = Arc::new(std::sync::atomic::AtomicUsize::new(0));
+        let turn_counter = turn_num.clone();
+        let mut fixture = Fixture::new(move |r| match r["method"].as_str().unwrap() {
+            "config/read" => json!({"config":{"model_provider":"openai"}}),
+            "model/list" => golden()["modelList"].clone(),
+            "thread/start" => json!({"thread":golden()["thread"]}),
+            "thread/read" => {
+                let mut thread = golden()["thread"].clone();
+                // Even when Codex reports active status (mid-turn or background activeFlags),
+                // switching model/effort stages next_models without requiring an interrupt.
+                thread["status"] = json!({"type":"active","activeFlags":[]});
+                json!({"thread":thread})
+            }
+            "turn/start" => {
+                let n = turn_counter.fetch_add(1, Ordering::AcqRel) + 1;
+                if n == 1 {
+                    assert!(r["params"].get("model").is_none());
+                    json!({"turn":{"id":"turn-1","status":"inProgress"}})
+                } else {
+                    assert_eq!(r["params"]["model"], "fixture-model");
+                    assert_eq!(r["params"]["effort"], "high");
+                    json!({"turn":{"id":"turn-2","status":"inProgress"}})
+                }
+            }
+            _ => panic!("unexpected switch_model fixture RPC: {}", r["method"]),
+        })
+        .await;
+        fixture.ready().await;
+        let driver = CodexDriver::new(fixture.client.clone());
+        let initial = driver.create_session(None, None, None).await.unwrap();
+        let id = initial.asid.0.clone();
+
+        // Start turn-1 so active_turn(id) is Some("turn-1").
+        driver
+            .send_prompt(&id, "first turn prompt", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(fixture.client.active_turn(&id).as_deref(), Some("turn-1"));
+
+        // Switching model mid-turn succeeds and stages for the next turn.
+        let mid_turn_choice = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "fixture-model".into(),
+            variant: None,
+        };
+        driver.switch_model(&id, &mid_turn_choice).await.unwrap();
+
+        // Finish turn-1 while thread/read still reports status.type == "active"
+        // (e.g. background activeFlags when Desktop shows Idle / no Stop button).
+        fixture
+            .send(json!({
+                "method": "turn/completed",
+                "params": {
+                    "threadId": id,
+                    "turn": { "id": "turn-1", "status": "completed" }
+                }
+            }))
+            .await;
+        tokio::time::timeout(Duration::from_secs(2), async {
+            while fixture.client.active_turn(&id).is_some() {
+                tokio::task::yield_now().await;
+            }
+        })
+        .await
+        .unwrap();
+
+        // Switching effort while idle with thread.status == "active" also succeeds.
+        let updated_choice = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "fixture-model".into(),
+            variant: Some("high".into()),
+        };
+        driver.switch_model(&id, &updated_choice).await.unwrap();
+
+        // Next turn/start carries the latest staged model + effort.
+        driver
+            .send_prompt(&id, "second turn prompt", &[], None)
+            .await
+            .unwrap();
+        assert_eq!(turn_num.load(Ordering::Acquire), 2);
     }
 }
 

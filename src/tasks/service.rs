@@ -190,6 +190,7 @@ struct LiveLine {
 /// How long a session found bound to no open task is not asked again.
 const UNBOUND_RECHECK: Duration = Duration::from_secs(30);
 
+#[derive(Default)]
 pub(crate) struct DelegateRequest {
     pub computer_ids: Vec<String>,
     pub goal: String,
@@ -1441,8 +1442,17 @@ impl TaskService {
             )
             .map_err(|error| TaskError::InvalidAttachment(error.to_string()))?;
         }
-        let variant = request.variant.as_deref();
-        let model = match request.model.as_deref() {
+        let variant = request
+            .variant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model = match request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(id) => {
                 let mut catalog = manager
                     .sessions()
@@ -1522,6 +1532,13 @@ impl TaskService {
                 tracing::debug!("Codex computer tools unavailable; continuing ordinary task");
             }
         }
+        let existing_model = existing_session.as_ref().and_then(|s| s.model.clone());
+        let effective_mode = request.mode.as_deref().filter(|_| {
+            !matches!(
+                agent_id,
+                "codex" | "pi" | "deepseek" | "antigravity" | "cursor" | "fx" | "qoder"
+            )
+        });
         let created = if let Some(session) = existing_session {
             Ok(session)
         } else if scoped {
@@ -1532,7 +1549,7 @@ impl TaskService {
                         .create_scoped_session(
                             request.cwd.as_deref(),
                             model.as_ref(),
-                            request.mode.as_deref(),
+                            effective_mode,
                             auto_approve,
                             &servers,
                         )
@@ -1551,7 +1568,7 @@ impl TaskService {
                 .create_session_with_auto_approve(
                     request.cwd.as_deref(),
                     model.as_ref(),
-                    request.mode.as_deref(),
+                    effective_mode,
                     auto_approve,
                 )
                 .await
@@ -1606,7 +1623,7 @@ impl TaskService {
                 &asid.0,
                 request.cwd.as_deref(),
                 model.as_ref(),
-                request.mode.as_deref(),
+                effective_mode,
             )
             .await;
         }
@@ -1618,6 +1635,29 @@ impl TaskService {
                     asid = %asid.0,
                     "auto-approve not applied for orchestration session"
                 );
+            }
+        }
+        if existing.is_some() {
+            if let Some(ref target_model) = model {
+                if existing_model.as_ref() != Some(target_model) {
+                    if let Err(error) = manager.sessions().switch_model(&asid, target_model).await {
+                        tracing::debug!(
+                            %error,
+                            agent_id,
+                            asid = %asid.0,
+                            "model switch not applied for existing task session"
+                        );
+                    } else {
+                        crate::agents::session_defaults::record(
+                            &state.db,
+                            agent_id,
+                            request.cwd.as_deref(),
+                            Some(target_model),
+                            effective_mode,
+                        )
+                        .await;
+                    }
+                }
             }
         }
         let binding = TaskBinding::AgentSession {
@@ -3784,10 +3824,39 @@ pub(crate) fn compact_item(item: &TimelineItem) -> Value {
     json!({ "role": role, "type": kind, "text": clip(&text, 2000) })
 }
 
+/// Provider preference tier for unqualified model lookups.
+///
+/// Subscription / first-party flat-rate providers (`opencode-go`, `opencode`)
+/// rank ahead of direct vendor providers, which in turn rank ahead of paid
+/// multi-vendor aggregators (`openrouter`, etc.) so bare or vendor-prefixed
+/// model ids do not accidentally route to a paid aggregator when a subscription
+/// provider offers the same model.
+fn provider_preference_rank(provider_id: &str) -> u8 {
+    let p = provider_id.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "opencode-go" | "opencode" => 0,
+        "openrouter"
+        | "vercel"
+        | "ai-gateway"
+        | "cloudflare-ai-gateway"
+        | "portkey"
+        | "helicone"
+        | "together"
+        | "togetherai"
+        | "fireworks"
+        | "fireworks-ai"
+        | "deepinfra"
+        | "novita" => 2,
+        _ => 1,
+    }
+}
+
 /// Find `id` in an agent's model catalog: either `<provider_id>/<model_id>`
 /// or a bare `<model_id>`. The qualified spelling wins, so a model id that
-/// two providers share can still be pinned to one of them; a bare id takes
-/// the first provider the catalog lists.
+/// two providers share can still be pinned to one of them; an unqualified id
+/// (or a vendor-prefixed id such as `deepseek/deepseek-v4.1-flash` where the
+/// prefix is not a provider in the catalog) prefers subscription/first-party
+/// providers ahead of paid aggregators like `openrouter`.
 ///
 /// `variant` is kept as is when the model lists no variants (the catalog says
 /// nothing against it) and must be one of them otherwise. The outer `None` is
@@ -3797,26 +3866,60 @@ fn resolve_model(
     id: &str,
     variant: Option<&str>,
 ) -> Option<Result<ModelRef, (String, String)>> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
     let qualified = id.split_once('/').and_then(|(provider, model_id)| {
         models
             .iter()
             .find(|model| model.provider_id == provider && model.id == model_id)
-    });
-    qualified
-        .or_else(|| models.iter().find(|model| model.id == id))
-        .map(|found| {
-            if let (Some(wanted), Some(listed)) = (variant, found.variants.as_deref()) {
-                if !listed.is_empty() && !listed.iter().any(|v| v.id == wanted) {
-                    let offered: Vec<&str> = listed.iter().map(|v| v.id.as_str()).collect();
-                    return Err((wanted.to_owned(), offered.join(", ")));
-                }
-            }
-            Ok(ModelRef {
-                provider_id: found.provider_id.clone(),
-                model_id: found.id.clone(),
-                variant: variant.map(str::to_owned),
+            .or_else(|| {
+                models.iter().find(|model| {
+                    model.provider_id.eq_ignore_ascii_case(provider)
+                        && model.id.eq_ignore_ascii_case(model_id)
+                })
             })
+    });
+    let found = qualified.or_else(|| {
+        let bare = id.rsplit_once('/').map(|(_, b)| b);
+        models
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, model)| {
+                let exact = model.id == id || model.id.eq_ignore_ascii_case(id);
+                let bare_match = !exact
+                    && bare.is_some_and(|b| {
+                        let model_bare = model
+                            .id
+                            .rsplit_once('/')
+                            .map_or(model.id.as_str(), |(_, mb)| mb);
+                        model.id.eq_ignore_ascii_case(b) || model_bare.eq_ignore_ascii_case(b)
+                    });
+                if !exact && !bare_match {
+                    return None;
+                }
+                let rank = provider_preference_rank(&model.provider_id);
+                // Prefer better provider tier first (subscription < direct < paid aggregator),
+                // then exact id match over bare-suffix match, then catalog order.
+                Some(((rank, !exact, idx), model))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, model)| model)
+    });
+    found.map(|found| {
+        if let (Some(wanted), Some(listed)) = (variant, found.variants.as_deref()) {
+            if !listed.is_empty() && !listed.iter().any(|v| v.id == wanted) {
+                let offered: Vec<&str> = listed.iter().map(|v| v.id.as_str()).collect();
+                return Err((wanted.to_owned(), offered.join(", ")));
+            }
+        }
+        Ok(ModelRef {
+            provider_id: found.provider_id.clone(),
+            model_id: found.id.clone(),
+            variant: variant.map(str::to_owned),
         })
+    })
 }
 
 #[cfg(test)]
@@ -4102,11 +4205,23 @@ mod tests {
             model("anthropic", "claude-haiku-5-5"),
             model("openrouter", "anthropic/claude-opus"),
         ];
+        // Bare id prefers direct provider over paid aggregator `openrouter`.
         let bare = resolve_model(&models, "claude-haiku-5-5", None)
             .unwrap()
             .unwrap();
         assert_eq!(
             (bare.provider_id.as_str(), bare.model_id.as_str()),
+            ("anthropic", "claude-haiku-5-5")
+        );
+        // Explicitly qualifying `openrouter/` still pins `openrouter`.
+        let pinned_openrouter = resolve_model(&models, "openrouter/claude-haiku-5-5", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                pinned_openrouter.provider_id.as_str(),
+                pinned_openrouter.model_id.as_str()
+            ),
             ("openrouter", "claude-haiku-5-5")
         );
         let pinned = resolve_model(&models, "anthropic/claude-haiku-5-5", None)
@@ -5875,5 +5990,82 @@ mod tests {
             "{:?}",
             peer.binding
         );
+    }
+
+    #[test]
+    fn resolve_model_prefers_subscription_and_direct_providers_over_paid_aggregators() {
+        let model = |provider_id: &str, id: &str, variants: &[&str]| -> ModelInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": id,
+                "provider_id": provider_id,
+                "variants": variants.iter().map(|v| json!({ "id": v })).collect::<Vec<_>>()
+            }))
+            .unwrap()
+        };
+        // Put paid `openrouter` BEFORE `opencode-go` and `anthropic` to match
+        // live OpenCode catalog order.
+        let catalog = vec![
+            model(
+                "openrouter",
+                "deepseek/deepseek-v4.1-flash",
+                &["none", "low", "high", "max"],
+            ),
+            model("openrouter", "deepseek-v4.1-flash", &["low", "high", "max"]),
+            model(
+                "opencode-go",
+                "deepseek-v4.1-flash",
+                &["low", "high", "max"],
+            ),
+            model("openrouter", "claude-sonnet-4", &[]),
+            model("anthropic", "claude-sonnet-4", &[]),
+            model("openrouter", "deepseek/deepseek-chat", &[]),
+        ];
+
+        // 1. Qualified subscription provider wins.
+        let qualified_go = resolve_model(&catalog, "opencode-go/deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qualified_go.provider_id, "opencode-go");
+        assert_eq!(qualified_go.model_id, "deepseek-v4.1-flash");
+        assert_eq!(qualified_go.variant.as_deref(), Some("max"));
+
+        // 2. Explicitly qualified openrouter (with slash in model id) is still honored.
+        let qualified_or = resolve_model(
+            &catalog,
+            "openrouter/deepseek/deepseek-v4.1-flash",
+            Some("high"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(qualified_or.provider_id, "openrouter");
+        assert_eq!(qualified_or.model_id, "deepseek/deepseek-v4.1-flash");
+
+        // 3. Bare model id prefers `opencode-go` over earlier `openrouter`.
+        let bare = resolve_model(&catalog, "deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bare.provider_id, "opencode-go");
+        assert_eq!(bare.model_id, "deepseek-v4.1-flash");
+
+        // 4. Vendor-prefixed id without explicit `openrouter/` prefers `opencode-go`.
+        let vendor_prefixed = resolve_model(&catalog, "deepseek/deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(vendor_prefixed.provider_id, "opencode-go");
+        assert_eq!(vendor_prefixed.model_id, "deepseek-v4.1-flash");
+
+        // 5. Direct provider beats paid aggregator for bare model id.
+        let direct = resolve_model(&catalog, "claude-sonnet-4", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.provider_id, "anthropic");
+
+        // 6. OpenRouter-only model still resolves when no cheaper tier offers it.
+        let or_only = resolve_model(&catalog, "deepseek/deepseek-chat", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(or_only.provider_id, "openrouter");
+        assert_eq!(or_only.model_id, "deepseek/deepseek-chat");
     }
 }

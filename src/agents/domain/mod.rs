@@ -21,9 +21,11 @@ pub use session::{
     WorktreeState,
 };
 pub use timeline::{
-    part_item_id, push_input_partial, reasoning_item_id, text_item_id, tool_item_id, AgentPart,
-    CompactionStatus, MessageGeneration, MessageImageAsset, MessageOrigin, TimelineItem,
-    TimelineRole, TodoItem, ToolCall, ToolCallStatus, ToolTime,
+    count_visible_blocks, display_class, item_wire_bytes, part_item_id, push_input_partial,
+    reasoning_item_id, slice_wire_bytes, take_newest_blocks, text_item_id, tool_item_id,
+    trim_to_newest_blocks, AgentPart, CompactionStatus, MessageGeneration, MessageImageAsset,
+    MessageOrigin, TimelineDisplayClass, TimelineItem, TimelineRole, TodoItem, ToolCall,
+    ToolCallStatus, ToolTime, HARD_MAX_SLICE_BYTES, SOFT_MAX_SLICE_BYTES,
 };
 
 #[cfg(test)]

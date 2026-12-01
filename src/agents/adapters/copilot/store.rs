@@ -159,9 +159,11 @@ fn tail_timeline_file(path: &Path, limit: usize, stop: &CancellationToken) -> Ve
         }
     }
     let mut items = projection.timeline();
-    if limit > 0 && items.len() > limit {
-        items.drain(..items.len() - limit);
-    }
+    crate::agents::domain::trim_to_newest_blocks(
+        &mut items,
+        limit,
+        crate::agents::adapters::memory_mirror::history_window::MAX_WINDOW_RAW_ROWS,
+    );
     items
 }
 

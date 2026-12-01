@@ -5,12 +5,23 @@ use serde::{Deserialize, Serialize};
 
 use super::{MemoryMirror, SessionState};
 use crate::agents::{
-    domain::{AgentSessionId, TimelineItem},
+    domain::{
+        count_visible_blocks, slice_wire_bytes, take_newest_blocks, AgentSessionId, TimelineItem,
+    },
     ports::{agent::AgentError, mirror::AgentSessionSnapshot},
 };
 
+/// Default visible timeline blocks served by `GET .../timeline/window`.
 pub(crate) const WINDOW_ROWS: usize = 100;
-const PAGE_ROWS: usize = 80;
+/// Maximum `limit` (visible blocks) accepted by `GET .../timeline/window`.
+pub(crate) const MAX_WINDOW_LIMIT: usize = 500;
+/// Hard ceiling on raw `TimelineItem`s returned in one initial window so a
+/// multi-thousand-call tool loop stays strictly bounded on the wire.
+pub(crate) const MAX_WINDOW_RAW_ROWS: usize = 800;
+/// Target visible timeline blocks served per `POST .../timeline/page`.
+pub(crate) const PAGE_ROWS: usize = 80;
+/// Hard ceiling on raw `TimelineItem`s returned in one older history page.
+pub(crate) const MAX_PAGE_RAW_ROWS: usize = 600;
 
 #[derive(Serialize)]
 pub(crate) struct HistoryWindow {
@@ -19,6 +30,10 @@ pub(crate) struct HistoryWindow {
     pub history_cursor: Option<String>,
     #[serde(skip)]
     pub unchanged: bool,
+    /// Omit `history_cursor` from JSON when serving an uninitialized preview tail
+    /// so clients do not mistake a partial cold preview for an exhausted history.
+    #[serde(skip)]
+    pub omit_cursor: bool,
 }
 
 #[derive(Serialize)]
@@ -114,14 +129,11 @@ impl MemoryMirror {
                     state.timeline.from(anchor).collect()
                 }
             }
-            None => {
-                let mut rows: Vec<_> = state.timeline.ordered().rev().take(limit).collect();
-                rows.reverse();
-                rows
-            }
+            None => take_newest_blocks(state.timeline.ordered().rev(), limit, MAX_WINDOW_RAW_ROWS),
         };
         Ok(HistoryWindow {
             unchanged,
+            omit_cursor: false,
             history_cursor: if unchanged {
                 cursor.map(str::to_owned)
             } else {
@@ -199,21 +211,19 @@ impl MemoryMirror {
             return Err(AgentError::HistoryCursorLost);
         }
         let boundary = state.timeline.get(&boundary.id).unwrap_or(boundary);
-        let mut rows: Vec<_> = state
-            .timeline
-            .before(boundary)
-            .rev()
-            .take(PAGE_ROWS)
-            .collect();
-        rows.reverse();
+        let mut rows = take_newest_blocks(
+            state.timeline.before(boundary).rev(),
+            PAGE_ROWS,
+            MAX_PAGE_RAW_ROWS,
+        );
         if !fetched.is_empty() {
             rows.extend(fetched.iter().filter(|row| {
                 !state.timeline.contains_key(&row.id) && row.sort_key() < boundary.sort_key()
             }));
             // Only the bounded page and any uncached provider rows participate.
             rows.sort_unstable_by_key(|row| row.sort_key());
+            rows = take_newest_blocks(rows.iter().copied().rev(), PAGE_ROWS, MAX_PAGE_RAW_ROWS);
         }
-        let rows = &rows[rows.len().saturating_sub(PAGE_ROWS)..];
         Ok(HistoryPage {
             history_cursor: rows
                 .first()
@@ -222,6 +232,40 @@ impl MemoryMirror {
             exhausted: exhausted && rows.is_empty(),
             items: rows.iter().map(|row| (*row).clone()).collect(),
         })
+    }
+
+    /// `(raw_items, visible_blocks, total_wire_bytes)` diagnostics so
+    /// `SessionService` can detect when a raw provider batch collapsed into a
+    /// handful of folded tool-call rows and fetch another bounded chunk.
+    pub(crate) async fn retained_density(
+        &self,
+        asid: &AgentSessionId,
+    ) -> Option<(usize, usize, usize)> {
+        let sessions = self.sessions.read().await;
+        let state = sessions.get(asid)?;
+        let raw_len = state.timeline.len();
+        let visible = count_visible_blocks(state.timeline.ordered());
+        let bytes = slice_wire_bytes(state.timeline.ordered());
+        Some((raw_len, visible, bytes))
+    }
+
+    /// Whether `cursor`'s oldest page item already sits at the very start of
+    /// retained mirror history (meaning no older cached rows remain above it).
+    pub(crate) async fn page_reaches_oldest_retained(
+        &self,
+        asid: &AgentSessionId,
+        oldest_page_item_id: &str,
+    ) -> bool {
+        let sessions = self.sessions.read().await;
+        let Some(state) = sessions.get(asid) else {
+            return true;
+        };
+        let reached = state
+            .timeline
+            .ordered()
+            .next()
+            .is_none_or(|first| first.id == oldest_page_item_id);
+        reached
     }
 }
 
@@ -574,5 +618,310 @@ mod tests {
             mirror.get_snapshot(&id).await.unwrap().timeline,
             all.timeline
         );
+    }
+
+    #[tokio::test]
+    async fn folded_activity_runs_preserve_full_turns_across_window_and_pages() {
+        use crate::agents::domain::{ToolCall, ToolCallStatus, ToolTime};
+        use serde_json::json;
+
+        let mirror = MemoryMirror::for_agent("antigravity");
+        let id = AgentSessionId("tool-heavy-session".into());
+        mirror
+            .update_session(crate::test_support::fake_session("tool-heavy-session", 1))
+            .await;
+
+        let mut items = Vec::new();
+        let mut idx = 0usize;
+        // 35 completed turns (each: user prompt + 10 tool/reasoning rows + assistant reply = 3 blocks)
+        // followed by 1 active turn (user prompt + 41 tool calls + 15 reasoning rows = 2 blocks).
+        // Total visible blocks = 35 * 3 + 2 = 107 blocks (647 raw items).
+        for turn in 0..35 {
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::User,
+                part: AgentPart::Text {
+                    text: format!("user prompt {turn}"),
+                },
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+            for step in 0..10 {
+                let part = if step % 3 == 0 {
+                    AgentPart::Reasoning {
+                        text: "thinking".into(),
+                        duration_ms: None,
+                    }
+                } else {
+                    AgentPart::Tool(ToolCall {
+                        id: format!("call-{idx}"),
+                        name: "edit_file".into(),
+                        title: None,
+                        input: json!({}),
+                        output: None,
+                        content: None,
+                        metadata: None,
+                        state: ToolCallStatus::Completed,
+                        status: ToolCallStatus::Completed,
+                        error: None,
+                        child_session_id: None,
+                        background: false,
+                        input_partial: None,
+                        truncated: false,
+                        time: ToolTime::default(),
+                    })
+                };
+                items.push(TimelineItem {
+                    id: format!("item-{idx:06}"),
+                    message_id: format!("msg-{idx:06}"),
+                    role: TimelineRole::Assistant,
+                    part,
+                    seq: 0,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                });
+                idx += 1;
+            }
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: format!("assistant reply {turn}"),
+                },
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+
+        // Active final turn with 41 tool calls + 15 reasoning items (56 activity items):
+        items.push(TimelineItem {
+            id: format!("item-{idx:06}"),
+            message_id: format!("msg-{idx:06}"),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "Fixing UI Styles And Worktree".into(),
+            },
+            seq: 0,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        idx += 1;
+        for step in 0..56 {
+            let part = if step < 15 {
+                AgentPart::Reasoning {
+                    text: "thinking".into(),
+                    duration_ms: None,
+                }
+            } else {
+                AgentPart::Tool(ToolCall {
+                    id: format!("call-{idx}"),
+                    name: "edit".into(),
+                    title: None,
+                    input: json!({}),
+                    output: None,
+                    content: None,
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                })
+            };
+            items.push(TimelineItem {
+                id: format!("item-{idx:06}"),
+                message_id: format!("msg-{idx:06}"),
+                role: TimelineRole::Assistant,
+                part,
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+            idx += 1;
+        }
+        let total_raw = items.len();
+        mirror.upsert_timeline_items(&id, items).await;
+        mirror.mark_history_initialized(&id).await;
+
+        // App requests limit=40: must receive 40 visible blocks (well over 40 raw rows),
+        // including the active turn's user prompt AND multiple preceding turns!
+        let entry = mirror.history_window(&id, None, 40, None).await.unwrap();
+        assert_eq!(count_visible_blocks(&entry.snapshot.timeline), 40);
+        assert!(entry.snapshot.timeline.len() > 150);
+        assert!(entry.snapshot.timeline.iter().any(|row| {
+            matches!(&row.part, AgentPart::Text { text } if text == "Fixing UI Styles And Worktree")
+        }));
+
+        // Page all the way to the beginning with zero gaps and zero duplicates.
+        let mut seen: HashSet<_> = entry
+            .snapshot
+            .timeline
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let mut cursor = entry.history_cursor.unwrap();
+        loop {
+            let boundary = mirror.history_boundary(&id, &cursor).await.unwrap();
+            let page = mirror
+                .history_page(&id, &cursor, &boundary, &[], false)
+                .await
+                .unwrap();
+            if page.items.is_empty() {
+                break;
+            }
+            for item in &page.items {
+                assert!(seen.insert(item.id.clone()), "duplicate row {}", item.id);
+            }
+            cursor = page.history_cursor.unwrap();
+        }
+        assert_eq!(seen.len(), total_raw);
+    }
+
+    #[tokio::test]
+    async fn acp_native_reload_truncates_outputs_and_keeps_pages_within_ws_budget() {
+        use crate::agents::domain::{ToolCall, ToolCallStatus, ToolTime, HARD_MAX_SLICE_BYTES};
+        use serde_json::json;
+
+        let mirror = MemoryMirror::for_agent("antigravity");
+        let id = AgentSessionId("acp-session".into());
+        let info = crate::test_support::fake_session("acp-session", 1);
+        let revision = mirror.native_reload_revision(&id).await;
+
+        let mut timeline = Vec::new();
+        let huge_output = "o".repeat(180 * 1024);
+        let large_input = "i".repeat(32 * 1024);
+        timeline.push(TimelineItem {
+            id: "item-000000".into(),
+            message_id: "msg-000000".into(),
+            role: TimelineRole::User,
+            part: AgentPart::Text {
+                text: "oldest prompt".into(),
+            },
+            seq: 0,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        });
+        for i in 1..=150 {
+            timeline.push(TimelineItem {
+                id: format!("item-{i:06}"),
+                message_id: format!("msg-{i:06}"),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Tool(ToolCall {
+                    id: format!("call-{i}"),
+                    name: "run_command".into(),
+                    title: Some("Run tests".into()),
+                    input: json!({ "CommandLine": large_input }),
+                    output: Some(json!(huge_output)),
+                    content: Some(json!([{ "type": "text", "text": huge_output }])),
+                    metadata: None,
+                    state: ToolCallStatus::Completed,
+                    status: ToolCallStatus::Completed,
+                    error: None,
+                    child_session_id: None,
+                    background: false,
+                    input_partial: None,
+                    truncated: false,
+                    time: ToolTime::default(),
+                }),
+                seq: 0,
+                updated_ms: 1,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            });
+        }
+        for i in 151..=180 {
+            timeline.push(row(i));
+        }
+        let total = timeline.len();
+        let accepted = mirror
+            .replace_native_snapshot(
+                AgentSessionSnapshot {
+                    info,
+                    timeline,
+                    permissions: Vec::new(),
+                    forms: Vec::new(),
+                    inbox: Vec::new(),
+                    seq: 0,
+                },
+                revision,
+            )
+            .await
+            .unwrap();
+        assert!(accepted);
+
+        let entry = mirror.history_window(&id, None, 25, None).await.unwrap();
+        assert!(serde_json::to_string(&entry).unwrap().len() <= HARD_MAX_SLICE_BYTES + 64 * 1024);
+
+        let mut seen: HashSet<_> = entry
+            .snapshot
+            .timeline
+            .iter()
+            .map(|r| r.id.clone())
+            .collect();
+        let mut cursor = entry.history_cursor.unwrap();
+        loop {
+            let boundary = mirror.history_boundary(&id, &cursor).await.unwrap();
+            let page = mirror
+                .history_page(&id, &cursor, &boundary, &[], true)
+                .await
+                .unwrap();
+            let wire_len = serde_json::to_string(&page).unwrap().len();
+            assert!(
+                wire_len <= HARD_MAX_SLICE_BYTES + 128 * 1024,
+                "page wire_len={wire_len} must stay well below the 16 MiB WebSocket budget"
+            );
+            if page.items.is_empty() {
+                assert!(page.exhausted);
+                break;
+            }
+            for item in &page.items {
+                if let AgentPart::Tool(ref call) = item.part {
+                    assert!(
+                        call.truncated,
+                        "replace_native_snapshot must truncate oversized tool output"
+                    );
+                    assert!(call.content.is_none());
+                }
+                assert!(seen.insert(item.id.clone()));
+            }
+            cursor = page.history_cursor.unwrap();
+        }
+        assert_eq!(seen.len(), total);
     }
 }

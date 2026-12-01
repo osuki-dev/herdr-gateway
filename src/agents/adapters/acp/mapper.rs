@@ -1259,6 +1259,7 @@ impl Projection {
                     }
                 }
                 crate::agents::message_images::tool_media::normalize_tool_call(&mut call);
+                crate::agents::adapters::memory_mirror::truncate_tool_output(&mut call);
                 if self.permission_turn_active {
                     if matches!(
                         call.state,
@@ -1521,6 +1522,38 @@ mod tests {
         // input, and `task` is how it starts a subagent.
         let row = projection.update(&json!({"sessionUpdate":"tool_call","toolCallId":"t3","kind":"other","status":"pending","rawInput":{"_toolName":"task","description":"Audit","prompt":"Read the files"}})).unwrap().unwrap();
         assert!(matches!(&row.part, AgentPart::Tool(tool) if tool.name == "task"));
+    }
+
+    #[test]
+    fn replayed_tool_outputs_are_truncated_so_32mb_window_preserves_earlier_turns() {
+        let mut projection = Projection::new(false);
+        projection.submitted("initial prompt", None);
+        let huge = "a".repeat(256 * 1024);
+        for i in 0..80 {
+            projection
+                .update(&json!({
+                    "sessionUpdate": "tool_call",
+                    "toolCallId": format!("call-{i}"),
+                    "name": "run_command",
+                    "status": "completed",
+                    "rawInput": { "CommandLine": "cargo test" },
+                    "rawOutput": huge,
+                    "content": [{ "type": "text", "text": huge }],
+                }))
+                .unwrap();
+        }
+        // Without truncation, 80 * 512 KiB = 40 MiB > MAX_RETAINED_BYTES (32 MiB)
+        // would evict the initial prompt and early calls. With 64 KiB truncation,
+        // all 81 rows remain intact and no row is elided.
+        assert_eq!(projection.elided(), 0);
+        let rows = projection.timeline();
+        assert_eq!(rows.len(), 81);
+        let AgentPart::Tool(ref call) = rows[1].part else {
+            panic!("expected tool row");
+        };
+        assert!(call.truncated);
+        assert!(call.content.is_none());
+        assert!(call.output.as_ref().and_then(Value::as_str).unwrap().len() < 66 * 1024);
     }
 
     #[test]

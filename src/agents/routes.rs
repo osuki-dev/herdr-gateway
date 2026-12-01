@@ -1184,13 +1184,15 @@ async fn read_history_window(
     asid: &str,
     query: HistoryWindowQuery,
 ) -> ApiResult<Json<Value>> {
-    use super::adapters::memory_mirror::history_window::WINDOW_ROWS;
+    use super::adapters::memory_mirror::history_window::{MAX_WINDOW_LIMIT, WINDOW_ROWS};
     let limit = query.limit.unwrap_or(WINDOW_ROWS);
-    if !(1..=WINDOW_ROWS).contains(&limit) || (query.if_seq.is_some() && query.cursor.is_none()) {
+    if !(1..=MAX_WINDOW_LIMIT).contains(&limit)
+        || (query.if_seq.is_some() && query.cursor.is_none())
+    {
         return Err(api_error(
             StatusCode::BAD_REQUEST,
             "invalid_window",
-            "Use a limit from 1 to 100 and a cursor with if_seq",
+            "Use a limit from 1 to 500 and a cursor with if_seq",
         ));
     }
     if query.retained {
@@ -1302,10 +1304,12 @@ async fn retained_history_window(
                         .await
                         .ok_or_else(not_retained)?,
                 };
+                let omit_cursor = pageable && !snapshot.timeline.is_empty();
                 super::adapters::memory_mirror::history_window::HistoryWindow {
                     snapshot,
                     history_cursor: None,
                     unchanged: false,
+                    omit_cursor,
                 }
             }
             None => return Err(not_retained()),
@@ -1316,10 +1320,12 @@ async fn retained_history_window(
             .load(&state.db, asid)
             .await
             .ok_or_else(not_retained)?;
+        let omit_cursor = !snapshot.timeline.is_empty();
         super::adapters::memory_mirror::history_window::HistoryWindow {
             snapshot,
             history_cursor: None,
             unchanged: false,
+            omit_cursor,
         }
     } else {
         return Err(not_retained());
@@ -1341,6 +1347,9 @@ async fn project_history_window(
     message_images::attach_window(state, asid, snapshot).await;
     dedupe_redundant_tool_content(&mut snapshot.timeline);
     let mut data = json!(window);
+    if window.omit_cursor {
+        data.as_object_mut().unwrap().remove("history_cursor");
+    }
     if window.unchanged {
         data.as_object_mut().unwrap().remove("timeline");
         data["unchanged"] = json!(true);

@@ -99,9 +99,26 @@ fn placeholder_session(asid: &AgentSessionId, status: AgentSessionStatus) -> Age
     }
 }
 
+fn has_inline_media_block(content: &serde_json::Value) -> bool {
+    content.as_array().is_some_and(|blocks| {
+        blocks.iter().any(|block| {
+            matches!(
+                block.get("type").and_then(serde_json::Value::as_str),
+                Some("file" | "image" | "resource_link")
+            ) || matches!(
+                block
+                    .pointer("/content/type")
+                    .and_then(serde_json::Value::as_str),
+                Some("file" | "image" | "resource_link")
+            )
+        })
+    })
+}
+
 /// Cut an oversized tool result rather than holding it forever. A single
 /// `read` or `grep` result can be megabytes, and the mirror keeps every one.
-fn truncate_tool_output(call: &mut ToolCall) {
+pub(crate) fn truncate_tool_output(call: &mut ToolCall) {
+    const MAX_TOOL_MEDIA_CONTENT_BYTES: usize = 5 * 1024 * 1024;
     if let Some(serde_json::Value::String(ref mut text)) = call.output {
         if text.len() > MAX_TOOL_OUTPUT_BYTES {
             let mut cut = MAX_TOOL_OUTPUT_BYTES;
@@ -113,10 +130,39 @@ fn truncate_tool_output(call: &mut ToolCall) {
             call.truncated = true;
         }
     }
-    // The verbatim `content` array is the same payload a second time; the
-    // gateway keeps it only while it is small.
-    if let Some(ref content) = call.content {
-        if serde_json::to_string(content).map(|s| s.len()).unwrap_or(0) > MAX_TOOL_OUTPUT_BYTES {
+    // The verbatim `content` array is the same text payload a second time; the
+    // gateway keeps pure-text arrays only while small, while preserving bounded
+    // inline media/file blocks so `message_images` can mint authenticated assets.
+    if let Some(ref mut content) = call.content {
+        let limit = if has_inline_media_block(content) {
+            if let Some(blocks) = content.as_array_mut() {
+                let mut dropped_text = false;
+                blocks.retain(|block| {
+                    let is_text = block.get("type").and_then(serde_json::Value::as_str)
+                        == Some("text")
+                        || block
+                            .pointer("/content/type")
+                            .and_then(serde_json::Value::as_str)
+                            == Some("text");
+                    if is_text
+                        && serde_json::to_string(block).map(|s| s.len()).unwrap_or(0)
+                            > MAX_TOOL_OUTPUT_BYTES
+                    {
+                        dropped_text = true;
+                        false
+                    } else {
+                        true
+                    }
+                });
+                if dropped_text {
+                    call.truncated = true;
+                }
+            }
+            MAX_TOOL_MEDIA_CONTENT_BYTES
+        } else {
+            MAX_TOOL_OUTPUT_BYTES
+        };
+        if serde_json::to_string(content).map(|s| s.len()).unwrap_or(0) > limit {
             call.content = None;
             call.truncated = true;
         }
@@ -385,7 +431,10 @@ impl SessionState {
         self.timeline.trim(MAX_TIMELINE_ITEMS);
     }
 
-    fn insert_item(&mut self, item: TimelineItem) {
+    fn insert_item(&mut self, mut item: TimelineItem) {
+        if let AgentPart::Tool(ref mut call) = item.part {
+            truncate_tool_output(call);
+        }
         // Older-page inserts deliberately have no public event sequence.
         self.snapshot_state_seq += 1;
         self.timeline.insert(item);

@@ -11,8 +11,16 @@ use crate::agents::ports::mirror::{AgentSessionSnapshot, SessionMirrorPort};
 /// Shared by every client: the desktop shows fewer rows on open by trimming
 /// client-side, not by shrinking what the gateway reads.
 const INITIAL_TIMELINE_LIMIT: usize = 100;
-/// Items per older-history page.
+/// Items per older-history provider read batch.
 const EARLIER_TIMELINE_LIMIT: usize = 80;
+/// Minimum visible blocks (messages + folded activity groups) a window or page
+/// aims to expose when a long tool-call run compresses raw items into 1-2 rows.
+const MIN_VISIBLE_PAGE_BLOCKS: usize = 12;
+
+fn is_activity_compressed(raw_len: usize, visible_blocks: usize, target_blocks: usize) -> bool {
+    visible_blocks < target_blocks.min(MIN_VISIBLE_PAGE_BLOCKS)
+        && raw_len > visible_blocks.saturating_add(10)
+}
 
 pub struct SessionService {
     agent: Arc<dyn AgentPort>,
@@ -438,16 +446,40 @@ impl SessionService {
         if_seq: Option<u64>,
     ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryWindow, AgentError>
     {
+        use crate::agents::adapters::memory_mirror::history_window::MAX_WINDOW_RAW_ROWS;
         let memory = self
             .memory
             .as_ref()
             .ok_or_else(|| AgentError::Unsupported("history windows".into()))?;
-        if refresh {
+        let just_loaded_cold = if refresh {
             self.refresh_history(asid).await?;
+            true
         } else if !memory.history_initialized(asid).await {
             self.get_snapshot(asid).await?;
+            true
         } else {
             self.agent.prepare_observed_session(&asid.0).await?;
+            false
+        };
+        if just_loaded_cold && cursor.is_none() && self.agent.supports_earlier_timeline() {
+            use crate::agents::domain::SOFT_MAX_SLICE_BYTES;
+            for _ in 0..4 {
+                let Some((raw_len, visible_blocks, retained_bytes)) =
+                    memory.retained_density(asid).await
+                else {
+                    break;
+                };
+                if raw_len >= MAX_WINDOW_RAW_ROWS
+                    || retained_bytes >= SOFT_MAX_SLICE_BYTES
+                    || !is_activity_compressed(raw_len, visible_blocks, limit)
+                {
+                    break;
+                }
+                match self.load_earlier_single_batch(asid).await {
+                    Ok(batch) if !batch.is_empty() => {}
+                    _ => break,
+                }
+            }
         }
         let mut window = memory.history_window(asid, cursor, limit, if_seq).await?;
         self.observe_runtime(&mut window.snapshot.info).await;
@@ -486,6 +518,10 @@ impl SessionService {
         cursor: &str,
     ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryPage, AgentError>
     {
+        use crate::agents::adapters::memory_mirror::history_window::{
+            MAX_PAGE_RAW_ROWS, PAGE_ROWS,
+        };
+        use crate::agents::domain::{count_visible_blocks, slice_wire_bytes, SOFT_MAX_SLICE_BYTES};
         let memory = self
             .memory
             .as_ref()
@@ -497,11 +533,27 @@ impl SessionService {
             .history_page(asid, cursor, &boundary, &[], false)
             .await?;
         if !cached.items.is_empty() {
-            return Ok(cached);
+            let cached_visible = count_visible_blocks(&cached.items);
+            let cached_bytes = slice_wire_bytes(&cached.items);
+            let at_oldest = match cached.items.first() {
+                Some(first) => memory.page_reaches_oldest_retained(asid, &first.id).await,
+                None => true,
+            };
+            if !at_oldest
+                || cached_bytes >= SOFT_MAX_SLICE_BYTES
+                || !self.agent.supports_earlier_timeline()
+                || !is_activity_compressed(cached.items.len(), cached_visible, PAGE_ROWS)
+            {
+                return Ok(cached);
+            }
         }
-        // A refresh may rewind the provider cursor into already cached rows.
+        let had_cached = !cached.items.is_empty();
+        let mut accumulated_fetched = Vec::new();
+        let mut last_exhausted = false;
+        // A refresh may rewind the provider cursor into already cached rows, or
+        // a single 80-item batch may land entirely inside one long tool-call run.
         // Bound the work per request without treating overlap as end of history.
-        for _ in 0..4 {
+        for step in 0..6 {
             let revision = memory
                 .history_read_revision(asid)
                 .await
@@ -511,6 +563,7 @@ impl SessionService {
                 .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
                 .await?;
             let exhausted = prepared.items.is_empty();
+            last_exhausted = exhausted;
             let source_ids: std::collections::HashSet<_> =
                 prepared.items.iter().map(|row| row.id.clone()).collect();
             let mut fetched = memory
@@ -523,20 +576,46 @@ impl SessionService {
                 )
                 .await?;
             fetched.retain(|row| source_ids.contains(&row.id));
-            let page = memory
-                .fetched_history_page(asid, cursor, &boundary, fetched, exhausted)
+            if !had_cached && step == 0 {
+                let page = memory
+                    .fetched_history_page(asid, cursor, &boundary, fetched.clone(), exhausted)
+                    .await?;
+                let vis = count_visible_blocks(&page.items);
+                if page.exhausted
+                    || (!page.items.is_empty()
+                        && (!is_activity_compressed(page.items.len(), vis, PAGE_ROWS)
+                            || page.items.len() >= MAX_PAGE_RAW_ROWS
+                            || slice_wire_bytes(&page.items) >= SOFT_MAX_SLICE_BYTES))
+                {
+                    return Ok(page);
+                }
+            }
+            accumulated_fetched.extend(fetched);
+            let merged = memory
+                .history_page(asid, cursor, &boundary, &accumulated_fetched, exhausted)
                 .await?;
-            if !page.items.is_empty() || page.exhausted {
-                return Ok(page);
+            let vis = count_visible_blocks(&merged.items);
+            if exhausted
+                || merged.items.len() >= MAX_PAGE_RAW_ROWS
+                || slice_wire_bytes(&merged.items) >= SOFT_MAX_SLICE_BYTES
+                || (!merged.items.is_empty()
+                    && !is_activity_compressed(merged.items.len(), vis, PAGE_ROWS))
+            {
+                return Ok(merged);
             }
         }
         memory
-            .history_page(asid, cursor, &boundary, &[], false)
+            .history_page(
+                asid,
+                cursor,
+                &boundary,
+                &accumulated_fetched,
+                last_exhausted,
+            )
             .await
     }
 
-    /// One older history page, kept in the mirror so a later snapshot still has it.
-    pub async fn load_earlier_timeline(
+    async fn load_earlier_single_batch(
         &self,
         asid: &AgentSessionId,
     ) -> Result<Vec<crate::agents::domain::TimelineItem>, AgentError> {
@@ -570,6 +649,35 @@ impl SessionService {
                 .await;
         }
         Ok(prepared.items)
+    }
+
+    /// One older history page, kept in the mirror so a later snapshot still has it.
+    pub async fn load_earlier_timeline(
+        &self,
+        asid: &AgentSessionId,
+    ) -> Result<Vec<crate::agents::domain::TimelineItem>, AgentError> {
+        use crate::agents::adapters::memory_mirror::history_window::MAX_PAGE_RAW_ROWS;
+        use crate::agents::domain::{count_visible_blocks, slice_wire_bytes, SOFT_MAX_SLICE_BYTES};
+        let mut combined = self.load_earlier_single_batch(asid).await?;
+        if combined.is_empty() {
+            return Ok(combined);
+        }
+        for _ in 0..4 {
+            let vis = count_visible_blocks(&combined);
+            if combined.len() >= MAX_PAGE_RAW_ROWS
+                || slice_wire_bytes(&combined) >= SOFT_MAX_SLICE_BYTES
+                || !is_activity_compressed(combined.len(), vis, EARLIER_TIMELINE_LIMIT)
+            {
+                break;
+            }
+            let mut older = match self.load_earlier_single_batch(asid).await {
+                Ok(batch) if !batch.is_empty() => batch,
+                _ => break,
+            };
+            older.append(&mut combined);
+            combined = older;
+        }
+        Ok(combined)
     }
 
     /// Re-read the permissions and forms OpenCode still considers pending.

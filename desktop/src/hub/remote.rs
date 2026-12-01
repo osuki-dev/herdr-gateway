@@ -874,14 +874,32 @@ impl SessionHub for RemoteHub {
                             obj.remove("mentions");
                         }
                     }
+                    if !self
+                        .has_capability("shepherd_orchestration_v2")
+                        .await
+                        .unwrap_or(false)
+                    {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("shepherd_pool");
+                        }
+                    }
                     self.call(Method::POST, &["api", "orchestrations"], &[], Some(body))
                         .await
                 }
-                super::OrchestrationRequest::AuditStart(body) => {
+                super::OrchestrationRequest::AuditStart(mut body) => {
                     if !self.has_capability("agent_orchestration_audit_v1").await? {
                         return Err(HubError::Agent(AgentError::Unsupported(
                             "This Gateway needs the on-demand code audit update".into(),
                         )));
+                    }
+                    if !self
+                        .has_capability("shepherd_orchestration_v2")
+                        .await
+                        .unwrap_or(false)
+                    {
+                        if let Some(obj) = body.as_object_mut() {
+                            obj.remove("shepherd_pool");
+                        }
                     }
                     self.call(
                         Method::POST,

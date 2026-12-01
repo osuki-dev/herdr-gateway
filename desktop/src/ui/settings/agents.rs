@@ -171,34 +171,58 @@ fn gateway_rows(s: &UiState, k: &Kit, id: &str) -> Vec<El> {
     rows
 }
 
-/// The agent's header: its mark, name, version and standing.
-fn head(s: &UiState, k: &Kit, id: &str, standing: Standing, version: Option<&str>) -> El {
+/// Clickable single-line header for an agent card. When collapsed, displays
+/// the inline quota progress summary on the trailing side; when expanded,
+/// reveals the full configuration and account limit breakdown underneath.
+fn agent_header(
+    s: &UiState,
+    k: &Kit,
+    a: &muqun_gateway::platform::discovery::AgentDiscoveryInfo,
+    standing: Standing,
+    expanded: bool,
+) -> El {
     let language = s.cfg.general.language;
+    let id = a.id.as_str();
     let brand = crate::ui::agents::color(id, s.dark);
     let name = crate::ui::agents::name(id, &s.agents);
     let mark = el()
         .key("mark")
-        .size(32.0, 32.0)
+        .size(30.0, 30.0)
         .radius(k.radius.md)
-        .fill(brand.alpha(0.16))
+        .fill(brand.alpha(0.12))
+        .border(1.0, brand.alpha(0.22))
         .center()
-        .child(crate::ui::agents::mark(id, 18.0, s.dark))
+        .child(crate::ui::agents::mark(id, 16.0, s.dark))
         .a11y_hidden();
-    let (dot_color, standing_color) = match standing {
-        Standing::Usable => (k.c.success.icon, k.c.text_base),
-        Standing::NeedsSetup | Standing::NeedsUpdate | Standing::Checking => {
-            (k.c.bg_accent, k.c.text_base)
-        }
-        _ => (k.c.text_muted.alpha(0.6), k.c.text_muted),
+
+    let (dot_color, standing_fg, pill_bg, pill_border) = match standing {
+        Standing::Usable => (
+            k.c.success.icon,
+            k.c.success.fg,
+            k.c.success.bg.alpha(0.32),
+            k.c.success.border.alpha(0.45),
+        ),
+        Standing::NeedsSetup | Standing::NeedsUpdate | Standing::Checking => (
+            k.c.warning.icon,
+            k.c.warning.fg,
+            k.c.warning.bg.alpha(0.36),
+            k.c.warning.border.alpha(0.48),
+        ),
+        _ => (
+            k.c.text_faint,
+            k.c.text_muted,
+            k.c.layer_02.alpha(0.75),
+            k.c.border_weak.alpha(0.45),
+        ),
     };
     let standing_pill = hrow()
         .key("standing-pill")
-        .gap(6.0)
-        .px(8.0)
+        .gap(5.0)
+        .px(7.0)
         .py(2.0)
         .radius(k.radius.sm)
-        .fill(k.c.layer_02)
-        .border(1.0, k.c.border_weak.alpha(0.5))
+        .fill(pill_bg)
+        .border(1.0, pill_border)
         .center_y()
         .child(
             el().size(6.0, 6.0)
@@ -208,37 +232,92 @@ fn head(s: &UiState, k: &Kit, id: &str, standing: Standing, version: Option<&str
         )
         .child(
             text(standing.word(language))
-                .font(k.ty.small)
-                .color(standing_color),
+                .font(k.ty.caption())
+                .color(standing_fg)
+                .single_line(),
         );
-    let mut meta = hrow().key("meta").gap(8.0).center_y().child(standing_pill);
-    if let Some(v) = version {
-        meta = meta.child(
-            hrow()
-                .key("version-pill")
-                .px(6.0)
-                .py(2.0)
-                .radius(k.radius.sm)
-                .fill(k.c.layer_02.alpha(0.6))
-                .child(text(format!("v{v}")).font(k.ty.small).color(k.c.text_muted)),
-        );
-    }
-    hrow()
-        .key("head")
-        .w_full()
-        .gap(12.0)
+
+    let mut left = hrow()
+        .key("identity")
+        .gap(10.0)
         .center_y()
-        .pb(4.0)
+        .shrink()
+        .min_w(0.0)
         .child(mark)
         .child(
-            col()
-                .key("words")
-                .grow(1.0)
-                .shrink()
-                .gap(2.0)
-                .child(text(name).font(k.ty.ui_medium).color(k.c.text_base))
-                .child(meta),
+            text(name.clone())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base)
+                .single_line(),
         )
+        .child(standing_pill);
+    if let Some(v) = a.version.as_deref() {
+        left = left.child(
+            text(format!("v{v}"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint)
+                .single_line(),
+        );
+    }
+
+    let arrow_angle = if expanded {
+        std::f32::consts::FRAC_PI_2
+    } else {
+        0.0
+    };
+    let chevron = el()
+        .key("chevron")
+        .size(22.0, 22.0)
+        .radius(k.radius.sm)
+        .fill(k.c.layer_02.alpha(if expanded { 0.85 } else { 0.45 }))
+        .center()
+        .child(crate::ui::art::directional_arrow(
+            s,
+            k,
+            11.0,
+            arrow_angle,
+            k.c.icon_muted,
+        ))
+        .a11y_hidden();
+
+    let mut trailing = hrow().key("trailing").gap(12.0).center_y();
+    if !expanded {
+        if let Some(quota_strip) = crate::ui::parts::context::collapsed_quota_summary(s, k, id) {
+            trailing = trailing.child(quota_strip);
+        }
+    }
+    trailing = trailing.child(chevron);
+
+    let toggle_id = a.id.clone();
+    let row_el = hrow()
+        .key(format!("agent-head-{}", a.id))
+        .role("button")
+        .expanded(expanded)
+        .label(name)
+        .focusable(true)
+        .w_full()
+        .min_h(52.0)
+        .px(16.0)
+        .py(10.0)
+        .gap(12.0)
+        .center_y()
+        .child(left)
+        .child(el().grow(1.0).min_w(8.0))
+        .child(trailing);
+
+    k.interactive(row_el).on_press(move |s: &mut UiState| {
+        if !s.agent_details.remove(&toggle_id) {
+            s.agent_details.insert(toggle_id.clone());
+        }
+    })
+}
+
+fn hairline(k: &Kit, key: impl Into<String>) -> El {
+    el().key(key.into())
+        .w_full()
+        .h(1.0)
+        .fill(k.c.border_weak.alpha(0.35))
+        .a11y_hidden()
 }
 
 /// Totals are snapshots from loaded sessions, never increments from repeated events.
@@ -338,72 +417,151 @@ pub(super) fn page(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
 
     let mut elements: Vec<El> = vec![crate::ui::orchestration::settings_card(s, k, layer)];
 
-    let agent_groups =
-        crate::ui::agents::by_standing(&s.agents)
-            .into_iter()
-            .map(|(a, standing)| {
-                let mut rows = Vec::new();
-                if let Some(quota) = crate::ui::parts::context::limits_section(s, k, &a.id) {
-                    rows.push(quota.py(6.0));
-                } else {
-                    rows.push(
-                        crate::ui::muted(
-                            k,
-                            tr_ref(language, "Account quota not provided by this agent"),
-                        )
-                        .py(4.0),
-                    );
-                    let total = usage(s.sessions.iter(), &a.id);
-                    if total.sessions > 0 {
-                        rows.push(usage_card(s, k, &a.id));
-                    }
-                }
-                rows.extend(gateway_rows(s, k, &a.id));
-                rows.extend(super::agent_config::rows(s, k, layer, &kind_of(s, &a.id)));
-                let expanded = s.agent_details.contains(&a.id);
-                let id = a.id.clone();
-                rows.push(
-                    hrow().w_full().child(
-                        rune_kit::Button::new(tr_ref(language, "Details"))
-                            .variant(rune_kit::ButtonVariant::Ghost)
-                            .control_size(rune_kit::ControlSize::Large)
-                            .expanded(expanded)
-                            .on_press(move |s: &mut UiState| {
-                                if !s.agent_details.remove(&id) {
-                                    s.agent_details.insert(id.clone());
-                                }
-                            })
-                            .build(k)
-                            .key(format!("agent-details-{}", a.id)),
-                    ),
-                );
-                if expanded {
-                    if crate::ui::parts::context::supports_limits(s, &a.id) {
-                        rows.push(usage_card(s, k, &a.id));
-                    }
-                    if let Some(reason) = &a.reason {
-                        rows.push(el().key("reason").w_full().py(10.0).child(status(
-                            k,
-                            "reason",
-                            Tone::Quiet,
-                            reason.clone(),
-                        )));
-                    }
-                }
-                col()
-                    .key(format!("agent-{}", a.id))
-                    .w_full()
-                    .gap(12.0)
-                    .px(18.0)
-                    .py(16.0)
-                    .radius(k.radius.lg)
-                    .fill(k.c.layer_01.alpha(0.65))
-                    .border(1.0, k.c.border_weak.alpha(0.6))
-                    .child(head(s, k, &a.id, standing, a.version.as_deref()))
-                    .children(rows)
-            });
+    let ordered = crate::ui::agents::by_standing(&s.agents);
+    let all_ids: Vec<String> = ordered.iter().map(|(a, _)| a.id.clone()).collect();
+    let all_expanded = !all_ids.is_empty() && all_ids.iter().all(|id| s.agent_details.contains(id));
 
-    elements.extend(agent_groups);
+    let toggle_label = tr_ref(
+        language,
+        if all_expanded {
+            "Collapse all"
+        } else {
+            "Expand all"
+        },
+    );
+    let toggle_ids = all_ids.clone();
+    let toggle_all_btn = rune_kit::Button::new(toggle_label)
+        .variant(rune_kit::ButtonVariant::Ghost)
+        .control_size(rune_kit::ControlSize::Small)
+        .on_press(move |s: &mut UiState| {
+            if all_expanded {
+                for id in &toggle_ids {
+                    s.agent_details.remove(id);
+                }
+            } else {
+                for id in &toggle_ids {
+                    s.agent_details.insert(id.clone());
+                }
+            }
+        })
+        .build(k)
+        .key("agents-toggle-all");
+
+    let list_header = hrow()
+        .key("agents-list-header")
+        .w_full()
+        .px(2.0)
+        .gap(8.0)
+        .center_y()
+        .child(
+            text(tr_ref(language, "Installed agents"))
+                .font(k.ty.small_medium)
+                .color(k.c.text_muted),
+        )
+        .child(
+            hrow()
+                .key("agents-count")
+                .px(6.0)
+                .py(1.0)
+                .radius(k.radius.sm)
+                .fill(k.c.layer_02)
+                .center_y()
+                .child(
+                    text(ordered.len().to_string())
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted),
+                ),
+        )
+        .child(el().grow(1.0))
+        .child(toggle_all_btn);
+
+    let agent_cards = ordered.into_iter().map(|(a, standing)| {
+        let expanded = s.agent_details.contains(&a.id);
+        let mut card = col()
+            .key(format!("agent-{}", a.id))
+            .w_full()
+            .gap(0.0)
+            .radius(k.radius.lg)
+            .fill(k.c.layer_01.alpha(if expanded { 0.80 } else { 0.58 }))
+            .border(
+                1.0,
+                if expanded {
+                    k.c.border_base.alpha(0.62)
+                } else {
+                    k.c.border_weak.alpha(0.52)
+                },
+            )
+            .child(agent_header(s, k, &a, standing, expanded));
+
+        if expanded {
+            let mut body = col()
+                .key(format!("agent-body-{}", a.id))
+                .role("group")
+                .w_full()
+                .px(18.0)
+                .py(14.0)
+                .gap(10.0);
+
+            if let Some(quota) = crate::ui::parts::context::limits_section(s, k, &a.id) {
+                body = body.child(quota.py(2.0));
+            } else {
+                body = body.child(
+                    crate::ui::muted(
+                        k,
+                        tr_ref(language, "Account quota not provided by this agent"),
+                    )
+                    .py(2.0),
+                );
+            }
+
+            let total = usage(s.sessions.iter(), &a.id);
+            if total.sessions > 0 {
+                body = body.child(usage_card(s, k, &a.id));
+            }
+
+            let mut settings_rows = gateway_rows(s, k, &a.id);
+            settings_rows.extend(super::agent_config::rows(s, k, layer, &kind_of(s, &a.id)));
+            if !settings_rows.is_empty() {
+                let mut rows_col = col().key(format!("agent-rows-{}", a.id)).w_full();
+                for (ri, r) in settings_rows.into_iter().enumerate() {
+                    rows_col = rows_col
+                        .child(hairline(k, format!("agent-{}-rule-{ri}", a.id)))
+                        .child(r);
+                }
+                body = body.child(rows_col);
+            }
+
+            if let Some(reason) = &a.reason {
+                body = body.child(el().key("reason").w_full().pt(4.0).child(status(
+                    k,
+                    "reason",
+                    Tone::Quiet,
+                    reason.clone(),
+                )));
+            }
+
+            card = card
+                .child(hairline(k, format!("agent-head-rule-{}", a.id)))
+                .child(body);
+        }
+
+        card
+    });
+
+    elements.push(
+        col()
+            .key("agents-section")
+            .w_full()
+            .gap(10.0)
+            .child(list_header)
+            .child(
+                col()
+                    .key("agents-list")
+                    .w_full()
+                    .gap(8.0)
+                    .children(agent_cards),
+            ),
+    );
     // Configured agents this computer does not list (a disabled one), so
     // they can be turned on again.
     let listed: std::collections::HashSet<String> =
@@ -446,6 +604,12 @@ fn kind_of(s: &UiState, id: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use muqun_gateway::platform::discovery::{
+        AgentAvailability, AgentDiscoveryInfo, AgentFeatures,
+    };
+    use rune::runtime::{Env, Runtime};
+    use rune::Cx;
+
     #[test]
     fn usage_counts_reported_snapshots_once_and_preserves_unknowns() {
         let reported: muqun_gateway::agents::AgentSessionInfo =
@@ -474,5 +638,106 @@ mod tests {
         let missing = usage([&unknown].into_iter(), "codex");
         assert_eq!(missing.cost, None);
         assert_eq!(missing.reported, 0);
+    }
+
+    #[test]
+    fn agents_cards_collapse_by_default_showing_only_quota_progress() {
+        fn page_view(s: &UiState, _: &mut Cx<UiState>) -> El {
+            let k = Kit::neutral(false);
+            let mut layer = Vec::new();
+            let els = page(s, &k, &mut layer);
+            rune_kit::root(
+                col()
+                    .w_full()
+                    .h_full()
+                    .padding(20.0)
+                    .gap(16.0)
+                    .children(els),
+                layer,
+            )
+        }
+
+        let (commands, _) = crate::model::commands::channel();
+        let mut s = UiState::new(commands);
+        let mut extra = std::collections::BTreeMap::new();
+        extra.insert("accountLimits".into(), serde_json::Value::Bool(true));
+        s.agents = vec![AgentDiscoveryInfo {
+            id: "codex".into(),
+            name: "Codex".into(),
+            kind: "codex".into(),
+            status: AgentAvailability::Connected,
+            enabled: true,
+            endpoint: None,
+            version: Some("0.163.0".into()),
+            reason: None,
+            models: Vec::new(),
+            modes: Vec::new(),
+            features: AgentFeatures {
+                streaming: true,
+                reasoning_effort: true,
+                model_selection: true,
+                tool_approvals: true,
+                worktrees: true,
+                revert: true,
+                staged_revert: false,
+                inbox: true,
+                modes: false,
+                skills: true,
+                slash_commands: false,
+                compaction: false,
+                background_shells: true,
+                attachments: true,
+                attachments_by_path: false,
+                extra,
+            },
+        }];
+        s.account_limits.insert(
+            "codex".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "plan_type": "pro",
+                "limits": [{
+                    "windows": [{
+                        "window_duration_minutes": 10080,
+                        "remaining": 36.0,
+                        "unit": "percent"
+                    }]
+                }]
+            })),
+        );
+
+        let mut rt = Runtime::new(s, page_view, (1100.0, 900.0), Env::new(true, 1.0));
+        for i in 0..6 {
+            rt.frame(i as f64 / 60.0);
+        }
+
+        assert!(
+            rt.presented("agent-head-codex").is_some(),
+            "collapsed agent header row must be rendered"
+        );
+        assert!(
+            rt.presented("agent-collapsed-quota-codex").is_some(),
+            "collapsed agent row must display inline quota progress bar"
+        );
+        assert!(
+            rt.presented("agent-body-codex").is_none(),
+            "agent settings body must stay collapsed by default"
+        );
+
+        rt.update(|s, _| {
+            s.agent_details.insert("codex".into());
+        });
+        for i in 6..12 {
+            rt.frame(i as f64 / 60.0);
+        }
+
+        assert!(
+            rt.presented("agent-body-codex").is_some(),
+            "expanding an agent card must reveal its full settings and quota breakdown"
+        );
+        assert!(
+            rt.presented("agent-collapsed-quota-codex").is_none(),
+            "expanded agent card shows the full limits section instead of the collapsed strip"
+        );
     }
 }

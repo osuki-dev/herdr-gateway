@@ -682,8 +682,10 @@ pub struct MaoPrefs {
     /// to delegate or review, and the user can invoke Ask Advisor anytime).
     #[serde(default)]
     pub auto_review: bool,
-    /// Ordered pool of user-approved Agents & Models available for dynamic
-    /// orchestrator allocation and automatic quota failover.
+    /// Ordered Strong Shepherd pool (Lead Architect + Reviewer tier) for same-tier quota rotation.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub shepherd_pool: Vec<MaoRoleConfig>,
+    /// Ordered Fast / High-Quota Worker pool available for delegated coding and worker-tier quota failover.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub agent_pool: Vec<MaoRoleConfig>,
     /// Explicit per-session MAO on/off choices keyed by `asid`, persisted so
@@ -715,6 +717,7 @@ impl Default for MaoPrefs {
             max_rounds: Self::default_max_rounds(),
             auto_failover: Self::default_auto_failover(),
             auto_review: false,
+            shepherd_pool: Vec::new(),
             agent_pool: Vec::new(),
             session_overrides: BTreeMap::new(),
             session_configs: BTreeMap::new(),

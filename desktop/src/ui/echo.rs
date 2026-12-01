@@ -73,6 +73,9 @@ fn words(text: &str) -> &str {
         .split_once("\n\nYou were started for a Muqun task:")
         .map_or(body, |(head, _)| head.trim());
     let body = body
+        .split_once("\n\nShepherd Lead mode — ")
+        .map_or(body, |(head, _)| head.trim());
+    let body = body
         .split_once("\n\nLead Advisor mode — ")
         .map_or(body, |(head, _)| head.trim());
     let body = body

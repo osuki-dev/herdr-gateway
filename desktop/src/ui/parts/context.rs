@@ -252,17 +252,53 @@ fn bar(k: &Kit, key: &str, fraction: f32, width: f32, height: f32) -> El {
         )
 }
 
+fn quota_remaining_colors(k: &Kit, remaining_fraction: f32) -> (Color, Color) {
+    let f = remaining_fraction.clamp(0.0, 1.0);
+    if f < 0.10 {
+        (k.c.danger.icon, k.c.danger.fg)
+    } else if f < 0.30 {
+        (k.c.warning.icon, k.c.warning.fg)
+    } else {
+        (k.c.success.icon, k.c.text_base)
+    }
+}
+
+fn crisp_quota_fill(k: &Kit, color: Color, height: f32) -> El {
+    col()
+        .key("progress-fill")
+        .h(height)
+        .radius(height / 2.0)
+        .linear_gradient(1.57, [(0.0, color.alpha(0.80)), (1.0, color)])
+        .token_motion(k.motion.disclosure)
+}
+
 fn remaining_bar(k: &Kit, key: &str, fraction: f32) -> El {
     let fraction = fraction.clamp(0.0, 1.0);
-    let color = tone(k, 1.0 - fraction);
+    let (color, _) = quota_remaining_colors(k, fraction);
+    let h = 6.0;
     row()
         .key(key.to_string())
         .w_full()
-        .h(8.0)
-        .radius(k.radius.xs)
+        .h(h)
+        .radius(h / 2.0)
+        .fill(k.c.text_base.alpha(0.08))
+        .children((fraction > 0.0).then(|| crisp_quota_fill(k, color, h).w(0.0).grow(fraction)))
+        .child(col().w(0.0).grow(1.0 - fraction).h(h))
+}
+
+fn compact_fixed_quota_bar(k: &Kit, key: String, fraction: f32, width: f32, height: f32) -> El {
+    let fraction = fraction.clamp(0.0, 1.0);
+    let (color, _) = quota_remaining_colors(k, fraction);
+    row()
+        .key(key)
+        .w(width)
+        .h(height)
+        .radius(height / 2.0)
         .fill(k.c.text_base.alpha(0.09))
-        .children((fraction > 0.0).then(|| progress_fill(k, color, 8.0).w(0.0).grow(fraction)))
-        .child(col().w(0.0).grow(1.0 - fraction).h(8.0))
+        .children((fraction > 0.0).then(|| {
+            let fill_w = (width * fraction).max(3.0).min(width);
+            crisp_quota_fill(k, color, height).w(fill_w)
+        }))
 }
 
 pub fn supports_limits(s: &UiState, agent: &str) -> bool {
@@ -706,8 +742,249 @@ fn plan_badge(k: &Kit, plan: &str) -> El {
         )
 }
 
-/// Shared account quota block used in both the session Context popover and
-/// Settings → Agents.
+fn round_excess_credit_decimals(formatted: String) -> String {
+    let Some((whole_part, frac_part)) = formatted.split_once('.') else {
+        return formatted;
+    };
+    let (digits, suffix) = match frac_part.find(|c: char| !c.is_ascii_digit()) {
+        Some(idx) => (&frac_part[..idx], &frac_part[idx..]),
+        None => (frac_part, ""),
+    };
+    if digits.len() <= 2 {
+        return formatted;
+    }
+    let frac_trimmed = &digits[..2];
+    format!("{whole_part}.{frac_trimmed}{suffix}")
+}
+
+/// Compact single-line quota progress summary for collapsed Settings → Agents rows.
+pub fn collapsed_quota_summary(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
+    if !supports_limits(s, agent) {
+        return None;
+    }
+    let language = s.cfg.general.language;
+    let t = |en| tr_ref(language, en);
+    let loading = s.account_limits_loading.contains(agent);
+    let Some(loaded) = s.account_limits.get(agent) else {
+        return loading.then(|| {
+            el().key(format!("agent-quota-loading-{agent}"))
+                .size(18.0, 18.0)
+                .center()
+                .child(crate::ui::art::ActivityMark::Compact.build(k))
+        });
+    };
+    let limits = loaded.as_ref()?;
+    if limits.get("status").and_then(Value::as_str) != Some("available") {
+        if limits.get("reason").and_then(Value::as_str) == Some("not_authenticated") {
+            return Some(
+                text(t("Not signed in on the host").to_string())
+                    .font(k.ty.caption())
+                    .color(k.c.warning.fg)
+                    .single_line(),
+            );
+        }
+        return None;
+    }
+
+    let buckets: Vec<&Value> = limits
+        .get("limits")
+        .and_then(Value::as_array)
+        .map(|arr| arr.iter().filter(|b| has_account_limit_values(b)).collect())
+        .unwrap_or_default();
+    let single_plan = single_plan_badge(Some(limits), &buckets);
+
+    struct MeterItem {
+        label: String,
+        fraction: f32,
+    }
+
+    let short_duration = |mins: u64| -> String {
+        if mins.is_multiple_of(10080) {
+            let n = mins / 10080;
+            match language {
+                Language::ZhCn => format!("{n}周"),
+                Language::ZhTw => format!("{n}週"),
+                _ => format!("{n}w"),
+            }
+        } else if mins.is_multiple_of(1440) {
+            let n = mins / 1440;
+            match language {
+                Language::ZhCn | Language::ZhTw => format!("{n}天"),
+                _ => format!("{n}d"),
+            }
+        } else if mins.is_multiple_of(60) {
+            let n = mins / 60;
+            match language {
+                Language::ZhCn => format!("{n}小时"),
+                Language::ZhTw => format!("{n}小時"),
+                _ => format!("{n}h"),
+            }
+        } else {
+            format!("{mins}m")
+        }
+    };
+
+    let short_bucket_label = |b: &Value, idx: usize| -> String {
+        if let Some(name) = b
+            .get("name")
+            .and_then(Value::as_str)
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            let lower = name.to_ascii_lowercase();
+            if lower.contains("gemini") {
+                return "Gemini".into();
+            }
+            if lower.contains("claude") {
+                return "Claude".into();
+            }
+            let first = name.split_whitespace().next().unwrap_or(name);
+            return first.chars().take(10).collect();
+        }
+        if let Some(id) = b.get("id").and_then(Value::as_str) {
+            let lower = id.to_ascii_lowercase();
+            if lower.contains("gemini") {
+                return "Gemini".into();
+            }
+            if lower.contains("claude") || lower.contains("3p") {
+                return "Claude".into();
+            }
+        }
+        format!("#{}", idx + 1)
+    };
+
+    let mut meters: Vec<MeterItem> = Vec::new();
+    if buckets.len() > 1 {
+        for (bi, bucket) in buckets.iter().enumerate() {
+            let mut min_frac: Option<f32> = None;
+            if let Some(windows) = bucket.get("windows").and_then(Value::as_array) {
+                for w in windows {
+                    if let Some(f) = remaining_fraction(w) {
+                        min_frac = Some(min_frac.map_or(f, |cur| cur.min(f)));
+                    }
+                }
+            }
+            if min_frac.is_none() {
+                if let Some(pct) = bucket
+                    .pointer("/individual_limit/remaining_percent")
+                    .and_then(Value::as_f64)
+                    .filter(|v| v.is_finite())
+                {
+                    min_frac = Some((pct / 100.0).clamp(0.0, 1.0) as f32);
+                }
+            }
+            if let Some(fraction) = min_frac {
+                meters.push(MeterItem {
+                    label: short_bucket_label(bucket, bi),
+                    fraction,
+                });
+            }
+        }
+        if meters.len() > 2 {
+            meters.sort_by(|a, b| {
+                a.fraction
+                    .partial_cmp(&b.fraction)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            meters.truncate(2);
+        }
+    } else if let Some(bucket) = buckets.first() {
+        if let Some(windows) = bucket.get("windows").and_then(Value::as_array) {
+            for w in windows {
+                let Some(fraction) = remaining_fraction(w) else {
+                    continue;
+                };
+                let label = w
+                    .get("window_duration_minutes")
+                    .and_then(Value::as_u64)
+                    .filter(|m| *m > 0)
+                    .map(short_duration)
+                    .or_else(|| {
+                        w.get("label")
+                            .and_then(Value::as_str)
+                            .map(str::trim)
+                            .filter(|s| !s.is_empty())
+                            .map(|s| s.chars().take(10).collect())
+                    })
+                    .unwrap_or_default();
+                meters.push(MeterItem { label, fraction });
+            }
+        }
+        if meters.is_empty() {
+            if let Some(pct) = bucket
+                .pointer("/individual_limit/remaining_percent")
+                .and_then(Value::as_f64)
+                .filter(|v| v.is_finite())
+            {
+                meters.push(MeterItem {
+                    label: match language {
+                        Language::ZhCn | Language::ZhTw => "月度".into(),
+                        _ => "Mo".into(),
+                    },
+                    fraction: (pct / 100.0).clamp(0.0, 1.0) as f32,
+                });
+            }
+        }
+        if meters.len() > 2 {
+            meters.sort_by(|a, b| {
+                a.fraction
+                    .partial_cmp(&b.fraction)
+                    .unwrap_or(std::cmp::Ordering::Equal)
+            });
+            meters.truncate(2);
+        }
+    }
+
+    if meters.is_empty() && limits.get("ordinary_usage_allowed") == Some(&Value::Bool(false)) {
+        meters.push(MeterItem {
+            label: String::new(),
+            fraction: 0.0,
+        });
+    }
+
+    if meters.is_empty() && single_plan.is_none() {
+        return None;
+    }
+
+    let mut strip = row()
+        .key(format!("agent-collapsed-quota-{agent}"))
+        .role("group")
+        .gap(12.0)
+        .center_y()
+        .flex_wrap();
+    if let Some(plan) = single_plan {
+        strip = strip.child(plan_badge(k, plan));
+    }
+    for (idx, m) in meters.into_iter().enumerate() {
+        let (_, pct_ink) = quota_remaining_colors(k, m.fraction);
+        let pct_num = (m.fraction * 100.0).round().clamp(0.0, 100.0) as u32;
+        let mut item = row().gap(6.0).center_y();
+        if !m.label.is_empty() {
+            item = item.child(
+                text(m.label)
+                    .font(k.ty.caption())
+                    .color(k.c.text_faint)
+                    .single_line(),
+            );
+        }
+        item = item
+            .child(compact_fixed_quota_bar(
+                k,
+                format!("agent-qbar-{agent}-{idx}"),
+                m.fraction,
+                68.0,
+                6.0,
+            ))
+            .child(
+                text(format!("{pct_num}%"))
+                    .font(k.ty.small_medium)
+                    .color(pct_ink)
+                    .single_line(),
+            );
+        strip = strip.child(item);
+    }
+    Some(strip)
+}
 pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
     if !supports_limits(s, agent) {
         return None;
@@ -911,7 +1188,11 @@ pub fn limits_section(s: &UiState, k: &Kit, agent: &str) -> Option<El> {
                 .fill(k.c.layer_01.alpha(0.35))
                 .border(1.0, k.c.border_weak.alpha(0.3));
             if let Some(c) = credits {
-                summary = summary.child(fact(k, t("Credits"), format_credits_state(language, c)));
+                summary = summary.child(fact(
+                    k,
+                    t("Credits"),
+                    round_excess_credit_decimals(format_credits_state(language, c)),
+                ));
             }
             if let Some(count) = bucket_reset_count {
                 summary = summary.child(fact(k, t("Available resets"), grouped(count)));

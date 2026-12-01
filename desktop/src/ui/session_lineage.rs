@@ -123,12 +123,121 @@ impl UiState {
                 .find(|c| c.computer == computer && c.asid == current)
                 .and_then(|c| c.ancestor.as_deref());
             let from_mao = self.orchestration.parent_session_of(current);
-            let Some(next) = from_info.or(from_ctx).or(from_mao) else {
+            if let Some(next) = from_info.or(from_ctx).or(from_mao) {
+                current = next;
+            } else {
                 return false;
-            };
-            current = next;
+            }
         }
         false
+    }
+
+    /// Collect all non-deleted child/subagent/worker/reviewer sessions grouped under `root_asid`
+    /// on `computer`, ordered with active/working children first and newest `updated_ms` next.
+    pub(super) fn children_of_root_session(
+        &self,
+        computer: &str,
+        root_asid: &str,
+    ) -> Vec<AgentSessionInfo> {
+        let mut by_id: std::collections::HashMap<String, AgentSessionInfo> =
+            std::collections::HashMap::new();
+        let is_curr = computer == self.current_computer();
+        if is_curr {
+            if let Some(descs) = self.descendants_by_root.get(root_asid) {
+                for d in descs {
+                    if !d.deleted && d.asid.0 != root_asid {
+                        by_id.insert(d.asid.0.clone(), d.clone());
+                    }
+                }
+            }
+            for cand in &self.sessions {
+                if cand.deleted || cand.asid.0 == root_asid {
+                    continue;
+                }
+                let belongs = self.sidebar_root(&cand.asid.0) == Some(root_asid)
+                    || self.orchestration.parent_session_of(&cand.asid.0) == Some(root_asid);
+                if belongs {
+                    by_id
+                        .entry(cand.asid.0.clone())
+                        .or_insert_with(|| cand.clone());
+                }
+            }
+        } else if let Some(data) = self.computer_data.get(computer) {
+            for cand in &data.sessions {
+                if cand.deleted || cand.asid.0 == root_asid {
+                    continue;
+                }
+                let direct_parent = parent(cand) == Some(root_asid);
+                let ctx_parent = self
+                    .cfg
+                    .ui
+                    .subagent_contexts
+                    .iter()
+                    .rev()
+                    .find(|c| c.computer == computer && c.asid == cand.asid.0)
+                    .and_then(|c| c.ancestor.as_deref())
+                    == Some(root_asid);
+                if direct_parent
+                    || ctx_parent
+                    || self.has_ancestor_path(computer, &cand.asid.0, root_asid)
+                {
+                    by_id.insert(cand.asid.0.clone(), cand.clone());
+                }
+            }
+        }
+        let mut list: Vec<AgentSessionInfo> = by_id.into_values().collect();
+        list.sort_by(|a, b| {
+            let a_busy = matches!(
+                self.activity_on(computer, a),
+                super::Activity::Working | super::Activity::NeedsYou
+            );
+            let b_busy = matches!(
+                self.activity_on(computer, b),
+                super::Activity::Working | super::Activity::NeedsYou
+            );
+            b_busy
+                .cmp(&a_busy)
+                .then_with(|| b.updated_ms.cmp(&a.updated_ms))
+                .then_with(|| a.asid.0.cmp(&b.asid.0))
+        });
+        list
+    }
+
+    pub(super) fn is_session_group_expanded(
+        &self,
+        computer: &str,
+        root_asid: &str,
+        has_working_child: bool,
+    ) -> bool {
+        let key = format!("{computer}:{root_asid}");
+        if self.sidebar_expanded_groups.contains(&key) {
+            return true;
+        }
+        if self.sidebar_collapsed_groups.contains(&key) {
+            return false;
+        }
+        let viewing_child = computer == self.current_computer()
+            && self
+                .selected
+                .as_deref()
+                .is_some_and(|sel| sel != root_asid && self.sidebar_root(sel) == Some(root_asid));
+        viewing_child || (computer == self.current_computer() && has_working_child)
+    }
+
+    pub(super) fn toggle_session_group(
+        &mut self,
+        computer: &str,
+        root_asid: &str,
+        currently_expanded: bool,
+    ) {
+        let key = format!("{computer}:{root_asid}");
+        if currently_expanded {
+            self.sidebar_expanded_groups.remove(&key);
+            self.sidebar_collapsed_groups.insert(key);
+        } else {
+            self.sidebar_collapsed_groups.remove(&key);
+            self.sidebar_expanded_groups.insert(key);
+        }
     }
 
     pub(super) fn remember_subagent_context(&mut self, child: &str, ancestor: Option<&str>) {

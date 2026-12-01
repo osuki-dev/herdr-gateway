@@ -129,6 +129,8 @@ pub struct MaoCandidateStatus {
     pub model: Option<String>,
     pub health: String,
     pub reason: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub remaining_pct: Option<u8>,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq, Default, serde::Serialize, serde::Deserialize)]
@@ -188,6 +190,10 @@ pub struct MaoRun {
     pub findings: Vec<MaoFinding>,
     pub steps: Vec<MaoStep>,
     pub route_decision: Option<MaoRouteDecision>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub worker_statuses: Vec<MaoCandidateStatus>,
+    #[serde(default)]
+    pub model_led: bool,
     pub skip_review: bool,
     pub advisor_agent: Option<String>,
     pub advisor_asid: Option<String>,
@@ -234,6 +240,8 @@ impl Default for MaoRun {
             findings: Vec::new(),
             steps: Vec::new(),
             route_decision: None,
+            worker_statuses: Vec::new(),
+            model_led: false,
             skip_review: false,
             advisor_agent: None,
             advisor_asid: None,
@@ -268,6 +276,51 @@ impl MaoRun {
         } else {
             self.id.as_str()
         }
+    }
+
+    pub fn is_boilerplate_review_summary(text: &str) -> bool {
+        let t = text.trim();
+        t.starts_with("Completed by Lead Model")
+            || t.starts_with("Completed by Shepherd")
+            || t.eq_ignore_ascii_case("model-led")
+    }
+
+    pub fn has_external_review(&self) -> bool {
+        if self.reviewer.agent.trim().is_empty() {
+            return false;
+        }
+        if self.reviewer_asid.is_some()
+            || matches!(
+                self.phase,
+                MaoPhase::Reviewing { .. } | MaoPhase::ChangesRequested { .. }
+            )
+            || !self.findings.is_empty()
+        {
+            return true;
+        }
+        if self.model_led || Self::is_boilerplate_review_summary(&self.review_summary) {
+            return false;
+        }
+        true
+    }
+
+    pub fn clean_review_summary(&self) -> &str {
+        let t = self.review_summary.trim();
+        if Self::is_boilerplate_review_summary(t) {
+            ""
+        } else {
+            t
+        }
+    }
+
+    pub fn workspace_files(&self) -> Vec<MaoDeliverableFile> {
+        self.files
+            .iter()
+            .filter(|f| {
+                !muqun_gateway::orchestration::is_ephemeral_scratch_path(&self.cwd, &f.path)
+            })
+            .cloned()
+            .collect()
     }
 }
 
@@ -316,9 +369,6 @@ fn self_phase(phase: &MaoPhase) -> PhaseBucket {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MenuSection {
-    Agent,
-    Model,
-    Effort,
     Machine,
     Rounds,
 }
@@ -442,9 +492,7 @@ impl Default for View {
         let selected_run = runs.last().map(|r| r.id.clone());
         let enabled_sessions = runs
             .iter()
-            .filter(|r| {
-                r.is_active() && !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-")
-            })
+            .filter(|r| !r.coder_asid.is_empty() && !r.coder_asid.starts_with("new-"))
             .map(|r| r.coder_asid.clone())
             .collect();
         Self {
@@ -916,6 +964,39 @@ pub fn effective_reviewer_for(s: &UiState, coder_agent: &str, asid: Option<&str>
             };
         }
     }
+    for prefer_different in [true, false] {
+        for entry in &s.cfg.ui.mao.shepherd_pool {
+            if entry.agent.trim().is_empty() {
+                continue;
+            }
+            let same = entry.agent.eq_ignore_ascii_case(coder_agent);
+            if (prefer_different && same) || (!prefer_different && !same) {
+                continue;
+            }
+            let valid = entry.machine.is_some()
+                || usable.is_empty()
+                || usable
+                    .iter()
+                    .any(|a| a.id.eq_ignore_ascii_case(&entry.agent));
+            if !valid {
+                continue;
+            }
+            if entry.machine.is_none()
+                && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
+            {
+                continue;
+            }
+            let model = match entry.model.as_ref() {
+                Some(m) => Some(m.clone()),
+                None => preferred_strong_reviewer_model(s, &entry.agent),
+            };
+            return MaoRole {
+                agent: entry.agent.clone(),
+                model,
+                machine: entry.machine.clone(),
+            };
+        }
+    }
     let default_agent = default_reviewer_agent(s, coder_agent);
     let default_model = preferred_strong_reviewer_model(s, &default_agent);
     MaoRole {
@@ -1000,12 +1081,17 @@ fn model_in_options(s: &UiState, agent_id: &str, model_id: &str) -> bool {
     opts.is_empty() || opts.iter().any(|(_, id, _, _)| id == model_id)
 }
 
+fn has_mini_word(hay: &str) -> bool {
+    hay.split(|c: char| !c.is_ascii_alphanumeric())
+        .any(|tok| tok == "mini")
+}
+
 #[cfg(test)]
 fn cheap_model_score(id: &str, name: &str) -> u8 {
     let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
     if hay.contains("nano") {
         0
-    } else if hay.contains("mini")
+    } else if has_mini_word(&hay)
         || hay.contains("haiku")
         || hay.contains("flash")
         || hay.contains("5.6-luna")
@@ -1054,8 +1140,9 @@ pub fn preferred_cheap_model(s: &UiState, agent_id: &str) -> Option<ModelRef> {
 
 fn strong_reviewer_model_score(id: &str, name: &str) -> u8 {
     let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    let is_mini = has_mini_word(&hay);
     let is_light = hay.contains("nano")
-        || hay.contains("mini")
+        || is_mini
         || hay.contains("haiku")
         || hay.contains("flash")
         || hay.contains("lite")
@@ -1063,27 +1150,28 @@ fn strong_reviewer_model_score(id: &str, name: &str) -> u8 {
         || hay.contains("spark");
     if hay.contains("nano") {
         6
-    } else if hay.contains("mini") || hay.contains("haiku") || hay.contains("flash") {
+    } else if is_mini || hay.contains("haiku") || hay.contains("flash") {
         5
     } else if is_light || hay.contains("luna") {
         4
-    } else if hay.contains("opus")
+    } else if hay.contains("astra")
+        || hay.contains("carbon")
+        || hay.contains("opus")
         || hay.contains("fable")
-        || hay.contains("astra")
         || hay.contains("orchestrator")
-        || hay.contains("gpt-6")
+        || hay.contains("v4-pro")
         || hay.contains("gpt-5.4")
         || hay.contains("gpt-5.3")
         || hay.contains("gpt-5.2")
-        || hay.contains("codex")
         || hay.contains("o3")
     {
         0
-    } else if hay.contains("pro")
-        || hay.contains("carbon")
+    } else if hay.contains("sol")
+        || hay.contains("gpt-6")
+        || hay.contains("codex")
+        || hay.contains("pro")
         || hay.contains("max")
         || hay.contains("sonnet")
-        || hay.contains("sol")
         || hay.contains("gpt-5")
     {
         1
@@ -1092,6 +1180,39 @@ fn strong_reviewer_model_score(id: &str, name: &str) -> u8 {
     } else {
         3
     }
+}
+
+fn fast_worker_model_score(id: &str, name: &str) -> u8 {
+    let hay = format!("{} {}", id.to_ascii_lowercase(), name.to_ascii_lowercase());
+    if hay.contains("flash") || hay.contains("free") {
+        0
+    } else if hay.contains("6-luna") || hay.contains("luna") || hay.contains("haiku") {
+        1
+    } else if hay.contains("fast") || has_mini_word(&hay) || hay.contains("lite") {
+        2
+    } else if hay.contains("sonnet") || hay.contains("terra") || hay.contains("step") {
+        3
+    } else {
+        4
+    }
+}
+
+pub fn preferred_fast_worker_model(s: &UiState, agent_id: &str) -> Option<ModelRef> {
+    let mut options = model_options(s, agent_id);
+    if options.is_empty() {
+        return None;
+    }
+    options.sort_by_key(|(_, id, name, _)| fast_worker_model_score(id, name));
+    let (provider_id, model_id, _, variants) = options.into_iter().next()?;
+    let variant = ["medium", "low"]
+        .into_iter()
+        .find(|tier| variants.iter().any(|v| v.eq_ignore_ascii_case(tier)))
+        .map(|s| s.to_string());
+    Some(ModelRef {
+        provider_id,
+        model_id,
+        variant,
+    })
 }
 
 /// Default Reviewer/Auditor model when the user has not explicitly picked a model:
@@ -1367,6 +1488,13 @@ fn reset_session_mao_config(s: &mut UiState, anchor: MaoMenuAnchor) {
     s.menu = Some(OpenMenu::MaoReviewer(anchor));
 }
 
+fn open_shepherd_model_picker(s: &mut UiState, kind: OpenMenu, agent_id: &str) {
+    ensure_reviewer_catalog(s, agent_id);
+    s.model_query = TextEdit::new("");
+    s.model_picker.reset();
+    s.menu = Some(kind);
+}
+
 fn set_reviewer_agent(s: &mut UiState, anchor: MaoMenuAnchor, agent_id: String) {
     let slot = anchor.slot();
     ensure_reviewer_catalog(s, &agent_id);
@@ -1382,22 +1510,40 @@ fn set_reviewer_agent(s: &mut UiState, anchor: MaoMenuAnchor, agent_id: String) 
         SlotConfigTarget::Session(ov) => ov.reviewer = Some(role),
         SlotConfigTarget::Global(global) => global.reviewer = Some(role),
     });
-    s.orchestration.menu_section = Some(MenuSection::Model);
-    s.menu = Some(OpenMenu::MaoReviewer(anchor));
 }
 
-fn set_reviewer_model(
+fn set_reviewer_default_model(s: &mut UiState, anchor: MaoMenuAnchor) {
+    let slot = anchor.slot();
+    let coder = active_coder_agent(s, slot);
+    let asid = slot_asid(s, slot).map(str::to_string);
+    let cur = effective_reviewer_for(s, &coder, asid.as_deref());
+    let role = MaoRoleConfig {
+        agent: cur.agent,
+        model: None,
+        machine: cur.machine,
+    };
+    mutate_slot_config(s, slot, |target| match target {
+        SlotConfigTarget::Session(ov) => ov.reviewer = Some(role),
+        SlotConfigTarget::Global(global) => global.reviewer = Some(role),
+    });
+}
+
+fn set_reviewer_model_with_variant(
     s: &mut UiState,
     anchor: MaoMenuAnchor,
     provider_id: String,
     model_id: String,
+    explicit_variant: Option<Option<String>>,
 ) {
     let slot = anchor.slot();
     let coder = active_coder_agent(s, slot);
     let asid = slot_asid(s, slot).map(str::to_string);
     let current = effective_reviewer_for(s, &coder, asid.as_deref());
     let catalog = catalog_for_agent(s, &current.agent).map(|arc| arc.as_ref());
-    let picked = composer::choose_model(catalog, current.model.as_ref(), provider_id, model_id);
+    let mut picked = composer::choose_model(catalog, current.model.as_ref(), provider_id, model_id);
+    if let Some(var_override) = explicit_variant {
+        picked.variant = var_override;
+    }
     let role = MaoRoleConfig {
         agent: current.agent,
         model: Some(picked),
@@ -1407,30 +1553,6 @@ fn set_reviewer_model(
         SlotConfigTarget::Session(ov) => ov.reviewer = Some(role),
         SlotConfigTarget::Global(global) => global.reviewer = Some(role),
     });
-    s.orchestration.menu_section = Some(MenuSection::Effort);
-    s.menu = Some(OpenMenu::MaoReviewer(anchor));
-}
-
-fn set_reviewer_effort(s: &mut UiState, anchor: MaoMenuAnchor, variant: Option<String>) {
-    let slot = anchor.slot();
-    let coder = active_coder_agent(s, slot);
-    let asid = slot_asid(s, slot).map(str::to_string);
-    let current = effective_reviewer_for(s, &coder, asid.as_deref());
-    let (resolved, _) = resolved_reviewer_model(s, &current);
-    let Some(mut model) = resolved else {
-        return;
-    };
-    model.variant = variant;
-    let role = MaoRoleConfig {
-        agent: current.agent,
-        model: Some(model),
-        machine: current.machine,
-    };
-    mutate_slot_config(s, slot, |target| match target {
-        SlotConfigTarget::Session(ov) => ov.reviewer = Some(role),
-        SlotConfigTarget::Global(global) => global.reviewer = Some(role),
-    });
-    s.menu = Some(OpenMenu::MaoReviewer(anchor));
 }
 
 fn set_reviewer_machine(s: &mut UiState, anchor: MaoMenuAnchor, machine: Option<String>) {
@@ -3073,7 +3195,7 @@ pub fn composer_bar(s: &UiState, k: &Kit, layer: &mut Vec<El>, slot: Slot) -> El
 
     let has_session_run = slot == Slot::Session
         && asid.is_some_and(|id| s.orchestration.run_for_session(id).is_some());
-    if enabled || has_session_run {
+    if (enabled || has_session_run) && effective_auto_review(s, asid) {
         let anchor = match slot {
             Slot::Start => MaoMenuAnchor::StartComposer,
             Slot::Session => MaoMenuAnchor::SessionComposer,
@@ -3183,7 +3305,8 @@ fn reviewer_config_menu(
     let slot = anchor.slot();
     let language = s.cfg.general.language;
     let open = s.menu == Some(OpenMenu::MaoReviewer(anchor));
-    let section = s.orchestration.menu_section.unwrap_or(MenuSection::Agent);
+    let model_picker_open = s.menu == Some(OpenMenu::MaoReviewerModel(anchor));
+    let section = s.orchestration.menu_section.unwrap_or(MenuSection::Rounds);
     let summary = reviewer_summary_label(s, reviewer, max_rounds, language);
     let rev_agent_id = reviewer.agent.clone();
     let dark = s.dark;
@@ -3191,7 +3314,7 @@ fn reviewer_config_menu(
         s,
         k,
         11.0,
-        if open {
+        if open || model_picker_open {
             -std::f32::consts::FRAC_PI_2
         } else {
             std::f32::consts::FRAC_PI_2
@@ -3210,16 +3333,16 @@ fn reviewer_config_menu(
         })
         .variant(ButtonVariant::GhostMuted)
         .control_size(ControlSize::Small)
-        .expanded(open)
+        .expanded(open || model_picker_open)
         .on_press(move |s: &mut UiState| {
-            if open {
+            if open || model_picker_open {
                 s.menu = None;
             } else {
                 let coder = active_coder_agent(s, slot);
                 let asid = slot_asid(s, slot).map(str::to_string);
                 let role = effective_reviewer_for(s, &coder, asid.as_deref());
                 ensure_reviewer_catalog(s, &role.agent);
-                s.orchestration.menu_section = Some(MenuSection::Agent);
+                s.orchestration.menu_section = Some(MenuSection::Rounds);
                 s.menu = Some(OpenMenu::MaoReviewer(anchor));
             }
         })
@@ -3230,7 +3353,7 @@ fn reviewer_config_menu(
         .py(0.0)
         .radius(k.radius.lg)
         .border(0.0, k.c.bg_accent.alpha(0.0));
-    let trigger = if open {
+    let trigger = if open || model_picker_open {
         let [c0, c1, _] = crate::theme::look::highlight_colors_for(k, k.dark);
         trigger.linear_gradient(
             std::f32::consts::FRAC_PI_2,
@@ -3239,6 +3362,58 @@ fn reviewer_config_menu(
     } else {
         trigger.fill(k.c.layer_02.alpha(0.65))
     };
+
+    let (resolved_model, model_display) = resolved_reviewer_model(s, reviewer);
+    if model_picker_open {
+        let agent_choices: Vec<(String, String)> = usable_agents(s)
+            .into_iter()
+            .map(|a| {
+                let name = s.agent_name(&a.id);
+                (a.id, name)
+            })
+            .collect();
+        let rev_agent_name = s.agent_name(&reviewer.agent);
+        let disc_models = s
+            .agents
+            .iter()
+            .find(|a| a.id == reviewer.agent)
+            .map(|a| a.models.as_slice())
+            .unwrap_or(&[]);
+        let catalog = catalog_for_agent(s, &reviewer.agent).map(|arc| arc.as_ref());
+        let preferred_side = match placement {
+            Placement::TopStart | Placement::TopEnd => rune::Side::Top,
+            _ => rune::Side::Bottom,
+        };
+        let picker_key = format!("{}-model-picker", anchor.menu_key());
+        return super::model_picker::role_popup(
+            s,
+            k,
+            layer,
+            super::model_picker::RolePickerSpec {
+                key: &picker_key,
+                title: tr_ref(language, "Select model"),
+                trigger,
+                open: true,
+                preferred_side,
+                agent_id: &reviewer.agent,
+                agent_name: &rev_agent_name,
+                agents: &agent_choices,
+                catalog,
+                discovery_models: disc_models,
+                current: resolved_model.as_ref(),
+                allow_agent_default: true,
+                agent_default_selected: reviewer.model.is_none() && resolved_model.is_none(),
+                toggle_active_variant: true,
+            },
+            move |s, aid| {
+                set_reviewer_agent(s, anchor, aid);
+                s.menu = Some(OpenMenu::MaoReviewerModel(anchor));
+            },
+            move |s| set_reviewer_default_model(s, anchor),
+            move |s, p, m| set_reviewer_model_with_variant(s, anchor, p, m, None),
+            move |s, p, m, v| set_reviewer_model_with_variant(s, anchor, p, m, Some(v)),
+        );
+    }
 
     let mut menu = Menu::new(anchor.menu_key())
         .placement(placement)
@@ -3258,145 +3433,24 @@ fn reviewer_config_menu(
     };
     menu = menu.group_label(format!("{coder_name} ⇄ {rev_name} · {scope_note}"));
 
-    // 1. Agent submenu
-    let agent_entries: Vec<MenuEntry> = usable_agents(s)
-        .into_iter()
-        .map(|a| {
-            let id = a.id.clone();
-            let selected = id == reviewer.agent;
-            MenuEntry::item(
-                MenuItem::new(s.agent_name(&id))
-                    .lead(agents::mark(&id, 14.0, dark))
-                    .checked(selected)
-                    .on_select(move |s: &mut UiState| set_reviewer_agent(s, anchor, id.clone())),
-            )
-        })
-        .collect();
-    menu = menu.item(
-        MenuItem::new(tr_ref(language, "Reviewer agent"))
-            .badge(rev_name)
-            .submenu(agent_entries, section == MenuSection::Agent)
-            .on_select(move |s: &mut UiState| {
-                s.orchestration.menu_section = Some(MenuSection::Agent);
-                s.menu = Some(OpenMenu::MaoReviewer(anchor));
-            }),
-    );
-
-    // 2. Model submenu
-    let (resolved_model, model_display) = resolved_reviewer_model(s, reviewer);
     let current_model_name = resolved_model
         .as_ref()
-        .map(|m| format_model_name(m, "Default", model_display))
-        .unwrap_or_else(|| tr(language, "Default"));
-    let models = model_options(s, &reviewer.agent);
-    let distinct_providers = models
-        .iter()
-        .map(|(p, _, _, _)| p.as_str())
-        .collect::<HashSet<_>>()
-        .len();
-    let mut model_entries: Vec<MenuEntry> = if models.is_empty() {
-        vec![MenuEntry::item(
-            MenuItem::new(tr_ref(language, "Agent default model"))
-                .checked(reviewer.model.is_none())
-                .disabled(true),
-        )]
-    } else {
-        let mut entries = Vec::new();
-        let mut last_provider: Option<String> = None;
-        for (provider, model_id, display, _) in models.into_iter().take(24) {
-            if distinct_providers > 1 && last_provider.as_deref() != Some(provider.as_str()) {
-                entries.push(MenuEntry::Label(provider.clone()));
-                last_provider = Some(provider.clone());
+        .map(|m| {
+            let base = format_model_name(m, "Default", model_display);
+            match m.variant.as_deref().map(readable_catalog_id) {
+                Some(eff) => format!("{rev_name} · {base} · {eff}"),
+                None => format!("{rev_name} · {base}"),
             }
-            let is_on = resolved_model
-                .as_ref()
-                .is_some_and(|cur| cur.provider_id == provider && cur.model_id == model_id);
-            entries.push(MenuEntry::item(
-                MenuItem::new(display)
-                    .checked(is_on)
-                    .on_select(move |s: &mut UiState| {
-                        set_reviewer_model(s, anchor, provider.clone(), model_id.clone());
-                    }),
-            ));
-        }
-        entries
-    };
-    if reviewer.model.is_some() {
-        model_entries.insert(
-            0,
-            MenuEntry::item(
-                MenuItem::new(tr_ref(language, "Use agent default"))
-                    .checked(false)
-                    .on_select(move |s: &mut UiState| {
-                        let coder = active_coder_agent(s, slot);
-                        let asid = slot_asid(s, slot).map(str::to_string);
-                        let cur = effective_reviewer_for(s, &coder, asid.as_deref());
-                        let role = MaoRoleConfig {
-                            agent: cur.agent,
-                            model: None,
-                            machine: cur.machine,
-                        };
-                        mutate_slot_config(s, slot, |target| match target {
-                            SlotConfigTarget::Session(ov) => ov.reviewer = Some(role),
-                            SlotConfigTarget::Global(global) => global.reviewer = Some(role),
-                        });
-                        s.menu = Some(OpenMenu::MaoReviewer(anchor));
-                    }),
-            ),
-        );
-    }
+        })
+        .unwrap_or_else(|| format!("{rev_name} · {}", tr_ref(language, "Default")));
     menu = menu.item(
-        MenuItem::new(tr_ref(language, "Model"))
+        MenuItem::new(tr_ref(language, "Select model"))
             .badge(current_model_name)
-            .submenu(model_entries, section == MenuSection::Model)
             .on_select(move |s: &mut UiState| {
                 let coder = active_coder_agent(s, slot);
                 let asid = slot_asid(s, slot).map(str::to_string);
                 let role = effective_reviewer_for(s, &coder, asid.as_deref());
-                ensure_reviewer_catalog(s, &role.agent);
-                s.orchestration.menu_section = Some(MenuSection::Model);
-                s.menu = Some(OpenMenu::MaoReviewer(anchor));
-            }),
-    );
-
-    // 3. Effort submenu
-    let variants = variants_for_model(s, &reviewer.agent, resolved_model.as_ref());
-    let current_effort = resolved_model
-        .as_ref()
-        .and_then(|m| m.variant.as_deref())
-        .map(readable_catalog_id)
-        .unwrap_or_else(|| tr(language, "Default"));
-    let effort_entries: Vec<MenuEntry> = if variants.is_empty() {
-        vec![MenuEntry::item(
-            MenuItem::new(tr_ref(language, "Default")).checked(true),
-        )]
-    } else {
-        let cur_variant = resolved_model.as_ref().and_then(|m| m.variant.as_deref());
-        let mut list = vec![MenuEntry::item(
-            MenuItem::new(tr_ref(language, "Default"))
-                .checked(cur_variant.is_none())
-                .on_select(move |s: &mut UiState| set_reviewer_effort(s, anchor, None)),
-        )];
-        for v in variants {
-            let is_on = cur_variant == Some(v.as_str());
-            let label = readable_catalog_id(&v);
-            list.push(MenuEntry::item(
-                MenuItem::new(label)
-                    .checked(is_on)
-                    .on_select(move |s: &mut UiState| {
-                        set_reviewer_effort(s, anchor, Some(v.clone()))
-                    }),
-            ));
-        }
-        list
-    };
-    menu = menu.item(
-        MenuItem::new(tr_ref(language, "Reasoning effort"))
-            .badge(current_effort)
-            .submenu(effort_entries, section == MenuSection::Effort)
-            .on_select(move |s: &mut UiState| {
-                s.orchestration.menu_section = Some(MenuSection::Effort);
-                s.menu = Some(OpenMenu::MaoReviewer(anchor));
+                open_shepherd_model_picker(s, OpenMenu::MaoReviewerModel(anchor), &role.agent);
             }),
     );
 
@@ -3624,24 +3678,26 @@ fn inspect_agent_live(
     } else if matches!(session_status, Some(AgentSessionStatus::Interrupted)) {
         tr(language, "Stopped")
     } else if is_busy {
-        tr(language, "Busy · Running")
+        tr(language, "Running")
     } else {
-        tr(language, "Idle · Done")
+        tr(language, "Completed")
     };
 
     let activity_line = if waiting_attention {
         tr(language, "Waiting for approval")
     } else if let Some(running) = running_headline {
         format!("{}: {running}", tr_ref(language, "Active tool"))
-    } else if tool_count > 0 {
-        match last_headline {
-            Some(last) => format!("{tool_count} {} · {last}", tr_ref(language, "tool calls")),
-            None => format!("{tool_count} {}", tr_ref(language, "tool calls")),
-        }
     } else if is_busy {
-        tr(language, "Working…")
+        match last_headline {
+            Some(last) if tool_count > 0 => {
+                format!("{tool_count} {} · {last}", tr_ref(language, "tool calls"))
+            }
+            _ => tr(language, "Working…"),
+        }
+    } else if tool_count > 0 {
+        format!("{tool_count} {}", tr_ref(language, "tool calls"))
     } else {
-        tr(language, "Idle · Done")
+        tr(language, "Completed")
     };
 
     AgentLiveSnapshot {
@@ -4233,35 +4289,39 @@ fn desktop_fallback_rank(agent: &str) -> u8 {
 }
 
 pub fn next_healthy_fallback_role(s: &UiState, current_agent: &str) -> Option<MaoRole> {
-    for prefer_different in [true, false] {
-        for entry in &s.cfg.ui.mao.agent_pool {
-            if entry.agent.trim().is_empty() {
-                continue;
+    let pools = [&s.cfg.ui.mao.shepherd_pool, &s.cfg.ui.mao.agent_pool];
+    for pool in pools {
+        for prefer_different in [true, false] {
+            for entry in pool {
+                if entry.agent.trim().is_empty() {
+                    continue;
+                }
+                let same = entry.agent.eq_ignore_ascii_case(current_agent);
+                if prefer_different && same {
+                    continue;
+                }
+                if !prefer_different && !same {
+                    continue;
+                }
+                if entry.machine.is_none()
+                    && !s.agents.iter().any(|a| {
+                        a.id.eq_ignore_ascii_case(&entry.agent)
+                            && Standing::of(a) == Standing::Usable
+                    })
+                {
+                    continue;
+                }
+                if entry.machine.is_none()
+                    && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
+                {
+                    continue;
+                }
+                return Some(MaoRole {
+                    agent: entry.agent.clone(),
+                    model: entry.model.clone(),
+                    machine: entry.machine.clone(),
+                });
             }
-            let same = entry.agent.eq_ignore_ascii_case(current_agent);
-            if prefer_different && same {
-                continue;
-            }
-            if !prefer_different && !same {
-                continue;
-            }
-            if entry.machine.is_none()
-                && !s.agents.iter().any(|a| {
-                    a.id.eq_ignore_ascii_case(&entry.agent) && Standing::of(a) == Standing::Usable
-                })
-            {
-                continue;
-            }
-            if entry.machine.is_none()
-                && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_some()
-            {
-                continue;
-            }
-            return Some(MaoRole {
-                agent: entry.agent.clone(),
-                model: entry.model.clone(),
-                machine: entry.machine.clone(),
-            });
         }
     }
     let mut candidates: Vec<(u8, u8, String)> = Vec::new();
@@ -4556,15 +4616,17 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
             "running",
             run.reviewer.agent.as_str(),
         ),
-        MaoPhase::Approved { .. } => (
-            tr(language, "Approved"),
-            "completed",
-            if run.skip_review && run.files.is_empty() {
-                run.coder.agent.as_str()
+        MaoPhase::Approved { .. } => {
+            if run.has_external_review() && !(run.skip_review && run.files.is_empty()) {
+                (
+                    tr(language, "Reviewed"),
+                    "completed",
+                    run.reviewer.agent.as_str(),
+                )
             } else {
-                run.reviewer.agent.as_str()
-            },
-        ),
+                (tr(language, "Done"), "completed", run.coder.agent.as_str())
+            }
+        }
         MaoPhase::ChangesRequested { round, .. } => (
             format!(
                 "{} {round}/{}",
@@ -4712,10 +4774,80 @@ pub fn session_banner_for(s: &UiState, k: &Kit, asid: &str, compact: bool) -> Op
         );
     }
 
-    if !compact && !run.files.is_empty() && !run.coder_asid.starts_with("new-") {
-        let (adds, dels) = diff_totals(&run.files);
+    if !compact && !run.subtasks.is_empty() {
+        for (w_idx, sub) in run.subtasks.iter().take(3).enumerate() {
+            let w_agent = sub.agent_id.as_deref().unwrap_or("codex");
+            let w_name = match sub.machine.as_deref().filter(|m| !m.is_empty()) {
+                Some(m) => format!("@{}", s.computer_short_name(m)),
+                None => s.agent_name(w_agent),
+            };
+            let w_working = matches!(sub.state.as_str(), "working" | "dispatching" | "queued");
+            let w_failed = matches!(sub.state.as_str(), "failed" | "cancelled");
+            let dot_color = if w_working {
+                k.c.text_accent
+            } else if w_failed {
+                k.c.danger.icon
+            } else {
+                k.c.success.icon
+            };
+            let run_id_inspect = run.id.clone();
+            let sub_asid = sub.asid.clone();
+            let parent_asid = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
+                .then(|| run.coder_asid.clone());
+            let sub_agent_owned = sub.agent_id.clone();
+            right_actions = right_actions.child(
+                row()
+                    .key(format!("mao-banner-worker-{w_idx}"))
+                    .h(22.0)
+                    .px(7.0)
+                    .gap(4.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(if w_working {
+                        k.c.bg_accent.alpha(if s.dark { 0.18 } else { 0.10 })
+                    } else {
+                        k.c.layer_02.alpha(0.65)
+                    })
+                    .cursor(rune::Cursor::Pointer)
+                    .help(clean_one_line(&sub.goal))
+                    .on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+                        if let Some(ref child_id) = sub_asid {
+                            s.remember_subagent_context_with_agent(
+                                child_id,
+                                parent_asid.as_deref(),
+                                sub_agent_owned.as_deref(),
+                            );
+                            let mods = tx.mods();
+                            if mods.ctrl || mods.cmd || mods.alt || mods.shift {
+                                s.open_in_tile(child_id);
+                            } else {
+                                s.open_session(child_id);
+                            }
+                        } else {
+                            open_run_inspector(s, &run_id_inspect);
+                        }
+                    })
+                    .child(el().size(5.0, 5.0).radius(2.5).fill(dot_color))
+                    .child(agents::mark(w_agent, 11.0, s.dark))
+                    .child(
+                        text(w_name)
+                            .font(k.ty.caption())
+                            .color(if w_working {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_muted
+                            })
+                            .single_line(),
+                    ),
+            );
+        }
+    }
+
+    let visible_banner_files = run.workspace_files();
+    if !compact && !visible_banner_files.is_empty() && !run.coder_asid.starts_with("new-") {
+        let (adds, dels) = diff_totals(&visible_banner_files);
         let diff_target = run.coder_asid.clone();
-        let files_count = run.files.len();
+        let files_count = visible_banner_files.len();
         right_actions = right_actions.child(
             row()
                 .key("mao-banner-files-chip")
@@ -4911,15 +5043,24 @@ fn phase_summary_line(
     reviewer_name: &str,
     language: Language,
 ) -> String {
+    let has_rev = run.has_external_review();
     match &run.phase {
-        MaoPhase::Coding { round } if *round == 1 => format!(
-            "{} · {coder_name} {}",
-            tr_ref(language, "Phase 1"),
-            tr_ref(
-                language,
-                "is implementing the task; code review starts automatically once idle."
-            )
-        ),
+        MaoPhase::Coding { round } if *round == 1 => {
+            if has_rev {
+                format!(
+                    "{coder_name} {}",
+                    tr_ref(
+                        language,
+                        "is implementing the task; code review starts automatically once idle."
+                    )
+                )
+            } else {
+                format!(
+                    "{coder_name} {}",
+                    tr_ref(language, "is working on your goal.")
+                )
+            }
+        }
         MaoPhase::Coding { round } => format!(
             "{} #{round}/{} · {coder_name} {}",
             tr_ref(language, "Rework"),
@@ -4932,14 +5073,24 @@ fn phase_summary_line(
             run.max_rounds,
             tr_ref(language, "is inspecting changed files and diff.")
         ),
-        MaoPhase::Approved { round, summary } => {
-            if summary.is_empty() {
-                format!(
-                    "{reviewer_name} · #{round} {}",
-                    tr_ref(language, "approved the changes.")
-                )
+        MaoPhase::Approved { round, .. } => {
+            if !has_rev {
+                let lead_sum = clean_one_line(&run.coder_summary);
+                if lead_sum.is_empty() {
+                    format!("{coder_name} · {}", tr_ref(language, "Completed"))
+                } else {
+                    lead_sum
+                }
             } else {
-                format!("{reviewer_name} · #{round}: {summary}")
+                let rev_sum = run.clean_review_summary();
+                if rev_sum.is_empty() {
+                    format!(
+                        "{reviewer_name} · #{round} {}",
+                        tr_ref(language, "approved the changes.")
+                    )
+                } else {
+                    format!("{reviewer_name} · #{round}: {rev_sum}")
+                }
             }
         }
         MaoPhase::ChangesRequested { round, feedback } => {
@@ -5033,17 +5184,27 @@ fn phase_color(k: &Kit, phase: &MaoPhase) -> Color {
     }
 }
 
-fn phase_badge(k: &Kit, phase: &MaoPhase, language: Language) -> El {
-    let (label, variant) = match phase {
+fn phase_badge_for_run(k: &Kit, run: &MaoRun, language: Language) -> El {
+    let (label, variant) = match &run.phase {
         MaoPhase::Coding { round } => (
-            format!("{} #{round}", tr_ref(language, "Coding")),
+            if *round > 1 {
+                format!("{} #{round}", tr_ref(language, "Rework"))
+            } else {
+                tr(language, "Running")
+            },
             BadgeVariant::Accent,
         ),
         MaoPhase::Reviewing { round } => (
             format!("{} #{round}", tr_ref(language, "Reviewing")),
             BadgeVariant::Neutral,
         ),
-        MaoPhase::Approved { .. } => (tr(language, "Approved"), BadgeVariant::Neutral),
+        MaoPhase::Approved { .. } => {
+            if run.has_external_review() {
+                (tr(language, "Reviewed"), BadgeVariant::Neutral)
+            } else {
+                (tr(language, "Done"), BadgeVariant::Neutral)
+            }
+        }
         MaoPhase::ChangesRequested { .. } => {
             (tr(language, "Changes requested"), BadgeVariant::Neutral)
         }
@@ -5143,24 +5304,23 @@ fn page_head(s: &UiState, k: &Kit, layer: &mut Vec<El>, stacked: bool) -> El {
         Placement::BottomEnd,
     );
 
-    let controls = row()
-        .gap(8.0)
-        .center_y()
-        .flex_wrap()
-        .child(reviewer_menu)
-        .child(
-            Button::new(tr_ref(language, "New task"))
-                .variant(ButtonVariant::Submit)
-                .control_size(ControlSize::Small)
-                .on_press(|s: &mut UiState| {
-                    if !s.cfg.ui.mao.enabled {
-                        toggle_enabled(s, Slot::Start);
-                    }
-                    s.go(Mode::Home);
-                })
-                .build(k)
-                .key("mao-page-new"),
-        );
+    let mut controls = row().gap(8.0).center_y().flex_wrap();
+    if s.cfg.ui.mao.auto_review {
+        controls = controls.child(reviewer_menu);
+    }
+    controls = controls.child(
+        Button::new(tr_ref(language, "New task"))
+            .variant(ButtonVariant::Submit)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut UiState| {
+                if !s.cfg.ui.mao.enabled {
+                    toggle_enabled(s, Slot::Start);
+                }
+                s.go(Mode::Home);
+            })
+            .build(k)
+            .key("mao-page-new"),
+    );
 
     let line = if stacked { col() } else { row().center_y() };
     line.key("mao-head")
@@ -5431,7 +5591,8 @@ fn page_list(
         let session_title = session_display_title(s, run);
         let lead_name = s.agent_name(&run.coder.agent);
         let accent = phase_color(k, &run.phase);
-        let (adds, dels) = diff_totals(&run.files);
+        let visible_files = run.workspace_files();
+        let (adds, dels) = diff_totals(&visible_files);
         let high_count = run.findings.iter().filter(|f| f.severity == "high").count();
 
         let header = row()
@@ -5447,7 +5608,7 @@ fn page_list(
                     .grow(1.0)
                     .min_w(0.0),
             )
-            .child(phase_badge(k, &run.phase, language));
+            .child(phase_badge_for_run(k, run, language));
 
         let status_summary = if high_count > 0 && run.needs_attention() {
             format!("{high_count} {}", tr_ref(language, "high priority"))
@@ -5473,10 +5634,10 @@ fn page_list(
             } else {
                 format!("{lead_name} · {}", live.activity_line)
             }
-        } else if !run.files.is_empty() {
+        } else if !visible_files.is_empty() {
             format!(
                 "{} {} · +{adds} -{dels}",
-                run.files.len(),
+                visible_files.len(),
                 tr_ref(language, "files")
             )
         } else if let MaoPhase::Failed { error } = &run.phase {
@@ -5646,15 +5807,17 @@ fn detail_headline(
             run.max_rounds
         ),
         MaoPhase::Approved { round, .. } => {
-            if run.skip_review && !code_task {
+            if !run.has_external_review() {
+                format!("{} {lead_name}", tr_ref(language, "Completed by"))
+            } else if run.skip_review && !code_task {
                 format!(
                     "{lead_name} {}",
                     tr_ref(language, "finished directly on the fast path.")
                 )
             } else {
                 format!(
-                    "{} (#{round})",
-                    tr_ref(language, "Review passed and ready to use")
+                    "{} {reviewer_name} (#{round})",
+                    tr_ref(language, "Reviewed and approved by")
                 )
             }
         }
@@ -5717,14 +5880,23 @@ fn pipeline_rail(
         MaoPhase::Cancelled => k.c.text_faint,
         _ => k.c.success.icon,
     };
-    let lead_open_asid = (!run.coder_asid.is_empty() && !run.coder_asid.starts_with("new-"))
-        .then(|| run.coder_asid.clone());
+    let lead_open_asid = (!run.coder_asid.is_empty()
+        && !run.coder_asid.starts_with("new-")
+        && s.selected.as_deref() != Some(run.coder_asid.as_str()))
+    .then(|| run.coder_asid.clone());
     let lead_title = match lead_model {
-        Some(m) => format!("{} · {lead_name} · {m}", tr_ref(language, "Lead")),
-        None => format!("{} · {lead_name}", tr_ref(language, "Lead")),
+        Some(m) => format!("{} · {lead_name} · {m}", tr_ref(language, "Shepherd")),
+        None => format!("{} · {lead_name}", tr_ref(language, "Shepherd")),
     };
     let lead_computer =
         (!run.computer.trim().is_empty()).then(|| s.computer_short_name(&run.computer));
+    let lead_subtitle = if coder_live.status_label == coder_live.activity_line
+        || coder_live.activity_line.is_empty()
+    {
+        coder_live.status_label.clone()
+    } else {
+        format!("{} · {}", coder_live.status_label, coder_live.activity_line)
+    };
 
     let mut lead_row = row()
         .key("mao-rail-lead")
@@ -5768,14 +5940,11 @@ fn pipeline_rail(
                         })),
                 )
                 .child(
-                    text(format!(
-                        "{} · {}",
-                        coder_live.status_label, coder_live.activity_line
-                    ))
-                    .font(k.ty.caption())
-                    .color(k.c.text_muted)
-                    .single_line()
-                    .truncate(),
+                    text(lead_subtitle)
+                        .font(k.ty.caption())
+                        .color(k.c.text_muted)
+                        .single_line()
+                        .truncate(),
                 ),
         );
     if let Some(asid) = lead_open_asid {
@@ -5793,6 +5962,11 @@ fn pipeline_rail(
         .key("mao-pipeline-rail")
         .w_full()
         .gap(6.0)
+        .child(
+            text(tr_ref(language, "Participants"))
+                .font(k.ty.caption())
+                .color(k.c.text_faint),
+        )
         .child(lead_row);
 
     // Parallel / delegated subtasks indented under Lead when present.
@@ -5853,13 +6027,17 @@ fn pipeline_rail(
                                     },
                                 ))
                                 .child(
-                                    text(format!("{sub_agent_name} · {}", sub.title))
-                                        .font(k.ty.small_medium)
-                                        .color(k.c.text_base)
-                                        .single_line()
-                                        .truncate()
-                                        .grow(1.0)
-                                        .min_w(0.0),
+                                    text(format!(
+                                        "{} · {sub_agent_name} · {}",
+                                        tr_ref(language, "Worker"),
+                                        sub.title
+                                    ))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base)
+                                    .single_line()
+                                    .truncate()
+                                    .grow(1.0)
+                                    .min_w(0.0),
                                 ),
                         )
                         .child(
@@ -5901,134 +6079,136 @@ fn pipeline_rail(
         rail = rail.child(sub_col);
     }
 
-    // Reviewer node: ultra-quiet 1-line preview before review starts; expanded active/completed node once started.
-    let reviewer_started = run.reviewer_asid.is_some()
-        || matches!(
-            run.phase,
-            MaoPhase::Reviewing { .. }
-                | MaoPhase::ChangesRequested { .. }
-                | MaoPhase::Approved { .. }
-        )
-        || reviewer_failed;
-    let rev_title = match rev_model {
-        Some(m) => format!("{} · {rev_name} · {m}", tr_ref(language, "Reviewer")),
-        None => format!("{} · {rev_name}", tr_ref(language, "Reviewer")),
-    };
-    if !reviewer_started {
-        rail = rail.child(
-            row()
-                .key("mao-rail-reviewer-next")
-                .w_full()
-                .px(12.0)
-                .py(7.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.lg)
-                .fill(k.c.layer_01.alpha(0.30))
-                .child(el().size(7.0, 7.0).radius(3.5).border(1.0, k.c.text_faint))
-                .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
-                .child(
-                    text(if run.skip_review {
-                        format!(
-                            "{rev_title} · {}",
-                            tr_ref(language, "Skipped for lightweight query")
-                        )
-                    } else {
-                        format!(
-                            "{rev_title} · {} {}R",
-                            tr_ref(language, "Next · max"),
-                            run.max_rounds
-                        )
-                    })
-                    .font(k.ty.caption())
-                    .color(k.c.text_faint)
-                    .single_line()
-                    .truncate()
-                    .grow(1.0)
-                    .min_w(0.0),
-                ),
-        );
-    } else if !(run.skip_review && run.reviewer_asid.is_none() && run.files.is_empty()) {
-        let rev_dot = match &run.phase {
-            MaoPhase::Reviewing { .. } => k.c.text_accent,
-            MaoPhase::Approved { .. } => k.c.success.icon,
-            MaoPhase::ChangesRequested { .. } => k.c.warning.icon,
-            MaoPhase::Failed { .. } if reviewer_failed => k.c.danger.icon,
-            _ => k.c.text_faint,
-        };
-        let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
-            format!("{} · {}", rev_live.status_label, rev_live.activity_line)
-        } else if !run.findings.is_empty() {
-            format!(
-                "{} {} · {}",
-                run.findings.len(),
-                tr_ref(language, "issues"),
-                phase_summary_line(run, &lead_name, &rev_name, language)
+    // Reviewer node: ONLY shown when an external Reviewer actually runs or `auto_review` is enabled.
+    if run.has_external_review() {
+        let reviewer_started = run.reviewer_asid.is_some()
+            || matches!(
+                run.phase,
+                MaoPhase::Reviewing { .. }
+                    | MaoPhase::ChangesRequested { .. }
+                    | MaoPhase::Approved { .. }
             )
-        } else {
-            phase_summary_line(run, &lead_name, &rev_name, language)
+            || reviewer_failed;
+        let rev_title = match rev_model {
+            Some(m) => format!("{} · {rev_name} · {m}", tr_ref(language, "Reviewer")),
+            None => format!("{} · {rev_name}", tr_ref(language, "Reviewer")),
         };
-        let mut rev_row = row()
-            .key("mao-rail-reviewer")
-            .w_full()
-            .px(12.0)
-            .py(9.0)
-            .gap(10.0)
-            .center_y()
-            .radius(k.radius.lg)
-            .fill(k.c.layer_01.alpha(0.55))
-            .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
-            .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
-            .child(
-                col()
-                    .grow(1.0)
-                    .min_w(0.0)
-                    .gap(2.0)
+        if !reviewer_started {
+            rail = rail.child(
+                row()
+                    .key("mao-rail-reviewer-next")
+                    .w_full()
+                    .px(12.0)
+                    .py(7.0)
+                    .gap(8.0)
+                    .center_y()
+                    .radius(k.radius.lg)
+                    .fill(k.c.layer_01.alpha(0.30))
+                    .child(el().size(7.0, 7.0).radius(3.5).border(1.0, k.c.text_faint))
+                    .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
                     .child(
-                        text(rev_title)
-                            .font(k.ty.small_medium)
-                            .color(k.c.text_base)
-                            .single_line()
-                            .truncate(),
-                    )
-                    .child(
-                        text(clean_one_line(&rev_subtitle))
-                            .font(k.ty.caption())
-                            .color(k.c.text_muted)
-                            .single_line()
-                            .truncate(),
+                        text(if run.skip_review {
+                            format!(
+                                "{rev_title} · {}",
+                                tr_ref(language, "Skipped for lightweight query")
+                            )
+                        } else {
+                            format!(
+                                "{rev_title} · {} {}R",
+                                tr_ref(language, "Next · max"),
+                                run.max_rounds
+                            )
+                        })
+                        .font(k.ty.caption())
+                        .color(k.c.text_faint)
+                        .single_line()
+                        .truncate()
+                        .grow(1.0)
+                        .min_w(0.0),
                     ),
             );
-        if let Some(ref rev_asid) = run.reviewer_asid {
-            if !rev_asid.is_empty() && !rev_asid.starts_with("new-") {
-                let target = rev_asid.clone();
-                let parent = (!run.coder_asid.is_empty()
-                    && !run.coder_asid.starts_with("new-")
-                    && run.coder_asid != target)
-                    .then(|| run.coder_asid.clone());
-                let rev_agent = run.reviewer.agent.clone();
-                rev_row = rev_row.child(
-                    Button::new(tr_ref(language, "Open"))
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(move |s: &mut UiState| {
-                            s.remember_subagent_context_with_agent(
-                                &target,
-                                parent.as_deref(),
-                                (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
-                            );
-                            if let Some(ref p) = parent {
-                                s.open_detail(p, &target);
-                            } else {
-                                s.open_session(&target);
-                            }
-                        })
-                        .build(k)
-                        .key("mao-rail-rev-open"),
+        } else if !(run.skip_review && run.reviewer_asid.is_none() && run.files.is_empty()) {
+            let rev_dot = match &run.phase {
+                MaoPhase::Reviewing { .. } => k.c.text_accent,
+                MaoPhase::Approved { .. } => k.c.success.icon,
+                MaoPhase::ChangesRequested { .. } => k.c.warning.icon,
+                MaoPhase::Failed { .. } if reviewer_failed => k.c.danger.icon,
+                _ => k.c.text_faint,
+            };
+            let rev_subtitle = if matches!(run.phase, MaoPhase::Reviewing { .. }) {
+                format!("{} · {}", rev_live.status_label, rev_live.activity_line)
+            } else if !run.findings.is_empty() {
+                format!(
+                    "{} {} · {}",
+                    run.findings.len(),
+                    tr_ref(language, "issues"),
+                    phase_summary_line(run, &lead_name, &rev_name, language)
+                )
+            } else {
+                phase_summary_line(run, &lead_name, &rev_name, language)
+            };
+            let mut rev_row = row()
+                .key("mao-rail-reviewer")
+                .w_full()
+                .px(12.0)
+                .py(9.0)
+                .gap(10.0)
+                .center_y()
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.55))
+                .child(el().size(8.0, 8.0).radius(4.0).fill(rev_dot))
+                .child(agents::mark(&run.reviewer.agent, 14.0, s.dark))
+                .child(
+                    col()
+                        .grow(1.0)
+                        .min_w(0.0)
+                        .gap(2.0)
+                        .child(
+                            text(rev_title)
+                                .font(k.ty.small_medium)
+                                .color(k.c.text_base)
+                                .single_line()
+                                .truncate(),
+                        )
+                        .child(
+                            text(clean_one_line(&rev_subtitle))
+                                .font(k.ty.caption())
+                                .color(k.c.text_muted)
+                                .single_line()
+                                .truncate(),
+                        ),
                 );
+            if let Some(ref rev_asid) = run.reviewer_asid {
+                if !rev_asid.is_empty() && !rev_asid.starts_with("new-") {
+                    let target = rev_asid.clone();
+                    let parent = (!run.coder_asid.is_empty()
+                        && !run.coder_asid.starts_with("new-")
+                        && run.coder_asid != target)
+                        .then(|| run.coder_asid.clone());
+                    let rev_agent = run.reviewer.agent.clone();
+                    rev_row = rev_row.child(
+                        Button::new(tr_ref(language, "Open"))
+                            .variant(ButtonVariant::GhostMuted)
+                            .control_size(ControlSize::Small)
+                            .on_press(move |s: &mut UiState| {
+                                s.remember_subagent_context_with_agent(
+                                    &target,
+                                    parent.as_deref(),
+                                    (!rev_agent.is_empty()).then_some(rev_agent.as_str()),
+                                );
+                                if let Some(ref p) = parent {
+                                    s.open_detail(p, &target);
+                                } else {
+                                    s.open_session(&target);
+                                }
+                            })
+                            .build(k)
+                            .key("mao-rail-rev-open"),
+                    );
+                }
             }
+            rail = rail.child(rev_row);
         }
-        rail = rail.child(rev_row);
     }
 
     rail
@@ -6199,7 +6379,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                             .grow(1.0)
                             .min_w(0.0),
                     )
-                    .child(phase_badge(k, &item.phase, language))
+                    .child(phase_badge_for_run(k, item, language))
                     .child(
                         text(ago(item.updated_ms, now, language))
                             .font(k.ty.small)
@@ -6276,8 +6456,11 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
         .filter(|(idx, _)| excluded.is_none_or(|ex| !ex.contains(idx)))
         .count();
 
+    let visible_files = run.workspace_files();
     let mut hero_actions = row().w_full().gap(6.0).center_y().flex_wrap();
+    let mut has_hero_actions = false;
     if actionable {
+        has_hero_actions = true;
         let id_rework = run.id.clone();
         let id_approve = run.id.clone();
         let fix_label = if !run.findings.is_empty() && selected_findings_count > 0 {
@@ -6308,6 +6491,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                     .key("mao-detail-approve"),
             );
     } else if run.is_active() {
+        has_hero_actions = true;
         let active_target =
             if matches!(run.phase, MaoPhase::Reviewing { .. }) || rev_live.waiting_attention {
                 run.reviewer_asid
@@ -6318,20 +6502,25 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 diff_target.clone()
             };
         if let Some(target) = active_target {
-            hero_actions = hero_actions.child(
-                Button::new(
-                    if coder_live.waiting_attention || rev_live.waiting_attention {
-                        tr_ref(language, "Review action")
-                    } else {
-                        tr_ref(language, "Open live session")
-                    },
-                )
-                .variant(ButtonVariant::Neutral)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| s.open_session(&target))
-                .build(k)
-                .key("mao-detail-open-live"),
-            );
+            if s.selected.as_deref() != Some(target.as_str())
+                || coder_live.waiting_attention
+                || rev_live.waiting_attention
+            {
+                hero_actions = hero_actions.child(
+                    Button::new(
+                        if coder_live.waiting_attention || rev_live.waiting_attention {
+                            tr_ref(language, "Review action")
+                        } else {
+                            tr_ref(language, "Open live session")
+                        },
+                    )
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(move |s: &mut UiState| s.open_session(&target))
+                    .build(k)
+                    .key("mao-detail-open-live"),
+                );
+            }
         }
         let id_stop = run.id.clone();
         hero_actions = hero_actions.child(
@@ -6344,7 +6533,41 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
         );
     }
 
+    if !run.is_active() && code_task && !visible_files.is_empty() {
+        if let Some(ref target) = diff_target {
+            has_hero_actions = true;
+            let audit_target = target.clone();
+            hero_actions = hero_actions.child(
+                Button::new(tr_ref(language, "Independent review"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .help(tr(language, "Audit changes with configured Reviewer"))
+                    .on_press(move |s: &mut UiState| audit_session(s, &audit_target, None))
+                    .build(k)
+                    .key("mao-detail-audit"),
+            );
+        }
+    }
+    if code_task && !visible_files.is_empty() {
+        if let Some(ref target) = diff_target {
+            has_hero_actions = true;
+            let t = target.clone();
+            hero_actions = hero_actions.child(
+                Button::new(format!(
+                    "{} ({})",
+                    tr_ref(language, "View diff"),
+                    visible_files.len()
+                ))
+                .variant(ButtonVariant::GhostMuted)
+                .control_size(ControlSize::Small)
+                .on_press(move |s: &mut UiState| open_run_diff(s, &t))
+                .build(k)
+                .key("mao-detail-diff"),
+            );
+        }
+    }
     if run.id.starts_with("o_") && !run.advisor_running {
+        has_hero_actions = true;
         let id_adv = run.id.clone();
         hero_actions = hero_actions.child(
             Button::new(tr_ref(language, "Ask Advisor"))
@@ -6355,34 +6578,20 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 .key("mao-detail-advisor"),
         );
     }
-    if code_task && !run.files.is_empty() {
-        if let Some(ref target) = diff_target {
-            let t = target.clone();
-            hero_actions = hero_actions.child(
-                Button::new(format!(
-                    "{} ({})",
-                    tr_ref(language, "View diff"),
-                    run.files.len()
-                ))
-                .variant(ButtonVariant::GhostMuted)
-                .control_size(ControlSize::Small)
-                .on_press(move |s: &mut UiState| open_run_diff(s, &t))
-                .build(k)
-                .key("mao-detail-diff"),
-            );
-        }
-    }
     if !run.is_active() {
         if let Some(ref target) = diff_target {
-            let t = target.clone();
-            hero_actions = hero_actions.child(
-                Button::new(tr_ref(language, "Enter session"))
-                    .variant(ButtonVariant::GhostMuted)
-                    .control_size(ControlSize::Small)
-                    .on_press(move |s: &mut UiState| s.open_session(&t))
-                    .build(k)
-                    .key("mao-detail-open-session"),
-            );
+            if s.selected.as_deref() != Some(target.as_str()) {
+                has_hero_actions = true;
+                let t = target.clone();
+                hero_actions = hero_actions.child(
+                    Button::new(tr_ref(language, "Enter session"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut UiState| s.open_session(&t))
+                        .build(k)
+                        .key("mao-detail-open-session"),
+                );
+            }
         }
     }
 
@@ -6422,11 +6631,12 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
         Some(ago(run.updated_ms, now, language))
     };
 
+    let goal_one_line = clean_one_line(&run.goal);
     let hero_card = col()
         .key("mao-decision-card")
         .w_full()
         .padding(if compact { 12.0 } else { 15.0 })
-        .gap(10.0)
+        .gap(8.0)
         .radius(k.radius.lg)
         .fill(hero_wash)
         .child(
@@ -6435,7 +6645,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 .gap(8.0)
                 .center_y()
                 .flex_wrap()
-                .child(phase_badge(k, &run.phase, language))
+                .child(phase_badge_for_run(k, run, language))
                 .child(
                     text(detail_headline(
                         run,
@@ -6457,11 +6667,12 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                         .single_line()
                 })),
         )
-        .children((!run.goal.trim().is_empty()).then(|| {
-            text(concise_excerpt(&run.goal, 260))
+        .children((!goal_one_line.is_empty()).then(|| {
+            text(format!("{}: {goal_one_line}", tr_ref(language, "Goal")))
                 .font(k.ty.small)
                 .color(k.c.text_muted)
-                .wrap()
+                .single_line()
+                .truncate()
                 .w_full()
         }))
         .children(failure_guidance.map(|msg| {
@@ -6472,7 +6683,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 .w_full()
         }))
         .children(guidance_input)
-        .child(hero_actions);
+        .children(has_hero_actions.then_some(hero_actions));
 
     // Layer 2: Interactive Issues & Review Findings (promoted ABOVE files!).
     let findings_section = (!run.findings.is_empty()).then(|| {
@@ -6739,10 +6950,10 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
     });
 
     // Layer 3: Deliverables (directory-grouped workspace changes + clean outcome summaries).
-    let files_box = (code_task && !run.files.is_empty()).then(|| {
+    let files_box = (code_task && !visible_files.is_empty()).then(|| {
         let repo_count = run.base_commits.len();
-        let (adds, dels) = diff_totals(&run.files);
-        let groups = group_files_by_dir(&run.files);
+        let (adds, dels) = diff_totals(&visible_files);
+        let groups = group_files_by_dir(&visible_files);
         let expanded_dirs = s.orchestration.expanded_file_groups.get(&run.id);
 
         let mut box_col = col()
@@ -6762,7 +6973,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                         text(format!(
                             "{} ({})",
                             tr_ref(language, "Workspace changes"),
-                            run.files.len()
+                            visible_files.len()
                         ))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
@@ -6877,22 +7088,29 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
     });
 
     let has_lead_summary = !run.coder_summary.trim().is_empty();
-    let has_review_summary = !run.review_summary.trim().is_empty()
-        && !matches!(&run.phase, MaoPhase::Failed { error } if run.review_summary.trim() == error.trim());
+    let clean_rev_summary = run.clean_review_summary();
+    let has_review_summary = run.has_external_review()
+        && !clean_rev_summary.is_empty()
+        && !matches!(&run.phase, MaoPhase::Failed { error } if clean_rev_summary == error.trim());
     let summaries_row = (has_lead_summary || has_review_summary).then(|| {
-        let mut srow = row().key("mao-summaries").w_full().gap(10.0).flex_wrap();
+        let mut container = if compact {
+            col().key("mao-summaries").w_full().gap(8.0)
+        } else {
+            row().key("mao-summaries").w_full().gap(10.0).flex_wrap()
+        };
         if has_lead_summary {
-            srow = srow.child(
+            container = container.child(
                 col()
                     .grow(1.0)
-                    .min_w(220.0)
+                    .min_w(if compact { 0.0 } else { 220.0 })
+                    .w_full()
                     .padding(14.0)
                     .gap(6.0)
                     .radius(k.radius.lg)
                     .fill(k.c.layer_01)
                     .border(1.0, k.c.border_weak)
                     .child(
-                        text(tr_ref(language, "Execution summary"))
+                        text(tr_ref(language, "Summary"))
                             .font(k.ty.small_medium)
                             .color(k.c.text_faint),
                     )
@@ -6906,10 +7124,11 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
             );
         }
         if has_review_summary {
-            srow = srow.child(
+            container = container.child(
                 col()
                     .grow(1.0)
-                    .min_w(220.0)
+                    .min_w(if compact { 0.0 } else { 220.0 })
+                    .w_full()
                     .padding(14.0)
                     .gap(6.0)
                     .radius(k.radius.lg)
@@ -6921,7 +7140,7 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                             .color(k.c.text_faint),
                     )
                     .child(
-                        text(run.review_summary.clone())
+                        text(clean_rev_summary.to_string())
                             .font(k.ty.small)
                             .color(k.c.text_base)
                             .wrap()
@@ -6929,12 +7148,33 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                     ),
             );
         }
-        srow
+        container
     });
 
     // Layer 4: Collapsible Execution & Routing Details (Developer X-Ray).
     let trace_open = details_expanded(s, run);
     let rid_trace = run.id.clone();
+    let mut trace_agent_trail = row()
+        .gap(5.0)
+        .center_y()
+        .child(agents::mark(&run.coder.agent, 12.0, s.dark))
+        .child(
+            text(lead_name.clone())
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .single_line(),
+        );
+    if run.has_external_review() {
+        trace_agent_trail = trace_agent_trail
+            .child(text("→").font(k.ty.small).color(k.c.text_faint))
+            .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
+            .child(
+                text(reviewer_name.clone())
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .single_line(),
+            );
+    }
     let trace_header = row()
         .key("mao-trace-toggle")
         .w_full()
@@ -6950,30 +7190,11 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
                 .color(k.c.text_muted),
         )
         .child(
-            text(tr_ref(language, "Execution & routing details"))
+            text(tr_ref(language, "Routing & step log"))
                 .font(k.ty.small_medium)
                 .color(k.c.text_base),
         )
-        .child(
-            row()
-                .gap(5.0)
-                .center_y()
-                .child(agents::mark(&run.coder.agent, 12.0, s.dark))
-                .child(
-                    text(lead_name.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .single_line(),
-                )
-                .child(text("→").font(k.ty.small).color(k.c.text_faint))
-                .child(agents::mark(&run.reviewer.agent, 12.0, s.dark))
-                .child(
-                    text(reviewer_name.clone())
-                        .font(k.ty.small)
-                        .color(k.c.text_muted)
-                        .single_line(),
-                ),
-        )
+        .child(trace_agent_trail)
         .children((!run.subtasks.is_empty()).then(|| {
             Badge::new(format!(
                 "{} {}",
@@ -7109,20 +7330,57 @@ fn run_inspector(s: &UiState, k: &Kit, run: &MaoRun, compact: bool) -> El {
         .child(detail_header)
         .child(hero_card)
         .child(rail)
+        .children(summaries_row)
         .children(advisor_box_el(s, k, run, language, "detail"))
         .children(findings_section)
         .children(files_box)
-        .children(summaries_row)
         .child(trace_box)
 }
 
-fn add_pool_entry(s: &mut UiState, entry: MaoRoleConfig) {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum PoolTier {
+    Shepherd,
+    Worker,
+}
+
+impl PoolTier {
+    fn slice(self, prefs: &MaoPrefs) -> &[MaoRoleConfig] {
+        match self {
+            Self::Shepherd => &prefs.shepherd_pool,
+            Self::Worker => &prefs.agent_pool,
+        }
+    }
+
+    fn vec_mut(self, prefs: &mut MaoPrefs) -> &mut Vec<MaoRoleConfig> {
+        match self {
+            Self::Shepherd => &mut prefs.shepherd_pool,
+            Self::Worker => &mut prefs.agent_pool,
+        }
+    }
+
+    fn menu_variant(self) -> OpenMenu {
+        match self {
+            Self::Shepherd => OpenMenu::MaoShepherdPoolAdd,
+            Self::Worker => OpenMenu::MaoPoolAdd,
+        }
+    }
+
+    fn key_prefix(self) -> &'static str {
+        match self {
+            Self::Shepherd => "settings-mao-shepherd-pool",
+            Self::Worker => "settings-mao-pool",
+        }
+    }
+}
+
+fn add_tier_pool_entry(s: &mut UiState, tier: PoolTier, entry: MaoRoleConfig) {
     let mut next = s.cfg.ui.mao.clone();
-    let already_exists = next.agent_pool.iter().any(|item| {
+    let list = tier.vec_mut(&mut next);
+    let already_exists = list.iter().any(|item| {
         item.agent == entry.agent && item.model == entry.model && item.machine == entry.machine
     });
-    if !already_exists && next.agent_pool.len() < 12 {
-        next.agent_pool.push(entry);
+    if !already_exists && list.len() < 12 {
+        list.push(entry);
         save_mao_prefs(s, next);
     }
     s.menu = None;
@@ -7149,48 +7407,123 @@ fn import_connected_agents_to_pool(s: &mut UiState) {
     save_mao_prefs(s, next);
 }
 
-fn move_pool_entry(s: &mut UiState, idx: usize, delta: isize) {
-    let mut next = s.cfg.ui.mao.clone();
-    let target = idx as isize + delta;
-    if idx < next.agent_pool.len() && target >= 0 && (target as usize) < next.agent_pool.len() {
-        next.agent_pool.swap(idx, target as usize);
-        save_mao_prefs(s, next);
-    }
-}
-
-fn remove_pool_entry(s: &mut UiState, idx: usize) {
-    let mut next = s.cfg.ui.mao.clone();
-    if idx < next.agent_pool.len() {
-        next.agent_pool.remove(idx);
-        save_mao_prefs(s, next);
-    }
-}
-
-fn cycle_pool_entry_effort(s: &mut UiState, idx: usize) {
-    let Some(entry) = s.cfg.ui.mao.agent_pool.get(idx).cloned() else {
-        return;
-    };
-    let Some(mut model) = entry.model else {
-        return;
-    };
-    let tiers = variants_for_model(s, &entry.agent, Some(&model));
-    if tiers.is_empty() {
+/// Intelligently builds the two-tier `shepherd_pool` (strong lead & self-review)
+/// and `agent_pool` (fast worker & linked fleet) from connected healthy agents,
+/// live quota telemetry, and model catalogs.
+pub fn apply_recommended_shepherd_pools(s: &mut UiState) {
+    let usable = usable_agents(s);
+    if usable.is_empty() {
         return;
     }
-    let next_variant = match model.variant.as_deref() {
-        None => tiers.first().cloned(),
-        Some(cur) => {
-            let pos = tiers.iter().position(|t| t == cur);
-            match pos {
-                Some(p) if p + 1 < tiers.len() => Some(tiers[p + 1].clone()),
-                _ => None,
-            }
+    let is_healthy_for = |agent_id: &str, min_pct: f64| -> bool {
+        if !usable.iter().any(|a| a.id.eq_ignore_ascii_case(agent_id)) {
+            return false;
+        }
+        if agent_limits_exhausted(s, agent_id, None).is_some() {
+            return false;
+        }
+        match agent_min_remaining_pct(s, agent_id, None) {
+            Some(pct) => pct >= min_pct,
+            None => true,
         }
     };
-    model.variant = next_variant;
+
+    let mut shepherd_pool: Vec<MaoRoleConfig> = Vec::new();
+    for candidate in ["antigravity", "codex", "claude", "deepseek", "pi"] {
+        if !is_healthy_for(candidate, 10.0) || shepherd_pool.len() >= 6 {
+            continue;
+        }
+        let model = preferred_strong_reviewer_model(s, candidate);
+        shepherd_pool.push(MaoRoleConfig {
+            agent: candidate.to_string(),
+            model,
+            machine: None,
+        });
+    }
+    // Sort Shepherd Pool so higher known remaining quota leads when both are strong.
+    shepherd_pool.sort_by(|a, b| {
+        let pa = agent_min_remaining_pct(s, &a.agent, a.model.as_ref()).unwrap_or(65.0);
+        let pb = agent_min_remaining_pct(s, &b.agent, b.model.as_ref()).unwrap_or(65.0);
+        pb.partial_cmp(&pa).unwrap_or(std::cmp::Ordering::Equal)
+    });
+
+    let mut worker_pool: Vec<MaoRoleConfig> = Vec::new();
+    for candidate in [
+        "opencode",
+        "deepseek",
+        "antigravity",
+        "codex",
+        "cursor",
+        "copilot",
+    ] {
+        if !is_healthy_for(candidate, 12.0) || worker_pool.len() >= 8 {
+            continue;
+        }
+        let model = preferred_fast_worker_model(s, candidate);
+        worker_pool.push(MaoRoleConfig {
+            agent: candidate.to_string(),
+            model,
+            machine: None,
+        });
+    }
+    // Append a cross-machine Worker slot on the first reachable linked peer (e.g. `@mini`).
+    if let Some(peer) = s
+        .peers
+        .iter()
+        .find(|p| !p.current && !p.name.trim().is_empty())
+    {
+        for remote_agent in ["antigravity", "claude", "cursor"] {
+            if usable
+                .iter()
+                .any(|a| a.id.eq_ignore_ascii_case(remote_agent))
+            {
+                worker_pool.push(MaoRoleConfig {
+                    agent: remote_agent.to_string(),
+                    model: None,
+                    machine: Some(peer.name.clone()),
+                });
+                break;
+            }
+        }
+    }
+
     let mut next = s.cfg.ui.mao.clone();
-    if let Some(slot) = next.agent_pool.get_mut(idx) {
-        slot.model = Some(model);
+    next.enabled = true;
+    next.auto_failover = true;
+    next.auto_review = false;
+    if !shepherd_pool.is_empty() {
+        if let Some(first_strong) = shepherd_pool.first() {
+            next.reviewer = Some(first_strong.clone());
+        }
+        next.shepherd_pool = shepherd_pool;
+    }
+    if !worker_pool.is_empty() {
+        next.agent_pool = worker_pool;
+    }
+    save_mao_prefs(s, next);
+    let lang = s.cfg.general.language;
+    s.notify(
+        ToastLevel::Info,
+        tr(lang, "Applied recommended Shepherd & Worker pools"),
+        None,
+    );
+}
+
+fn move_tier_pool_entry(s: &mut UiState, tier: PoolTier, idx: usize, delta: isize) {
+    let mut next = s.cfg.ui.mao.clone();
+    let list = tier.vec_mut(&mut next);
+    let target = idx as isize + delta;
+    if idx < list.len() && target >= 0 && (target as usize) < list.len() {
+        list.swap(idx, target as usize);
+        save_mao_prefs(s, next);
+    }
+}
+
+fn remove_tier_pool_entry(s: &mut UiState, tier: PoolTier, idx: usize) {
+    let mut next = s.cfg.ui.mao.clone();
+    let list = tier.vec_mut(&mut next);
+    if idx < list.len() {
+        list.remove(idx);
         save_mao_prefs(s, next);
     }
 }
@@ -7242,13 +7575,94 @@ fn cycle_pool_entry_machine(s: &mut UiState, idx: usize) {
     save_mao_prefs(s, next);
 }
 
-fn pool_add_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
-    let language = s.cfg.general.language;
-    let open = s.menu == Some(OpenMenu::MaoPoolAdd);
-    let active_agent = s.orchestration.pool_add_agent.clone();
-    let dark = s.dark;
+fn default_tier_variant_for(
+    s: &UiState,
+    tier: PoolTier,
+    agent_id: &str,
+    provider_id: &str,
+    model_id: &str,
+) -> Option<String> {
+    let probe = ModelRef {
+        provider_id: provider_id.to_string(),
+        model_id: model_id.to_string(),
+        variant: None,
+    };
+    let variants = variants_for_model(s, agent_id, Some(&probe));
+    if variants.is_empty() {
+        return None;
+    }
+    let prefs: &[&str] = match tier {
+        PoolTier::Shepherd => &["high", "xhigh", "max", "medium"],
+        PoolTier::Worker => &["medium", "low"],
+    };
+    prefs
+        .iter()
+        .find(|want| variants.iter().any(|v| v.eq_ignore_ascii_case(want)))
+        .map(|s| s.to_string())
+        .or_else(|| match tier {
+            PoolTier::Shepherd => variants.last().cloned(),
+            PoolTier::Worker => variants.first().cloned(),
+        })
+}
 
-    let trigger = Button::new(tr_ref(language, "+ Add Agent / Model"))
+fn update_tier_pool_entry_model(
+    s: &mut UiState,
+    tier: PoolTier,
+    idx: usize,
+    model: Option<ModelRef>,
+) {
+    let mut next = s.cfg.ui.mao.clone();
+    if let Some(slot) = tier.vec_mut(&mut next).get_mut(idx) {
+        slot.model = model;
+        save_mao_prefs(s, next);
+    }
+}
+
+fn update_tier_pool_entry_agent(s: &mut UiState, tier: PoolTier, idx: usize, agent_id: String) {
+    ensure_reviewer_catalog(s, &agent_id);
+    let recommended = match tier {
+        PoolTier::Shepherd => preferred_strong_reviewer_model(s, &agent_id),
+        PoolTier::Worker => preferred_fast_worker_model(s, &agent_id),
+    };
+    let mut next = s.cfg.ui.mao.clone();
+    if let Some(slot) = tier.vec_mut(&mut next).get_mut(idx) {
+        slot.agent = agent_id;
+        slot.model = recommended;
+        if slot.machine.is_some() && !agent_supports_remote_peer_session(&slot.agent) {
+            slot.machine = None;
+        }
+        save_mao_prefs(s, next);
+    }
+}
+
+fn tier_pool_add_menu(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    tier: PoolTier,
+    button_label: &'static str,
+) -> El {
+    let language = s.cfg.general.language;
+    let menu_var = tier.menu_variant();
+    let open = s.menu == Some(menu_var);
+    let prefix = tier.key_prefix();
+
+    let usable = usable_agents(s);
+    let agent_choices: Vec<(String, String)> = usable
+        .iter()
+        .map(|a| (a.id.clone(), s.agent_name(&a.id)))
+        .collect();
+    let active_agent = s
+        .orchestration
+        .pool_add_agent
+        .as_deref()
+        .filter(|id| usable.iter().any(|a| a.id == *id))
+        .map(str::to_string)
+        .or_else(|| usable.first().map(|a| a.id.clone()))
+        .unwrap_or_else(|| s.start_agent.clone());
+    let active_agent_name = s.agent_name(&active_agent);
+
+    let trigger = Button::new(tr_ref(language, button_label))
         .variant(ButtonVariant::Neutral)
         .control_size(ControlSize::Small)
         .expanded(open)
@@ -7256,100 +7670,468 @@ fn pool_add_menu(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             if open {
                 s.menu = None;
             } else {
-                let first = usable_agents(s).first().map(|a| a.id.clone());
-                if let Some(ref aid) = first {
-                    ensure_reviewer_catalog(s, aid);
-                }
-                s.orchestration.pool_add_agent = first;
-                s.menu = Some(OpenMenu::MaoPoolAdd);
+                let first = usable_agents(s)
+                    .first()
+                    .map(|a| a.id.clone())
+                    .unwrap_or_else(|| s.start_agent.clone());
+                s.orchestration.pool_add_agent = Some(first.clone());
+                open_shepherd_model_picker(s, tier.menu_variant(), &first);
             }
         })
         .build(k)
-        .key("settings-mao-pool-add-btn");
+        .key(format!("{prefix}-add-btn"));
 
-    let mut menu = Menu::new("settings-mao-pool-add")
-        .placement(Placement::BottomStart)
-        .trigger(trigger)
-        .open(open)
-        .min_width(280.0)
-        .on_close(|s: &mut UiState| s.menu = None);
+    let preview_model = match tier {
+        PoolTier::Shepherd => preferred_strong_reviewer_model(s, &active_agent),
+        PoolTier::Worker => preferred_fast_worker_model(s, &active_agent),
+    };
+    let disc_models = s
+        .agents
+        .iter()
+        .find(|a| a.id == active_agent)
+        .map(|a| a.models.as_slice())
+        .unwrap_or(&[]);
+    let catalog = catalog_for_agent(s, &active_agent).map(|arc| arc.as_ref());
+    let picker_key = format!("{prefix}-add-picker");
+    let agent_for_default = active_agent.clone();
+    let agent_for_model = active_agent.clone();
+    let agent_for_variant = active_agent.clone();
 
-    let agents_list = usable_agents(s);
-    if agents_list.is_empty() {
-        menu = menu
-            .item(MenuItem::new(tr_ref(language, "No connected agents available")).disabled(true));
-    } else {
-        menu = menu.group_label(tr_ref(language, "Choose Agent & Model"));
-        for agent in agents_list {
-            let aid = agent.id.clone();
-            let expanded = active_agent.as_deref() == Some(aid.as_str());
-            let models = model_options(s, &aid);
-            let distinct_providers = models
-                .iter()
-                .map(|(p, _, _, _)| p.as_str())
-                .collect::<HashSet<_>>()
-                .len();
-
-            let mut sub_entries = Vec::new();
-            let aid_default = aid.clone();
-            sub_entries.push(MenuEntry::item(
-                MenuItem::new(tr_ref(language, "Use agent default")).on_select(
-                    move |s: &mut UiState| {
-                        add_pool_entry(
-                            s,
-                            MaoRoleConfig {
-                                agent: aid_default.clone(),
-                                model: None,
-                                machine: None,
-                            },
-                        );
-                    },
-                ),
-            ));
-            let mut last_provider: Option<String> = None;
-            for (provider, model_id, display, _) in models.into_iter().take(24) {
-                if distinct_providers > 1 && last_provider.as_deref() != Some(provider.as_str()) {
-                    sub_entries.push(MenuEntry::Label(provider.clone()));
-                    last_provider = Some(provider.clone());
-                }
-                let aid_m = aid.clone();
-                sub_entries.push(MenuEntry::item(MenuItem::new(display).on_select(
-                    move |s: &mut UiState| {
-                        add_pool_entry(
-                            s,
-                            MaoRoleConfig {
-                                agent: aid_m.clone(),
-                                model: Some(ModelRef {
-                                    provider_id: provider.clone(),
-                                    model_id: model_id.clone(),
-                                    variant: None,
-                                }),
-                                machine: None,
-                            },
-                        );
-                    },
-                )));
-            }
-
-            let aid_select = aid.clone();
-            menu = menu.item(
-                MenuItem::new(s.agent_name(&aid))
-                    .lead(agents::mark(&aid, 14.0, dark))
-                    .submenu(sub_entries, expanded)
-                    .on_select(move |s: &mut UiState| {
-                        ensure_reviewer_catalog(s, &aid_select);
-                        s.orchestration.pool_add_agent = Some(aid_select.clone());
-                        s.menu = Some(OpenMenu::MaoPoolAdd);
-                    }),
+    super::model_picker::role_popup(
+        s,
+        k,
+        layer,
+        super::model_picker::RolePickerSpec {
+            key: &picker_key,
+            title: tr_ref(language, "Select model"),
+            trigger,
+            open,
+            preferred_side: rune::Side::Bottom,
+            agent_id: &active_agent,
+            agent_name: &active_agent_name,
+            agents: &agent_choices,
+            catalog,
+            discovery_models: disc_models,
+            current: preview_model.as_ref(),
+            allow_agent_default: true,
+            agent_default_selected: false,
+            toggle_active_variant: false,
+        },
+        move |s, aid| {
+            ensure_reviewer_catalog(s, &aid);
+            s.orchestration.pool_add_agent = Some(aid);
+            s.menu = Some(tier.menu_variant());
+        },
+        move |s| {
+            add_tier_pool_entry(
+                s,
+                tier,
+                MaoRoleConfig {
+                    agent: agent_for_default.clone(),
+                    model: None,
+                    machine: None,
+                },
             );
-        }
-    }
-
-    menu.build(k, layer)
+        },
+        move |s, provider_id, model_id| {
+            let variant =
+                default_tier_variant_for(s, tier, &agent_for_model, &provider_id, &model_id);
+            add_tier_pool_entry(
+                s,
+                tier,
+                MaoRoleConfig {
+                    agent: agent_for_model.clone(),
+                    model: Some(ModelRef {
+                        provider_id,
+                        model_id,
+                        variant,
+                    }),
+                    machine: None,
+                },
+            );
+        },
+        move |s, provider_id, model_id, variant| {
+            add_tier_pool_entry(
+                s,
+                tier,
+                MaoRoleConfig {
+                    agent: agent_for_variant.clone(),
+                    model: Some(ModelRef {
+                        provider_id,
+                        model_id,
+                        variant,
+                    }),
+                    machine: None,
+                },
+            );
+        },
+    )
 }
 
-/// Settings → Agents configuration card for Smart Orchestration defaults,
-/// user-configured Agent/Model candidate pool, and automatic quota failover.
+fn build_pool_tier_rows(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    tier: PoolTier,
+    empty_hint: &'static str,
+    allow_machine_cycle: bool,
+) -> El {
+    let language = s.cfg.general.language;
+    let entries = tier.slice(&s.cfg.ui.mao);
+    let prefix = tier.key_prefix();
+    let is_shepherd = tier == PoolTier::Shepherd;
+    let mut pool_list = col().w_full().gap(6.0);
+
+    if entries.is_empty() {
+        let mut empty_row = row()
+            .w_full()
+            .px(10.0)
+            .py(8.0)
+            .gap(8.0)
+            .center_y()
+            .flex_wrap()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                text(tr_ref(language, empty_hint))
+                    .font(k.ty.small)
+                    .color(k.c.text_muted)
+                    .wrap()
+                    .grow(1.0)
+                    .min_w(180.0),
+            );
+        if tier == PoolTier::Worker {
+            empty_row = empty_row.child(
+                Button::new(tr_ref(language, "Import connected agents"))
+                    .variant(ButtonVariant::Neutral)
+                    .control_size(ControlSize::Small)
+                    .on_press(import_connected_agents_to_pool)
+                    .build(k)
+                    .key("settings-mao-pool-import"),
+            );
+        }
+        return pool_list.child(empty_row);
+    }
+
+    let total = entries.len();
+    let usable = usable_agents(s);
+    let agent_choices: Vec<(String, String)> = usable
+        .iter()
+        .map(|a| (a.id.clone(), s.agent_name(&a.id)))
+        .collect();
+    let latest_candidates: &[MaoCandidateStatus] = match tier {
+        PoolTier::Shepherd => s
+            .orchestration
+            .runs
+            .iter()
+            .rev()
+            .find_map(|r| r.route_decision.as_ref().map(|d| d.candidates.as_slice()))
+            .unwrap_or(&[]),
+        PoolTier::Worker => s
+            .orchestration
+            .runs
+            .iter()
+            .rev()
+            .find_map(|r| {
+                if !r.worker_statuses.is_empty() {
+                    Some(r.worker_statuses.as_slice())
+                } else {
+                    r.route_decision.as_ref().map(|d| d.candidates.as_slice())
+                }
+            })
+            .unwrap_or(&[]),
+    };
+
+    for (idx, item) in entries.iter().enumerate() {
+        let agent_name = s.agent_name(&item.agent);
+        let matched_cand = latest_candidates
+            .iter()
+            .find(|c| c.agent.eq_ignore_ascii_case(&item.agent));
+        let live_health = matched_cand.map(|c| c.health.as_str());
+        let local_exhausted = item
+            .machine
+            .is_none()
+            .then(|| agent_limits_exhausted(s, &item.agent, item.model.as_ref()))
+            .flatten()
+            .is_some();
+        let remaining_pct: Option<u8> = if item.machine.is_none() {
+            agent_min_remaining_pct(s, &item.agent, item.model.as_ref())
+                .map(|p| p.round().clamp(0.0, 100.0) as u8)
+                .or_else(|| matched_cand.and_then(|c| c.remaining_pct))
+        } else {
+            matched_cand.and_then(|c| c.remaining_pct)
+        };
+        let is_exhausted =
+            local_exhausted || live_health == Some("exhausted") || remaining_pct == Some(0);
+        let connected = s
+            .agents
+            .iter()
+            .find(|a| a.id.eq_ignore_ascii_case(&item.agent))
+            .is_some_and(|a| Standing::of(a) == Standing::Usable);
+        let health_dot = if is_exhausted {
+            k.c.warning.icon
+        } else if live_health == Some("unavailable") {
+            k.c.text_faint
+        } else if live_health == Some("healthy") || connected || item.machine.is_some() {
+            k.c.success.icon
+        } else {
+            k.c.text_faint
+        };
+        let model_info_name = item.model.as_ref().and_then(|m| {
+            catalog_for_agent(s, &item.agent)
+                .and_then(|view| catalog_model_info(view, m))
+                .map(|i| i.name.as_str())
+        });
+        let model_label = item
+            .model
+            .as_ref()
+            .map(|m| format_model_name(m, "Default", model_info_name))
+            .unwrap_or_else(|| tr(language, "Agent default model"));
+        let mut sub_label = model_label;
+        if let Some(v) = item.model.as_ref().and_then(|m| m.variant.as_deref()) {
+            sub_label.push_str(" · ");
+            sub_label.push_str(&readable_catalog_id(v));
+        }
+        if is_exhausted {
+            sub_label.push_str(" · ");
+            sub_label.push_str(tr_ref(language, "Quota limited"));
+        }
+        let has_remote_peers = allow_machine_cycle && s.peers.iter().any(|p| !p.current);
+        let machine_badge = item
+            .machine
+            .clone()
+            .unwrap_or_else(|| tr(language, "This computer"));
+
+        let row_menu_kind = OpenMenu::MaoPoolRowModel { is_shepherd, idx };
+        let row_picker_open = s.menu == Some(row_menu_kind);
+        let item_agent_open = item.agent.clone();
+        let pill_arrow = super::art::directional_arrow(
+            s,
+            k,
+            10.0,
+            if row_picker_open {
+                -std::f32::consts::FRAC_PI_2
+            } else {
+                std::f32::consts::FRAC_PI_2
+            },
+            k.c.icon_muted,
+        );
+        let model_pill_ink = if is_exhausted {
+            k.c.warning.fg
+        } else if row_picker_open {
+            k.c.text_accent
+        } else {
+            k.c.text_muted
+        };
+        let model_trigger = k
+            .interactive(
+                row()
+                    .key(format!("{prefix}-model-btn-{idx}"))
+                    .h(26.0)
+                    .px(8.0)
+                    .gap(5.0)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(if row_picker_open {
+                        k.c.bg_accent.alpha(0.12)
+                    } else {
+                        k.c.layer_02.alpha(0.55)
+                    })
+                    .focusable(true)
+                    .role("button")
+                    .expanded(row_picker_open)
+                    .label(sub_label.clone())
+                    .child(
+                        text(sub_label)
+                            .font(k.ty.small)
+                            .color(model_pill_ink)
+                            .single_line()
+                            .truncate(),
+                    )
+                    .child(pill_arrow),
+            )
+            .on_press(move |s: &mut UiState| {
+                if row_picker_open {
+                    s.menu = None;
+                } else {
+                    open_shepherd_model_picker(
+                        s,
+                        OpenMenu::MaoPoolRowModel { is_shepherd, idx },
+                        &item_agent_open,
+                    );
+                }
+            });
+
+        let disc_models = s
+            .agents
+            .iter()
+            .find(|a| a.id == item.agent)
+            .map(|a| a.models.as_slice())
+            .unwrap_or(&[]);
+        let catalog = catalog_for_agent(s, &item.agent).map(|arc| arc.as_ref());
+        let row_picker_key = format!("{prefix}-row-picker-{idx}");
+        let item_agent_m = item.agent.clone();
+        let cur_model_clone = item.model.clone();
+        let cur_model_clone2 = item.model.clone();
+        let item_agent_m2 = item.agent.clone();
+
+        let model_picker_el = super::model_picker::role_popup(
+            s,
+            k,
+            layer,
+            super::model_picker::RolePickerSpec {
+                key: &row_picker_key,
+                title: tr_ref(language, "Select model"),
+                trigger: model_trigger,
+                open: row_picker_open,
+                preferred_side: rune::Side::Bottom,
+                agent_id: &item.agent,
+                agent_name: &agent_name,
+                agents: &agent_choices,
+                catalog,
+                discovery_models: disc_models,
+                current: item.model.as_ref(),
+                allow_agent_default: true,
+                agent_default_selected: item.model.is_none(),
+                toggle_active_variant: true,
+            },
+            move |s, aid| {
+                update_tier_pool_entry_agent(s, tier, idx, aid);
+                s.menu = Some(OpenMenu::MaoPoolRowModel { is_shepherd, idx });
+            },
+            move |s| update_tier_pool_entry_model(s, tier, idx, None),
+            move |s, provider_id, model_id| {
+                let catalog = catalog_for_agent(s, &item_agent_m).map(|arc| arc.as_ref());
+                let mut picked = composer::choose_model(
+                    catalog,
+                    cur_model_clone.as_ref(),
+                    provider_id.clone(),
+                    model_id.clone(),
+                );
+                if picked.variant.is_none() {
+                    picked.variant =
+                        default_tier_variant_for(s, tier, &item_agent_m, &provider_id, &model_id);
+                }
+                update_tier_pool_entry_model(s, tier, idx, Some(picked));
+            },
+            move |s, provider_id, model_id, variant| {
+                let catalog = catalog_for_agent(s, &item_agent_m2).map(|arc| arc.as_ref());
+                let mut picked = composer::choose_model(
+                    catalog,
+                    cur_model_clone2.as_ref(),
+                    provider_id,
+                    model_id,
+                );
+                picked.variant = variant;
+                update_tier_pool_entry_model(s, tier, idx, Some(picked));
+            },
+        );
+
+        let mut row_el = row()
+            .key(format!("{prefix}-row-{idx}"))
+            .w_full()
+            .px(10.0)
+            .py(6.0)
+            .gap(8.0)
+            .center_y()
+            .radius(k.radius.md)
+            .fill(k.c.layer_01)
+            .border(1.0, k.c.border_weak)
+            .child(
+                Badge::new(format!("#{}", idx + 1))
+                    .variant(BadgeVariant::Subtle)
+                    .build(k),
+            )
+            .child(el().size(6.0, 6.0).radius(3.0).fill(health_dot))
+            .child(agents::mark(&item.agent, 14.0, s.dark))
+            .child(
+                text(agent_name)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_base)
+                    .single_line(),
+            )
+            .child(model_picker_el)
+            .child(el().grow(1.0));
+        if let Some(pct) = remaining_pct {
+            if pct == 0 || is_exhausted || pct < 10 {
+                let q_label = if pct == 0 || is_exhausted {
+                    format!("{pct}%")
+                } else {
+                    format!("{pct}% · {}", tr_ref(language, "Low quota"))
+                };
+                let (q_fill, q_border, q_ink) = gate_status_colors(
+                    k,
+                    if pct == 0 || is_exhausted {
+                        "failed"
+                    } else {
+                        "warning"
+                    },
+                );
+                row_el = row_el.child(
+                    row()
+                        .h(20.0)
+                        .px(6.5)
+                        .center()
+                        .radius(k.radius.sm)
+                        .fill(q_fill)
+                        .border(1.0, q_border)
+                        .child(text(q_label).font(k.ty.caption()).color(q_ink)),
+                );
+            } else {
+                row_el = row_el.child(
+                    Badge::new(format!("{pct}%"))
+                        .variant(BadgeVariant::Subtle)
+                        .build(k),
+                );
+            }
+        }
+        if has_remote_peers {
+            row_el = row_el.child(
+                Button::new(machine_badge)
+                    .variant(ButtonVariant::GhostMuted)
+                    .control_size(ControlSize::Small)
+                    .help(tr(language, "Computer"))
+                    .on_press(move |s: &mut UiState| cycle_pool_entry_machine(s, idx))
+                    .build(k)
+                    .key(format!("{prefix}-machine-{idx}")),
+            );
+        }
+        pool_list = pool_list.child(
+            row_el
+                .child(
+                    Button::new("↑")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(idx == 0)
+                        .on_press(move |s: &mut UiState| move_tier_pool_entry(s, tier, idx, -1))
+                        .build(k)
+                        .key(format!("{prefix}-up-{idx}")),
+                )
+                .child(
+                    Button::new("↓")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .disabled(idx + 1 >= total)
+                        .on_press(move |s: &mut UiState| move_tier_pool_entry(s, tier, idx, 1))
+                        .build(k)
+                        .key(format!("{prefix}-down-{idx}")),
+                )
+                .child(
+                    Button::new("×")
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(move |s: &mut UiState| remove_tier_pool_entry(s, tier, idx))
+                        .build(k)
+                        .key(format!("{prefix}-rm-{idx}")),
+                ),
+        );
+    }
+    pool_list
+}
+
+/// Settings → Agents configuration card for Shepherd dual-tier orchestration,
+/// Strong Shepherd Pool, Fast Worker Pool, live quota telemetry, and same-tier rotation.
 pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let enabled = s.cfg.ui.mao.enabled;
@@ -7367,191 +8149,90 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         max_rounds,
         Placement::BottomStart,
     );
-    let add_pool_btn = pool_add_menu(s, k, layer);
+    let add_shepherd_btn =
+        tier_pool_add_menu(s, k, layer, PoolTier::Shepherd, "+ Add Strong Model");
+    let add_worker_btn = tier_pool_add_menu(s, k, layer, PoolTier::Worker, "+ Add Worker");
+    let shepherd_empty = s.cfg.ui.mao.shepherd_pool.is_empty();
 
-    let mut pool_list = col().w_full().gap(6.0);
-    if s.cfg.ui.mao.agent_pool.is_empty() {
-        pool_list = pool_list.child(
-            row()
-                .w_full()
-                .px(10.0)
-                .py(8.0)
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .child(
-                    text(tr_ref(
-                        language,
-                        "No agents in pool yet. Add preferred Agents & Models so the orchestrator can allocate tasks dynamically and auto-switch on quota limits.",
-                    ))
-                    .font(k.ty.small)
-                    .color(k.c.text_muted)
-                    .wrap()
-                    .grow(1.0)
-                    .min_w(180.0),
-                )
-                .child(
-                    Button::new(tr_ref(language, "Import connected agents"))
-                        .variant(ButtonVariant::Neutral)
-                        .control_size(ControlSize::Small)
-                        .on_press(import_connected_agents_to_pool)
-                        .build(k)
-                        .key("settings-mao-pool-import"),
-                ),
+    let shepherd_list = build_pool_tier_rows(
+        s,
+        k,
+        layer,
+        PoolTier::Shepherd,
+        "Click \"Recommended setup\" above or \"+ Add Strong Model\" to choose your lead models (e.g. Antigravity Carbon, Codex Astra, Claude Opus).",
+        false,
+    );
+    let worker_list = build_pool_tier_rows(
+        s,
+        k,
+        layer,
+        PoolTier::Worker,
+        "Add fast or high-quota models (e.g. OpenCode Flash, Gemini Flash, Codex Luna, @mini) for delegated sub-sessions.",
+        true,
+    );
+
+    let mut footer_options = row()
+        .w_full()
+        .gap(8.0)
+        .pt(4.0)
+        .center_y()
+        .flex_wrap()
+        .child(
+            Button::new(if auto_failover {
+                tr_ref(language, "Quota auto-switch: On")
+            } else {
+                tr_ref(language, "Quota auto-switch: Off")
+            })
+            .variant(if auto_failover {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::GhostMuted
+            })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut UiState| {
+                let mut next = s.cfg.ui.mao.clone();
+                next.auto_failover = !next.auto_failover;
+                save_mao_prefs(s, next);
+            })
+            .build(k)
+            .key("settings-mao-failover-toggle"),
+        )
+        .child(
+            Button::new(if s.cfg.ui.mao.auto_review {
+                tr_ref(language, "Extra independent review: On")
+            } else {
+                tr_ref(language, "Extra independent review: Off")
+            })
+            .variant(if s.cfg.ui.mao.auto_review {
+                ButtonVariant::Neutral
+            } else {
+                ButtonVariant::GhostMuted
+            })
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut UiState| {
+                let mut next = s.cfg.ui.mao.clone();
+                next.auto_review = !next.auto_review;
+                save_mao_prefs(s, next);
+            })
+            .build(k)
+            .key("settings-mao-review-toggle"),
         );
-    } else {
-        let total = s.cfg.ui.mao.agent_pool.len();
-        let latest_candidates = s
-            .orchestration
-            .runs
-            .iter()
-            .rev()
-            .find_map(|r| r.route_decision.as_ref().map(|d| d.candidates.as_slice()))
-            .unwrap_or(&[]);
-        for (idx, item) in s.cfg.ui.mao.agent_pool.iter().enumerate() {
-            let agent_name = s.agent_name(&item.agent);
-            let live_health = latest_candidates
-                .iter()
-                .find(|c| c.agent.eq_ignore_ascii_case(&item.agent))
-                .map(|c| c.health.as_str());
-            let connected = s
-                .agents
-                .iter()
-                .find(|a| a.id.eq_ignore_ascii_case(&item.agent))
-                .is_some_and(|a| Standing::of(a) == Standing::Usable);
-            let health_dot = match live_health {
-                Some("exhausted") => k.c.warning.icon,
-                Some("unavailable") => k.c.text_faint,
-                Some("healthy") => k.c.success.icon,
-                _ if connected => k.c.success.icon,
-                _ => k.c.text_faint,
-            };
-            let model_label = item
-                .model
-                .as_ref()
-                .map(|m| format_model_name(m, "Default", None))
-                .unwrap_or_else(|| tr(language, "Agent default model"));
-            let mut sub_label = model_label;
-            if let Some(v) = item.model.as_ref().and_then(|m| m.variant.as_deref()) {
-                sub_label.push_str(" · ");
-                sub_label.push_str(&readable_catalog_id(v));
-            }
-            if let Some(machine) = item.machine.as_deref() {
-                sub_label.push_str(" @ ");
-                sub_label.push_str(machine);
-            }
-            if live_health == Some("exhausted") {
-                sub_label.push_str(" · ");
-                sub_label.push_str(tr_ref(language, "Quota limited"));
-            }
-            let effort_tiers = variants_for_model(s, &item.agent, item.model.as_ref());
-            let has_remote_peers = s.peers.iter().any(|p| !p.current);
-            let effort_badge = item
-                .model
-                .as_ref()
-                .and_then(|m| m.variant.as_deref())
-                .map(readable_catalog_id)
-                .unwrap_or_else(|| tr(language, "Default"));
-            let machine_badge = item
-                .machine
-                .clone()
-                .unwrap_or_else(|| tr(language, "This computer"));
-            let mut row_el = row()
-                .key(format!("settings-mao-pool-row-{idx}"))
-                .w_full()
-                .px(10.0)
-                .py(6.0)
-                .gap(8.0)
-                .center_y()
-                .radius(k.radius.md)
-                .fill(k.c.layer_01)
-                .border(1.0, k.c.border_weak)
-                .child(
-                    Badge::new(format!("#{}", idx + 1))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                )
-                .child(el().size(6.0, 6.0).radius(3.0).fill(health_dot))
-                .child(agents::mark(&item.agent, 14.0, s.dark))
-                .child(
-                    text(agent_name)
-                        .font(k.ty.small_medium)
-                        .color(k.c.text_base)
-                        .single_line(),
-                )
-                .child(
-                    text(sub_label)
-                        .font(k.ty.small)
-                        .color(if live_health == Some("exhausted") {
-                            k.c.warning.fg
-                        } else {
-                            k.c.text_muted
-                        })
-                        .truncate()
-                        .grow(1.0)
-                        .min_w(0.0),
-                );
-            if !effort_tiers.is_empty() {
-                row_el = row_el.child(
-                    Button::new(effort_badge)
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help(tr(language, "Reasoning effort"))
-                        .on_press(move |s: &mut UiState| cycle_pool_entry_effort(s, idx))
-                        .build(k)
-                        .key(format!("settings-mao-pool-effort-{idx}")),
-                );
-            }
-            if has_remote_peers {
-                row_el = row_el.child(
-                    Button::new(machine_badge)
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .help(tr(language, "Computer"))
-                        .on_press(move |s: &mut UiState| cycle_pool_entry_machine(s, idx))
-                        .build(k)
-                        .key(format!("settings-mao-pool-machine-{idx}")),
-                );
-            }
-            pool_list = pool_list.child(
-                row_el
-                    .child(
-                        Button::new("↑")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .disabled(idx == 0)
-                            .on_press(move |s: &mut UiState| move_pool_entry(s, idx, -1))
-                            .build(k)
-                            .key(format!("settings-mao-pool-up-{idx}")),
-                    )
-                    .child(
-                        Button::new("↓")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .disabled(idx + 1 >= total)
-                            .on_press(move |s: &mut UiState| move_pool_entry(s, idx, 1))
-                            .build(k)
-                            .key(format!("settings-mao-pool-down-{idx}")),
-                    )
-                    .child(
-                        Button::new("×")
-                            .variant(ButtonVariant::GhostMuted)
-                            .control_size(ControlSize::Small)
-                            .on_press(move |s: &mut UiState| remove_pool_entry(s, idx))
-                            .build(k)
-                            .key(format!("settings-mao-pool-rm-{idx}")),
-                    ),
-            );
-        }
+    if s.cfg.ui.mao.auto_review {
+        footer_options = footer_options.child(reviewer_menu);
     }
+    footer_options = footer_options.child(el().grow(1.0)).child(
+        Button::new(format!("{} ↗", tr_ref(language, "Open Shepherd dashboard")))
+            .variant(ButtonVariant::GhostMuted)
+            .control_size(ControlSize::Small)
+            .on_press(|s: &mut UiState| s.go(Mode::Mao))
+            .build(k)
+            .key("settings-mao-open"),
+    );
 
     col()
         .key("settings-mao-card")
         .w_full()
-        .gap(12.0)
+        .gap(14.0)
         .px(18.0)
         .py(16.0)
         .radius(k.radius.lg)
@@ -7562,14 +8243,35 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .w_full()
                 .gap(8.0)
                 .center_y()
+                .flex_wrap()
                 .child(icon(&glyphs::WORKFLOW, 16.0).color(k.c.text_accent))
                 .child(
                     text(tr_ref(language, "Shepherd · Orchestration"))
                         .font(k.ty.ui_medium)
                         .color(k.c.text_base)
                         .grow(1.0)
-                        .min_w(0.0)
+                        .min_w(140.0)
                         .truncate(),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Recommended setup"))
+                        .variant(if shepherd_empty {
+                            ButtonVariant::Neutral
+                        } else {
+                            ButtonVariant::GhostMuted
+                        })
+                        .control_size(ControlSize::Small)
+                        .on_press(apply_recommended_shepherd_pools)
+                        .build(k)
+                        .key("settings-mao-recommended"),
+                )
+                .child(
+                    Button::new(tr_ref(language, "Refresh quotas"))
+                        .variant(ButtonVariant::GhostMuted)
+                        .control_size(ControlSize::Small)
+                        .on_press(|s: &mut UiState| s.refresh_account_limits(true))
+                        .build(k)
+                        .key("settings-mao-refresh-quotas"),
                 )
                 .child(
                     Button::new(if enabled {
@@ -7591,7 +8293,7 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(
             text(tr_ref(
                 language,
-                "Keeps your primary session cache warm as Lead Advisor, fast-paths lightweight Q&A, supports one-click Advisor escalation, and auto-switches on quota limits.",
+                "Strong models in the Shepherd pool plan tasks and review diffs in your main session; fast models in the Worker pool code in grouped sub-sessions. Each pool rotates automatically when quota runs low.",
             ))
             .font(k.ty.small)
             .color(k.c.text_muted)
@@ -7599,104 +8301,80 @@ pub fn settings_card(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             .w_full(),
         )
         .child(
-            row()
-                .w_full()
-                .gap(6.0)
-                .flex_wrap()
-                .center_y()
-                .child(
-                    Badge::new(tr_ref(language, "0-token signal router"))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                )
-                .child(
-                    Badge::new(tr_ref(language, "Warm cache affinity"))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                )
-                .child(
-                    Badge::new(tr_ref(language, "On-demand Advisor"))
-                        .variant(BadgeVariant::Subtle)
-                        .build(k),
-                ),
-        )
-        .child(
-            row()
-                .w_full()
-                .gap(8.0)
-                .center_y()
-                .flex_wrap()
-                .child(reviewer_menu)
-                .child(
-                    Button::new(if s.cfg.ui.mao.auto_review {
-                        tr_ref(language, "Auto review: On")
-                    } else {
-                        tr_ref(language, "Auto review: Off")
-                    })
-                    .variant(if s.cfg.ui.mao.auto_review {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::GhostMuted
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut UiState| {
-                        let mut next = s.cfg.ui.mao.clone();
-                        next.auto_review = !next.auto_review;
-                        save_mao_prefs(s, next);
-                    })
-                    .build(k)
-                    .key("settings-mao-review-toggle"),
-                )
-                .child(
-                    Button::new(if auto_failover {
-                        tr_ref(language, "Auto-failover: On")
-                    } else {
-                        tr_ref(language, "Auto-failover: Off")
-                    })
-                    .variant(if auto_failover {
-                        ButtonVariant::Neutral
-                    } else {
-                        ButtonVariant::GhostMuted
-                    })
-                    .control_size(ControlSize::Small)
-                    .on_press(|s: &mut UiState| {
-                        let mut next = s.cfg.ui.mao.clone();
-                        next.auto_failover = !next.auto_failover;
-                        save_mao_prefs(s, next);
-                    })
-                    .build(k)
-                    .key("settings-mao-failover-toggle"),
-                )
-                .child(
-                    Button::new(tr_ref(language, "Open Shepherd dashboard"))
-                        .variant(ButtonVariant::GhostMuted)
-                        .control_size(ControlSize::Small)
-                        .on_press(|s: &mut UiState| s.go(Mode::Mao))
-                        .build(k)
-                        .key("settings-mao-open"),
-                ),
-        )
-        .child(
             col()
                 .w_full()
-                .gap(8.0)
-                .pt(4.0)
+                .gap(6.0)
+                .pt(2.0)
                 .child(
                     row()
                         .w_full()
                         .gap(8.0)
                         .center_y()
                         .child(
-                            text(tr_ref(language, "Agent & model pool"))
-                                .font(k.ty.small_medium)
-                                .color(k.c.text_base)
+                            col()
                                 .grow(1.0)
-                                .min_w(0.0),
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(tr_ref(
+                                        language,
+                                        "1. Shepherd pool · Plan & Review (strong models)",
+                                    ))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(tr_ref(
+                                        language,
+                                        "Leads planning, dispatches workers, and self-reviews diffs (#1 → #2 priority).",
+                                    ))
+                                    .font(k.ty.caption())
+                                    .color(k.c.text_faint)
+                                    .wrap(),
+                                ),
                         )
-                        .child(add_pool_btn),
+                        .child(add_shepherd_btn),
                 )
-                .child(pool_list),
+                .child(shepherd_list),
         )
+        .child(
+            col()
+                .w_full()
+                .gap(6.0)
+                .pt(2.0)
+                .child(
+                    row()
+                        .w_full()
+                        .gap(8.0)
+                        .center_y()
+                        .child(
+                            col()
+                                .grow(1.0)
+                                .min_w(0.0)
+                                .gap(2.0)
+                                .child(
+                                    text(tr_ref(
+                                        language,
+                                        "2. Worker pool · Fast Coding & Fleet (fast / high-quota models)",
+                                    ))
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_base),
+                                )
+                                .child(
+                                    text(tr_ref(
+                                        language,
+                                        "Executes delegated sub-tasks, test runs, or @mini remote builds.",
+                                    ))
+                                    .font(k.ty.caption())
+                                    .color(k.c.text_faint)
+                                    .wrap(),
+                                ),
+                        )
+                        .child(add_worker_btn),
+                )
+                .child(worker_list),
+        )
+        .child(footer_options)
 }
 
 /// Multi-surface plugin entry so MAO can run inside `Page`, split `Tile`, or right-hand `Dock` Window.
@@ -7722,20 +8400,22 @@ pub fn window_header_actions(s: &UiState, k: &Kit) -> El {
         Slot::Start
     };
     let enabled = is_slot_enabled(s, toggle_slot);
-    Button::new(if enabled {
-        tr_ref(language, "Shepherd enabled")
-    } else {
-        tr_ref(language, "Enable Shepherd")
-    })
-    .variant(if enabled {
-        ButtonVariant::Submit
-    } else {
-        ButtonVariant::Neutral
-    })
-    .control_size(ControlSize::Small)
-    .on_press(move |s: &mut UiState| toggle_enabled(s, toggle_slot))
-    .build(k)
-    .key("mao-window-toggle")
+    let label = match (toggle_slot, enabled) {
+        (Slot::Session, true) => tr_ref(language, "On for session"),
+        (Slot::Session, false) => tr_ref(language, "Enable for session"),
+        (Slot::Start, true) => tr_ref(language, "Shepherd enabled"),
+        (Slot::Start, false) => tr_ref(language, "Enable Shepherd"),
+    };
+    Button::new(label)
+        .variant(if enabled {
+            ButtonVariant::Submit
+        } else {
+            ButtonVariant::Neutral
+        })
+        .control_size(ControlSize::Small)
+        .on_press(move |s: &mut UiState| toggle_enabled(s, toggle_slot))
+        .build(k)
+        .key("mao-window-toggle")
 }
 
 fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
@@ -7768,8 +8448,9 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         (None, None) => s.orchestration.runs.last(),
     };
 
-    let mut content = col().key("mao-window-body").w_full().gap(4.0).child(
-        row().w_full().px(12.0).pt(12.0).child(reviewer_config_menu(
+    let mut content = col().key("mao-window-body").w_full().gap(4.0);
+    if effective_auto_review(s, toggle_asid) {
+        content = content.child(row().w_full().px(12.0).pt(12.0).child(reviewer_config_menu(
             s,
             k,
             layer,
@@ -7778,8 +8459,8 @@ fn window_compact_view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
             &reviewer,
             max_rounds,
             Placement::BottomStart,
-        )),
-    );
+        )));
+    }
 
     if let Some(run) = run {
         content = content.child(run_inspector(s, k, run, true));
@@ -7902,11 +8583,8 @@ fn build_reviewer_spec_json(s: &UiState, reviewer: &MaoRole) -> serde_json::Valu
     rev_obj
 }
 
-fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
-    s.cfg
-        .ui
-        .mao
-        .agent_pool
+fn build_role_slice_json(entries: &[MaoRoleConfig]) -> Vec<serde_json::Value> {
+    entries
         .iter()
         .filter(|entry| !entry.agent.trim().is_empty())
         .take(12)
@@ -7924,6 +8602,50 @@ fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
             item
         })
         .collect()
+}
+
+fn build_shepherd_pool_json(s: &UiState) -> Vec<serde_json::Value> {
+    build_role_slice_json(&s.cfg.ui.mao.shepherd_pool)
+}
+
+fn build_pool_json(s: &UiState) -> Vec<serde_json::Value> {
+    build_role_slice_json(&s.cfg.ui.mao.agent_pool)
+}
+
+fn resolve_shepherd_lead_for_new_start(
+    s: &UiState,
+    coder_agent: &str,
+    coder_model: Option<&ModelRef>,
+) -> Option<MaoRoleConfig> {
+    if s.cfg.ui.mao.shepherd_pool.is_empty() {
+        return None;
+    }
+    // If the user's currently selected composer agent/model is already in `shepherd_pool`
+    // and is healthy, keep their exact selection.
+    let current_in_shepherd_pool = s.cfg.ui.mao.shepherd_pool.iter().any(|entry| {
+        entry.agent.eq_ignore_ascii_case(coder_agent)
+            && match (&entry.model, coder_model) {
+                (Some(em), Some(cm)) => em.model_id.eq_ignore_ascii_case(&cm.model_id),
+                (None, _) => true,
+                _ => false,
+            }
+    });
+    if current_in_shepherd_pool && agent_limits_exhausted(s, coder_agent, coder_model).is_none() {
+        return None;
+    }
+    s.cfg
+        .ui
+        .mao
+        .shepherd_pool
+        .iter()
+        .find(|entry| {
+            !entry.agent.trim().is_empty()
+                && s.agents.iter().any(|a| {
+                    a.id.eq_ignore_ascii_case(&entry.agent) && Standing::of(a) == Standing::Usable
+                })
+                && agent_limits_exhausted(s, &entry.agent, entry.model.as_ref()).is_none()
+        })
+        .cloned()
 }
 
 fn start_local_audit_fallback(s: &mut UiState, asid: &str) {
@@ -8088,6 +8810,7 @@ pub fn audit_session(s: &mut UiState, asid: &str, scope: Option<&str>) {
                             .map(|i| i.title.trim().to_string())
                             .filter(|t| !t.is_empty() && t != asid)
                     });
+                let shepherd_pool_json = build_shepherd_pool_json(s);
                 let pool_json = build_pool_json(s);
                 let mut body = serde_json::json!({
                     "client_ref": client_ref,
@@ -8105,6 +8828,9 @@ pub fn audit_session(s: &mut UiState, asid: &str, scope: Option<&str>) {
                 }
                 if let Some(sc) = scope_owned {
                     body["scope"] = serde_json::json!(sc);
+                }
+                if !shepherd_pool_json.is_empty() {
+                    body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
                 }
                 if !pool_json.is_empty() {
                     body["agent_pool"] = serde_json::Value::Array(pool_json);
@@ -8184,7 +8910,19 @@ pub fn dispatch_gateway_start_with_computers(
     if trimmed_cwd.is_empty() {
         return false;
     }
-    let reviewer = effective_reviewer_for(s, coder_agent, existing_asid);
+    let promoted_lead = existing_asid
+        .is_none()
+        .then(|| resolve_shepherd_lead_for_new_start(s, coder_agent, coder_model))
+        .flatten();
+    let effective_lead_agent = promoted_lead
+        .as_ref()
+        .map(|p| p.agent.as_str())
+        .unwrap_or(coder_agent);
+    let effective_lead_model = match promoted_lead.as_ref() {
+        Some(p) => p.model.as_ref(),
+        None => coder_model,
+    };
+    let reviewer = effective_reviewer_for(s, effective_lead_agent, existing_asid);
     ensure_reviewer_catalog(s, &reviewer.agent);
     let max_rounds = effective_max_rounds(s, existing_asid);
     let auto_failover = effective_auto_failover(s, existing_asid);
@@ -8192,15 +8930,16 @@ pub fn dispatch_gateway_start_with_computers(
     let now = now_ms();
     let client_ref = format!("desktop-{token}-{now}");
     let rev_obj = build_reviewer_spec_json(s, &reviewer);
+    let shepherd_pool_json = build_shepherd_pool_json(s);
     let pool_json = build_pool_json(s);
 
     let mut body = serde_json::json!({
         "client_ref": client_ref,
         "goal": prompt,
         "cwd": trimmed_cwd,
-        "coordinator": coder_agent,
-        "model": coder_model.map(format_gateway_model_id),
-        "variant": coder_model.and_then(|m| m.variant.clone()),
+        "coordinator": effective_lead_agent,
+        "model": effective_lead_model.map(format_gateway_model_id),
+        "variant": effective_lead_model.and_then(|m| m.variant.clone()),
         "attachments": attachments,
         "auto_approve": true,
         "reviewer": rev_obj,
@@ -8210,6 +8949,9 @@ pub fn dispatch_gateway_start_with_computers(
     });
     if !computer_ids.is_empty() {
         body["computer_ids"] = serde_json::json!(computer_ids);
+    }
+    if !shepherd_pool_json.is_empty() {
+        body["shepherd_pool"] = serde_json::Value::Array(shepherd_pool_json);
     }
     if !pool_json.is_empty() {
         body["agent_pool"] = serde_json::Value::Array(pool_json);
@@ -8572,13 +9314,8 @@ fn parse_gateway_model(model: Option<&str>, variant: Option<&str>) -> Option<Mod
     })
 }
 
-fn parse_route_decision(val: &serde_json::Value) -> Option<MaoRouteDecision> {
-    if val.is_null() {
-        return None;
-    }
-    let candidates = val
-        .get("candidates")
-        .and_then(|v| v.as_array())
+fn parse_candidate_status_list(val: Option<&serde_json::Value>) -> Vec<MaoCandidateStatus> {
+    val.and_then(|v| v.as_array())
         .map(|arr| {
             arr.iter()
                 .filter_map(|c| {
@@ -8595,11 +9332,22 @@ fn parse_route_decision(val: &serde_json::Value) -> Option<MaoRouteDecision> {
                             .unwrap_or("healthy")
                             .to_string(),
                         reason: c.get("reason").and_then(|v| v.as_str()).map(str::to_string),
+                        remaining_pct: c
+                            .get("remaining_pct")
+                            .and_then(|v| v.as_u64())
+                            .map(|n| n.min(100) as u8),
                     })
                 })
                 .collect()
         })
-        .unwrap_or_default();
+        .unwrap_or_default()
+}
+
+fn parse_route_decision(val: &serde_json::Value) -> Option<MaoRouteDecision> {
+    if val.is_null() {
+        return None;
+    }
+    let candidates = parse_candidate_status_list(val.get("candidates"));
     Some(MaoRouteDecision {
         engine: val
             .get("engine")
@@ -8829,6 +9577,15 @@ fn merge_gateway_run(
     let route_decision = st
         .and_then(|v| v.get("route_decision"))
         .and_then(parse_route_decision);
+    let worker_statuses = parse_candidate_status_list(st.and_then(|v| v.get("worker_statuses")));
+    let model_led = req
+        .get("auto_review")
+        .and_then(|v| v.as_bool())
+        .is_some_and(|ar| !ar)
+        || st
+            .and_then(|v| v.get("verdict"))
+            .and_then(|v| v.as_str())
+            .is_some_and(|vd| vd == "model_led");
     let skip_review = st
         .and_then(|v| v.get("skip_review"))
         .and_then(|v| v.as_bool())
@@ -8983,6 +9740,8 @@ fn merge_gateway_run(
         findings,
         steps,
         route_decision,
+        worker_statuses,
+        model_led,
         skip_review,
         advisor_agent,
         advisor_asid,
@@ -9030,10 +9789,7 @@ fn merge_gateway_run(
     if gw_run.is_active() {
         s.orchestration.dismissed_runs.remove(id);
     }
-    if !coder_asid.is_empty()
-        && gw_run.is_active()
-        && s.cfg.ui.mao.session_overrides.get(&coder_asid) != Some(&false)
-    {
+    if !coder_asid.is_empty() && s.cfg.ui.mao.session_overrides.get(&coder_asid) != Some(&false) {
         s.orchestration.enabled_sessions.insert(coder_asid.clone());
     }
 
@@ -10666,24 +11422,28 @@ MAO_VERDICT: CHANGES_REQUESTED";
                 model: None,
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(75),
             },
             MaoCandidateStatus {
                 agent: "antigravity".into(),
                 model: None,
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(80),
             },
             MaoCandidateStatus {
                 agent: "antigravity".into(),
                 model: Some("antigravity/gemini-4-neon".into()),
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(80),
             },
             MaoCandidateStatus {
                 agent: "antigravity".into(),
                 model: Some("antigravity/gemini-4-carbon".into()),
                 health: "healthy".into(),
                 reason: None,
+                remaining_pct: Some(80),
             },
         ];
         assert!(candidate_health_strip(&s, &k, &candidates, "test").is_some());
@@ -10824,5 +11584,140 @@ MAO_VERDICT: CHANGES_REQUESTED";
             submitted_model.as_ref().map(|m| m.model_id.as_str()),
             Some("gpt-5-codex")
         );
+    }
+
+    #[test]
+    fn model_led_run_suppresses_unused_reviewer_and_recommended_setup_skips_low_quota() {
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let mut agy = test_agent("antigravity", "Antigravity");
+        agy.models = serde_json::from_value(serde_json::json!([
+            {"id": "gemini-3.8-flash", "name": "Gemini 3.8 Flash", "providerId": "antigravity", "supportsReasoning": false, "reasoningEffortTiers": []},
+            {"id": "gemini-4-carbon", "name": "Gemini 4 Carbon", "providerId": "antigravity", "supportsReasoning": true, "reasoningEffortTiers": ["low", "high"]}
+        ]))
+        .unwrap();
+        let mut codex = test_agent("codex", "Codex");
+        codex.models = serde_json::from_value(serde_json::json!([
+            {"id": "gpt-6.2-sol", "name": "GPT-6.2-Sol", "providerId": "openai", "supportsReasoning": true, "reasoningEffortTiers": ["low", "high"]},
+            {"id": "gpt-6.2-astra", "name": "GPT-6.2-Astra", "providerId": "openai", "supportsReasoning": true, "reasoningEffortTiers": ["low", "high"]},
+            {"id": "gpt-6-luna", "name": "GPT-6-Luna", "providerId": "openai", "supportsReasoning": true, "reasoningEffortTiers": ["low", "medium", "high"]}
+        ]))
+        .unwrap();
+        let mut opencode = test_agent("opencode", "OpenCode");
+        opencode.models = serde_json::from_value(serde_json::json!([
+            {"id": "hy4-flash", "name": "HY4 Flash", "providerId": "opencode-go", "supportsReasoning": false, "reasoningEffortTiers": []}
+        ]))
+        .unwrap();
+        let claude = test_agent("claude", "Claude Code");
+        let cursor = test_agent("cursor", "Cursor");
+        s.agents = vec![agy, codex, opencode, claude, cursor];
+
+        // Simulate Claude at 2% low quota and Cursor at 0% exhausted quota, Antigravity at 97%, Codex at 47%.
+        s.account_limits.insert(
+            "antigravity".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "observed_at_ms": 1,
+                "ordinary_usage_allowed": true,
+                "limits": [{"id": "antigravity-gemini", "windows": [{"id": "w1", "unit": "percent", "remaining": 97.0}]}]
+            })),
+        );
+        s.account_limits.insert(
+            "codex".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "observed_at_ms": 1,
+                "ordinary_usage_allowed": true,
+                "limits": [{"id": "codex", "windows": [{"id": "w1", "unit": "percent", "remaining": 47.0}]}]
+            })),
+        );
+        s.account_limits.insert(
+            "claude".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "observed_at_ms": 1,
+                "ordinary_usage_allowed": true,
+                "limits": [{"id": "claude", "windows": [{"id": "w1", "unit": "percent", "remaining": 2.0}]}]
+            })),
+        );
+        s.account_limits.insert(
+            "cursor".into(),
+            Some(serde_json::json!({
+                "status": "available",
+                "observed_at_ms": 1,
+                "ordinary_usage_allowed": false,
+                "limits": []
+            })),
+        );
+
+        apply_recommended_shepherd_pools(&mut s);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool.len(), 2);
+        assert_eq!(s.cfg.ui.mao.shepherd_pool[0].agent, "antigravity");
+        assert_eq!(
+            s.cfg.ui.mao.shepherd_pool[0]
+                .model
+                .as_ref()
+                .map(|m| m.model_id.as_str()),
+            Some("gemini-4-carbon")
+        );
+        assert_eq!(s.cfg.ui.mao.shepherd_pool[1].agent, "codex");
+        assert_eq!(
+            s.cfg.ui.mao.shepherd_pool[1]
+                .model
+                .as_ref()
+                .map(|m| m.model_id.as_str()),
+            Some("gpt-6.2-astra")
+        );
+        assert!(
+            !s.cfg
+                .ui
+                .mao
+                .agent_pool
+                .iter()
+                .any(|w| w.agent == "claude" || w.agent == "cursor"),
+            "recommended worker pool must exclude low-quota Claude (2%) and exhausted Cursor (0%)"
+        );
+        assert_eq!(s.cfg.ui.mao.agent_pool[0].agent, "opencode");
+
+        // Model-led turn with a stale weak Reviewer in `request.reviewer` must NOT render external review or scratch files.
+        let raw = serde_json::json!({
+            "id": "o_model_led_11",
+            "created_ms": 1000,
+            "request": {
+                "goal": "Fix UI styles",
+                "cwd": "/home/ryu/Work/muqun/gateway-desktop",
+                "coordinator": "antigravity",
+                "model": "antigravity/gemini-4-carbon",
+                "auto_review": false,
+                "reviewer": {
+                    "agent": "codex",
+                    "model": "openai/gpt-5.6-luna",
+                    "variant": "low"
+                }
+            },
+            "state": {
+                "mao_phase": "approved",
+                "verdict": "model_led",
+                "round": 1,
+                "max_rounds": 2,
+                "coder_asid": "sess-main-11",
+                "coder_summary": "All checks passed.",
+                "review_summary": "Completed by Lead Model (model-led orchestration; use Ask Advisor anytime for a second opinion).",
+                "files": [
+                    {"path": "desktop/src/ui/orchestration.rs", "additions": 40, "deletions": 10},
+                    {"path": "/home/ryu/.gemini/antigravity-cli/brain/3439/scratch/e2e.py", "additions": 492, "deletions": 20}
+                ],
+                "steps": []
+            }
+        });
+        assert!(merge_gateway_run(&mut s, "local", &raw, None).is_some());
+        let run = s.orchestration.runs.last().unwrap();
+        assert!(run.model_led);
+        assert!(!run.has_external_review());
+        assert_eq!(run.clean_review_summary(), "");
+        let visible = run.workspace_files();
+        assert_eq!(visible.len(), 1);
+        assert_eq!(visible[0].path, "desktop/src/ui/orchestration.rs");
+        assert!(is_session_mao_enabled(&s, "sess-main-11"));
     }
 }

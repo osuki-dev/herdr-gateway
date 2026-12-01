@@ -226,8 +226,16 @@ pub enum OpenMenu {
     TasksComputerPicker,
     /// MAO reviewer agent / model / effort / rounds menu, keyed by surface anchor.
     MaoReviewer(orchestration::MaoMenuAnchor),
-    /// Settings → Agents MAO candidate pool add-entry menu.
+    /// Unified searchable model picker for Reviewer role, keyed by surface anchor.
+    MaoReviewerModel(orchestration::MaoMenuAnchor),
+    /// Settings → Agents Shepherd strong-pool / worker-pool add-entry searchable model pickers.
+    MaoShepherdPoolAdd,
     MaoPoolAdd,
+    /// Inline searchable model picker for an existing Shepherd / Worker pool row.
+    MaoPoolRowModel {
+        is_shepherd: bool,
+        idx: usize,
+    },
 }
 
 /// The view state of one open session: what the timeline and composer read.
@@ -606,6 +614,8 @@ pub struct UiState {
     pub search: TextEdit,
     pub sidebar_all_sessions: bool,
     pub sidebar_opened: HashMap<String, u64>,
+    pub sidebar_expanded_groups: HashSet<String>,
+    pub sidebar_collapsed_groups: HashSet<String>,
     pub pairing_target: Option<String>,
     pub pairing_attempt: u64,
     pub pairing_offer: Option<crate::platform::pairing::PairingOffer>,
@@ -929,6 +939,8 @@ impl UiState {
             search: TextEdit::new(""),
             sidebar_all_sessions: false,
             sidebar_opened: HashMap::new(),
+            sidebar_expanded_groups: HashSet::new(),
+            sidebar_collapsed_groups: HashSet::new(),
             pairing_target: None,
             pairing_attempt: 0,
             pairing_offer: None,
@@ -5553,10 +5565,48 @@ pub fn card_stage(key: &str, panes: El) -> El {
 }
 
 pub fn title_of(info: &AgentSessionInfo) -> String {
-    if info.title.trim().is_empty() {
-        info.asid.0.clone()
+    let mut raw = info.title.as_str();
+    for marker in [
+        "\n\nShepherd Lead mode — ",
+        "\n\nLead Advisor mode — ",
+        "\n\nAvailable agents in your pool:",
+        "\n\nYou were started for a Muqun task:",
+        "\n\nMuqun computer references",
+    ] {
+        if let Some((head, _)) = raw.split_once(marker) {
+            raw = head;
+        }
+    }
+    let first_line = raw
+        .lines()
+        .map(|line| line.trim().trim_start_matches('#').trim())
+        .find(|line| {
+            !line.is_empty()
+                && !line.starts_with("Shepherd Lead mode — ")
+                && !line.starts_with("Lead Advisor mode — ")
+        });
+    if let Some(clean) = first_line {
+        if clean.starts_with("You are the designated **Read-Only Senior Code Reviewer**") {
+            return "Shepherd Code Review".to_string();
+        }
+        if clean.starts_with("You are a **Read-Only Senior Technical Advisor**") {
+            return "Shepherd Advisor".to_string();
+        }
+        let collapsed: String = clean.split_whitespace().collect::<Vec<_>>().join(" ");
+        if !collapsed.is_empty() {
+            if collapsed.chars().count() > 88 {
+                let mut truncated: String = collapsed.chars().take(87).collect();
+                truncated.push('…');
+                return truncated;
+            }
+            return collapsed;
+        }
+    }
+    let fallback: String = info.asid.0.split_whitespace().collect::<Vec<_>>().join(" ");
+    if fallback.is_empty() {
+        agents::name(&info.agent_id, &[])
     } else {
-        info.title.clone()
+        fallback
     }
 }
 

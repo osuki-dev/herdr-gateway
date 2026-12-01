@@ -320,10 +320,12 @@ pub fn listed(s: &UiState) -> Vec<String> {
 
 fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     if !s.sidebar_all_sessions && s.search.text.trim().is_empty() {
-        return recent_sessions(s, now_ms())
-            .into_iter()
-            .map(|(computer, info)| session_row(s, k, layer, &computer, info))
-            .collect();
+        let recent = recent_sessions(s, now_ms());
+        let mut out = Vec::with_capacity(recent.len() * 2);
+        for (computer, info) in recent {
+            push_session_group(s, k, layer, &mut out, &computer, info);
+        }
+        return out;
     }
     let all = projects(s);
     let by_id: HashMap<&str, &Project> = all.iter().map(|p| (p.id.as_str(), p)).collect();
@@ -331,8 +333,8 @@ fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
     let rows = tree_rows(s, &all);
     let mut out = Vec::with_capacity(rows.len());
     for (i, row) in rows.into_iter().enumerate() {
-        out.push(match row {
-            TreeRow::Gap => el().key(format!("gap-{i}")).h(8.0).w_full(),
+        match row {
+            TreeRow::Gap => out.push(el().key(format!("gap-{i}")).h(8.0).w_full()),
             TreeRow::Project { id, open } => {
                 let project = by_id.get(id.as_str());
                 let label = project
@@ -370,30 +372,32 @@ fn tree(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Vec<El> {
                         s.menu = Some(OpenMenu::Project(id.clone()));
                     });
                 }
-                el
+                out.push(el);
             }
             TreeRow::Session { asid, .. } => {
                 if let Some((computer, info)) = sessions_by_id.get(asid.as_str()) {
-                    session_row(s, k, layer, computer, info)
+                    push_session_group(s, k, layer, &mut out, computer, info);
                 } else {
-                    el().key(format!("session-{asid}")).h(0.0)
+                    out.push(el().key(format!("session-{asid}")).h(0.0));
                 }
             }
             TreeRow::More { project, hidden } => {
                 let key = format!("more-{project}");
-                SidebarRow::new(super::copy::localize(
-                    s.cfg.general.language,
-                    super::copy::tr(s.cfg.general.language, &format!("More ({hidden})")),
-                ))
-                .depth(1)
-                .select_only()
-                .on_select(move |s: &mut UiState, _: &mut Tx| {
-                    s.full_projects.insert(project.clone());
-                })
-                .build(k)
-                .key(key)
+                out.push(
+                    SidebarRow::new(super::copy::localize(
+                        s.cfg.general.language,
+                        super::copy::tr(s.cfg.general.language, &format!("More ({hidden})")),
+                    ))
+                    .depth(1)
+                    .select_only()
+                    .on_select(move |s: &mut UiState, _: &mut Tx| {
+                        s.full_projects.insert(project.clone());
+                    })
+                    .build(k)
+                    .key(key),
+                );
             }
-        });
+        }
     }
     out
 }
@@ -652,18 +656,211 @@ fn avatar_with_state(
     avatar
 }
 
+fn child_role_label(
+    s: &UiState,
+    child: &muqun_gateway::agents::AgentSessionInfo,
+    language: crate::config::Language,
+) -> String {
+    let cid = child.asid.0.as_str();
+    if s.orchestration
+        .runs
+        .iter()
+        .any(|r| r.reviewer_asid.as_deref() == Some(cid))
+    {
+        return super::copy::tr(language, "Reviewer");
+    }
+    if s.orchestration
+        .runs
+        .iter()
+        .any(|r| r.advisor_asid.as_deref() == Some(cid))
+    {
+        return super::copy::tr(language, "Advisor");
+    }
+    if s.orchestration.runs.iter().any(|r| {
+        r.subtasks
+            .iter()
+            .any(|sub| sub.asid.as_deref() == Some(cid))
+    }) {
+        return super::copy::tr(language, "Worker");
+    }
+    if let Some(role) = child
+        .agent_role
+        .as_deref()
+        .or(child.agent_name.as_deref())
+        .map(str::trim)
+        .filter(|v| !v.is_empty())
+    {
+        return role.to_string();
+    }
+    s.agent_name(&child.agent_id)
+}
+
+fn push_session_group(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    out: &mut Vec<El>,
+    computer: &str,
+    info: &muqun_gateway::agents::AgentSessionInfo,
+) {
+    let asid = info.asid.0.as_str();
+    let children = s.children_of_root_session(computer, asid);
+    let working_children = children
+        .iter()
+        .filter(|c| {
+            matches!(
+                s.activity_on(computer, c),
+                Activity::Working | Activity::NeedsYou
+            )
+        })
+        .count();
+    let expanded =
+        !children.is_empty() && s.is_session_group_expanded(computer, asid, working_children > 0);
+    out.push(session_row(
+        s,
+        k,
+        layer,
+        computer,
+        info,
+        children.len(),
+        working_children,
+        expanded,
+    ));
+    if expanded {
+        out.push(session_children_block(s, k, computer, asid, &children));
+    }
+}
+
+fn session_children_block(
+    s: &UiState,
+    k: &Kit,
+    computer: &str,
+    root_asid: &str,
+    children: &[muqun_gateway::agents::AgentSessionInfo],
+) -> El {
+    let is_active_computer = computer == s.current_computer();
+    let language = s.cfg.general.language;
+    let look = s.look();
+    let now = now_ms();
+    let mut list = rune::col()
+        .key(format!("session-children-list-{computer}-{root_asid}"))
+        .grow(1.0)
+        .min_w(0.0)
+        .pl(8.0)
+        .gap(2.0);
+
+    for child in children.iter().take(16) {
+        let cid = child.asid.0.clone();
+        let activity = s.activity_on(computer, child);
+        let selected = is_active_computer && s.selected.as_deref() == Some(cid.as_str());
+        let in_tile = is_active_computer && s.in_split() && s.tile_of(&cid).is_some();
+        let role = child_role_label(s, child, language);
+        let right_meta = if in_tile {
+            super::copy::tr(language, "split")
+        } else if matches!(activity, Activity::Working | Activity::NeedsYou) {
+            role
+        } else {
+            format!("{role} · {}", ago(child.updated_ms, now, language))
+        };
+        let comp = computer.to_string();
+        let cid_click = cid.clone();
+        let mut item = rune::row()
+            .key(if is_active_computer {
+                format!("session-child-{cid}")
+            } else {
+                format!("session-child-{computer}-{cid}")
+            })
+            .w_full()
+            .h(34.0)
+            .px(8.0)
+            .gap(7.0)
+            .center_y()
+            .radius(k.radius.md)
+            .cursor(rune::Cursor::Pointer)
+            .role("button")
+            .label(title_of(child))
+            .help(format!(
+                "{} · {}",
+                s.agent_name(&child.agent_id),
+                title_of(child)
+            ))
+            .child(avatar_with_state(s, k, &look, child, activity))
+            .child(
+                rune::text(title_of(child))
+                    .font(k.ty.small)
+                    .color(if selected {
+                        k.c.text_base
+                    } else {
+                        k.c.text_muted
+                    })
+                    .truncate()
+                    .grow(1.0)
+                    .min_w(0.0),
+            )
+            .child(
+                rune::text(right_meta)
+                    .font(k.ty.caption())
+                    .color(if matches!(activity, Activity::Working) {
+                        k.c.text_accent
+                    } else {
+                        k.c.text_faint
+                    })
+                    .truncate(),
+            );
+        if selected {
+            item = item
+                .fill(k.c.layer_01.alpha(0.75))
+                .border(1.0, k.c.border_weak);
+        } else {
+            item = k.interactive(item);
+        }
+        list = list.child(item.on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
+            let mods = tx.mods();
+            if mods.ctrl || mods.cmd || mods.alt || mods.shift {
+                s.open_in_tile_on(&comp, &cid_click);
+            } else {
+                s.open_session_on(&comp, &cid_click);
+            }
+            tx.focus("draft", false);
+        }));
+    }
+
+    rune::row()
+        .key(if is_active_computer {
+            format!("session-children-{root_asid}")
+        } else {
+            format!("session-children-{computer}-{root_asid}")
+        })
+        .w_full()
+        .pl(20.0)
+        .pr(4.0)
+        .mb(6.0)
+        .child(
+            el().w(1.5)
+                .h_full()
+                .radius(1.0)
+                .fill(k.c.border_weak.alpha(0.8)),
+        )
+        .child(list)
+}
+
+#[allow(clippy::too_many_arguments)]
 fn session_row(
     s: &UiState,
     k: &Kit,
     layer: &mut Vec<El>,
     computer: &str,
     info: &muqun_gateway::agents::AgentSessionInfo,
+    child_count: usize,
+    working_child_count: usize,
+    expanded: bool,
 ) -> El {
     let asid = info.asid.0.as_str();
     let is_active_computer = computer == s.current_computer();
     let look = s.look();
     let mut activity = s.activity_on(computer, info);
-    if is_active_computer && activity == super::Activity::Idle && s.orchestration.row_working(asid)
+    if activity == super::Activity::Idle
+        && (working_child_count > 0 || (is_active_computer && s.orchestration.row_working(asid)))
     {
         activity = super::Activity::Working;
     }
@@ -676,7 +873,7 @@ fn session_row(
         .as_deref()
         .and_then(|path| std::path::Path::new(path).file_name())
         .map(|name| name.to_string_lossy().into_owned());
-    let mut subtitle_parts = Vec::with_capacity(3);
+    let mut subtitle_parts = Vec::with_capacity(4);
     if s.sidebar_computer() == "all" {
         subtitle_parts.push(s.computer_short_name(computer));
     }
@@ -713,6 +910,61 @@ fn session_row(
             commit_rename,
             |s: &mut UiState, _: &mut Tx| s.rename_asid = None,
         );
+    } else if child_count > 0 {
+        let toggle_comp = comp.clone();
+        let toggle_id = id.clone();
+        let group_pill = k
+            .interactive(
+                rune::row()
+                    .key(format!("sgrp-toggle-{computer}-{asid}"))
+                    .h(20.0)
+                    .px(6.0)
+                    .gap(3.5)
+                    .center_y()
+                    .radius(k.radius.md)
+                    .fill(if working_child_count > 0 {
+                        k.c.bg_accent.alpha(if s.dark { 0.20 } else { 0.12 })
+                    } else {
+                        k.c.text_base.alpha(0.08)
+                    })
+                    .role("button")
+                    .label(super::copy::tr_ref(s.cfg.general.language, "Sub-sessions"))
+                    .help(super::copy::tr_ref(s.cfg.general.language, "Sub-sessions"))
+                    .child(
+                        rune::text(child_count.to_string())
+                            .font(k.ty.caption())
+                            .color(if working_child_count > 0 {
+                                k.c.text_accent
+                            } else {
+                                k.c.text_muted
+                            }),
+                    )
+                    .child(super::art::directional_arrow(
+                        s,
+                        k,
+                        9.0,
+                        if expanded {
+                            std::f32::consts::FRAC_PI_2
+                        } else {
+                            0.0
+                        },
+                        if working_child_count > 0 {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_faint
+                        },
+                    )),
+            )
+            .on_press(move |s: &mut UiState| {
+                s.toggle_session_group(&toggle_comp, &toggle_id, expanded);
+            });
+        row = row.trailing(
+            rune::row()
+                .gap(2.0)
+                .center_y()
+                .child(group_pill)
+                .child(session_menu(s, k, layer, computer, asid)),
+        );
     } else {
         row = row.trailing(session_menu(s, k, layer, computer, asid));
     }
@@ -737,7 +989,7 @@ fn session_row(
     })
     .help(info.directory.clone().unwrap_or_default())
     .radius(k.radius.lg)
-    .mb(4.0)
+    .mb(if expanded { 2.0 } else { 4.0 })
     .on_secondary_press(move |s: &mut UiState, _, _: &mut Tx| {
         s.menu = Some(OpenMenu::Session(menu_key.clone()));
     })
@@ -1706,5 +1958,63 @@ mod tests {
         s.new_session_from_sidebar();
         assert_eq!(s.mode, Mode::Home);
         assert_eq!(s.current_computer(), "local");
+    }
+
+    #[test]
+    fn title_of_strips_multiline_system_suffixes_and_sidebar_groups_children_under_parent() {
+        use crate::ui::orchestration::{MaoRun, MaoSubtaskView};
+
+        let mut noisy = session("noisy-1", now_ms());
+        noisy.title =
+            "\n\n# Add a one-line docstring to auth.py.\n\nLead Advisor mode — Healthy: [codex]"
+                .into();
+        assert_eq!(title_of(&noisy), "Add a one-line docstring to auth.py.");
+
+        let mut rev = session("rev-legacy", now_ms());
+        rev.title =
+            "You are the designated **Read-Only Senior Code Reviewer** for round 1...".into();
+        assert_eq!(title_of(&rev), "Shepherd Code Review");
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        let now = now_ms();
+
+        let root = session("root-lead", now);
+        let mut worker = session("worker-1", now - 1);
+        worker.agent_id = "opencode".into();
+        worker.title = "Implement clamp.py".into();
+        worker.status = muqun_gateway::agents::AgentSessionStatus::Busy;
+
+        let mut reviewer = session("reviewer-1", now - 2);
+        reviewer.agent_id = "codex".into();
+        reviewer.title = "Shepherd Code Review".into();
+
+        s.sessions = vec![root, worker, reviewer];
+        s.orchestration.runs.push(MaoRun {
+            id: "run-1".into(),
+            coder_asid: "root-lead".into(),
+            reviewer_asid: Some("reviewer-1".into()),
+            subtasks: vec![MaoSubtaskView {
+                task_id: "t-worker-1".into(),
+                asid: Some("worker-1".into()),
+                ..MaoSubtaskView::default()
+            }],
+            ..MaoRun::default()
+        });
+
+        // Top-level navigation stays strictly at root-lead, while children group under root-lead.
+        assert_eq!(listed(&s), vec!["root-lead"]);
+        let children = s.children_of_root_session("local", "root-lead");
+        assert_eq!(children.len(), 2);
+        assert_eq!(children[0].asid.0, "worker-1");
+        assert_eq!(children[1].asid.0, "reviewer-1");
+
+        // Auto-expanded while worker-1 is Busy; collapsible via toggle_session_group.
+        assert!(s.is_session_group_expanded("local", "root-lead", true));
+        s.toggle_session_group("local", "root-lead", true);
+        assert!(!s.is_session_group_expanded("local", "root-lead", true));
+        s.toggle_session_group("local", "root-lead", false);
+        assert!(s.is_session_group_expanded("local", "root-lead", false));
     }
 }

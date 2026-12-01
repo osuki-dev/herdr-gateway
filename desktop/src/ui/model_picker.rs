@@ -13,7 +13,8 @@
 
 use std::collections::{HashMap, HashSet};
 
-use muqun_gateway::agents::{order_efforts, ModelInfo, ModelRef, ProviderInfo};
+use muqun_gateway::agents::{order_efforts, ModelInfo, ModelRef, ModelVariantInfo, ProviderInfo};
+use muqun_gateway::platform::discovery::AgentModelInfo;
 use rune::{col, el, icon, row, text, Align, El, ScrollSpec, Side, TextEdit, Transition};
 use rune_kit::{Kit, TextInput};
 
@@ -299,6 +300,36 @@ fn fallback_models(models: &[(String, String, String)]) -> Vec<ModelInfo> {
         .collect()
 }
 
+fn discovery_fallback_models(models: &[AgentModelInfo]) -> Vec<ModelInfo> {
+    models
+        .iter()
+        .map(|m| {
+            let mut tiers = m.reasoning_effort_tiers.clone();
+            order_efforts(&mut tiers, |v| Some(v.as_str()));
+            let variants = (!tiers.is_empty()).then(|| {
+                tiers
+                    .into_iter()
+                    .map(|id| ModelVariantInfo {
+                        id,
+                        reasoning_effort: None,
+                    })
+                    .collect()
+            });
+            ModelInfo {
+                id: m.id.clone(),
+                name: m.name.clone(),
+                provider_id: m.provider_id.clone(),
+                family: None,
+                limit: None,
+                variants,
+                cost: None,
+                enabled: true,
+                status: None,
+            }
+        })
+        .collect()
+}
+
 // ---- visual building blocks --------------------------------------------------
 
 fn free_chip(k: &Kit, label: &str) -> El {
@@ -483,8 +514,9 @@ fn model_row(
     unavailable: bool,
     unavailable_hint: Option<String>,
     active_variant: Option<&str>,
-    slot: Slot,
+    toggle_active_variant: bool,
     on_pick: impl Fn(&mut UiState) + 'static,
+    on_variant: impl Fn(&mut UiState, Option<String>) + Clone + 'static,
 ) -> El {
     let title = display_model_name(model);
     let variants = sorted_variant_ids(model);
@@ -585,15 +617,16 @@ fn model_row(
     for variant_id in variants {
         let is_active = active_variant == Some(variant_id.as_str());
         let label = super::labels::readable_catalog_id(&variant_id);
-        let next_variant = if is_active {
+        let next_variant = if is_active && toggle_active_variant {
             None
         } else {
             Some(variant_id.clone())
         };
         let chip_key = format!("{key}-variant-{variant_id}");
+        let pick_var = on_variant.clone();
         chips = chips.child(variant_chip(k, chip_key, label, is_active, move |s| {
             close(s);
-            super::composer::switch_effort(s, slot, next_variant.clone());
+            pick_var(s, next_variant.clone());
         }));
     }
 
@@ -932,8 +965,9 @@ pub(super) fn popup(
                 unavailable,
                 unavailable_hint,
                 effective.and_then(|e| e.variant.as_deref()),
-                slot,
+                true,
                 move |s| pick(s, p_id.clone(), m_id.clone()),
+                move |s, v| super::composer::switch_effort(s, slot, v),
             ));
         }
     }
@@ -1026,6 +1060,553 @@ pub(super) fn popup(
     layer.push(
         panel
             .anchored_fit(&anchor_key, Side::Top, Align::Start, 6.0)
+            .transition(Transition::opacity().combined(Transition::scale(0.97)))
+            .token_motion(k.motion.overlay),
+    );
+    anchored_trigger
+}
+
+pub(super) struct RolePickerSpec<'a> {
+    pub key: &'a str,
+    pub title: &'a str,
+    pub trigger: El,
+    pub open: bool,
+    pub preferred_side: Side,
+    pub agent_id: &'a str,
+    pub agent_name: &'a str,
+    /// Optional agent switcher pills `(agent_id, display_name)` shown above search.
+    pub agents: &'a [(String, String)],
+    pub catalog: Option<&'a CatalogView>,
+    pub discovery_models: &'a [AgentModelInfo],
+    pub current: Option<&'a ModelRef>,
+    pub allow_agent_default: bool,
+    pub agent_default_selected: bool,
+    pub toggle_active_variant: bool,
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(super) fn role_popup(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    spec: RolePickerSpec<'_>,
+    on_pick_agent: impl Fn(&mut UiState, String) + Clone + 'static,
+    on_pick_default: impl Fn(&mut UiState) + Clone + 'static,
+    on_pick_model: impl Fn(&mut UiState, String, String) + Clone + 'static,
+    on_pick_variant: impl Fn(&mut UiState, String, String, Option<String>) + Clone + 'static,
+) -> El {
+    let lang = s.cfg.general.language;
+    let key = spec.key;
+    let anchor_key = format!("{key}-trigger");
+    let anchored_trigger = el().key(anchor_key.clone()).child(spec.trigger);
+    if !spec.open {
+        return anchored_trigger;
+    }
+
+    let synthetic_models;
+    let (all_models, providers, default_model): (&[ModelInfo], &[ProviderInfo], Option<&ModelRef>) =
+        match spec.catalog {
+            Some(view) if !view.catalog.models.is_empty() || !view.catalog.providers.is_empty() => {
+                (
+                    view.catalog.models.as_slice(),
+                    view.catalog.providers.as_slice(),
+                    view.catalog.defaults.model.as_ref(),
+                )
+            }
+            _ => {
+                synthetic_models = discovery_fallback_models(spec.discovery_models);
+                (synthetic_models.as_slice(), &[], None)
+            }
+        };
+
+    let effective = if spec.agent_default_selected {
+        None
+    } else {
+        spec.current.or(default_model)
+    };
+    let show_filter = has_free_model(all_models);
+    let filter_free = show_filter && s.model_picker.filter_free;
+    let show_provider_rail = has_multiple_providers(all_models, providers);
+    let panel_w = if show_provider_rail || !spec.agents.is_empty() {
+        PANEL_W_TWO_COL
+    } else {
+        PANEL_W_ONE_COL
+    };
+    let inner_w = panel_w - PANEL_PAD * 2.0;
+
+    let terms = s.model_query.text.trim().to_ascii_lowercase();
+    let searching = !terms.is_empty() || filter_free;
+
+    let filtered_models: Vec<&ModelInfo> = all_models
+        .iter()
+        .filter(|m| !filter_free || is_free_model(m))
+        .filter(|m| {
+            if terms.is_empty() {
+                return true;
+            }
+            let p_title = provider_title(providers, &m.provider_id);
+            let searchable =
+                format!("{} {} {} {}", m.provider_id, p_title, m.id, m.name).to_ascii_lowercase();
+            terms.split_whitespace().all(|t| searchable.contains(t))
+        })
+        .collect();
+
+    let mut provider_sections: Vec<ProviderSection<'_>> = Vec::new();
+    if show_provider_rail && terms.is_empty() {
+        let recent_keys = s.cfg.general.recent_models_for(spec.agent_id);
+        let recent = recent_catalog_models(recent_keys, &filtered_models, providers);
+        if !recent.is_empty() {
+            provider_sections.push(ProviderSection {
+                provider_id: RECENT_PROVIDER_ID.to_owned(),
+                title: tr_ref(lang, "Recently used").to_owned(),
+                models: recent,
+                recent: true,
+                unavailable: false,
+            });
+        }
+    }
+    provider_sections.extend(group_models_by_provider(
+        &filtered_models,
+        providers,
+        !searching,
+    ));
+
+    let active_provider_id: Option<String> = if show_provider_rail && terms.is_empty() {
+        let picked = s.model_picker.picked_provider.as_deref();
+        if picked.is_some_and(|p| provider_sections.iter().any(|sec| sec.provider_id == p)) {
+            picked.map(str::to_owned)
+        } else {
+            effective
+                .and_then(|eff| {
+                    provider_sections
+                        .iter()
+                        .find(|sec| !sec.recent && sec.provider_id == eff.provider_id)
+                })
+                .or_else(|| provider_sections.first())
+                .map(|sec| sec.provider_id.clone())
+        }
+    } else {
+        None
+    };
+
+    let visible_sections: Vec<&ProviderSection<'_>> = if let Some(active_pid) = &active_provider_id
+    {
+        provider_sections
+            .iter()
+            .filter(|sec| sec.provider_id == *active_pid)
+            .collect()
+    } else {
+        provider_sections.iter().collect()
+    };
+
+    let disabled_providers: HashSet<&str> = providers
+        .iter()
+        .filter(|p| p.activation.as_deref() == Some("disabled"))
+        .map(|p| p.id.as_str())
+        .collect();
+    let unavailable_providers: HashSet<&str> = providers
+        .iter()
+        .filter(|p| !p.available)
+        .map(|p| p.id.as_str())
+        .collect();
+
+    let is_unavailable = |m: &ModelInfo| -> bool {
+        !m.enabled
+            || unavailable_providers.contains(m.provider_id.as_str())
+            || disabled_providers.contains(m.provider_id.as_str())
+    };
+
+    let first_match: Option<(String, String)> = visible_sections
+        .iter()
+        .flat_map(|sec| sec.models.iter().copied())
+        .find(|m| !is_unavailable(m))
+        .or_else(|| filtered_models.iter().copied().find(|m| !is_unavailable(m)))
+        .map(|m| (m.provider_id.clone(), m.id.clone()));
+
+    let first_option_key = visible_sections
+        .iter()
+        .flat_map(|sec| sec.models.iter().copied())
+        .find(|m| !is_unavailable(m))
+        .map(|m| format!("{key}-option-{}-{}", m.provider_id, m.id));
+
+    let current_caption = if spec.agent_default_selected {
+        format!(
+            "{} · {}",
+            spec.agent_name,
+            tr_ref(lang, "Agent default model")
+        )
+    } else if let Some(eff) = effective {
+        let info = spec
+            .catalog
+            .and_then(|view| super::labels::catalog_model_info(view, eff));
+        let model_name = super::labels::format_model_name(
+            eff,
+            tr_ref(lang, "Model"),
+            info.map(|i| i.name.as_str()),
+        );
+        match eff
+            .variant
+            .as_deref()
+            .map(super::labels::readable_catalog_id)
+        {
+            Some(effort) => format!("{} · {model_name} · {effort}", spec.agent_name),
+            None => format!("{} · {model_name}", spec.agent_name),
+        }
+    } else {
+        spec.agent_name.to_owned()
+    };
+
+    let header = col()
+        .w_full()
+        .gap(2.0)
+        .px(2.0)
+        .child(
+            text(spec.title.to_owned())
+                .font(k.ty.ui_medium)
+                .color(k.c.text_base),
+        )
+        .child(
+            text(current_caption)
+                .font(k.ty.small)
+                .color(k.c.text_muted)
+                .truncate(),
+        );
+
+    let look = s.look();
+    let mut body = col()
+        .key(format!("{key}-panel"))
+        .role("dialog")
+        .label(spec.title.to_owned())
+        .w(panel_w)
+        .padding(PANEL_PAD)
+        .min_h(0.0)
+        .shrink()
+        .gap(8.0)
+        .modal(true, close)
+        .focus_return(anchor_key.clone())
+        .on_press(|_: &mut UiState| {})
+        .child(header);
+
+    // Optional Agent switcher pills (matches exact accent pill language of `Select model`)
+    if !spec.agents.is_empty() {
+        let mut agent_strip = row()
+            .key(format!("{key}-agents"))
+            .w_full()
+            .gap(5.0)
+            .flex_wrap()
+            .center_y();
+        for (aid, aname) in spec.agents {
+            let active = aid.eq_ignore_ascii_case(spec.agent_id);
+            let aid_owned = aid.clone();
+            let pick_ag = on_pick_agent.clone();
+            let chip = row()
+                .key(format!("{key}-agent-{aid}"))
+                .h(26.0)
+                .px(9.0)
+                .gap(5.0)
+                .radius(k.radius.lg)
+                .fill(if active {
+                    k.c.bg_accent.alpha(0.14)
+                } else {
+                    k.c.layer_01
+                })
+                .border(
+                    1.0,
+                    if active {
+                        k.c.bg_accent.alpha(0.45)
+                    } else {
+                        k.c.border_weak.alpha(0.6)
+                    },
+                )
+                .center_y()
+                .focusable(true)
+                .role("tab")
+                .checked(active)
+                .label(aname.clone())
+                .child(super::agents::mark(aid, 13.0, s.dark))
+                .child(
+                    text(aname.clone())
+                        .font(if active {
+                            k.ty.small_medium
+                        } else {
+                            k.ty.small
+                        })
+                        .color(if active {
+                            k.c.text_accent
+                        } else {
+                            k.c.text_muted
+                        })
+                        .single_line(),
+                );
+            agent_strip =
+                agent_strip.child(k.interactive(chip).on_press(move |s: &mut UiState| {
+                    s.model_picker.picked_provider = None;
+                    pick_ag(s, aid_owned.clone());
+                }));
+        }
+        body = body.child(agent_strip);
+    }
+
+    // Search input (same key & styling as Composer `Select model`)
+    let search_placeholder = tr_ref(lang, "Search models or providers");
+    let submit_model = on_pick_model.clone();
+    let submit_default = on_pick_default.clone();
+    let allow_default = spec.allow_agent_default;
+    body = body.child(
+        TextInput::new(&s.model_query)
+            .placeholder(search_placeholder)
+            .label(search_placeholder)
+            .leading_icon(&rune_kit::glyphs::SEARCH)
+            .leading_icon_size(14.0)
+            .width(Some(inner_w))
+            .on_edit(|s: &mut UiState| &mut s.model_query)
+            .on_key(move |_: &mut UiState, event, tx| {
+                if event.key == rune::Key::Down {
+                    if let Some(opt_key) = &first_option_key {
+                        tx.focus(opt_key, true);
+                        return true;
+                    }
+                }
+                false
+            })
+            .on_submit(move |s: &mut UiState, _| {
+                if let Some((p, id)) = &first_match {
+                    close(s);
+                    submit_model(s, p.clone(), id.clone());
+                } else if allow_default {
+                    close(s);
+                    submit_default(s);
+                }
+            })
+            .build(k)
+            .key(format!("{key}-search")),
+    );
+
+    if show_filter {
+        body = body.child(free_filter_bar(k, lang, filter_free));
+    }
+
+    let mut model_list = col()
+        .w_full()
+        .gap(2.0)
+        .role("menu")
+        .focus_group()
+        .label(tr_ref(lang, "Model"));
+
+    let mut any_row = false;
+    if spec.allow_agent_default && !searching {
+        any_row = true;
+        let pick_def = on_pick_default.clone();
+        let def_selected = spec.agent_default_selected;
+        let mut def_line = row().w_full().gap(8.0).center_y().child(
+            text(tr_ref(lang, "Use agent default").to_owned())
+                .grow(1.0)
+                .min_w(0.0)
+                .font(if def_selected {
+                    k.ty.ui_medium
+                } else {
+                    k.ty.ui
+                })
+                .color(if def_selected {
+                    k.c.text_accent
+                } else {
+                    k.c.text_base
+                })
+                .truncate(),
+        );
+        if def_selected {
+            def_line = def_line.child(
+                icon(&super::parts::glyphs::DONE, 14.0)
+                    .color(k.c.icon_accent)
+                    .a11y_hidden(),
+            );
+        }
+        let def_row = k
+            .interactive(
+                row()
+                    .key(format!("{key}-option-default"))
+                    .w_full()
+                    .radius(k.radius.md)
+                    .px(10.0)
+                    .py(7.0)
+                    .fill(if def_selected {
+                        k.c.bg_accent.alpha(0.08)
+                    } else {
+                        k.c.bg_accent.alpha(0.0)
+                    })
+                    .focusable(true)
+                    .role("menuitemradio")
+                    .checked(def_selected)
+                    .label(tr_ref(lang, "Use agent default").to_owned())
+                    .child(def_line),
+            )
+            .on_press(move |s: &mut UiState| {
+                close(s);
+                pick_def(s);
+            });
+        model_list = model_list.child(def_row);
+    }
+
+    for section in &visible_sections {
+        if (!show_provider_rail || !terms.is_empty()) && !section.title.is_empty() {
+            model_list = model_list.child(
+                text(section.title.clone())
+                    .px(10.0)
+                    .py(4.0)
+                    .font(k.ty.small_medium)
+                    .color(k.c.text_faint),
+            );
+        }
+        if section.unavailable && section.models.is_empty() {
+            any_row = true;
+            model_list = model_list.child(
+                text(tr_ref(lang, "Not signed in on the host"))
+                    .px(10.0)
+                    .py(12.0)
+                    .font(k.ty.small)
+                    .color(k.c.text_muted),
+            );
+        }
+        for &model in &section.models {
+            any_row = true;
+            let is_selected = effective.is_some_and(|eff| {
+                eff.model_id == model.id
+                    && (eff.provider_id.is_empty() || eff.provider_id == model.provider_id)
+            });
+            let signed_out = unavailable_providers.contains(model.provider_id.as_str());
+            let unavailable = is_unavailable(model);
+            let unavailable_hint = unavailable.then(|| {
+                if signed_out {
+                    tr_ref(lang, "Not signed in on the host").to_owned()
+                } else {
+                    model
+                        .status
+                        .clone()
+                        .filter(|st| !st.trim().is_empty())
+                        .unwrap_or_else(|| tr_ref(lang, "Set up on the host").to_owned())
+                }
+            });
+            let caption = if section.recent {
+                let p_name = provider_title(providers, &model.provider_id);
+                match model_caption(model) {
+                    Some(cap) => Some(format!("{p_name} · {cap}")),
+                    None => Some(p_name),
+                }
+            } else {
+                model_caption(model)
+            };
+            let (p_id, m_id) = (model.provider_id.clone(), model.id.clone());
+            let (p_id2, m_id2) = (p_id.clone(), m_id.clone());
+            let pick_m = on_pick_model.clone();
+            let pick_v = on_pick_variant.clone();
+            model_list = model_list.child(model_row(
+                k,
+                lang,
+                format!("{key}-option-{}-{}", model.provider_id, model.id),
+                model,
+                caption,
+                is_selected,
+                unavailable,
+                unavailable_hint,
+                effective.and_then(|e| e.variant.as_deref()),
+                spec.toggle_active_variant,
+                move |s| {
+                    close(s);
+                    pick_m(s, p_id.clone(), m_id.clone());
+                },
+                move |s, v| {
+                    pick_v(s, p_id2.clone(), m_id2.clone(), v);
+                },
+            ));
+        }
+    }
+
+    if !any_row {
+        let empty_msg = if !terms.is_empty() {
+            tr_ref(lang, "No matching models")
+        } else if filter_free && !all_models.is_empty() {
+            tr_ref(lang, "No free models on this host.")
+        } else {
+            tr_ref(lang, "Use agent default")
+        };
+        model_list = model_list.child(
+            text(empty_msg)
+                .px(10.0)
+                .py(20.0)
+                .color(k.c.text_muted)
+                .font(k.ty.small),
+        );
+    }
+
+    let list_scroll_key = format!(
+        "{key}-results-{}-{}-{}-{}",
+        spec.agent_id,
+        active_provider_id.as_deref().unwrap_or("all"),
+        filter_free,
+        terms
+    );
+    let content = if show_provider_rail && terms.is_empty() && !provider_sections.is_empty() {
+        let mut rail_list = col().w_full().gap(2.0).role("tablist");
+        for section in &provider_sections {
+            let selected = active_provider_id.as_deref() == Some(section.provider_id.as_str());
+            rail_list = rail_list.child(provider_rail_item(k, section, selected));
+        }
+        let left_rail = col()
+            .key(format!("{key}-provider-rail"))
+            .w(PROVIDER_RAIL_W)
+            .max_h(LIST_MAX_H)
+            .min_h(0.0)
+            .shrink()
+            .clip_soft(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(rail_list);
+        let right_pane = col()
+            .key(list_scroll_key)
+            .grow(1.0)
+            .min_w(0.0)
+            .max_h(LIST_MAX_H)
+            .min_h(0.0)
+            .shrink()
+            .clip_soft(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(model_list);
+        let divider = el()
+            .w(1.0)
+            .h_full()
+            .fill(k.c.border_weak.alpha(0.5))
+            .a11y_hidden();
+        row()
+            .w_full()
+            .min_h(0.0)
+            .max_h(LIST_MAX_H)
+            .gap(8.0)
+            .child(left_rail)
+            .child(divider)
+            .child(right_pane)
+    } else {
+        col()
+            .key(list_scroll_key)
+            .w_full()
+            .max_h(LIST_MAX_H)
+            .min_h(0.0)
+            .shrink()
+            .clip_soft(0.0)
+            .scroll(ScrollSpec {
+                stick_bottom: false,
+            })
+            .child(model_list)
+    };
+
+    let panel = look.floating_surface(k, body.child(content), k.radius.lg);
+
+    layer.push(rune_kit::scrim(format!("{key}-scrim"), close));
+    layer.push(
+        panel
+            .anchored_fit(&anchor_key, spec.preferred_side, Align::Start, 6.0)
             .transition(Transition::opacity().combined(Transition::scale(0.97)))
             .token_motion(k.motion.overlay),
     );
@@ -1418,6 +1999,127 @@ mod tests {
         assert!(
             panel_rect[3] > 160.0,
             "single-col panel collapsed vertically: {panel_rect:?}"
+        );
+    }
+
+    #[test]
+    fn role_popup_searches_across_all_providers_beyond_legacy_24_item_limit() {
+        let mut models = Vec::new();
+        for idx in 0..30 {
+            models.push(sample_model(
+                "opencode-go",
+                &format!("model-{idx:02}"),
+                &format!("Model {idx:02}"),
+                Some(128_000),
+                &[],
+                None,
+            ));
+        }
+        models.push(sample_model(
+            "deepseek",
+            "deepseek-flash",
+            "DeepSeek Flash",
+            Some(128_000),
+            &["low", "medium", "high"],
+            Some(json!({"input": 0.0, "output": 0.0})),
+        ));
+        let catalog = std::sync::Arc::new(CatalogView {
+            catalog: AgentCatalog {
+                models,
+                providers: vec![
+                    ProviderInfo {
+                        id: "opencode-go".into(),
+                        name: "OpenCode Go".into(),
+                        activation: Some("enabled".into()),
+                        available: true,
+                        models: Vec::new(),
+                    },
+                    ProviderInfo {
+                        id: "deepseek".into(),
+                        name: "DeepSeek".into(),
+                        activation: Some("enabled".into()),
+                        available: true,
+                        models: Vec::new(),
+                    },
+                ],
+                defaults: CatalogDefaults::default(),
+                ..Default::default()
+            },
+        });
+
+        fn view(s: &UiState, _: &mut Cx<UiState>) -> El {
+            let k = Kit::neutral(false);
+            let mut layer = Vec::new();
+            let card = super::super::orchestration::settings_card(s, &k, &mut layer);
+            rune_kit::root(el().w_full().h_full().padding(20.0).child(card), layer)
+        }
+
+        let (commands, _) = crate::model::commands::channel();
+        let mut s = UiState::new(commands);
+        s.agents = vec![muqun_gateway::platform::discovery::AgentDiscoveryInfo {
+            id: "opencode".into(),
+            name: "OpenCode".into(),
+            kind: "opencode".into(),
+            status: muqun_gateway::platform::discovery::AgentAvailability::Connected,
+            enabled: true,
+            endpoint: None,
+            version: None,
+            reason: None,
+            models: vec![],
+            modes: vec![],
+            features: muqun_gateway::platform::discovery::AgentFeatures {
+                streaming: true,
+                reasoning_effort: true,
+                model_selection: true,
+                tool_approvals: true,
+                worktrees: true,
+                revert: true,
+                staged_revert: false,
+                inbox: true,
+                modes: false,
+                skills: true,
+                slash_commands: false,
+                compaction: false,
+                background_shells: true,
+                attachments: true,
+                attachments_by_path: false,
+                extra: Default::default(),
+            },
+        }];
+        s.orchestration
+            .reviewer_catalogs
+            .insert("opencode".into(), catalog);
+        s.orchestration.pool_add_agent = Some("opencode".into());
+        s.menu = Some(OpenMenu::MaoPoolAdd);
+
+        let mut rt = Runtime::new(s, view, (1000.0, 800.0), Env::new(true, 1.0));
+        for i in 0..8 {
+            rt.frame(i as f64 / 60.0);
+        }
+
+        let (panel_rect, _) = rt
+            .presented("settings-mao-pool-add-picker-panel")
+            .expect("unified Shepherd add-model picker panel");
+        assert!((panel_rect[2] - PANEL_W_TWO_COL).abs() < 1.0);
+        assert!(panel_rect[3] > 200.0);
+        assert!(rt
+            .presented("settings-mao-pool-add-picker-search")
+            .is_some());
+        assert!(rt
+            .presented("settings-mao-pool-add-picker-agent-opencode")
+            .is_some());
+
+        // Search for the 31st model in another provider ("deepseek flash") -> must appear immediately!
+        rt.update(|s, _| {
+            s.model_query = TextEdit::new("deepseek flash");
+        });
+        for i in 8..14 {
+            rt.frame(i as f64 / 60.0);
+        }
+        assert!(
+            rt.presented("settings-mao-pool-add-picker-option-deepseek-deepseek-flash")
+                .is_some(),
+            "31st model in secondary provider must be searchable without 24-item truncation"
         );
     }
 }

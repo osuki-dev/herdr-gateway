@@ -1567,5 +1567,7 @@
   "Enable for session": "本会话开启",
   "Installed agents": "已安装的智能体",
   "Expand all": "全部展开",
-  "Collapse all": "全部折叠"
+  "Collapse all": "全部折叠",
+  "Split gap": "分屏间距",
+  "Space between tiled split panes, down to a 1pt divider.": "平铺分屏之间的间距，最小可调至 1pt 细分割线。"
 }

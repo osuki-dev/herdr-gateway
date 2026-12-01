@@ -1181,6 +1181,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .child(search_toolbar(s, k, layer));
 
     let mut sidebar = Sidebar::new()
+        .inset(4.0)
         .label(super::copy::tr_ref(language, "Sessions"))
         .header(header_box);
 

@@ -319,8 +319,18 @@ impl Resizer {
 /// The grid's size in cells: across from the pane's settled width (the
 /// grid fills its panel, inside the panel's frame and the body's inset),
 /// never its width mid-slide; down from the laid-out height.
+#[cfg(test)]
 fn grid_size(pane_width: f32, height: f32, m: Metrics, scale: f32) -> Size {
-    let across = pane_width - 2.0 * super::panes::FRAME - 2.0 * INSET;
+    drawer_grid_size(pane_width, 1.0, height, m, scale)
+}
+
+fn drawer_grid_size(pane_width: f32, split_gap: f32, height: f32, m: Metrics, scale: f32) -> Size {
+    let lead = if split_gap > 1.0 {
+        split_gap + 1.0
+    } else {
+        1.0
+    };
+    let across = pane_width - lead - 2.0 * super::panes::FRAME - 2.0 * INSET;
     Size {
         cols: ((across / m.cw).floor() as u16).max(2),
         rows: ((height / m.ch).floor() as u16).max(1),
@@ -2166,7 +2176,13 @@ impl UiState {
         let size = if self.has_terminal_tile() || is_page {
             tile_grid_size(rect, m, scale)
         } else {
-            let settled = grid_size(self.term.pane.width(), rect[3], m, scale);
+            let settled = drawer_grid_size(
+                self.term.pane.width(),
+                self.cfg.appearance.split_gap(),
+                rect[3],
+                m,
+                scale,
+            );
             let sliding = (self.term.pane.shown_width() - self.term.pane.width()).abs() > 1.0;
             if sliding {
                 settled
@@ -4146,9 +4162,9 @@ mod tests {
     #[test]
     fn the_grid_takes_the_settled_pane_width_and_a_drag_paces_its_resizes() {
         let m = Metrics { cw: 8.0, ch: 17.0 };
-        // 560 wide less the panel's frame and the inset on each side: 65
-        // columns, whatever the slide.
-        assert_eq!(grid_size(560.0, 850.0, m, 2.0).cols, 65);
+        // 560 wide less the panel's 1pt left divider and the inset on each
+        // side: 67 columns, whatever the slide.
+        assert_eq!(grid_size(560.0, 850.0, m, 2.0).cols, 67);
         assert_eq!(grid_size(560.0, 850.0, m, 2.0).rows, 50);
 
         let size = |cols| Size {

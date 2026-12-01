@@ -46,6 +46,20 @@ impl BusyDelivery {
     }
 }
 
+/// Native mid-turn delivery mode for each of the 11 integrated agents when no
+/// explicit `delivery` override is sent:
+/// - `codex`, `claude`, `opencode`, `pi`, `deepseek`: native mid-turn `Steer`.
+/// - `antigravity`, `cursor`, `copilot`, `fx`, `qoder`: single-turn ACP holds
+///   the prompt at the head of the session inbox (`Delivery::Steer` priority)
+///   and dispatches it as soon as the active turn finishes.
+/// - `t3`: native `queue_after_active` (`Queue`).
+pub fn default_busy_delivery(agent_id: &str) -> BusyDelivery {
+    match agent_id {
+        "t3" => BusyDelivery::Queue,
+        _ => BusyDelivery::Steer,
+    }
+}
+
 #[derive(Debug, Clone)]
 pub struct Echo {
     /// The submit's token: which `Submitted` answers it, and the row's key.
@@ -358,6 +372,11 @@ impl UiState {
     /// Send a failed echo again, as it was.
     fn retry_echo(&mut self, asid: &str, token: u64) {
         let busy = self.session_busy(asid);
+        let default_mode = default_busy_delivery(
+            self.session_by_id(asid)
+                .map(|i| i.agent_id.as_str())
+                .unwrap_or_default(),
+        );
         let next = self.token(super::Slot::Session);
         let Some(echo) = self
             .echoes
@@ -366,12 +385,18 @@ impl UiState {
         else {
             return;
         };
+        let explicit_queue =
+            echo.delivery == Some(BusyDelivery::Queue) && default_mode != BusyDelivery::Queue;
         echo.inbox_id = None;
         echo.token = next;
         echo.state = EchoState::Sending;
         self.echo_tokens.insert(next);
-        echo.delivery = busy.then(|| echo.delivery.unwrap_or(BusyDelivery::Steer));
-        let delivery = echo.delivery.map(BusyDelivery::wire);
+        echo.delivery = busy.then_some(if explicit_queue {
+            BusyDelivery::Queue
+        } else {
+            default_mode
+        });
+        let delivery = (busy && explicit_queue).then(|| BusyDelivery::Queue.wire());
         echo.at = Instant::now();
         let (text, files) = (echo.text.clone(), echo.files.clone());
         self.echo_rev += 1;

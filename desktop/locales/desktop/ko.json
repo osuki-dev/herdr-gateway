@@ -1567,5 +1567,7 @@
   "Enable for session": "Enable for session",
   "Installed agents": "Installed agents",
   "Expand all": "Expand all",
-  "Collapse all": "Collapse all"
+  "Collapse all": "Collapse all",
+  "Split gap": "Split gap",
+  "Space between tiled split panes, down to a 1pt divider.": "Space between tiled split panes, down to a 1pt divider."
 }

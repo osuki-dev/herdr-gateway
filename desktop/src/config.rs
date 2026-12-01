@@ -49,6 +49,7 @@ pub const DEFAULT_USER_CONFIG_TEMPLATE: &str = "\
     \"text_scale\": 1.0,
     \"reduced_motion\": false,
     \"reduced_transparency\": false
+    // \"split_gap\": 8.0 // 1..=16 (default 8pt; 1pt = hairline divider)
   },
   // Desktop notifications for background sessions
   \"notifications\": {
@@ -541,6 +542,10 @@ pub struct Appearance {
     /// `None` uses the theme / platform default translucency.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub window_opacity: Option<f32>,
+    /// Space between tiled split panes in points (`1.0..=16.0`).
+    /// `None` uses [`Appearance::DEFAULT_SPLIT_GAP`] (`8.0`); `1.0` draws a 1pt hairline divider.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub split_gap: Option<f32>,
 }
 
 /// How rounded the surfaces are.
@@ -568,6 +573,9 @@ impl Appearance {
     pub const TEXT_SCALES: [f32; 4] = [0.9, 1.0, 1.1, 1.2];
     pub const MIN_OPACITY: f32 = 0.35;
     pub const DEFAULT_OPACITY: f32 = 0.86;
+    pub const MIN_SPLIT_GAP: f32 = 1.0;
+    pub const DEFAULT_SPLIT_GAP: f32 = 8.0;
+    pub const MAX_SPLIT_GAP: f32 = 16.0;
 
     /// The stored text scale, forced into range (a hand-edited value never
     /// yields unreadable text).
@@ -585,6 +593,18 @@ impl Appearance {
             .filter(|v| v.is_finite())
             .map(|v| v.clamp(Self::MIN_OPACITY, 1.0))
     }
+
+    /// The user's custom split-pane gap in points (`1.0..=16.0`), if customized.
+    pub fn custom_split_gap(&self) -> Option<f32> {
+        self.split_gap
+            .filter(|v| v.is_finite())
+            .map(|v| v.round().clamp(Self::MIN_SPLIT_GAP, Self::MAX_SPLIT_GAP))
+    }
+
+    /// Effective gap between tiled split panes (`8.0` by default, down to `1.0`).
+    pub fn split_gap(&self) -> f32 {
+        self.custom_split_gap().unwrap_or(Self::DEFAULT_SPLIT_GAP)
+    }
 }
 
 impl Default for Appearance {
@@ -598,6 +618,7 @@ impl Default for Appearance {
             text_scale: 1.0,
             shape: Shape::Soft,
             window_opacity: None,
+            split_gap: None,
         }
     }
 }
@@ -951,6 +972,7 @@ pub enum ConfigEdit {
     ReducedMotion(bool),
     ReducedTransparency(bool),
     WindowOpacity(Option<f32>),
+    SplitGap(Option<f32>),
     Notifications(bool),
     CloseToTray(bool),
     FlatToolCalls(bool),
@@ -1108,6 +1130,7 @@ impl ConfigEdit {
             | Self::ReducedMotion(_)
             | Self::ReducedTransparency(_)
             | Self::WindowOpacity(_)
+            | Self::SplitGap(_)
             | Self::Notifications(_)
             | Self::CloseToTray(_)
             | Self::FlatToolCalls(_)
@@ -1164,6 +1187,12 @@ impl DesktopConfig {
                 self.appearance.window_opacity = opacity
                     .filter(|v| v.is_finite())
                     .map(|v| v.clamp(Appearance::MIN_OPACITY, 1.0));
+            }
+            ConfigEdit::SplitGap(gap) => {
+                self.appearance.split_gap = gap.filter(|v| v.is_finite()).map(|v| {
+                    v.round()
+                        .clamp(Appearance::MIN_SPLIT_GAP, Appearance::MAX_SPLIT_GAP)
+                });
             }
             ConfigEdit::Notifications(on) => self.notifications.enabled = on,
             ConfigEdit::CloseToTray(on) => self.general.close_to_tray = on,
@@ -2648,6 +2677,10 @@ mod tests {
         );
         assert_eq!(
             ConfigEdit::Scheme(Scheme::Dark).save_targets(),
+            SaveTargets::USER_CONFIG
+        );
+        assert_eq!(
+            ConfigEdit::SplitGap(Some(1.0)).save_targets(),
             SaveTargets::USER_CONFIG
         );
         assert_eq!(

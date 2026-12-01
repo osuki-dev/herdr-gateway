@@ -2548,7 +2548,7 @@ mod tests {
         let mut command = std::process::Command::new("/bin/sh");
         command.args([
             "-c",
-            "stty raw -echo; printf READY; dd bs=1 count=13 2>/dev/null | od -An -tx1; cat >/dev/null",
+            "stty raw -echo; printf 'READY\\r\\n'; dd bs=1 count=13 2>/dev/null | od -An -tx1; cat >/dev/null",
         ]);
         let session = Session::start_command(
             command,

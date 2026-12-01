@@ -7,9 +7,10 @@ use rune_kit::shell::{PaneMotion, PaneState};
 
 /// What the session column keeps beside a right-hand pane, in points.
 pub const MAIN_MIN: f32 = 360.0;
-/// The window's edge around the main card (`SplitView::frame_inset`), and
-/// around the floating sidebar.
-pub const FRAME: f32 = 8.0;
+/// The window's edge around the main card (`SplitView::frame_inset`) and side
+/// panels: `0.0` so panes sit flush against the OS/WM window border without an
+/// extra outer shell.
+pub const FRAME: f32 = 0.0;
 /// A pane's ceiling before the window is known; [`Fit`] brings it down.
 pub const UNBOUNDED: f32 = 4096.0;
 
@@ -91,8 +92,8 @@ mod tests {
         let mut fit = Fit::default();
         // 1440 wide beside a 260 sidebar: the session column keeps 360.
         assert!(fit.apply(&mut p, right_max(1440.0, 260.0)));
-        assert_eq!(p.width(), 812.0);
-        assert_eq!(p.max_width(), 812.0);
+        assert_eq!(p.width(), 820.0);
+        assert_eq!(p.max_width(), 820.0);
         // Wider window: back to what the owner chose, not further.
         assert!(fit.apply(&mut p, right_max(2560.0, 260.0)));
         assert_eq!(p.width(), 1200.0);
@@ -101,7 +102,7 @@ mod tests {
         fit.apply(&mut p, right_max(1440.0, 0.0));
         assert_eq!((p.width(), fit.chosen(&p)), (900.0, 900.0));
         fit.apply(&mut p, right_max(1000.0, 0.0));
-        assert_eq!((p.width(), fit.chosen(&p)), (632.0, 900.0));
+        assert_eq!((p.width(), fit.chosen(&p)), (640.0, 900.0));
         // Never below the pane's minimum, however small the window.
         fit.apply(&mut p, right_max(500.0, 0.0));
         assert_eq!(p.width(), 360.0);

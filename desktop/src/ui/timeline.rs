@@ -743,7 +743,10 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
             if tl.earlier_exhausted || tl.loading_earlier || tl.items.is_empty() {
                 return false;
             }
-            if tl.paged_at.is_some_and(|at| at.elapsed() < PAGE_PAUSE) {
+            // Only throttle rapid fling-paging once the feed already holds enough
+            // visible blocks to scroll; if tool-call folding compressed an entire
+            // initial batch into a couple of rows, keep paging until the viewport fills.
+            if tl.blocks.len() >= 8 && tl.paged_at.is_some_and(|at| at.elapsed() < PAGE_PAUSE) {
                 return false;
             }
             tl.loading_earlier = true;

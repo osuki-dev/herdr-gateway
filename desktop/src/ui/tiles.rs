@@ -38,9 +38,8 @@ pub struct TileCardDrag {
     pub start_rect: Option<[f32; 4]>,
 }
 
-/// The see-through gap between two panes: the frame around the window's
-/// panels.
-const GAP: f32 = super::panes::FRAME;
+/// Minimum pointer drag hit-zone width across a docked split divider/gap.
+const MIN_SPLIT_GRIP: f32 = 7.0;
 /// A pane header's height.
 const HEAD_H: f32 = rune_kit::shell::TOOLBAR_HEIGHT;
 /// How far an unfocused pane's content sits back: the alpha of the card
@@ -82,13 +81,14 @@ fn scrolling_rects(s: &UiState) -> Vec<(usize, dwindle::Rect)> {
     } else {
         (w * 0.62).max(360.0).min(w)
     };
+    let gap = s.cfg.appearance.split_gap();
     let focus = visible.iter().position(|&i| i == s.focus).unwrap_or(0) as f32;
-    let total = visible.len() as f32 * (width + GAP) - GAP;
-    let offset = (focus * (width + GAP) - (w - width) * 0.5).clamp(0.0, (total - w).max(0.0));
+    let total = visible.len() as f32 * (width + gap) - gap;
+    let offset = (focus * (width + gap) - (w - width) * 0.5).clamp(0.0, (total - w).max(0.0));
     visible
         .into_iter()
         .enumerate()
-        .map(|(n, i)| (i, [n as f32 * (width + GAP) - offset, 0.0, width, h]))
+        .map(|(n, i)| (i, [n as f32 * (width + gap) - offset, 0.0, width, h]))
         .collect()
 }
 
@@ -846,10 +846,11 @@ fn status_mark(
     )
 }
 
-/// A smart folded composer for an unfocused tile: shows identity mark,
-/// dynamic agent placeholder or draft, status/queue badges, and brings
-/// the tile into focus when pressed.
-fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
+/// A smart composer for an unfocused tile: preserves the exact same deck
+/// geometry, queued/staged chips, pending permission/question cards, pill
+/// metrics, and footer height as [`composer::view`] so moving the pointer
+/// across split panes never shifts layout height.
+fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize, layer: &mut Vec<El>) -> El {
     let language = s.cfg.general.language;
     let asid = s.tiles[i].asid.as_deref().unwrap_or_default();
     let mut parked_draft = s.tiles[i].slot.draft.clone();
@@ -859,7 +860,9 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         .label(tr_ref(language, "Draft"))
         .width(None)
         .auto_grow(1, 12)
+        .pill_style(composer::draft_pill_style(k))
         .build(&composer::bare_field(k))
+        .motion(look.focus_fade())
         .key("draft")
         // This is a preview until its tile is active. Let the card receive the
         // first click instead of focusing an editor that is replaced on activation.
@@ -868,6 +871,7 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
     let mut actions = row()
         .gap(super::composer_row::ACTION_GAP)
         .w_full()
+        .min_h(36.0)
         .center_y()
         .child(
             IconButton::new(&super::parts::glyphs::ATTACH)
@@ -910,7 +914,7 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         )
         .on_press(move |s: &mut UiState| {
             s.focus_tile(i);
-            composer::send_with_delivery(s);
+            composer::submit_session(s);
         })
         .build(k)
         .size(36.0, 36.0)
@@ -937,6 +941,30 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         .pb(8.0)
         .child(editor)
         .child(actions);
+    let mut deck = col()
+        .key("composer-deck")
+        .w_full()
+        .max_w(super::timeline::FEED_MAX_W)
+        .gap(6.0);
+    if !asid.is_empty() {
+        if let Some(cards) = composer::session_pending_cards(s, k, look, asid) {
+            deck = deck.child(cards);
+        }
+        if let Some(chips) = composer::session_chips(
+            s,
+            k,
+            layer,
+            asid,
+            &s.tiles[i].slot.staged,
+            &s.tiles[i].slot.queue,
+            Some(i),
+        ) {
+            deck = deck.child(chips);
+        }
+    }
+    // Pass an isolated throwaway layer to `session_footer` for parked tiles so
+    // global `s.menu` popups (`OpenMenu::Model`, etc.) only anchor on the
+    // focused tile's footer.
     let footer = composer::session_footer(
         s,
         k,
@@ -946,20 +974,17 @@ fn parked_composer(s: &UiState, k: &Kit, look: &Look, i: usize) -> El {
         &s.tiles[i].slot.diff_stat,
         Some(i),
     );
+    deck = deck
+        .child(composer::composer_card(k, look, card, false, false, false).w_full())
+        .child(footer);
     col()
-        .key("tile-composer-pad")
+        .key("composer")
         .w_full()
         .items_center()
         .px(16.0)
         .pt(6.0)
         .pb(8.0)
-        .gap(6.0)
-        .child(
-            composer::composer_card(k, look, card, false, false, false)
-                .w_full()
-                .max_w(super::timeline::FEED_MAX_W),
-        )
-        .child(footer.max_w(super::timeline::FEED_MAX_W))
+        .child(deck)
 }
 
 fn picker_candidates<'a>(
@@ -1256,6 +1281,9 @@ struct Place {
     clear: f32,
     /// It is the top-right pane: its header holds the window's actions.
     corner: bool,
+    /// Which edges `[top, right, bottom, left]` face an interior split gap
+    /// rather than the outer window / sidebar boundary.
+    inner_edges: [bool; 4],
 }
 
 /// Hover activation leaves modal interactions and composition with their owner.
@@ -1306,7 +1334,14 @@ fn tile(
         super::TileContent::Custom { id, .. } => format!("tile-custom-{id}"),
         super::TileContent::Empty => format!("tile-empty-{i}"),
     };
-    let radius = k.radius.lg;
+    let floating = t.popped
+        || matches!(
+            s.tile_layout_mode(),
+            crate::config::TileLayoutMode::Floating | crate::config::TileLayoutMode::Scrolling
+        );
+    let split_gap = s.cfg.appearance.split_gap();
+    let radius = if floating { k.radius.lg } else { 0.0 };
+    let split_focus = focused && s.tiles.len() > 1;
     let mut body = col()
         .key(id.clone())
         .matched(id.clone())
@@ -1317,8 +1352,6 @@ fn tile(
         // giving all its room up to the others' floors.
         .min_w(0.0)
         .min_h(0.0)
-        .radius(radius)
-        .clip_rounded(radius)
         .motion(layout_motion(s))
         .transition(if look.motion {
             rune::Transition::scale(0.92).combined(rune::Transition::offset(0.0, 18.0))
@@ -1336,13 +1369,40 @@ fn tile(
             }
         });
     body = look.panel(k, body, radius);
-    body = body.child(header(s, k, look, i, place, layer)).child(
+    if !floating {
+        if split_gap > 1.0 {
+            let [it, ir, ib, il] = place.inner_edges;
+            let inner_r = if split_gap >= 4.0 {
+                k.radius.md
+            } else {
+                (split_gap - 1.0).max(0.0)
+            };
+            let radii = [
+                if it && il { inner_r } else { 0.0 },
+                if it && ir { inner_r } else { 0.0 },
+                if ib && ir { inner_r } else { 0.0 },
+                if ib && il { inner_r } else { 0.0 },
+            ];
+            let sides = [it, ir, ib, il].map(|b| if b { 1.0 } else { 0.0 });
+            body = body.corners(radii).clip_corners(radii);
+            if sides.iter().any(|&w| w > 0.0) {
+                body = body.border_sides(sides, k.c.border_muted);
+            }
+        } else {
+            body = body.clip_soft(0.0);
+        }
+    }
+    let rule = if !floating && split_focus {
+        let [c0, _, _] = look.highlight_colors(k);
+        super::shell::light_rule(k, c0, 0.85).key("tile-rule")
+    } else {
         el().key("tile-rule")
             .w_full()
             .h(1.0)
             .fill(k.c.border_muted)
-            .a11y_hidden(),
-    );
+            .a11y_hidden()
+    };
+    body = body.child(header(s, k, look, i, place, layer)).child(rule);
     match (&t.content, focused) {
         (super::TileContent::Empty, _) => body = body.child(picker(s, k, look, i)),
         (super::TileContent::Terminal, _) => {
@@ -1445,7 +1505,7 @@ fn tile(
                             s.drop_hover = over;
                         }),
                 )
-                .child(parked_composer(s, k, look, i));
+                .child(parked_composer(s, k, look, i, layer));
             if let Some(panel) = s.tiles[i].inline_panel {
                 body = body.child(
                     row()
@@ -1475,8 +1535,7 @@ fn tile(
             .opacity_motion(look.focus_fade())
             .a11y_hidden(),
     );
-    let split_focus = focused && s.tiles.len() > 1;
-    let tile_gpu_aura = split_focus && look.glass && super::fx::fx_enabled();
+    let tile_gpu_aura = floating && split_focus && look.glass && super::fx::fx_enabled();
     if tile_gpu_aura {
         let [c0, _, _] = look.highlight_colors(k);
         body = body.child(
@@ -1488,13 +1547,16 @@ fn tile(
                 .a11y_hidden(),
         );
     }
-    look.luminous(k, body, split_focus && !tile_gpu_aura)
-        .role("region")
-        .label(format!(
-            "{} {}",
-            tr_ref(s.cfg.general.language, "Pane"),
-            i + 1
-        ))
+    let body = if floating {
+        look.luminous(k, body, split_focus && !tile_gpu_aura)
+    } else {
+        body
+    };
+    body.role("region").label(format!(
+        "{} {}",
+        tr_ref(s.cfg.general.language, "Pane"),
+        i + 1
+    ))
 }
 
 fn header_tile_drag(s: &mut UiState, i: usize, d: &mut rune::Drag) {
@@ -1695,22 +1757,33 @@ fn floating_card(
         .child(handle)
 }
 
-/// The gap between the two halves of the split at `path`: the window shows
-/// through it, and dragging it moves the split. `room` is the length the
-/// halves share along the split.
-fn gap(s: &UiState, _k: &Kit, path: &[bool], across: bool, ratio: f32, room: f32) -> El {
+/// The customizable gap between the two halves of the split at `path`:
+/// see-through when `> 1pt` (default `8pt`), or a `1pt` hairline divider at
+/// minimum (`1pt`), always carrying at least a `7pt` drag hit-zone.
+fn gap(
+    s: &UiState,
+    k: &Kit,
+    path: &[bool],
+    across: bool,
+    ratio: f32,
+    room: f32,
+    split_gap: f32,
+) -> El {
     let key = path_key("tile-gap", path);
+    let grip_key = format!("{key}-grip");
     let path_drag = path.to_vec();
-    let mut handle = el()
-        .key(key)
-        .cursor(if across {
-            Cursor::ResizeColumn
-        } else {
-            Cursor::ResizeRow
-        })
-        .role("separator")
-        .label(tr_ref(s.cfg.general.language, "Resize split view"))
-        .a11y_value(format!("{:.0}%", ratio * 100.0))
+    let cursor = if across {
+        Cursor::ResizeColumn
+    } else {
+        Cursor::ResizeRow
+    };
+    let reach = ((MIN_SPLIT_GRIP - split_gap) * 0.5).max(0.0);
+    let mut grip = el()
+        .key(grip_key)
+        .cursor(cursor)
+        .fill(rune::Color::TRANSPARENT)
+        .opacity(0.02)
+        .transition(rune::Transition::none())
         .on_drag(
             move |s: &mut UiState, d: &mut rune::Drag, _: &mut Tx| match d.phase {
                 Phase::Down => {
@@ -1727,12 +1800,40 @@ fn gap(s: &UiState, _k: &Kit, path: &[bool], across: bool, ratio: f32, room: f32
                 }
                 _ => {}
             },
+        )
+        .a11y_hidden();
+    grip = if across {
+        grip.pin(Some(-reach), Some(0.0), Some(-reach), Some(0.0))
+    } else {
+        grip.pin(Some(0.0), Some(-reach), Some(0.0), Some(-reach))
+    };
+
+    let mut handle = el()
+        .key(key.clone())
+        .paint_order(2)
+        .cursor(cursor)
+        .role("separator")
+        .label(tr_ref(s.cfg.general.language, "Resize split view"))
+        .a11y_value(format!("{:.0}%", ratio * 100.0))
+        .child(grip);
+    if split_gap <= 1.0 {
+        // Ground the 1pt hairline on the panel surface first so translucent
+        // `border_muted` matches the sidebar and right-panel dividers instead
+        // of letting bright desktop wallpaper bleed through a bare 1px crack.
+        handle = handle.fill(s.look().panel_fill(k)).child(
+            el().key(format!("{key}-line"))
+                .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
+                .fill(k.c.border_muted)
+                .a11y_hidden(),
         );
+    } else {
+        handle = handle.fill(rune::Color::TRANSPARENT);
+    }
 
     handle = if across {
-        handle.w(GAP).h_full()
+        handle.w(split_gap).h_full()
     } else {
-        handle.h(GAP).w_full()
+        handle.h(split_gap).w_full()
     };
     handle
 }
@@ -1773,8 +1874,9 @@ fn arrange(
                 _ => {}
             }
             let (ra, rb) = dwindle::cut(rect, *across, *ratio);
-            let room = if *across { rect[2] } else { rect[3] } - GAP;
-            let gap = gap(s, k, path, *across, *ratio, room);
+            let split_gap = s.cfg.appearance.split_gap();
+            let room = (if *across { rect[2] } else { rect[3] } - split_gap).max(1.0);
+            let gap = gap(s, k, path, *across, *ratio, room, split_gap);
             path.push(false);
             let first = arrange(s, k, a, path, ra, cards);
             path.pop();
@@ -1821,7 +1923,14 @@ fn ghost_leaf(i: usize) -> El {
 /// The panes, each its own card on the window with gaps between (the
 /// main card steps aside for them); `clear` keeps the top-left header
 /// clear of the window's corner ([`toggle_clearance`]).
-pub fn view(s: &UiState, k: &Kit, clear: f32, scale: f32, layer: &mut Vec<El>) -> El {
+pub fn view(
+    s: &UiState,
+    k: &Kit,
+    clear: f32,
+    right_open: bool,
+    scale: f32,
+    layer: &mut Vec<El>,
+) -> El {
     let look = s.look();
     let mode = s.tile_layout_mode();
     let [w, h] = s.tile_grid;
@@ -1909,6 +2018,7 @@ pub fn view(s: &UiState, k: &Kit, clear: f32, scale: f32, layer: &mut Vec<El>) -
             Place {
                 clear,
                 corner: true,
+                inner_edges: [false, right_open, false, s.sidebar.is_open()],
             },
             scale,
             layer,
@@ -1928,6 +2038,7 @@ pub fn view(s: &UiState, k: &Kit, clear: f32, scale: f32, layer: &mut Vec<El>) -
                             Place {
                                 clear: if x <= 0.0 { clear } else { 0.0 },
                                 corner: i == s.focus,
+                                inner_edges: [false; 4],
                             },
                             scale,
                             layer,
@@ -1950,15 +2061,15 @@ pub fn view(s: &UiState, k: &Kit, clear: f32, scale: f32, layer: &mut Vec<El>) -
             }
             crate::config::TileLayoutMode::Dwindle => {
                 let tree = s.tile_layout();
-                let placed = dwindle::rects(&tree, [0.0, 0.0, size[0], size[1]]);
+                let mut placed = Vec::new();
+                background_rects(&tree, s, [0.0, 0.0, size[0], size[1]], &mut placed);
                 let top_left = placed
                     .iter()
-                    .filter(|(i, _)| s.tiles.get(*i).is_some_and(|t| !t.popped))
                     .min_by(|x, y| (x.1[1] + x.1[0]).total_cmp(&(y.1[1] + y.1[0])))
                     .map(|p| p.0);
                 let top_right = placed
                     .iter()
-                    .filter(|(i, r)| r[1] < 1.0 && s.tiles.get(*i).is_some_and(|t| !t.popped))
+                    .filter(|(_, r)| r[1] < 1.0)
                     .max_by(|x, y| x.1[0].total_cmp(&y.1[0]))
                     .map(|p| p.0);
                 let mut cards: Vec<Option<El>> = (0..s.tiles.len())
@@ -1966,9 +2077,22 @@ pub fn view(s: &UiState, k: &Kit, clear: f32, scale: f32, layer: &mut Vec<El>) -
                         if s.tiles[i].popped {
                             return Some(ghost_leaf(i));
                         }
+                        let inner_edges = placed
+                            .iter()
+                            .find(|(idx, _)| *idx == i)
+                            .map(|(_, [rx, ry, rw, rh])| {
+                                [
+                                    *ry > 0.5,
+                                    *rx + *rw < size[0] - 0.5 || right_open,
+                                    *ry + *rh < size[1] - 0.5,
+                                    *rx > 0.5 || s.sidebar.is_open(),
+                                ]
+                            })
+                            .unwrap_or([false; 4]);
                         let place = Place {
                             clear: if Some(i) == top_left { clear } else { 0.0 },
                             corner: Some(i) == top_right,
+                            inner_edges,
                         };
                         Some(tile(s, k, &look, i, place, scale, layer))
                     })
@@ -2422,17 +2546,11 @@ mod tests {
                     "footer wrapped at {width}: {:?}",
                     footer.rect
                 );
-                let delivery = nodes
-                    .iter()
-                    .find(|n| {
-                        n.key.as_deref() == Some("composer-delivery")
-                            && n.rect[0] >= footer.rect[0]
-                            && n.rect[0] < footer.rect[0] + footer.rect[2]
-                    })
-                    .expect("busy session retains delivery control");
                 assert!(
-                    delivery.rect[0] + delivery.rect[2] <= footer.rect[0] + footer.rect[2] + 1.0,
-                    "delivery overflows at {width}"
+                    nodes
+                        .iter()
+                        .all(|n| n.key.as_deref() != Some("composer-delivery")),
+                    "composer-delivery picker must not appear on footer at {width}"
                 );
                 let stop = nodes
                     .iter()
@@ -2443,18 +2561,11 @@ mod tests {
                     })
                     .expect("busy session retains interrupt control");
                 assert!(
-                    stop.rect[0] >= delivery.rect[0] + delivery.rect[2] - 1.0
-                        && stop.rect[0] + stop.rect[2] <= footer.rect[0] + footer.rect[2] + 1.0,
-                    "stop must follow delivery inside the footer at {width}: {:?} {:?} {:?}",
-                    delivery.rect,
+                    stop.rect[0] + stop.rect[2] <= footer.rect[0] + footer.rect[2] + 1.0
+                        && (stop.rect[1] - footer.rect[1]).abs() < 1.0,
+                    "stop must remain aligned inside the footer at {width}: {:?} {:?}",
                     stop.rect,
                     footer.rect
-                );
-                assert!(
-                    (delivery.rect[1] - footer.rect[1]).abs() < 1.0,
-                    "delivery moved below footer at {width}: {:?} {:?}",
-                    footer.rect,
-                    delivery.rect
                 );
             }
         }
@@ -2734,11 +2845,11 @@ mod tests {
         }
 
         let k = Kit::neutral(s.dark);
-        let g = gap(&s, &k, &path, true, 0.4, 800.0);
+        let g = gap(&s, &k, &path, true, 0.4, 800.0, 8.0);
         let _ = g;
 
         // Test vertical split gap as well
-        let g_vert = gap(&s, &k, &path, false, 0.4, 600.0);
+        let g_vert = gap(&s, &k, &path, false, 0.4, 600.0, 1.0);
         let _ = g_vert;
     }
 
@@ -3206,5 +3317,302 @@ mod tests {
         let filtered = picker_candidates(&s, &["s-open"], "auth");
         let fids: Vec<&str> = filtered.iter().map(|c| c.asid.0.as_str()).collect();
         assert_eq!(fids, vec!["s-old"]);
+    }
+
+    #[test]
+    fn docked_window_panes_sit_flush_edge_to_edge_without_outer_shell() {
+        use muqun_gateway::agents::AgentSessionInfo;
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let s1: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-left",
+            "agent_id": "claude",
+            "title": "Left session",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        let s2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-right",
+            "agent_id": "codex",
+            "title": "Right session",
+            "status": "idle",
+            "updated_ms": 2000u64,
+        }))
+        .unwrap();
+        s.sessions = vec![s1, s2];
+        s.open_session("s-left");
+        s.open_in_tile("s-right");
+        s.splash = None;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..4 {
+            rt.frame(1.0 / 60.0);
+        }
+        let nodes = rt.elements();
+        let find = |key: &str| {
+            nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some(key))
+                .unwrap_or_else(|| panic!("missing element {key}"))
+        };
+
+        let sidebar = find("sidebar-panel");
+        assert_eq!(sidebar.rect[0], 0.0, "sidebar left must sit flush at 0");
+        assert_eq!(sidebar.rect[1], 0.0, "sidebar top must sit flush at 0");
+        assert_eq!(
+            sidebar.rect[1] + sidebar.rect[3],
+            900.0,
+            "sidebar bottom must sit flush at window height"
+        );
+
+        let left_tile = find("tile-s-left");
+        let right_tile = find("tile-s-right");
+        assert_eq!(left_tile.rect[1], 0.0, "left tile top must sit flush at 0");
+        assert_eq!(
+            left_tile.rect[1] + left_tile.rect[3],
+            900.0,
+            "left tile bottom must sit flush at window height"
+        );
+        assert_eq!(
+            right_tile.rect[1], 0.0,
+            "right tile top must sit flush at 0"
+        );
+        assert!(
+            (right_tile.rect[0] + right_tile.rect[2] - 1440.0).abs() < 0.5,
+            "right tile must reach flush to window right edge, got {:?}",
+            right_tile.rect
+        );
+
+        // 1. Default Appearance split_gap is 8pt see-through gap across sidebar, splits, and right panel.
+        assert!(
+            (left_tile.rect[0]
+                - (sidebar.rect[0] + sidebar.rect[2])
+                - crate::config::Appearance::DEFAULT_SPLIT_GAP)
+                .abs()
+                < 0.5,
+            "sidebar gap should match default 8pt split_gap: sidebar={:?}, left_tile={:?}",
+            sidebar.rect,
+            left_tile.rect
+        );
+        let divider = find("tile-gap-");
+        assert!(
+            (divider.rect[2] - crate::config::Appearance::DEFAULT_SPLIT_GAP).abs() < 0.1,
+            "default split gap should be 8pt wide, got {:?}",
+            divider.rect
+        );
+        let grip = find("tile-gap--grip");
+        assert!(
+            grip.rect[2] >= MIN_SPLIT_GRIP - 0.1,
+            "split resize grip should be at least 7pt wide, got {:?}",
+            grip.rect
+        );
+
+        // Open right drawer and verify right-panel gap also matches 8pt default (and 0pt at 1pt hairline).
+        rt.state.open_plugin_drawer("git");
+        rt.invalidate();
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let nodes = rt.elements();
+        let right_tile_open = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tile-s-right"))
+            .expect("right tile");
+        let right_panel_8pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("right-panel"))
+            .expect("right-panel at 8pt");
+        assert!(
+            (right_panel_8pt.rect[0]
+                - (right_tile_open.rect[0] + right_tile_open.rect[2])
+                - crate::config::Appearance::DEFAULT_SPLIT_GAP)
+                .abs()
+                < 0.5,
+            "right-panel gap should match default 8pt split_gap: right_tile={:?}, right_panel={:?}",
+            right_tile_open.rect,
+            right_panel_8pt.rect
+        );
+        assert!(
+            (right_panel_8pt.rect[0] + right_panel_8pt.rect[2] - 1440.0).abs() < 0.5,
+            "right-panel must sit flush against window right edge: {:?}",
+            right_panel_8pt.rect
+        );
+
+        // 2. Dragging Appearance split_gap down to 1pt yields unified 1pt hairline dividers everywhere.
+        rt.state
+            .edit(crate::config::ConfigEdit::SplitGap(Some(1.0)));
+        rt.invalidate();
+        for _ in 0..45 {
+            rt.frame(1.0 / 60.0);
+        }
+        let nodes = rt.elements();
+        let sidebar_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("sidebar-panel"))
+            .expect("sidebar at 1pt");
+        let left_tile_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tile-s-left"))
+            .expect("left tile at 1pt");
+        let right_tile_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tile-s-right"))
+            .expect("right tile at 1pt");
+        let right_panel_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("right-panel"))
+            .expect("right-panel at 1pt");
+        assert!(
+            (left_tile_1pt.rect[0] - (sidebar_1pt.rect[0] + sidebar_1pt.rect[2])).abs() < 0.5,
+            "sidebar should meet left tile at 1pt hairline: sidebar={:?}, left={:?}",
+            sidebar_1pt.rect,
+            left_tile_1pt.rect
+        );
+        assert!(
+            (right_panel_1pt.rect[0] - (right_tile_1pt.rect[0] + right_tile_1pt.rect[2])).abs()
+                < 0.5,
+            "right-panel should meet right tile at 1pt hairline: right={:?}, panel={:?}",
+            right_tile_1pt.rect,
+            right_panel_1pt.rect
+        );
+        let divider_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tile-gap-"))
+            .expect("1pt divider");
+        assert!(
+            (divider_1pt.rect[2] - 1.0).abs() < 0.1,
+            "minimum split gap should be 1pt hairline, got {:?}",
+            divider_1pt.rect
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|n| n.key.as_deref() == Some("tile-gap--line")),
+            "1pt split divider must render grounded hairline overlay"
+        );
+        let grip_1pt = nodes
+            .iter()
+            .find(|n| n.key.as_deref() == Some("tile-gap--grip"))
+            .expect("1pt grip");
+        assert!(
+            grip_1pt.rect[2] >= MIN_SPLIT_GRIP - 0.1,
+            "1pt hairline divider must retain >= 7pt drag hit-zone, got {:?}",
+            grip_1pt.rect
+        );
+    }
+
+    #[test]
+    fn split_tile_composer_keeps_queued_messages_and_exact_height_on_blur_and_refocus() {
+        use crate::model::compose::{InboxItem, QueuedFile, StagedFile};
+        use muqun_gateway::agents::AgentSessionInfo;
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let s1: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-left",
+            "agent_id": "antigravity",
+            "title": "Left session",
+            "status": "busy",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        let s2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-right",
+            "agent_id": "codex",
+            "title": "Right session",
+            "status": "busy",
+            "updated_ms": 2000u64,
+        }))
+        .unwrap();
+        s.sessions = vec![s1, s2];
+        s.open_session("s-left");
+        s.open_in_tile("s-right");
+        s.focus_tile(0);
+        s.splash = None;
+
+        // Populate left tile (currently focused) with a queued message, staged file, and image pill.
+        s.queue.push(InboxItem {
+            id: "q-left-1".into(),
+            text: "[Image #1] 样式统一一下那个 auto-approve".into(),
+            steer: true,
+            files: vec![QueuedFile {
+                name: "shot.jpg".into(),
+                path: "/tmp/shot.jpg".into(),
+                media_url: None,
+                image: true,
+            }],
+        });
+        s.staged.push(StagedFile {
+            draft_token: Some(1),
+            path: "/tmp/next.jpg".into(),
+            name: "next.jpg".into(),
+            image: true,
+            size: 128,
+        });
+        composer::insert_image_pill(&mut s.draft, 1);
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1600.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let left_composer_rect = |rt: &Runtime<UiState>| {
+            let mut composers: Vec<_> = rt
+                .elements()
+                .into_iter()
+                .filter(|n| n.key.as_deref() == Some("composer"))
+                .collect();
+            composers.sort_by(|a, b| a.rect[0].total_cmp(&b.rect[0]));
+            assert_eq!(composers.len(), 2, "both split tiles must render composer");
+            composers[0].rect
+        };
+
+        let focused_rect = left_composer_rect(&rt);
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|n| n.key.as_deref() == Some("queued-row-q-left-1")),
+            "queued message chip must be visible while focused"
+        );
+
+        // Move focus to the right pane (unfocusing left pane).
+        rt.state.focus_tile(1);
+        rt.invalidate();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert!(
+            rt.elements()
+                .iter()
+                .any(|n| n.key.as_deref() == Some("queued-row-q-left-1")),
+            "queued message chip must stay visible when tile loses focus"
+        );
+        let parked_rect = left_composer_rect(&rt);
+        assert!(
+            (focused_rect[3] - parked_rect[3]).abs() < 0.5
+                && (focused_rect[1] - parked_rect[1]).abs() < 0.5,
+            "left composer height/top must not jump on blur: focused={:?}, parked={:?}",
+            focused_rect,
+            parked_rect
+        );
+
+        // Move focus back to the left pane (simulating pointer hover return).
+        rt.state.focus_tile(0);
+        rt.invalidate();
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+        let refocused_rect = left_composer_rect(&rt);
+        assert!(
+            (focused_rect[3] - refocused_rect[3]).abs() < 0.5
+                && (focused_rect[1] - refocused_rect[1]).abs() < 0.5,
+            "left composer height/top must not jump on refocus: focused={:?}, refocused={:?}",
+            focused_rect,
+            refocused_rect
+        );
     }
 }

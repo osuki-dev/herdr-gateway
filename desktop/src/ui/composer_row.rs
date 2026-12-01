@@ -5,7 +5,7 @@
 //! controls move into a "…" menu, so the row stays one line beside the
 //! send buttons and everything stays a click away.
 
-use rune::{icon, row, text, Color, El, Icon};
+use rune::{icon, row, text, El, Icon};
 use rune_kit::{Button, ButtonVariant, ControlSize, Kit, Menu, MenuItem};
 
 use super::composer::{
@@ -87,7 +87,6 @@ enum ModelLook {
 struct Fold {
     agent_icon: bool,
     model: ModelLook,
-    mode_icon: bool,
     branch_icon: bool,
     more_branch: bool,
     more_mode: bool,
@@ -97,7 +96,6 @@ struct Fold {
 const FULL: Fold = Fold {
     agent_icon: false,
     model: ModelLook::Split,
-    mode_icon: false,
     branch_icon: false,
     more_branch: false,
     more_mode: false,
@@ -105,12 +103,11 @@ const FULL: Fold = Fold {
 };
 
 /// The steps, in the order the row gives them up: words before meaning;
-/// the permission control (a bypass or auto-approve is worth seeing) is the
-/// last to leave, after the agent, which the pane's header names anyway.
-const FOLDS: [fn(&mut Fold); 10] = [
+/// the permission icon is the last to leave, after the agent, which the pane's
+/// header names anyway.
+const FOLDS: [fn(&mut Fold); 9] = [
     |f| f.agent_icon = true,
     |f| f.model = ModelLook::Joined,
-    |f| f.mode_icon = true,
     |f| f.branch_icon = true,
     |f| f.model = ModelLook::Name,
     |f| f.model = ModelLook::Short,
@@ -147,6 +144,7 @@ struct ModeChoice {
 struct PermissionSummary {
     glyph: &'static Icon,
     label: String,
+    #[cfg_attr(not(test), allow(dead_code))]
     warn: bool,
     help: String,
 }
@@ -430,12 +428,7 @@ impl Controls {
             }
         }
         if !f.more_mode && self.has_permission_control() {
-            if f.mode_icon {
-                items.push(ICON_PILL);
-            } else {
-                let summary = self.permission_summary();
-                items.push(GLYPH + 4.0 + text_w(&summary.label, btn_font) + PILL_PAD);
-            }
+            items.push(ICON_PILL);
         }
         if self.has_more(f) {
             items.push(ICON_PILL);
@@ -485,10 +478,8 @@ fn reload_label(m: &ModelChip, look: ModelLook) -> String {
 /// What a pill shows.
 enum Face {
     Text(String),
-    /// A glyph (in `tone`, else the pill's ink) and a word.
-    Labelled(&'static Icon, Option<Color>, String),
     /// A glyph alone: the pill's label and tooltip say what it is.
-    Glyph(&'static Icon, Option<Color>),
+    Glyph(&'static Icon),
 }
 
 /// A ghost pill that opens `menu` (toggling it). `label` is what assistive
@@ -513,17 +504,7 @@ fn pill_button(
     }
     b = match face {
         Face::Text(t) => b.label_with(move |font, ink| text(t).font(font).color(ink)),
-        Face::Labelled(glyph, tone, t) => b.label_with(move |font, ink| {
-            let ink = tone.unwrap_or(ink);
-            row()
-                .gap(4.0)
-                .center_y()
-                .child(icon(glyph, GLYPH).color(ink))
-                .child(text(t).font(font).color(ink))
-        }),
-        Face::Glyph(glyph, tone) => {
-            b.label_with(move |_, ink| icon(glyph, GLYPH).color(tone.unwrap_or(ink)))
-        }
+        Face::Glyph(glyph) => b.label_with(move |_, ink| icon(glyph, GLYPH).color(ink)),
     };
     let mut e = b.build(k).key(key.to_string());
     if square {
@@ -640,7 +621,7 @@ fn model_chips(
         ModelLook::Joined => Face::Text(whole.clone()),
         ModelLook::Name => Face::Text(m.name.clone()),
         ModelLook::Short => Face::Text(short_name(&m.name).to_string()),
-        _ => Face::Glyph(&MODEL, None),
+        _ => Face::Glyph(&MODEL),
     };
     if m.models.is_empty() && m.variants.is_empty() {
         return line.child(reload_model(k, c, reload_label(m, f.model)));
@@ -769,65 +750,42 @@ fn permission_control(
     c: &Controls,
     k: &Kit,
     layer: &mut Vec<El>,
-    f: Fold,
+    _f: Fold,
 ) -> Option<El> {
     if !c.has_permission_control() {
         return None;
     }
     let summary = c.permission_summary();
-    let icon_tone = summary.warn.then_some(k.c.warning.icon);
-    let text_tone = summary.warn.then_some(k.c.warning.fg);
     if !c.permission_interactive() {
-        // Nothing to switch to: show the read-only mode clearly.
-        let chip = row()
-            .key("mode")
-            .role("image")
-            .label(summary.help.clone())
-            .help(summary.help)
-            .h(32.0)
-            .center_y()
-            .child(
-                icon(summary.glyph, GLYPH)
-                    .color(icon_tone.unwrap_or(k.c.icon_muted))
-                    .a11y_hidden(),
-            );
-        return Some(if f.mode_icon {
-            chip.w(ICON_PILL).center()
-        } else {
-            chip.gap(4.0).px(6.0).child(
-                text(summary.label)
-                    .font(k.ty.small)
-                    .color(text_tone.unwrap_or(k.c.text_muted))
-                    .a11y_hidden(),
-            )
-        });
+        // Nothing to switch to: show a quiet icon-only indicator with tooltip.
+        return Some(
+            row()
+                .key("mode")
+                .role("image")
+                .label(summary.label)
+                .help(summary.help)
+                .h(32.0)
+                .w(ICON_PILL)
+                .radius(k.radius.lg)
+                .fill(k.c.layer_01.alpha(0.55))
+                .center()
+                .child(
+                    icon(summary.glyph, GLYPH)
+                        .color(k.c.icon_muted)
+                        .a11y_hidden(),
+                ),
+        );
     }
     let open = s.menu == Some(OpenMenu::Mode);
-    let face = if f.mode_icon {
-        Face::Glyph(summary.glyph, icon_tone)
-    } else {
-        Face::Labelled(summary.glyph, text_tone.or(icon_tone), summary.label)
-    };
-    let mut trigger = pill_button(
+    let trigger = pill_button(
         k,
         "mode-pill",
-        face,
-        summary.help.clone(),
+        Face::Glyph(summary.glyph),
+        summary.label,
         Some(summary.help),
         open,
         OpenMenu::Mode,
     );
-    if summary.warn {
-        let [c0, _, c2] = crate::theme::look::highlight_colors_for(k, k.dark);
-        let a = if open { 0.24 } else { 0.16 };
-        let b = if open { 0.16 } else { 0.10 };
-        trigger = trigger
-            .linear_gradient(
-                std::f32::consts::FRAC_PI_2,
-                [(0.0, c0.alpha(a)), (1.0, c2.alpha(b))],
-            )
-            .border(0.0, c0.alpha(0.0));
-    }
     let menu = Menu::new(format!("mode-{}", c.asid.0))
         .placement(rune_kit::Placement::TopStart)
         .trigger(trigger)
@@ -907,7 +865,7 @@ fn more_menu(s: &UiState, c: &Controls, k: &Kit, layer: &mut Vec<El>, f: Fold) -
     let trigger = pill_button(
         k,
         "composer-more-pill",
-        Face::Glyph(&super::icons::MORE, None),
+        Face::Glyph(&super::icons::MORE),
         label.to_string(),
         Some(label.to_string()),
         open,

@@ -454,11 +454,20 @@ fn send_session(s: &mut UiState, queue: bool) {
         Vec::new()
     };
     s.record_prompt_history(&text);
+    let session_agent = s
+        .session_by_id(&asid)
+        .map(|i| i.agent_id.as_str())
+        .unwrap_or(s.start_agent.as_str());
     let delivery = busy.then_some(if queue {
         super::echo::BusyDelivery::Queue
     } else {
-        super::echo::BusyDelivery::Steer
+        super::echo::default_busy_delivery(session_agent)
     });
+    // Omit `delivery` on normal sends so every integrated agent follows its own
+    // native mid-turn behavior (Steer on Codex/Claude/OpenCode/Pi/DeepSeek,
+    // head-of-inbox next-turn on ACP, and Queue on T3); only send `"queue"`
+    // when explicitly requested via the Queue shortcut.
+    let wire_delivery = (busy && queue).then(|| super::echo::BusyDelivery::Queue.wire());
     let skill_args = match &deliver {
         Deliver::Skill { args, .. } if !args.is_empty() => Some(args.clone()),
         _ => None,
@@ -517,7 +526,7 @@ fn send_session(s: &mut UiState, queue: bool) {
             deliver,
             attachments,
             computer_ids,
-            delivery: delivery.map(super::echo::BusyDelivery::wire),
+            delivery: wire_delivery,
             auto_approve: run_mao_for_turn,
         }));
     }
@@ -769,7 +778,6 @@ pub(super) fn edit_queued(s: &mut UiState, id: &str, text: String) {
     let Some(item) = s.queue.iter().find(|q| q.id == id).cloned() else {
         return;
     };
-    s.composer_queue_delivery = !item.steer;
     for file in item.files {
         if !s.staged.iter().any(|f| f.path == file.path) {
             s.staged.push(crate::model::compose::StagedFile {
@@ -946,7 +954,13 @@ fn image_thumbs(s: &UiState, k: &Kit, prefix: &str, paths: &[&str]) -> Option<El
     Some(row)
 }
 
-fn staged_chip(s: &UiState, k: &Kit, i: usize, file: &crate::model::compose::StagedFile) -> El {
+fn staged_chip(
+    s: &UiState,
+    k: &Kit,
+    i: usize,
+    file: &crate::model::compose::StagedFile,
+    parked: Option<usize>,
+) -> El {
     let language = s.cfg.general.language;
     let preview_path = crate::model::media::cached_upload(s.current_computer(), &file.path);
     let preview_path = preview_path
@@ -969,6 +983,9 @@ fn staged_chip(s: &UiState, k: &Kit, i: usize, file: &crate::model::compose::Sta
         .control_size(ControlSize::Small)
         .label(format!("{} {}", tr_ref(language, "Remove"), file.name))
         .on_press(move |s: &mut UiState| {
+            if let Some(tile_idx) = parked {
+                s.focus_tile(tile_idx);
+            }
             if i < s.staged.len() {
                 let file = s.staged.remove(i);
                 if let Some(id) = file.draft_token {
@@ -1016,10 +1033,12 @@ fn queued_chip(
     s: &UiState,
     k: &Kit,
     layer: &mut Vec<El>,
+    asid: &str,
     item: &crate::model::compose::InboxItem,
+    parked: Option<usize>,
 ) -> El {
     let id = item.id.clone();
-    let open = s.menu == Some(OpenMenu::Queued(id.clone()));
+    let open = parked.is_none() && s.menu == Some(OpenMenu::Queued(id.clone()));
     let language = s.cfg.general.language;
     let label = format!(
         "{} {}",
@@ -1049,6 +1068,9 @@ fn queued_chip(
                 .on_press({
                     let id = id.clone();
                     move |s: &mut UiState| {
+                        if let Some(tile_idx) = parked {
+                            s.focus_tile(tile_idx);
+                        }
                         s.menu = (!open).then(|| OpenMenu::Queued(id.clone()));
                     }
                 })
@@ -1068,7 +1090,12 @@ fn queued_chip(
         } else {
             tr_ref(language, "Send now")
         })
-        .on_select(move |s: &mut UiState| toggle_queued_steer(s, &steer_id, next_steer)),
+        .on_select(move |s: &mut UiState| {
+            if let Some(tile_idx) = parked {
+                s.focus_tile(tile_idx);
+            }
+            toggle_queued_steer(s, &steer_id, next_steer);
+        }),
     );
     let pill = menu.build(k, layer);
     let chip_row = row()
@@ -1082,15 +1109,13 @@ fn queued_chip(
         item.files.iter().filter(|f| f.image).collect();
     let thumbs = if !queued_images.is_empty() {
         queued_file_thumbs(s, k, &format!("q-{id}"), &queued_images)
-    } else if item.files.is_empty() {
-        s.selected.as_deref().and_then(|asid| {
-            let echo_thumbs: Vec<&str> = s
-                .queue_echo_images(asid, &id)
-                .iter()
-                .map(String::as_str)
-                .collect();
-            queue_thumbs(s, k, &format!("q-{id}"), &echo_thumbs)
-        })
+    } else if item.files.is_empty() && !asid.is_empty() {
+        let echo_thumbs: Vec<&str> = s
+            .queue_echo_images(asid, &id)
+            .iter()
+            .map(String::as_str)
+            .collect();
+        queue_thumbs(s, k, &format!("q-{id}"), &echo_thumbs)
     } else {
         None
     };
@@ -1118,7 +1143,12 @@ fn queued_chip(
                 .help(tr_ref(language, "Send now"))
                 .variant(rune_kit::IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
-                .on_press(move |s: &mut UiState| toggle_queued_steer(s, &send_id, true))
+                .on_press(move |s: &mut UiState| {
+                    if let Some(tile_idx) = parked {
+                        s.focus_tile(tile_idx);
+                    }
+                    toggle_queued_steer(s, &send_id, true);
+                })
                 .build(k)
                 .key(format!("queued-send-{id}"))
                 .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
@@ -1135,7 +1165,12 @@ fn queued_chip(
                 .help(tr_ref(language, "Edit"))
                 .variant(rune_kit::IconButtonVariant::GhostMuted)
                 .control_size(ControlSize::Large)
-                .on_press(move |s: &mut UiState| edit_queued(s, &edit_id, text.clone()))
+                .on_press(move |s: &mut UiState| {
+                    if let Some(tile_idx) = parked {
+                        s.focus_tile(tile_idx);
+                    }
+                    edit_queued(s, &edit_id, text.clone());
+                })
                 .build(k)
                 .key(format!("queued-edit-{id}"))
                 .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
@@ -1150,7 +1185,12 @@ fn queued_chip(
             .variant(rune_kit::IconButtonVariant::GhostMuted)
             .control_size(ControlSize::Large)
             .label(tr_ref(language, "Cancel"))
-            .on_press(move |s: &mut UiState| cancel_queued(s, &cancel_inline_id))
+            .on_press(move |s: &mut UiState| {
+                if let Some(tile_idx) = parked {
+                    s.focus_tile(tile_idx);
+                }
+                cancel_queued(s, &cancel_inline_id);
+            })
             .build(k)
             .key(format!("queued-cancel-{id}"))
             .size(QUEUED_CHIP_H, QUEUED_CHIP_H)
@@ -1167,15 +1207,32 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         }
         let mut files = row().w_full().gap(6.0).flex_wrap();
         for (i, file) in s.staged.iter().enumerate() {
-            files = files.child(staged_chip(s, k, i, file));
+            files = files.child(staged_chip(s, k, i, file, None));
         }
         return Some(col().key("chips").w_full().gap(8.0).child(files));
     }
-    let queue = &s.queue;
-    let mut sending = s
-        .pending_queue_echoes(s.selected.as_deref().unwrap_or_default())
-        .peekable();
-    if s.staged.is_empty() && queue.is_empty() && sending.peek().is_none() {
+    session_chips(
+        s,
+        k,
+        layer,
+        s.selected.as_deref().unwrap_or_default(),
+        &s.staged,
+        &s.queue,
+        None,
+    )
+}
+
+pub(super) fn session_chips(
+    s: &UiState,
+    k: &Kit,
+    layer: &mut Vec<El>,
+    asid: &str,
+    staged: &[crate::model::compose::StagedFile],
+    queue: &[crate::model::compose::InboxItem],
+    parked: Option<usize>,
+) -> Option<El> {
+    let mut sending = s.pending_queue_echoes(asid).peekable();
+    if staged.is_empty() && queue.is_empty() && sending.peek().is_none() {
         return None;
     }
     let look = s.look();
@@ -1213,10 +1270,10 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
             ),
         );
     }
-    if !s.staged.is_empty() {
+    if !staged.is_empty() {
         let mut files = row().w_full().gap(6.0).flex_wrap();
-        for (i, file) in s.staged.iter().enumerate() {
-            files = files.child(staged_chip(s, k, i, file));
+        for (i, file) in staged.iter().enumerate() {
+            files = files.child(staged_chip(s, k, i, file, parked));
         }
         line = line.child(files);
     }
@@ -1242,8 +1299,11 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                         ))
                         .variant(ButtonVariant::GhostMuted)
                         .control_size(ControlSize::Small)
-                        .on_press(|s: &mut UiState| {
-                            s.composer_queue_expanded = !s.composer_queue_expanded
+                        .on_press(move |s: &mut UiState| {
+                            if let Some(tile_idx) = parked {
+                                s.focus_tile(tile_idx);
+                            }
+                            s.composer_queue_expanded = !s.composer_queue_expanded;
                         })
                         .build(k)
                         .key("queue-deck-expand"),
@@ -1254,7 +1314,10 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                             .control_size(ControlSize::Small)
                             .help(tr_ref(s.cfg.general.language, "Next"))
                             .on_press(move |s: &mut UiState| {
-                                s.composer_queue_page = Some(next.clone())
+                                if let Some(tile_idx) = parked {
+                                    s.focus_tile(tile_idx);
+                                }
+                                s.composer_queue_page = Some(next.clone());
                             })
                             .build(k)
                             .key("queue-deck-next"),
@@ -1264,7 +1327,7 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
         if s.composer_queue_expanded {
             let mut pages = col().w_full().gap(6.0);
             for item in queue {
-                pages = pages.child(look.arrive(queued_chip(s, k, layer, item), 0));
+                pages = pages.child(look.arrive(queued_chip(s, k, layer, asid, item, parked), 0));
             }
             deck = deck.child(
                 col()
@@ -1296,7 +1359,8 @@ pub(super) fn chips(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> Option<El> {
                         .a11y_hidden(),
                 );
             }
-            stack = stack.child(look.arrive(queued_chip(s, k, layer, &queue[page]), 0));
+            stack =
+                stack.child(look.arrive(queued_chip(s, k, layer, asid, &queue[page], parked), 0));
             deck = deck.child(stack);
         }
         line = line.child(deck);
@@ -2431,6 +2495,25 @@ fn newline_key(s: &mut UiState, slot: Slot, ev: &rune::KeyEvent) -> bool {
     true
 }
 
+pub(super) fn draft_pill_style(k: &Kit) -> impl Fn(&str) -> PillStyle {
+    let accent = k.c.bg_accent;
+    let info = k.c.info.icon;
+    move |id| {
+        if id.starts_with("computer:") {
+            PillStyle::default().bg(accent.alpha(0.22)).fg(accent)
+        } else if id.starts_with("file:") {
+            PillStyle::default().bg(info.alpha(0.18)).fg(info)
+        } else if id.starts_with("image:") {
+            PillStyle::default()
+                .bg(info.mix(accent, 0.4).alpha(0.22))
+                .fg(accent)
+                .icon(&PHOTO)
+        } else {
+            PillStyle::default()
+        }
+    }
+}
+
 pub fn editor(
     s: &UiState,
     k: &Kit,
@@ -2440,8 +2523,6 @@ pub fn editor(
     max_rows: usize,
 ) -> El {
     let language = s.cfg.general.language;
-    let accent = k.c.bg_accent;
-    let info = k.c.info.icon;
     TextArea::new(draft_of(s, slot))
         .placeholder(placeholder)
         .label(tr_ref(
@@ -2454,20 +2535,7 @@ pub fn editor(
         ))
         .width(None)
         .auto_grow(min_rows, max_rows)
-        .pill_style(move |id| {
-            if id.starts_with("computer:") {
-                PillStyle::default().bg(accent.alpha(0.22)).fg(accent)
-            } else if id.starts_with("file:") {
-                PillStyle::default().bg(info.alpha(0.18)).fg(info)
-            } else if id.starts_with("image:") {
-                PillStyle::default()
-                    .bg(info.mix(accent, 0.4).alpha(0.22))
-                    .fg(accent)
-                    .icon(&PHOTO)
-            } else {
-                PillStyle::default()
-            }
-        })
+        .pill_style(draft_pill_style(k))
         .on_edit(move |s: &mut UiState| draft_of_mut(s, slot))
         .on_change(move |s: &mut UiState, _: &mut Tx| on_draft_change(s, slot))
         .on_key(move |s: &mut UiState, ev: &rune::KeyEvent, tx: &mut Tx| {
@@ -2560,97 +2628,6 @@ pub fn editor(
         .w_full()
 }
 
-fn delivery_button(s: &UiState, k: &Kit, layer: &mut Vec<El>, asid: &str) -> El {
-    let language = s.cfg.general.language;
-    let queue = s.composer_queue_delivery;
-    let open = s.menu == Some(OpenMenu::ComposerDelivery);
-    let disabled =
-        s.selected.is_none() || !ready_to_send(s, Slot::Session) || s.pending_submit.is_some();
-    let caption = tr_ref(language, if queue { "Queue" } else { "Steer" });
-    let action = if queue {
-        super::keymap::Action::Queue
-    } else {
-        super::keymap::Action::Send
-    };
-    let menu = Menu::new(format!("composer-delivery-menu-{asid}"))
-        .trigger(
-            super::art::direction_button(
-                s,
-                k,
-                format!(
-                    "{} / {}",
-                    tr_ref(language, "Steer"),
-                    tr_ref(language, "Queue")
-                ),
-                if open {
-                    -std::f32::consts::FRAC_PI_2
-                } else {
-                    std::f32::consts::FRAC_PI_2
-                },
-            )
-            .variant(rune_kit::ButtonVariant::GhostMuted)
-            .control_size(ControlSize::Large)
-            .on_press(move |s: &mut UiState| s.menu = (!open).then_some(OpenMenu::ComposerDelivery))
-            .build(k)
-            .key("composer-delivery-options"),
-        )
-        .open(open)
-        .min_width(180.0)
-        .on_close(|s: &mut UiState| s.menu = None)
-        .item(
-            MenuItem::new(tr_ref(language, "Steer"))
-                .checked(!queue)
-                .shortcut(super::keymap::label_with(
-                    super::keymap::Action::Send,
-                    Some(&s.cfg.keymap),
-                ))
-                .on_select(|s: &mut UiState| {
-                    s.composer_queue_delivery = false;
-                    s.menu = None;
-                }),
-        )
-        .item(
-            MenuItem::new(tr_ref(language, "Queue"))
-                .checked(queue)
-                .shortcut(super::keymap::label_with(
-                    super::keymap::Action::Queue,
-                    Some(&s.cfg.keymap),
-                ))
-                .on_select(|s: &mut UiState| {
-                    s.composer_queue_delivery = true;
-                    s.menu = None;
-                }),
-        );
-    row()
-        .key("composer-delivery")
-        .h(32.0)
-        .center_y()
-        .radius(k.radius.lg)
-        .fill(k.c.layer_01)
-        .border(1.0, k.c.border_weak)
-        .child(
-            Button::new(caption)
-                .variant(ButtonVariant::Ghost)
-                .control_size(ControlSize::Regular)
-                .disabled(disabled)
-                .shortcut(super::keymap::label_with(action, Some(&s.cfg.keymap)))
-                .on_press(send_with_delivery)
-                .build(k)
-                .key("composer-deliver")
-                .h(32.0),
-        )
-        .child(el().w(1.0).h(16.0).fill(k.c.border_weak))
-        .child(menu.build(k, layer))
-}
-
-pub(super) fn send_with_delivery(s: &mut UiState) {
-    if s.busy() && s.composer_queue_delivery {
-        queue_session(s);
-    } else {
-        submit_session(s);
-    }
-}
-
 /// Unique layout key for a composer card so split tiles each measure their own width.
 pub(super) fn card_layout_key(asid: Option<&str>, in_split: bool) -> String {
     if in_split {
@@ -2697,9 +2674,6 @@ pub(super) fn session_footer(
             .0
             .max(84.0);
         right_w += ctx_w + 26.0 + 8.0;
-    }
-    if busy {
-        right_w += 108.0;
     }
     if show_stop {
         right_w += 108.0;
@@ -2758,9 +2732,6 @@ pub(super) fn session_footer(
                 .border(0.0, k.c.bg_accent.alpha(0.0))
         });
         footer = footer.child(super::parts::context::popover(s, k, layer, asid, trigger));
-    }
-    if busy {
-        footer = footer.child(delivery_button(s, k, layer, asid.unwrap_or("none")));
     }
     if let Some(i) = parked {
         footer = el()
@@ -2843,24 +2814,11 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .control_size(ControlSize::Regular)
         .disabled(!has_session || !has_text || s.pending_submit.is_some())
         .shortcut(super::keymap::label_with(
-            if busy && s.composer_queue_delivery {
-                super::keymap::Action::Queue
-            } else {
-                super::keymap::Action::Send
-            },
+            super::keymap::Action::Send,
             Some(&s.cfg.keymap),
         ))
-        .help(tr_ref(
-            language,
-            if busy && s.composer_queue_delivery {
-                "Queue"
-            } else if busy {
-                "Steer the running turn"
-            } else {
-                "Send"
-            },
-        ))
-        .on_press(send_with_delivery)
+        .help(tr_ref(language, "Send"))
+        .on_press(submit_session)
         .build(k)
         .key("send")
         .size(36.0, 36.0)
@@ -2876,6 +2834,7 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
 
     let actions = row()
         .w_full()
+        .min_h(36.0)
         .center_y()
         .child(tools)
         .child(el().grow(1.0))
@@ -2955,47 +2914,10 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
     // The messages' reading column: as wide and as centred as they are on
     // a wide window, the whole width on a narrow one.
     let column = super::timeline::FEED_MAX_W;
-    let mut deck = col().w_full().max_w(column).gap(6.0);
+    let mut deck = col().key("composer-deck").w_full().max_w(column).gap(6.0);
     if let Some(asid) = s.selected.as_deref() {
-        let pending = super::parts::question::pending_forms(s, asid);
-        let permissions = s
-            .waiting_perms
-            .get(asid)
-            .map(Vec::as_slice)
-            .unwrap_or_default();
-        if !pending.is_empty() || !permissions.is_empty() {
-            let height = rune::memo::layout_with("main", |r| r[3] * 0.56)
-                .unwrap_or(480.0)
-                .clamp(180.0, 540.0);
-            deck = deck.child(
-                col()
-                    .key("pending-questions")
-                    .motion(look.focus_fade())
-                    .w_full()
-                    .max_h(height)
-                    .gap(8.0)
-                    .children(permissions.iter().map(|request| {
-                        super::parts::approval::permission_card(s, k, request)
-                            .key(format!("pending-permission-{}", request.id))
-                    }))
-                    .children(pending.into_iter().map(|form| {
-                        let card = super::parts::question::form_card(s, k, form)
-                            .key(format!("pending-question-{}", form.id));
-                        if look.motion {
-                            card.transition(
-                                rune::Transition::opacity()
-                                    .combined(rune::Transition::offset(0.0, 6.0)),
-                            )
-                            .motion(look.focus_fade())
-                        } else {
-                            card.motion(rune::Spring::NONE)
-                        }
-                    }))
-                    .scroll(rune::ScrollSpec {
-                        stick_bottom: false,
-                    })
-                    .scroll_bar(k),
-            );
+        if let Some(cards) = session_pending_cards(s, k, &look, asid) {
+            deck = deck.child(cards);
         }
     }
     if let Some(chips) = chips(s, k, layer) {
@@ -3019,6 +2941,54 @@ pub fn view(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         .pt(6.0)
         .pb(8.0)
         .child(deck)
+}
+
+pub(super) fn session_pending_cards(
+    s: &UiState,
+    k: &Kit,
+    look: &crate::theme::look::Look,
+    asid: &str,
+) -> Option<El> {
+    let pending = super::parts::question::pending_forms(s, asid);
+    let permissions = s
+        .waiting_perms
+        .get(asid)
+        .map(Vec::as_slice)
+        .unwrap_or_default();
+    if pending.is_empty() && permissions.is_empty() {
+        return None;
+    }
+    let height = rune::memo::layout_with("main", |r| r[3] * 0.56)
+        .unwrap_or(480.0)
+        .clamp(180.0, 540.0);
+    Some(
+        col()
+            .key("pending-questions")
+            .motion(look.focus_fade())
+            .w_full()
+            .max_h(height)
+            .gap(8.0)
+            .children(permissions.iter().map(|request| {
+                super::parts::approval::permission_card(s, k, request)
+                    .key(format!("pending-permission-{}", request.id))
+            }))
+            .children(pending.into_iter().map(|form| {
+                let card = super::parts::question::form_card(s, k, form)
+                    .key(format!("pending-question-{}", form.id));
+                if look.motion {
+                    card.transition(
+                        rune::Transition::opacity().combined(rune::Transition::offset(0.0, 6.0)),
+                    )
+                    .motion(look.focus_fade())
+                } else {
+                    card.motion(rune::Spring::NONE)
+                }
+            }))
+            .scroll(rune::ScrollSpec {
+                stick_bottom: false,
+            })
+            .scroll_bar(k),
+    )
 }
 
 #[cfg(test)]
@@ -3092,7 +3062,6 @@ mod tests {
         let (tx, mut rx) = crate::model::commands::channel();
         let mut s = UiState::new(tx);
         s.selected = Some("session".into());
-        s.composer_queue_delivery = true;
         s.queue.push(InboxItem {
             id: "pending".into(),
             text: "Look at this image".into(),
@@ -3106,7 +3075,6 @@ mod tests {
         });
         edit_queued(&mut s, "pending", "Look at this image".into());
         assert_eq!(s.draft.text, "Look at this image");
-        assert!(!s.composer_queue_delivery);
         assert_eq!(s.staged.len(), 1);
         assert_eq!(s.staged[0].path, "/uploads/image.png");
         assert!(s.staged[0].image);
@@ -3328,9 +3296,12 @@ mod tests {
     }
 
     #[test]
-    fn delivery_picker_changes_mode_without_sending_until_pressed() {
+    fn busy_send_follows_agent_native_default_and_omits_delivery_picker() {
         use rune::{Env, Runtime};
-        for (item, expected) in [(1, "queue"), (0, "steer")] {
+        for (agent_id, expected_echo) in [
+            ("codex", crate::ui::echo::BusyDelivery::Steer),
+            ("t3", crate::ui::echo::BusyDelivery::Queue),
+        ] {
             let (tx, mut rx) = crate::ui::commands::channel();
             let mut state = UiState::new(tx);
             state.splash = None;
@@ -3339,7 +3310,11 @@ mod tests {
                 .find(|(n, _)| *n == "session")
                 .unwrap();
             scene(&mut state);
-            state.draft = fresh("Follow-up with chosen delivery");
+            let asid = state.selected.clone().unwrap();
+            if let Some(info) = state.sessions.iter_mut().find(|i| i.asid.0 == asid) {
+                info.agent_id = agent_id.into();
+            }
+            state.draft = fresh("Follow-up while busy");
             let mut rt = Runtime::new(
                 state,
                 crate::ui::view,
@@ -3349,6 +3324,12 @@ mod tests {
             for _ in 0..60 {
                 rt.frame(1.0 / 60.0);
             }
+            assert!(
+                rt.elements()
+                    .iter()
+                    .all(|n| n.key.as_deref() != Some("composer-delivery")),
+                "composer-delivery picker must not be rendered"
+            );
             while rx.try_recv().is_ok() {}
             let click = |rt: &mut Runtime<UiState>, key: &str| {
                 let node = rt
@@ -3366,34 +3347,19 @@ mod tests {
                     rt.frame(1.0 / 60.0);
                 }
             };
-            click(&mut rt, "composer-delivery-options");
-            let asid = rt.state.selected.clone().unwrap();
-            click(
-                &mut rt,
-                &format!("composer-delivery-menu-{asid}-item{item}"),
-            );
-            assert_eq!(rt.state.composer_queue_delivery, expected == "queue");
-            while let Ok(command) = rx.try_recv() {
-                assert!(!matches!(
-                    command,
-                    Command::Compose(ComposeCommand::Submit { .. })
-                ));
-            }
-            click(
-                &mut rt,
-                if expected == "queue" {
-                    "send"
-                } else {
-                    "composer-deliver"
-                },
-            );
+            click(&mut rt, "send");
             let mut sent = Vec::new();
             while let Ok(command) = rx.try_recv() {
                 if let Command::Compose(ComposeCommand::Submit { delivery, .. }) = command {
                     sent.push(delivery);
                 }
             }
-            assert_eq!(sent, vec![Some(expected.into())]);
+            assert_eq!(
+                sent,
+                vec![None],
+                "wire delivery should be None so Gateway applies {agent_id}'s native default"
+            );
+            assert_eq!(rt.state.echoes_of(&asid)[0].delivery, Some(expected_echo));
             assert!(rt.state.draft.text.is_empty());
             click(&mut rt, "send");
             click(&mut rt, "stop");

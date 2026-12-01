@@ -1567,5 +1567,7 @@
   "Enable for session": "本會話開啟",
   "Installed agents": "已安裝的智慧體",
   "Expand all": "全部展開",
-  "Collapse all": "全部摺疊"
+  "Collapse all": "全部摺疊",
+  "Split gap": "分屏間距",
+  "Space between tiled split panes, down to a 1pt divider.": "平鋪分屏之間的間距，最小可調至 1pt 細分割線。"
 }

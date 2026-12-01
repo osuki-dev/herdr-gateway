@@ -270,6 +270,60 @@ pub(super) fn page(s: &UiState, k: &Kit) -> Vec<El> {
                             )
                     },
                 ),
+                row(
+                    k,
+                    "split-gap",
+                    tr_ref(language, "Split gap"),
+                    tr_ref(
+                        language,
+                        "Space between tiled split panes, down to a 1pt divider.",
+                    ),
+                    {
+                        let custom = ap.custom_split_gap();
+                        let gap = ap.split_gap();
+                        let label_text = if custom.is_some() {
+                            format!("{gap:.0}pt")
+                        } else {
+                            format!("{} · {gap:.0}pt", tr_ref(language, "Default"))
+                        };
+                        hrow()
+                            .gap(10.0)
+                            .center_y()
+                            .children(custom.is_some().then(|| {
+                                Button::new(tr_ref(language, "Reset"))
+                                    .variant(ButtonVariant::Ghost)
+                                    .control_size(ControlSize::Small)
+                                    .on_press(|s: &mut UiState| {
+                                        s.edit(ConfigEdit::SplitGap(None));
+                                    })
+                                    .build(k)
+                                    .key("split-gap-reset")
+                            }))
+                            .child(
+                                text(label_text)
+                                    .font(k.ty.small_medium)
+                                    .color(k.c.text_muted)
+                                    .w(88.0),
+                            )
+                            .child(
+                                Slider::new("split-gap", gap)
+                                    .range(Appearance::MIN_SPLIT_GAP..=Appearance::MAX_SPLIT_GAP)
+                                    .step(1.0)
+                                    .label(tr_ref(language, "Split gap"))
+                                    .hide_label()
+                                    .value_text(format!("{gap:.0}pt"))
+                                    .width(156.0)
+                                    .on_change(|s: &mut UiState, value, _done| {
+                                        let next = value.round().clamp(
+                                            Appearance::MIN_SPLIT_GAP,
+                                            Appearance::MAX_SPLIT_GAP,
+                                        );
+                                        s.edit(ConfigEdit::SplitGap(Some(next)));
+                                    })
+                                    .build(k),
+                            )
+                    },
+                ),
             ],
         ),
         group(

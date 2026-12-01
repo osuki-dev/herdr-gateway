@@ -153,7 +153,30 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             }
         }
     };
-    let main = col().key("main").w_full().h_full().min_h(0.0);
+    let tiled = s.mode == Mode::Session && s.in_split();
+    let has_session_toolbar =
+        s.mode == Mode::Session && !s.in_split() && s.active_plugin_page.is_none();
+    let main_inner_edges = [false, right_open_any, false, s.sidebar.is_open()];
+    let (main_radii, _) = docked_panel_corners(
+        main_inner_edges,
+        pane_gap,
+        if s.active_plugin_page.is_some() {
+            0.0
+        } else {
+            k.radius.lg
+        },
+    );
+    let main_clip = if has_session_toolbar {
+        [0.0, 0.0, main_radii[2], main_radii[3]]
+    } else {
+        main_radii
+    };
+    let main = col()
+        .key("main")
+        .w_full()
+        .h_full()
+        .min_h(0.0)
+        .clip_corners(main_clip);
     // Pages cross-fade and lift a little as the mode changes.
     let page_key = match s.active_plugin_page.as_deref() {
         Some(pid) => format!("page-plugin-{pid}"),
@@ -283,16 +306,11 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     let home = s.mode == Mode::Home;
     let mut chrome = k.clone();
     chrome.c.bg_deep = k.c.bg_deep.alpha(0.0);
-    // At 1pt hairline (`side_gap == 0`), `sidebar_panel` and `right_panel` own
-    // the single 1pt dividers; when `side_gap > 0`, keep `main-pane`'s flat
-    // inner borders so both sides of the see-through gap have crisp hairlines.
-    if side_gap <= 0.0 || s.active_plugin_page.is_some() {
-        chrome.c.border_muted = chrome.c.border_muted.alpha(0.0);
-    }
+    // `card_floor`, `sidebar_panel`, `right_panel`, and `tiles` draw curved
+    // borders that follow each panel's corner radii; suppress `SplitView`'s
+    // unrounded `main-pane` border.
+    chrome.c.border_muted = chrome.c.border_muted.alpha(0.0);
     let window = cx.layout_size("shell");
-    // In split view the panes are the cards: the main card steps aside
-    // and each pane lays its own floor (`tiles.rs`).
-    let tiled = s.mode == Mode::Session && s.in_split();
     if s.active_plugin_page.is_some() {
         chrome.radius.lg = 0.0;
     }
@@ -315,7 +333,16 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             ))
             .children(
                 (!tiled && s.active_plugin_page.is_none())
-                    .then(|| card_floor(s, k, &look, window, right_w))
+                    .then(|| {
+                        card_floor(
+                            s,
+                            k,
+                            window,
+                            right_w,
+                            look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)]),
+                            true,
+                        )
+                    })
                     .flatten(),
             )
             .child(split.build(&chrome));
@@ -323,14 +350,15 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
     }
     let mut stage = el().key("window-stage").w_full().h_full().fill(k.c.bg_deep);
     let mut panel_wash = 0.0;
+    let mut main_alpha = 1.0;
     if let Some((backdrop, wash)) = backdrop(s, k, &look, window) {
         // The main card lets a breath of the wallpaper through (Home draws
         // its own stage over a clear card).
-        chrome.c.bg_base = k.c.bg_base.alpha(if home {
+        main_alpha = if home {
             0.0
         } else {
             look.surface_alpha(CARD_ALPHA)
-        });
+        };
         stage = stage.child(backdrop);
         if home {
             // Home keeps the wallpaper whole; the sidebar's lists read over
@@ -345,14 +373,71 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             );
         }
     }
+    if tiled || s.active_plugin_page.is_none() {
+        chrome.c.bg_base = chrome.c.bg_base.alpha(0.0);
+    } else {
+        chrome.c.bg_base = k.c.bg_base.alpha(main_alpha);
+    }
     if tiled {
         hide_card(&mut chrome);
     }
     let root = stage
         .child(sidebar_panel(s, k, panel_wash, window))
+        .children(
+            (!tiled && s.active_plugin_page.is_none())
+                .then(|| card_floor(s, k, window, right_w, main_alpha, false))
+                .flatten(),
+        )
         .child(split.build(&chrome));
     // The window's width bounds the right-hand panes (`UiState::fit_panes`).
     root.on_layout(|s: &mut UiState, r| s.fits.window = r[2])
+}
+
+/// Corner radii `[top_left, top_right, bottom_right, bottom_left]` and border
+/// widths `[top, right, bottom, left]` for a docked panel whose
+/// `inner_edges = [top, right, bottom, left]` face see-through gaps.
+///
+/// Any corner touching at least one interior gap (`it || il`, etc.) rounds to
+/// `r` so separated panels keep crisp `k.radius.lg` curves; outer window
+/// corners stay `0.0` so the OS/compositor window mask clips them cleanly.
+pub(super) fn docked_panel_corners(
+    inner_edges: [bool; 4],
+    split_gap: f32,
+    r: f32,
+) -> ([f32; 4], [f32; 4]) {
+    if split_gap <= 1.0 || r <= 0.0 {
+        return ([0.0; 4], [0.0; 4]);
+    }
+    let [it, ir, ib, il] = inner_edges;
+    let radii = [
+        if it || il { r } else { 0.0 },
+        if it || ir { r } else { 0.0 },
+        if ib || ir { r } else { 0.0 },
+        if ib || il { r } else { 0.0 },
+    ];
+    let sides = [
+        if it || radii[0] > 0.0 || radii[1] > 0.0 {
+            1.0
+        } else {
+            0.0
+        },
+        if ir || radii[1] > 0.0 || radii[2] > 0.0 {
+            1.0
+        } else {
+            0.0
+        },
+        if ib || radii[2] > 0.0 || radii[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        },
+        if il || radii[0] > 0.0 || radii[3] > 0.0 {
+            1.0
+        } else {
+            0.0
+        },
+    ];
+    (radii, sides)
 }
 
 /// The main card drawn by nothing: no floor, no hairline (split view, whose
@@ -377,16 +462,16 @@ const SEE_THROUGH_FLOOR: [f32; 2] = [0.82, 0.78];
 /// A single tint for the main card leaves the desktop visible through it.
 const SEE_THROUGH_CARD: [f32; 2] = [0.86, 0.82];
 
-/// The main card's floor on a see-through window: the window floor, and the
-/// theme's wallpaper on it placed flush edge-to-edge so the OS/WM window border
-/// is the single outer frame. Rides the panes' spring as the sidebar and the
-/// right-hand pane open.
+/// The main card's floor: rounds every corner facing an interior gap (`sidebar`
+/// or `right_panel` when `split_gap > 1.0`) while keeping outer window edges
+/// flush. Rides the panes' spring as the sidebar and right-hand pane open.
 fn card_floor(
     s: &UiState,
     k: &Kit,
-    look: &Look,
     window: Option<[f32; 2]>,
     right_w: f32,
+    fill_alpha: f32,
+    with_backdrop: bool,
 ) -> Option<El> {
     let [w, h] = window?;
     let left = if s.sidebar.is_open() {
@@ -396,24 +481,37 @@ fn card_floor(
     };
     let right = right_w;
     let (cw, ch) = ((w - left - right).max(0.0), h.max(0.0));
-    let floor = el()
+    let pane_gap = s.cfg.appearance.split_gap();
+    let (radii, sides) = docked_panel_corners(
+        [false, right > 0.5, false, s.sidebar.is_open()],
+        pane_gap,
+        k.radius.lg,
+    );
+    let mut floor = el()
         .key("card-floor")
         .pin(Some(left), Some(0.0), Some(right), Some(0.0))
-        .fill(
-            k.c.bg_base
-                .alpha(look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])),
-        )
+        .fill(k.c.bg_base.alpha(fill_alpha))
         .motion(super::panes::SPRING)
         .a11y_hidden();
-    let wall = s.images.as_ref().and_then(|images| {
-        let art = crate::theme::apply::backdrop(s.scheme(), s.mode == Mode::Home)?;
-        (art.look.opacity > 0.01).then(|| {
-            art::place(images, &art, "window-backdrop", cw, ch)
-                .absolute(0.0, 0.0)
-                .opacity(art.look.opacity)
-                .opacity_motion(crate::theme::look::MOVE)
+    if pane_gap > 1.0 {
+        floor = floor.corners(radii).clip_corners(radii);
+        if sides.iter().any(|&bw| bw > 0.0) {
+            floor = floor.border_sides(sides, k.c.border_muted);
+        }
+    }
+    let wall = with_backdrop
+        .then(|| {
+            s.images.as_ref().and_then(|images| {
+                let art = crate::theme::apply::backdrop(s.scheme(), s.mode == Mode::Home)?;
+                (art.look.opacity > 0.01).then(|| {
+                    art::place(images, &art, "window-backdrop", cw, ch)
+                        .absolute(0.0, 0.0)
+                        .opacity(art.look.opacity)
+                        .opacity_motion(crate::theme::look::MOVE)
+                })
+            })
         })
-    });
+        .flatten();
     Some(floor.children(wall))
 }
 
@@ -423,9 +521,9 @@ fn card_floor(
 const SIDEBAR_TINT: [f32; 2] = [0.62, 0.5];
 
 /// The sidebar's panel: a flush surface behind its contents from top to bottom
-/// along the window's leading edge, separated from the main workspace by a 1pt
-/// hairline divider. `wash` lays the floor back first, over a wallpaper. It
-/// follows the pane open and shut on the panes' spring.
+/// along the window's leading edge, rounding its trailing corners when
+/// separated by a see-through `split_gap > 1.0` and collapsing to a 1pt
+/// hairline divider at `1pt`.
 fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> El {
     let open = s.sidebar.is_open();
     let motion = if s.sidebar.is_resizing() {
@@ -437,6 +535,7 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     let pane_gap = s.cfg.appearance.split_gap();
     let side_gap = if pane_gap > 1.0 { pane_gap } else { 0.0 };
     let width = (s.sidebar.width() - side_gap).max(0.0);
+    let (radii, sides) = docked_panel_corners([false, true, false, false], pane_gap, k.radius.lg);
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
     let mut panel = col()
@@ -448,9 +547,17 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
         } else {
             let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
             (wash + (1.0 - wash) * tint).min(1.0)
-        }))
-        .clip_soft(0.0)
-        .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
+        }));
+    if pane_gap > 1.0 {
+        panel = panel
+            .corners(radii)
+            .clip_corners(radii)
+            .border_sides(sides, k.c.border_muted);
+    } else {
+        panel = panel
+            .clip_soft(0.0)
+            .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
+    }
     if let (true, Some(images), Some([_, h])) = (open && look.glass, s.images.as_ref(), window) {
         // In see-through mode the window wallpaper only covers the main card.
         let cover = crate::theme::apply::sidebar_cover(s.scheme()).or_else(|| {
@@ -483,26 +590,36 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
 }
 
 /// A side panel's surface: the window floor at `wash`, the page colour over
-/// it at the sidebar's tint, flush against the window's edges with a 1pt
-/// leading hairline divider.
-fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32) -> El {
+/// it at the sidebar's tint, rounding its leading corners when separated by
+/// `side_gap > 0` and collapsing to a 1pt leading hairline divider at `1pt`.
+fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> El {
     let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
-    col()
+    let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
+    let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+    let surface = col()
         .key(key.to_string())
         .fill(k.c.bg_deep.alpha(wash))
-        .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
-        .clip_soft(0.0)
         .child(
             el().key(format!("{key}-tint"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
                 .fill(k.c.bg_base.alpha(tint))
                 .a11y_hidden(),
-        )
+        );
+    if side_gap > 0.0 {
+        surface
+            .corners(radii)
+            .clip_corners(radii)
+            .border_sides(sides, k.c.border_muted)
+    } else {
+        surface
+            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+            .clip_soft(0.0)
+    }
 }
 
 /// A right-hand pane flush against the window's top, trailing, and bottom edges,
 /// separated from the main workspace by `side_gap` (`0.0` at 1pt hairline, or
-/// the customizable see-through gap when `> 1pt`) plus a 1pt leading border.
+/// the customizable see-through gap when `> 1pt`).
 fn right_panel(
     k: &Kit,
     look: &Look,
@@ -511,13 +628,21 @@ fn right_panel(
     side_gap: f32,
     content: El,
 ) -> El {
-    let mut panel = panel_surface(k, look, "right-panel", wash);
+    let mut panel = panel_surface(k, look, "right-panel", wash, side_gap);
     if let Some(surface) = surface {
-        panel = col()
-            .key("right-panel")
-            .fill(surface)
-            .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
-            .clip_soft(0.0);
+        let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
+        let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+        panel = col().key("right-panel").fill(surface);
+        panel = if side_gap > 0.0 {
+            panel
+                .corners(radii)
+                .clip_corners(radii)
+                .border_sides(sides, k.c.border_muted)
+        } else {
+            panel
+                .border_sides([0.0, 0.0, 0.0, 1.0], k.c.border_muted)
+                .clip_soft(0.0)
+        };
     }
     col()
         .key("right-frame")

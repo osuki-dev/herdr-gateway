@@ -1370,20 +1370,9 @@ fn tile(
         });
     body = look.panel(k, body, radius);
     if !floating {
+        let (radii, sides) =
+            super::shell::docked_panel_corners(place.inner_edges, split_gap, k.radius.lg);
         if split_gap > 1.0 {
-            let [it, ir, ib, il] = place.inner_edges;
-            let inner_r = if split_gap >= 4.0 {
-                k.radius.md
-            } else {
-                (split_gap - 1.0).max(0.0)
-            };
-            let radii = [
-                if it && il { inner_r } else { 0.0 },
-                if it && ir { inner_r } else { 0.0 },
-                if ib && ir { inner_r } else { 0.0 },
-                if ib && il { inner_r } else { 0.0 },
-            ];
-            let sides = [it, ir, ib, il].map(|b| if b { 1.0 } else { 0.0 });
             body = body.corners(radii).clip_corners(radii);
             if sides.iter().any(|&w| w > 0.0) {
                 body = body.border_sides(sides, k.c.border_muted);
@@ -3501,6 +3490,29 @@ mod tests {
             grip_1pt.rect[2] >= MIN_SPLIT_GRIP - 0.1,
             "1pt hairline divider must retain >= 7pt drag hit-zone, got {:?}",
             grip_1pt.rect
+        );
+
+        // Gap-facing corners round to `k.radius.lg` whenever `split_gap > 1.0`
+        // (using OR across adjacent interior edges, not AND), and collapse to `0` at `1pt`.
+        assert_eq!(
+            super::super::shell::docked_panel_corners([false, true, false, false], 4.0, 12.0),
+            ([0.0, 12.0, 12.0, 0.0], [1.0, 1.0, 1.0, 0.0]),
+            "sidebar trailing corners must stay rounded across a 4pt gap"
+        );
+        assert_eq!(
+            super::super::shell::docked_panel_corners([false, true, false, true], 4.0, 12.0),
+            ([12.0, 12.0, 12.0, 12.0], [1.0, 1.0, 1.0, 1.0]),
+            "interior split pane between sidebar and neighbor must round all 4 corners"
+        );
+        assert_eq!(
+            super::super::shell::docked_panel_corners([false, false, false, true], 4.0, 12.0),
+            ([12.0, 0.0, 0.0, 12.0], [1.0, 0.0, 1.0, 1.0]),
+            "right-hand panel leading corners must stay rounded across a 4pt gap"
+        );
+        assert_eq!(
+            super::super::shell::docked_panel_corners([false, true, false, true], 1.0, 12.0),
+            ([0.0; 4], [0.0; 4]),
+            "1pt hairline mode must collapse interior corners cleanly"
         );
     }
 

@@ -60,11 +60,17 @@ pub struct TermTab {
 }
 
 impl TermTab {
-    fn accept_frame(&mut self, frame: Frame) {
+    fn accept_frame(&mut self, frame: Frame, dispatch_pending: bool) {
+        self.frame = Some(frame);
+        if dispatch_pending {
+            self.dispatch_pending_command();
+        }
+    }
+
+    fn dispatch_pending_command(&mut self) {
         if let (Some(session), Some(command)) = (&self.session, self.pending_command.take()) {
             session.send(Msg::Text(command));
         }
-        self.frame = Some(frame);
     }
 
     pub fn send_bytes(&self, bytes: &[u8]) {
@@ -143,6 +149,15 @@ pub struct EditorTabMeta {
     pub launched_at: Option<std::time::Instant>,
 }
 
+/// Which visible surface currently hosts a terminal grid, so each surface keeps
+/// its own measured cell dimensions independently of other tiles or drawers.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum TermSurfaceKey {
+    Drawer,
+    Page,
+    Tile(usize),
+}
+
 /// What the panel keeps between frames.
 pub struct TermPanel {
     pub open: bool,
@@ -171,7 +186,10 @@ pub struct TermPanel {
     pub fixture_ended: Option<Ended>,
     pub error: Option<String>,
     /// The grid's size the shell and emulator have, in cells.
-    size: Option<Size>,
+    pub(crate) size: Option<Size>,
+    /// Per-surface measured grid dimensions so layout survives restores,
+    /// tab creation, and focus switches between split terminal tiles.
+    pub surface_sizes: std::collections::HashMap<TermSurfaceKey, Size>,
     /// Per-tab grid sizes when multiple terminal tiles sit side by side.
     pub tab_sizes: std::collections::HashMap<u64, Size>,
     /// New sizes on their way to the shell (paced while the divider drags).
@@ -226,6 +244,7 @@ impl TermPanel {
             fixture_ended: None,
             error: None,
             size: None,
+            surface_sizes: std::collections::HashMap::new(),
             tab_sizes: std::collections::HashMap::new(),
             resize: Resizer::default(),
             now: 0.0,
@@ -261,6 +280,27 @@ impl TermPanel {
 
     pub fn active_mut(&mut self) -> Option<&mut TermTab> {
         self.tabs.get_mut(self.active_tab)
+    }
+
+    pub(crate) fn on_tile_closed(&mut self, removed: usize) {
+        let mut next = std::collections::HashMap::with_capacity(self.surface_sizes.len());
+        for (key, size) in self.surface_sizes.drain() {
+            match key {
+                TermSurfaceKey::Tile(i) if i == removed => {}
+                TermSurfaceKey::Tile(i) if i > removed => {
+                    next.insert(TermSurfaceKey::Tile(i - 1), size);
+                }
+                other => {
+                    next.insert(other, size);
+                }
+            }
+        }
+        self.surface_sizes = next;
+    }
+
+    pub(crate) fn clear_tile_surfaces(&mut self) {
+        self.surface_sizes
+            .retain(|key, _| !matches!(key, TermSurfaceKey::Tile(_)));
     }
 
     pub(crate) fn send(&self, msg: Msg) {
@@ -653,6 +693,33 @@ impl UiState {
         }
     }
 
+    /// Which visible terminal surface currently drives the active shell.
+    pub(crate) fn active_terminal_surface(&self) -> Option<TermSurfaceKey> {
+        if self.active_plugin_page.as_deref() == Some("terminal") {
+            Some(TermSurfaceKey::Page)
+        } else if self.mode == super::Mode::Session && self.in_split() && self.has_terminal_tile() {
+            self.tile_of_terminal().map(TermSurfaceKey::Tile)
+        } else if self.term.open && !self.has_terminal_tile() {
+            Some(TermSurfaceKey::Drawer)
+        } else {
+            None
+        }
+    }
+
+    /// Last measured grid size for the currently active terminal surface.
+    pub(crate) fn measured_terminal_size(&self) -> Option<Size> {
+        self.active_terminal_surface()
+            .and_then(|surface| self.term.surface_sizes.get(&surface).copied())
+    }
+
+    /// Defer spawning a new live PTY until the newly opened terminal surface
+    /// has been laid out once, avoiding an initial `80x24` fallback race.
+    pub(crate) fn should_defer_terminal_spawn(&self) -> bool {
+        self.term.waker.is_some()
+            && self.active_terminal_surface().is_some()
+            && self.measured_terminal_size().is_none()
+    }
+
     /// Ordinary entry points honour the preferred placement only on open.
     /// Explicit docking/splitting and restoring a layout use their own paths.
     pub fn open_terminal_default(&mut self) {
@@ -686,7 +753,12 @@ impl UiState {
                     };
                     self.mode = super::Mode::Session;
                     self.focus_tile(1);
-                    self.start_terminal();
+                    if self.term.session.is_none()
+                        && self.term.tabs.is_empty()
+                        && !self.should_defer_terminal_spawn()
+                    {
+                        self.start_terminal();
+                    }
                 } else {
                     self.open_terminal_tile();
                 }
@@ -726,6 +798,7 @@ impl UiState {
         let was_open = self.term.open;
         self.term.open = false;
         self.term.pane.set_open(false);
+        self.term.surface_sizes.remove(&TermSurfaceKey::Drawer);
         self.term.sink.focused = false;
         self.term.search.open = false;
         self.term.hover_link = None;
@@ -1445,8 +1518,15 @@ impl UiState {
         }
         self.term.session = None;
         self.term.frame = None;
+        if self.active_terminal_surface().is_none() {
+            self.open_terminal_default();
+        } else {
+            self.focus_terminal();
+        }
+        if let Some(i) = self.tile_of_terminal() {
+            self.tiles[i].term_tab = Some(self.term.active_tab);
+        }
         self.start_terminal_on(remote_computer, cwd);
-        self.open_terminal_default();
     }
 
     /// Reveal a task shell in its existing surface without trading tabs between
@@ -1494,10 +1574,11 @@ impl UiState {
         if let Some(want) = self.term.want.get() {
             self.term.send(Msg::Colors(want));
         }
-        if let Some(size) = self.term.size {
+        if let Some(size) = self.measured_terminal_size().or(self.term.size) {
             if let Some(id) = self.term.tabs.get(index).map(|t| t.id) {
                 self.term.tab_sizes.insert(id, size);
             }
+            self.term.size = Some(size);
             self.term.send(Msg::Resize(size));
         }
         self.focus_terminal();
@@ -1856,7 +1937,7 @@ impl UiState {
     }
 
     pub(crate) fn start_terminal(&mut self) {
-        if self.term.restoring.is_some() {
+        if self.term.restoring.is_some() || self.should_defer_terminal_spawn() {
             return;
         }
         if !self.term.restore_tried
@@ -1941,7 +2022,9 @@ impl UiState {
             self.term.unrestored.extend(restored.reattach);
             return;
         };
-        let size = self.term.size.unwrap_or(Size {
+        let measured = self.measured_terminal_size();
+        let known_size = measured.or(self.term.size);
+        let size = known_size.unwrap_or(Size {
             cols: 80,
             rows: 24,
             cell_w: 8,
@@ -1989,6 +2072,9 @@ impl UiState {
                             },
                         );
                     }
+                    if let Some(sz) = known_size {
+                        self.term.tab_sizes.insert(id, sz);
+                    }
                     self.term.tabs.push(TermTab {
                         id,
                         session: Some(session),
@@ -2014,8 +2100,9 @@ impl UiState {
         }
         self.term.active_tab = 0;
         self.term.session = self.term.tabs[0].session.clone();
-        // The next layout gives the reattached shells the pane's real size.
-        self.term.size = None;
+        // Preserve the laid-out surface's measured size (rune only fires
+        // `on_layout` again if the element's rect moves or scale changes).
+        self.term.size = measured;
         self.term.sent = Some(colors);
         self.term.error = None;
     }
@@ -2100,15 +2187,29 @@ impl UiState {
         if self.term.fixture.is_some() || self.term.session.is_some() {
             return;
         }
+        if self.should_defer_terminal_spawn() {
+            if let Some(active) = self.term.tabs.get_mut(self.term.active_tab) {
+                if let Some(comp) = remote_computer {
+                    self.term.remote_tabs.insert(active.id, comp);
+                } else {
+                    self.term.remote_tabs.remove(&active.id);
+                }
+                active.cwd = cwd;
+            }
+            return;
+        }
         let Some(waker) = self.term.waker.clone() else {
             return;
         };
-        let size = self.term.size.unwrap_or(Size {
-            cols: 80,
-            rows: 24,
-            cell_w: 8,
-            cell_h: 17,
-        });
+        let size = self
+            .measured_terminal_size()
+            .or(self.term.size)
+            .unwrap_or(Size {
+                cols: 80,
+                rows: 24,
+                cell_w: 8,
+                cell_h: 17,
+            });
         let colors = self.term.want.get().unwrap_or_else(|| {
             colors(
                 &Kit::neutral(self.dark),
@@ -2125,12 +2226,14 @@ impl UiState {
         match started {
             Ok(session) => {
                 self.term.session = Some(session.clone());
+                self.term.size = Some(size);
                 if self.term.tabs.is_empty() {
                     let id = self.term.next_tab_id;
                     self.term.next_tab_id += 1;
                     if let Some(comp) = remote_computer {
                         self.term.remote_tabs.insert(id, comp);
                     }
+                    self.term.tab_sizes.insert(id, size);
                     self.term.tabs.push(TermTab {
                         id,
                         session: Some(session),
@@ -2143,7 +2246,10 @@ impl UiState {
                 } else if let Some(active) = self.term.tabs.get_mut(self.term.active_tab) {
                     if let Some(comp) = remote_computer {
                         self.term.remote_tabs.insert(active.id, comp);
+                    } else {
+                        self.term.remote_tabs.remove(&active.id);
                     }
+                    self.term.tab_sizes.insert(active.id, size);
                     active.session = Some(session);
                     active.cwd = cwd;
                 }
@@ -2156,12 +2262,13 @@ impl UiState {
 
     /// The grid was laid out at `[x, y, w, h]`: the shell's size follows.
     /// Hidden, the shell keeps the size it had.
-    fn terminal_layout(&mut self, rect: [f32; 4], scale: f32) {
-        let is_page = self.active_plugin_page.as_deref() == Some("terminal");
-        if (!self.term.open && !self.has_terminal_tile() && !is_page)
-            || rect[2] < 40.0
-            || rect[3] < 20.0
-        {
+    fn terminal_layout(&mut self, surface: TermSurfaceKey, rect: [f32; 4], scale: f32) {
+        let visible = match surface {
+            TermSurfaceKey::Page => self.active_plugin_page.as_deref() == Some("terminal"),
+            TermSurfaceKey::Tile(ti) => self.tiles.get(ti).is_some_and(|t| t.is_terminal()),
+            TermSurfaceKey::Drawer => self.term.open,
+        };
+        if !visible || rect[2] < 40.0 || rect[3] < 20.0 {
             return;
         }
         // Each tab keeps the size it was last given: after a switch, the grid
@@ -2173,27 +2280,29 @@ impl UiState {
             }
         }
         let m = metrics();
-        let size = if self.has_terminal_tile() || is_page {
-            tile_grid_size(rect, m, scale)
-        } else {
-            let settled = drawer_grid_size(
-                self.term.pane.width(),
-                self.cfg.appearance.split_gap(),
-                rect[3],
-                m,
-                scale,
-            );
-            let sliding = (self.term.pane.shown_width() - self.term.pane.width()).abs() > 1.0;
-            if sliding {
-                settled
-            } else {
-                let actual = tile_grid_size(rect, m, scale);
-                Size {
-                    cols: settled.cols.min(actual.cols),
-                    ..actual
+        let size = match surface {
+            TermSurfaceKey::Tile(_) | TermSurfaceKey::Page => tile_grid_size(rect, m, scale),
+            TermSurfaceKey::Drawer => {
+                let settled = drawer_grid_size(
+                    self.term.pane.width(),
+                    self.cfg.appearance.split_gap(),
+                    rect[3],
+                    m,
+                    scale,
+                );
+                let sliding = (self.term.pane.shown_width() - self.term.pane.width()).abs() > 1.0;
+                if sliding {
+                    settled
+                } else {
+                    let actual = tile_grid_size(rect, m, scale);
+                    Size {
+                        cols: settled.cols.min(actual.cols),
+                        ..actual
+                    }
                 }
             }
         };
+        self.term.surface_sizes.insert(surface, size);
         let frame_matches = self
             .term
             .frame
@@ -2216,15 +2325,24 @@ impl UiState {
     /// A terminal tile's grid was laid out. The live tile drives the active
     /// shell; any other tile sizes the background tab it shows, starting a
     /// shell for it first when it has none yet (a restored layout).
-    fn terminal_tile_layout(&mut self, tile_idx: Option<usize>, rect: [f32; 4], scale: f32) {
+    fn terminal_tile_layout(
+        &mut self,
+        surface: TermSurfaceKey,
+        tile_idx: Option<usize>,
+        rect: [f32; 4],
+        scale: f32,
+    ) {
         let Some(ti) = tile_idx.filter(|ti| self.tile_of_terminal() != Some(*ti)) else {
-            self.terminal_layout(rect, scale);
+            self.terminal_layout(surface, rect, scale);
             return;
         };
         if rect[2] < 40.0 || rect[3] < 20.0 {
             return;
         }
         let size = tile_grid_size(rect, metrics(), scale);
+        self.term
+            .surface_sizes
+            .insert(TermSurfaceKey::Tile(ti), size);
         // A scene's fixture paints every tile's shell (no real processes).
         if let Some(fixture) = self.term.fixture {
             let (Some(tab), Some(colors)) = (self.tile_terminal_tab(ti), self.term.want.get())
@@ -2308,6 +2426,15 @@ impl UiState {
             }
         } else if self.term.session.is_some() {
             self.term.send(Msg::Resize(size));
+        } else if self.term.restoring.is_some() {
+            // Wait for restore to complete; `self.term.size` and `surface_sizes`
+            // already hold the measured dimensions for `finish_restore`.
+        } else if let Some(active) = self.term.tabs.get(self.term.active_tab) {
+            if active.session.is_none() {
+                let remote = self.term.remote_tabs.get(&active.id).cloned();
+                let cwd = active.cwd.clone();
+                self.start_terminal_on(remote, cwd);
+            }
         } else {
             self.start_terminal();
         }
@@ -2340,6 +2467,27 @@ impl UiState {
         } else if let Some(left) = self.term.resize.wait(now) {
             tx.wake_after(std::time::Duration::from_secs_f64(left));
         }
+        if !dragging && self.term.resize.pending.is_none() {
+            if let Some(measured) = self.measured_terminal_size() {
+                if self.term.session.is_none()
+                    && self.term.restoring.is_none()
+                    && self.term.fixture.is_none()
+                    && self.term.error.is_none()
+                    && self.term.waker.is_some()
+                {
+                    self.resize_terminal(measured);
+                    changed = true;
+                } else if self.term.session.is_some() {
+                    let active_tab_id = self.term.tabs.get(self.term.active_tab).map(|t| t.id);
+                    let tab_size_matches = active_tab_id
+                        .is_none_or(|id| self.term.tab_sizes.get(&id) == Some(&measured));
+                    if self.term.size != Some(measured) || !tab_size_matches {
+                        self.resize_terminal(measured);
+                        changed = true;
+                    }
+                }
+            }
+        }
         if let Some(want) = self.term.want.get() {
             if self.term.sent.is_none_or(|sent| sent != want) {
                 self.term.sent = Some(want);
@@ -2369,22 +2517,44 @@ impl UiState {
                 }
             }
         }
+        let gate_pending = self.term.waker.is_some() && self.active_terminal_surface().is_some();
+        let active_target = self.measured_terminal_size();
         if let Some(frame) = self.term.session.as_ref().and_then(Session::take_frame) {
+            let dispatch_pending = !gate_pending
+                || active_target.is_some_and(|sz| frame.cols == sz.cols && frame.rows == sz.rows);
             self.term.frame = Some(frame.clone());
             if let Some(active) = self.term.tabs.get_mut(self.term.active_tab) {
-                active.accept_frame(frame);
+                active.accept_frame(frame, dispatch_pending);
             }
             changed = true;
+        }
+        if let Some(active) = self.term.tabs.get_mut(self.term.active_tab) {
+            let ready = active.frame.as_ref().is_some_and(|f| {
+                !gate_pending
+                    || active_target.is_some_and(|sz| f.cols == sz.cols && f.rows == sz.rows)
+            });
+            if active.pending_command.is_some() && ready {
+                active.dispatch_pending_command();
+            }
         }
         let shown: Vec<usize> = (0..self.tiles.len())
             .filter_map(|i| self.tile_terminal_tab(i))
             .collect();
         for (i, tab) in self.term.tabs.iter_mut().enumerate() {
             if i != self.term.active_tab {
+                let target = self.term.tab_sizes.get(&tab.id).copied();
                 if let Some(frame) = tab.session.as_ref().and_then(Session::take_frame) {
-                    tab.accept_frame(frame);
+                    let dispatch_pending = !gate_pending
+                        || target.is_some_and(|sz| frame.cols == sz.cols && frame.rows == sz.rows);
+                    tab.accept_frame(frame, dispatch_pending);
                     // Another tile shows this tab: redraw it.
                     changed |= shown.contains(&i);
+                }
+                let ready = tab.frame.as_ref().is_some_and(|f| {
+                    !gate_pending || target.is_some_and(|sz| f.cols == sz.cols && f.rows == sz.rows)
+                });
+                if tab.pending_command.is_some() && ready {
+                    tab.dispatch_pending_command();
                 }
             }
         }
@@ -3035,10 +3205,12 @@ pub fn tile_body(s: &UiState, k: &Kit, scheme: ColorScheme, scale: f32, layer: &
     tile_body_for(s, k, scheme, scale, layer, None)
 }
 
-/// How one grid is shown: in which tile, whether it is the live shell (the
-/// one with the keyboard sink), and the suffix that keeps its keys unique.
+/// How one grid is shown: which surface owns its measured size, in which tile,
+/// whether it is the live shell (the one with the keyboard sink), and the
+/// suffix that keeps its keys unique.
 #[derive(Clone, Copy)]
 struct GridView<'a> {
+    surface: TermSurfaceKey,
     tile_idx: Option<usize>,
     live: bool,
     sfx: &'a str,
@@ -3046,9 +3218,10 @@ struct GridView<'a> {
 }
 
 impl GridView<'static> {
-    /// The bottom panel's single grid (or a lone terminal tile): live.
+    /// The drawer panel's single grid: live.
     fn panel(ended: bool) -> Self {
         Self {
+            surface: TermSurfaceKey::Drawer,
             tile_idx: None,
             live: true,
             sfx: "",
@@ -3221,6 +3394,23 @@ pub fn tile_body_only(
     layer: &mut Vec<El>,
     tile_idx: Option<usize>,
 ) -> El {
+    let surface = match tile_idx {
+        Some(i) => TermSurfaceKey::Tile(i),
+        None if s.active_plugin_page.as_deref() == Some("terminal") => TermSurfaceKey::Page,
+        None => TermSurfaceKey::Drawer,
+    };
+    tile_body_only_on(s, k, scheme, scale, layer, surface, tile_idx)
+}
+
+fn tile_body_only_on(
+    s: &UiState,
+    k: &Kit,
+    scheme: ColorScheme,
+    scale: f32,
+    layer: &mut Vec<El>,
+    surface: TermSurfaceKey,
+    tile_idx: Option<usize>,
+) -> El {
     let language = s.cfg.general.language;
     let colors = colors(k, scheme);
     s.term.want.set(Some(colors));
@@ -3259,6 +3449,7 @@ pub fn tile_body_only(
             .and_then(Session::ended)
     };
     let view = GridView {
+        surface,
         tile_idx,
         live,
         sfx: &sfx,
@@ -3321,6 +3512,25 @@ pub fn tile_body_with_controls(
     tile_idx: Option<usize>,
     controls: Option<El>,
 ) -> El {
+    let surface = match tile_idx {
+        Some(i) => TermSurfaceKey::Tile(i),
+        None if s.active_plugin_page.as_deref() == Some("terminal") => TermSurfaceKey::Page,
+        None => TermSurfaceKey::Drawer,
+    };
+    tile_body_with_controls_on(s, k, scheme, scale, layer, surface, tile_idx, controls)
+}
+
+#[allow(clippy::too_many_arguments)]
+pub fn tile_body_with_controls_on(
+    s: &UiState,
+    k: &Kit,
+    scheme: ColorScheme,
+    scale: f32,
+    layer: &mut Vec<El>,
+    surface: TermSurfaceKey,
+    tile_idx: Option<usize>,
+    controls: Option<El>,
+) -> El {
     let first = tile_idx.is_none_or(|i| !s.tiles.iter().take(i).any(|t| t.is_terminal()));
     let sfx = match tile_idx {
         Some(i) if !first => format!("-{i}"),
@@ -3355,7 +3565,9 @@ pub fn tile_body_with_controls(
         .preserve_focus_on_press(true)
         .child(subheader)
         .child(el().w_full().h(1.0).fill(k.alpha(k.c.border_weak, 0.25)))
-        .child(tile_body_only(s, k, scheme, scale, layer, tile_idx))
+        .child(tile_body_only_on(
+            s, k, scheme, scale, layer, surface, tile_idx,
+        ))
 }
 
 fn terminal_search_bar(s: &UiState, k: &Kit) -> El {
@@ -3678,6 +3890,7 @@ fn grid(
     view: GridView<'_>,
 ) -> El {
     let GridView {
+        surface,
         tile_idx,
         live,
         sfx,
@@ -3697,7 +3910,7 @@ fn grid(
         } else {
             rune::Cursor::Text
         })
-        .on_layout(move |s: &mut UiState, r| s.terminal_tile_layout(tile_idx, r, scale))
+        .on_layout(move |s: &mut UiState, r| s.terminal_tile_layout(surface, tile_idx, r, scale))
         .on_drop_files(move |s: &mut UiState, files, tx: &mut Tx| {
             s.focus_terminal_tile_tx(tile_idx, tx);
             paste_terminal_files(s, files);
@@ -5680,5 +5893,506 @@ mod tests {
 
         let sock = nvim_unique_socket(std::path::Path::new("/tmp/project"));
         assert!(sock.contains("muqun-nvim"));
+    }
+
+    struct MockPtyGateway {
+        url: String,
+        opens: std::sync::mpsc::Receiver<(Option<String>, u16, u16)>,
+        inputs: std::sync::mpsc::Receiver<String>,
+        stop: std::sync::Arc<std::sync::atomic::AtomicBool>,
+    }
+
+    impl MockPtyGateway {
+        fn start() -> Self {
+            use base64::Engine as _;
+            use futures::{SinkExt as _, StreamExt as _};
+            use serde_json::{json, Value};
+            use tokio::io::{AsyncReadExt, AsyncWriteExt};
+            use tokio_tungstenite::tungstenite::Message;
+
+            let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+            let (open_tx, open_rx) = std::sync::mpsc::channel();
+            let (input_tx, input_rx) = std::sync::mpsc::channel();
+            let stop = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+            let stop_flag = stop.clone();
+
+            std::thread::spawn(move || {
+                let rt = tokio::runtime::Builder::new_current_thread()
+                    .enable_all()
+                    .build()
+                    .unwrap();
+                rt.block_on(async move {
+                    let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                    addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                    let next_id = std::sync::Arc::new(std::sync::atomic::AtomicU64::new(1));
+                    while !stop_flag.load(std::sync::atomic::Ordering::Relaxed) {
+                        let accepted = tokio::time::timeout(
+                            std::time::Duration::from_millis(100),
+                            listener.accept(),
+                        )
+                        .await;
+                        let Ok(Ok((mut stream, _))) = accepted else {
+                            continue;
+                        };
+                        let open_tx = open_tx.clone();
+                        let input_tx = input_tx.clone();
+                        let next_id = next_id.clone();
+                        tokio::spawn(async move {
+                            let mut peek = [0u8; 256];
+                            let Ok(n) = stream.peek(&mut peek).await else {
+                                return;
+                            };
+                            let head = String::from_utf8_lossy(&peek[..n]);
+                            if head.starts_with("GET /api/meta") {
+                                let mut drain = [0u8; 1024];
+                                let _ = stream.read(&mut drain).await;
+                                let body =
+                                    r#"{"api_capabilities":["remote_pty_v1","pty_kept_v1"]}"#;
+                                let resp = format!(
+                                    "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                                    body.len(),
+                                    body
+                                );
+                                let _ = stream.write_all(resp.as_bytes()).await;
+                                let _ = stream.shutdown().await;
+                                return;
+                            }
+                            let Ok(mut ws) = tokio_tungstenite::accept_async(stream).await else {
+                                return;
+                            };
+                            let _ = ws
+                                .send(Message::text(
+                                    json!({"t": "hello", "connection_id": "mock-cid", "protocol": 1})
+                                        .to_string(),
+                                ))
+                                .await;
+                            let Some(Ok(Message::Text(first))) = ws.next().await else {
+                                return;
+                            };
+                            let Ok(open_val) = serde_json::from_str::<Value>(&first) else {
+                                return;
+                            };
+                            if open_val["t"] != "open" {
+                                return;
+                            }
+                            let tid = open_val["terminal_id"]
+                                .as_str()
+                                .map(str::to_owned)
+                                .unwrap_or_else(|| {
+                                    format!(
+                                        "mock-t{}",
+                                        next_id.fetch_add(1, std::sync::atomic::Ordering::Relaxed)
+                                    )
+                                });
+                            let cols = open_val["cols"].as_u64().unwrap_or(0) as u16;
+                            let rows = open_val["rows"].as_u64().unwrap_or(0) as u16;
+                            let _ = open_tx.send((
+                                open_val["terminal_id"].as_str().map(str::to_owned),
+                                cols,
+                                rows,
+                            ));
+                            let _ = ws
+                                .send(Message::text(
+                                    json!({
+                                        "t": "opened",
+                                        "cwd": open_val["cwd"],
+                                        "terminal_id": tid,
+                                        "persistent": true,
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            let _ = ws
+                                .send(Message::text(
+                                    json!({
+                                        "t": "output",
+                                        "data": base64::engine::general_purpose::STANDARD
+                                            .encode(b"MOCK_READY$ "),
+                                    })
+                                    .to_string(),
+                                ))
+                                .await;
+                            while let Some(Ok(Message::Text(text))) = ws.next().await {
+                                let Ok(msg) = serde_json::from_str::<Value>(&text) else {
+                                    continue;
+                                };
+                                match msg["t"].as_str() {
+                                    Some("input") => {
+                                        if let Some(raw) = msg["data"].as_str().and_then(|d| {
+                                            base64::engine::general_purpose::STANDARD
+                                                .decode(d)
+                                                .ok()
+                                        }) {
+                                            let _ = input_tx
+                                                .send(String::from_utf8_lossy(&raw).into_owned());
+                                        }
+                                    }
+                                    Some("close") => break,
+                                    _ => {}
+                                }
+                            }
+                        });
+                    }
+                });
+            });
+
+            let addr = addr_rx
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            Self {
+                url: format!("http://{addr}"),
+                opens: open_rx,
+                inputs: input_rx,
+                stop,
+            }
+        }
+
+        fn credentials(&self) -> Credentials {
+            gateway_pty::fixed(crate::hub::LocalGateway {
+                url: self.url.clone(),
+                token: "mock-token".into(),
+                device_id: None,
+                transport_key: None,
+            })
+        }
+    }
+
+    impl Drop for MockPtyGateway {
+        fn drop(&mut self) {
+            self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        }
+    }
+
+    #[test]
+    fn finish_restore_preserves_measured_layout_size_for_subsequent_tabs_and_files() {
+        let mock = MockPtyGateway::start();
+        let (tx, _rx) = commands::channel();
+        let mut state = UiState::new(tx);
+        state.mode = super::super::Mode::Session;
+        state.term.waker = Some(std::sync::Arc::new(|| {}));
+        state.term.gateway = mock.credentials();
+        state.term.restore_tried = true;
+        // Simulate an in-flight restore while the drawer lays out on Frame 1.
+        let slot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        state.term.restoring = Some(slot.clone());
+        state.term.pane = state.term.pane.with_width(920.0);
+        state.open_terminal();
+
+        let mut rt = Runtime::new(
+            state,
+            super::super::view,
+            (1600.0, 960.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.5);
+
+        let measured = rt
+            .state
+            .measured_terminal_size()
+            .expect("terminal-grid layout must record Drawer surface size");
+        assert!(
+            measured.cols > 90 && measured.rows > 30,
+            "expected laid-out grid larger than 80x24, got {measured:?}"
+        );
+
+        // Deliver the restored tab result without resizing or moving the window.
+        *slot.lock().unwrap() = Some(Restored {
+            reattach: vec![KeptTab {
+                terminal_id: "t-restored-1".into(),
+                computer: None,
+                cwd: PathBuf::from("/tmp"),
+                title: Some("shell".into()),
+                editor_workspace: None,
+                editor_kind: None,
+                editor_ipc: None,
+            }],
+            keep: Vec::new(),
+        });
+        let mut poll_tx = Tx::default();
+        rt.state.poll_terminal(0.6, &mut poll_tx);
+
+        assert_eq!(
+            rt.state.term.size,
+            Some(measured),
+            "finish_restore must preserve the laid-out surface size instead of clearing to None"
+        );
+        let (tid, cols, rows) = mock
+            .opens
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(tid.as_deref(), Some("t-restored-1"));
+        assert_eq!((cols, rows), (measured.cols, measured.rows));
+
+        // Frame without moving the window: on_layout will NOT fire again, yet
+        // new tabs and open_file_in_terminal must still spawn at `measured`.
+        rt.frame(0.7);
+        rt.state.term_new_tab();
+        let (tid2, cols2, rows2) = mock
+            .opens
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(tid2, None);
+        assert_eq!(
+            (cols2, rows2),
+            (measured.cols, measured.rows),
+            "new tab after finish_restore must use measured size, not 80x24"
+        );
+
+        rt.state
+            .open_file_in_terminal(std::path::Path::new("/tmp/after_restore.rs"), "nvim");
+        let (tid3, cols3, rows3) = mock
+            .opens
+            .recv_timeout(std::time::Duration::from_secs(5))
+            .unwrap();
+        assert_eq!(tid3, None);
+        assert_eq!(
+            (cols3, rows3),
+            (measured.cols, measured.rows),
+            "open_file_in_terminal after finish_restore must use measured size, not 80x24"
+        );
+    }
+
+    #[test]
+    fn open_file_in_terminal_defers_spawn_until_layout_and_gates_command_until_matching_frame() {
+        for mode in [
+            crate::config::TerminalOpenMode::Split,
+            crate::config::TerminalOpenMode::Docked,
+        ] {
+            let mock = MockPtyGateway::start();
+            let (tx, _rx) = commands::channel();
+            let mut state = UiState::new(tx);
+            state.mode = super::super::Mode::Session;
+            state.selected = Some("sess-1".into());
+            state.cfg.ui.terminal_open_mode = mode;
+            state.term.waker = Some(std::sync::Arc::new(|| {}));
+            state.term.gateway = mock.credentials();
+            state.term.restore_tried = true;
+            state.term.pane = state.term.pane.with_width(760.0);
+
+            let file_path = std::path::Path::new("/tmp/deferred_editor_target.rs");
+            state.open_file_in_terminal(file_path, "nvim");
+
+            assert_eq!(state.term.tabs.len(), 1);
+            assert!(
+                state.term.tabs[0].pending_command.is_some(),
+                "{mode:?}: editor command must stay queued"
+            );
+            assert!(
+                state.term.session.is_none() && state.term.tabs[0].session.is_none(),
+                "{mode:?}: PTY spawn must be deferred until the surface is measured by layout"
+            );
+            assert!(
+                mock.opens.try_recv().is_err(),
+                "{mode:?}: no 80x24 open frame may be sent before layout"
+            );
+
+            let mut rt = Runtime::new(
+                state,
+                super::super::view,
+                (1600.0, 960.0),
+                Env::new(true, 1.0),
+            );
+            rt.frame(0.0);
+            rt.frame(0.5);
+
+            let surface = rt
+                .state
+                .active_terminal_surface()
+                .expect("terminal surface must be active");
+            let measured = rt
+                .state
+                .measured_terminal_size()
+                .expect("layout must measure the newly opened surface");
+            assert!(
+                measured.cols != 80 || measured.rows != 24,
+                "{mode:?}: expected non-80x24 laid-out grid, got {measured:?}"
+            );
+            assert!(
+                rt.state.term.session.is_some(),
+                "{mode:?}: deferred PTY must spawn once layout measures the surface"
+            );
+
+            let (_tid, cols, rows) = mock
+                .opens
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert_eq!(
+                (cols, rows),
+                (measured.cols, measured.rows),
+                "{mode:?}: deferred PTY must open at measured grid dimensions"
+            );
+
+            // Wait for the session to produce its initial frame at `measured`.
+            let deadline = std::time::Instant::now() + std::time::Duration::from_secs(5);
+            while std::time::Instant::now() < deadline {
+                if rt
+                    .state
+                    .term
+                    .session
+                    .as_ref()
+                    .and_then(|s| s.dump_plain_text())
+                    .is_some_and(|text| text.contains("MOCK_READY$"))
+                {
+                    break;
+                }
+                std::thread::sleep(std::time::Duration::from_millis(20));
+            }
+
+            // Temporarily expect a different surface size: polling the `measured`-sized
+            // frame must NOT dispatch `pending_command` yet because dimensions do not match.
+            let mismatch = Size {
+                cols: measured.cols + 10,
+                rows: measured.rows,
+                ..measured
+            };
+            rt.state.term.surface_sizes.insert(surface, mismatch);
+            rt.state.term.size = Some(mismatch);
+            if let Some(id) = rt.state.term.tabs.first().map(|t| t.id) {
+                rt.state.term.tab_sizes.insert(id, mismatch);
+            }
+            let mut poll_tx = Tx::default();
+            rt.state.poll_terminal(0.6, &mut poll_tx);
+            assert!(
+                rt.state.term.tabs[0].pending_command.is_some(),
+                "{mode:?}: pending_command must stay gated while frame size mismatches measured target"
+            );
+            assert!(
+                mock.inputs.try_recv().is_err(),
+                "{mode:?}: gated pending_command must not be sent before frame matches target size"
+            );
+
+            // Once target surface size matches the received frame, polling dispatches `nvim`.
+            rt.state.term.surface_sizes.insert(surface, measured);
+            rt.state.term.size = Some(measured);
+            if let Some(id) = rt.state.term.tabs.first().map(|t| t.id) {
+                rt.state.term.tab_sizes.insert(id, measured);
+            }
+            rt.state.poll_terminal(0.7, &mut poll_tx);
+            assert!(
+                rt.state.term.tabs[0].pending_command.is_none(),
+                "{mode:?}: pending_command must dispatch once frame matches measured grid size"
+            );
+            let sent = mock
+                .inputs
+                .recv_timeout(std::time::Duration::from_secs(5))
+                .unwrap();
+            assert!(
+                sent.contains("nvim --listen ") && sent.contains("/tmp/deferred_editor_target.rs"),
+                "{mode:?}: unexpected dispatched command: {sent:?}"
+            );
+        }
+    }
+
+    #[test]
+    fn two_split_terminal_tiles_keep_independent_surface_sizes_across_focus_switches() {
+        let (tx, _rx) = commands::channel();
+        let mut state = UiState::new(tx);
+        state.mode = super::super::Mode::Session;
+        state.term.tabs.push(TermTab {
+            id: 1,
+            session: None,
+            frame: None,
+            cwd: PathBuf::from("/tmp/a"),
+            title: Some("wide".into()),
+            pending_command: None,
+        });
+        state.term.tabs.push(TermTab {
+            id: 2,
+            session: None,
+            frame: None,
+            cwd: PathBuf::from("/tmp/b"),
+            title: Some("narrow".into()),
+            pending_command: None,
+        });
+        state.term.next_tab_id = 3;
+        state.term.active_tab = 0;
+
+        let mut wide = super::super::Tile::empty();
+        wide.set_terminal_tab(0);
+        let mut narrow = super::super::Tile::empty();
+        narrow.set_terminal_tab(1);
+        state.tiles = vec![wide, narrow];
+        state.tile_tree = crate::config::TileNode::Split {
+            across: true,
+            ratio: 0.72,
+            a: Box::new(crate::config::TileNode::Leaf(0)),
+            b: Box::new(crate::config::TileNode::Leaf(1)),
+        };
+        state.focus = 0;
+
+        let mut rt = Runtime::new(
+            state,
+            super::super::view,
+            (1600.0, 960.0),
+            Env::new(true, 1.0),
+        );
+        rt.frame(0.0);
+        rt.frame(0.1);
+
+        let size0 = rt
+            .state
+            .term
+            .surface_sizes
+            .get(&TermSurfaceKey::Tile(0))
+            .copied()
+            .expect("wide tile 0 must record its own measured size");
+        let size1 = rt
+            .state
+            .term
+            .surface_sizes
+            .get(&TermSurfaceKey::Tile(1))
+            .copied()
+            .expect("narrow tile 1 must record its own measured size");
+        assert!(
+            size0.cols > size1.cols + 20,
+            "expected tile 0 ({size0:?}) to be much wider than tile 1 ({size1:?})"
+        );
+        assert_eq!(
+            rt.state.active_terminal_surface(),
+            Some(TermSurfaceKey::Tile(0))
+        );
+        assert_eq!(rt.state.measured_terminal_size(), Some(size0));
+
+        // Focus moves to narrow tile 1: both tiles retain their own measured sizes.
+        rt.state.focus_tile(1);
+        rt.frame(0.2);
+        assert_eq!(
+            rt.state.active_terminal_surface(),
+            Some(TermSurfaceKey::Tile(1))
+        );
+        assert_eq!(rt.state.measured_terminal_size(), Some(size1));
+        assert_eq!(
+            rt.state.term.surface_sizes.get(&TermSurfaceKey::Tile(0)),
+            Some(&size0)
+        );
+        assert_eq!(
+            rt.state.term.surface_sizes.get(&TermSurfaceKey::Tile(1)),
+            Some(&size1)
+        );
+
+        // Focus moves back to wide tile 0: its measured size is still intact.
+        rt.state.focus_tile(0);
+        rt.frame(0.3);
+        assert_eq!(
+            rt.state.active_terminal_surface(),
+            Some(TermSurfaceKey::Tile(0))
+        );
+        assert_eq!(rt.state.measured_terminal_size(), Some(size0));
+        assert_eq!(
+            rt.state.term.surface_sizes.get(&TermSurfaceKey::Tile(1)),
+            Some(&size1)
+        );
+
+        // Closing tile 0 drops all stale Tile(_) sizes when collapsing out of split mode.
+        rt.state.close_tile(0);
+        assert!(
+            !rt.state
+                .term
+                .surface_sizes
+                .keys()
+                .any(|k| matches!(k, TermSurfaceKey::Tile(_))),
+            "collapsing out of split mode must clear stale Tile surface sizes"
+        );
     }
 }

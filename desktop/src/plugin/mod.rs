@@ -694,8 +694,12 @@ impl DesktopPlugin for TerminalPlugin {
             ctx.surface,
             layer,
         ));
-        Some(terminal_panel::tile_body_with_controls(
-            ctx.s, ctx.k, scheme, ctx.scale, layer, None, controls,
+        let surface = match ctx.surface {
+            PluginSlot::Page => terminal_panel::TermSurfaceKey::Page,
+            _ => terminal_panel::TermSurfaceKey::Drawer,
+        };
+        Some(terminal_panel::tile_body_with_controls_on(
+            ctx.s, ctx.k, scheme, ctx.scale, layer, surface, None, controls,
         ))
     }
 

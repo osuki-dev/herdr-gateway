@@ -9,6 +9,7 @@
 //! scrollback come back. A gateway's `error` frame ends the terminal with its
 //! code; a lost socket is never a clean exit.
 
+use std::collections::VecDeque;
 use std::path::PathBuf;
 use std::sync::{mpsc, Arc, Mutex};
 use std::time::Duration;
@@ -299,6 +300,9 @@ struct Driver<'a> {
     shared: Arc<Shared>,
     id: Option<String>,
     size: Size,
+    /// Input bytes received before `opened` completes, flushed right after
+    /// any pending resize once `pump` begins.
+    pending_inputs: VecDeque<Vec<u8>>,
     /// Whether the terminal is (to be) a kept one; decided once per new
     /// terminal from the capabilities.
     kept: Option<bool>,
@@ -313,6 +317,7 @@ impl<'a> Driver<'a> {
         *shared.terminal_id.lock().unwrap() = id.clone();
         Self {
             size: spec.size,
+            pending_inputs: VecDeque::new(),
             kept: id.is_some().then_some(true),
             id,
             spec,
@@ -477,18 +482,33 @@ impl<'a> Driver<'a> {
             }
         }
         let mut link = Link { socket, codec };
+        // Drain any resize/input/close queued while `/api/meta` and the WS
+        // handshake ran so `open` carries the latest grid size immediately.
+        while let Ok(cmd) = out.try_recv() {
+            match cmd {
+                Out::Resize(size) => self.size = size,
+                Out::Input(bytes) => self.pending_inputs.push_back(bytes),
+                Out::Close { kill } => {
+                    if kill {
+                        self.kill_over_http().await;
+                    }
+                    return Attempt::Closed;
+                }
+            }
+        }
+        let open_size = self.size;
         let open = open_frame(
             self.id.as_deref(),
             self.kept == Some(true),
             &self.spec.cwd,
-            self.size,
+            open_size,
             self.spec.label.as_deref(),
         );
         if link.send(&open).await.is_err() {
             return Attempt::Unreachable("Gateway closed the terminal socket".into());
         }
         let creating = self.id.is_none() && self.kept == Some(true);
-        match self.await_opened(&mut link, creating).await {
+        match self.await_opened(&mut link, creating, open_size).await {
             Ok(()) => {}
             Err(attempt) => return attempt,
         }
@@ -499,7 +519,12 @@ impl<'a> Driver<'a> {
 
     /// Up to and including `opened`. Output before it is held so a
     /// reattach repaints into a fresh screen.
-    async fn await_opened(&mut self, link: &mut Link, creating: bool) -> Result<(), Attempt> {
+    async fn await_opened(
+        &mut self,
+        link: &mut Link,
+        creating: bool,
+        open_size: Size,
+    ) -> Result<(), Attempt> {
         let lost = |why: &str| {
             if creating {
                 Attempt::Ambiguous
@@ -519,6 +544,7 @@ impl<'a> Driver<'a> {
             match frame["t"].as_str() {
                 Some("opened") => {
                     let named = frame["terminal_id"].as_str().map(str::to_owned);
+                    let mut reattached = false;
                     if let Some(want) = self.id.as_deref() {
                         if named.as_deref() != Some(want) {
                             // An older gateway ignores `terminal_id` and
@@ -531,7 +557,8 @@ impl<'a> Driver<'a> {
                                 ),
                             });
                         }
-                        let _ = self.to.tx.send(Msg::Reset);
+                        let _ = self.to.tx.send(Msg::Reset(open_size));
+                        reattached = true;
                     } else if creating {
                         match named {
                             Some(id) => {
@@ -549,6 +576,9 @@ impl<'a> Driver<'a> {
                     }
                     for bytes in early {
                         self.to.bytes(bytes);
+                    }
+                    if reattached {
+                        let _ = self.to.tx.send(Msg::FinishReattach);
                     }
                     return Ok(());
                 }
@@ -579,31 +609,94 @@ impl<'a> Driver<'a> {
         }
     }
 
+    async fn flush_outbound(
+        &mut self,
+        link: &mut Link,
+        out: &mut UnboundedReceiver<Out>,
+        first: Option<Out>,
+    ) -> Option<Attempt> {
+        let mut latest_resize: Option<Size> = None;
+        let handle = |cmd: Out,
+                      size_slot: &mut Option<Size>,
+                      pending_inputs: &mut VecDeque<Vec<u8>>,
+                      cur_size: &mut Size|
+         -> Option<bool> {
+            match cmd {
+                Out::Resize(size) => {
+                    *cur_size = size;
+                    *size_slot = Some(size);
+                    None
+                }
+                Out::Input(bytes) => {
+                    pending_inputs.push_back(bytes);
+                    None
+                }
+                Out::Close { kill } => Some(kill),
+            }
+        };
+        if let Some(cmd) = first {
+            if let Some(kill) = handle(
+                cmd,
+                &mut latest_resize,
+                &mut self.pending_inputs,
+                &mut self.size,
+            ) {
+                link.close(kill).await;
+                return Some(Attempt::Closed);
+            }
+        }
+        while let Ok(cmd) = out.try_recv() {
+            if let Some(kill) = handle(
+                cmd,
+                &mut latest_resize,
+                &mut self.pending_inputs,
+                &mut self.size,
+            ) {
+                link.close(kill).await;
+                return Some(Attempt::Closed);
+            }
+        }
+        // Always send coalesced resize BEFORE any queued input so programs
+        // launched by input (e.g. nvim) inherit the latest PTY dimensions.
+        if let Some(size) = latest_resize {
+            let ws = super::session::winsize(size);
+            let frame = json!({
+                "t": "resize",
+                "cols": ws.cols,
+                "rows": ws.rows,
+                "px_w": ws.px_w,
+                "px_h": ws.px_h,
+            });
+            if link.send(&frame).await.is_err() {
+                return Some(Attempt::Lost("The connection to Gateway was lost".into()));
+            }
+        }
+        while let Some(bytes) = self.pending_inputs.pop_front() {
+            let frame = json!({
+                "t": "input",
+                "data": base64::engine::general_purpose::STANDARD.encode(bytes),
+            });
+            if link.send(&frame).await.is_err() {
+                return Some(Attempt::Lost("The connection to Gateway was lost".into()));
+            }
+        }
+        None
+    }
+
     async fn pump(&mut self, link: &mut Link, out: &mut UnboundedReceiver<Out>) -> Attempt {
+        if let Some(ended) = self.flush_outbound(link, out, None).await {
+            return ended;
+        }
         loop {
             tokio::select! {
+                biased;
                 cmd = out.recv() => {
-                    let frame = match cmd {
-                        Some(Out::Input(bytes)) => json!({
-                            "t": "input",
-                            "data": base64::engine::general_purpose::STANDARD.encode(bytes),
-                        }),
-                        Some(Out::Resize(size)) => {
-                            self.size = size;
-                            let ws = super::session::winsize(size);
-                            json!({"t": "resize", "cols": ws.cols, "rows": ws.rows, "px_w": ws.px_w, "px_h": ws.px_h})
-                        }
-                        Some(Out::Close { kill }) => {
-                            link.close(kill).await;
-                            return Attempt::Closed;
-                        }
-                        None => {
-                            link.close(false).await;
-                            return Attempt::Closed;
-                        }
+                    let Some(cmd) = cmd else {
+                        link.close(false).await;
+                        return Attempt::Closed;
                     };
-                    if link.send(&frame).await.is_err() {
-                        return Attempt::Lost("The connection to Gateway was lost".into());
+                    if let Some(ended) = self.flush_outbound(link, out, Some(cmd)).await {
+                        return ended;
                     }
                 }
                 frame = link.recv() => {

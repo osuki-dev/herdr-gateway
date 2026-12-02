@@ -70,8 +70,12 @@ pub enum Msg {
     Eof,
     /// The shell ended.
     Exited(Exit),
-    /// A fresh screen: a reattach repaints the terminal from Gateway.
-    Reset,
+    /// A fresh screen at the exact `Size` sent in `open_frame`: a reattach
+    /// repaints the terminal from Gateway at those dimensions.
+    Reset(Size),
+    /// Marks the end of early reattach bytes so the emulator can resize to
+    /// any newer `target_size` received while `await_opened` was in flight.
+    FinishReattach,
     /// The terminal ended otherwise than by its shell's exit.
     End(Ended),
     /// The panel closed: detach (the terminal keeps running) and stop.
@@ -367,7 +371,7 @@ impl Session {
                                     how = Some(Ended::Shell(exit));
                                     until = Instant::now() + LAST_WORDS;
                                 }
-                                Msg::Reset => {}
+                                Msg::Reset(_) | Msg::FinishReattach => {}
                                 Msg::End(end) => {
                                     how = Some(end);
                                     until = Instant::now() + LAST_WORDS;
@@ -472,6 +476,7 @@ fn emulate_gateway(
             return;
         }
     };
+    let mut target_size = size;
     let mut colors = colors;
     let mut last = Instant::now() - FRAME_GAP;
     let mut pending = false;
@@ -512,6 +517,7 @@ fn emulate_gateway(
                 Msg::Mouse(m) => log(engine.mouse(m)),
                 Msg::Wheel { lines, x, y, mods } => log(engine.wheel(lines, x, y, mods)),
                 Msg::Resize(s) => {
+                    target_size = s;
                     if engine.size() != s {
                         log(engine.resize(s));
                         let _ = out.send(Out::Resize(s));
@@ -527,14 +533,20 @@ fn emulate_gateway(
                 Msg::DumpText(resp) => {
                     let _ = resp.send(engine.dump_plain_text().unwrap_or_default());
                 }
-                Msg::Reset => match Engine::new(engine.size(), colors) {
-                    // Whatever the screen showed is repainted by the reattach.
+                Msg::Reset(open_size) => match Engine::new(open_size, colors) {
+                    // Whatever the screen showed is repainted by the reattach
+                    // at the exact dimensions Gateway formatted it for.
                     Ok(fresh) => engine = fresh,
                     Err(err) => {
                         tracing::warn!("terminal: could not reset the emulator: {err}");
                         finished = Some(Ended::Broken);
                     }
                 },
+                Msg::FinishReattach => {
+                    if engine.size() != target_size {
+                        log(engine.resize(target_size));
+                    }
+                }
                 #[cfg(all(test, unix))]
                 Msg::Eof => {}
                 Msg::Exited(exit) => finished = Some(Ended::Shell(exit)),
@@ -873,6 +885,466 @@ mod tests {
         assert!(
             rendered.contains("NVIM_OPENED_OK"),
             "expected NVIM_OPENED_OK in final rendered frame, got: {rendered:?}"
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn gateway_reattach_applies_resize_during_handshake_without_80x24_wrapping() {
+        use base64::Engine as _;
+        use futures::{SinkExt as _, StreamExt as _};
+        use muqun_gateway::connectivity::transport;
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let material = [0x6bu8; 32];
+        let transport_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(material);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (ws_connected_tx, ws_connected_rx) = std::sync::mpsc::channel();
+        let (release_hello_tx, release_hello_rx) = std::sync::mpsc::channel();
+        let (open_dims_tx, open_dims_rx) = std::sync::mpsc::channel();
+        let wide_line = format!("WIDE_{}_TAIL", "A".repeat(110));
+        let wide_line_server = wide_line.clone();
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+
+                let mut captured_nonce = None;
+                let mut socket = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let env_b64 = req
+                            .headers()
+                            .get("x-muqun-envelope")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap();
+                        let env_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(env_b64)
+                            .unwrap();
+                        let env: transport::Envelope = serde_json::from_slice(&env_bytes).unwrap();
+                        captured_nonce = Some(env.nonce);
+                        resp.headers_mut()
+                            .insert("x-muqun-transport", "1".parse().unwrap());
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+
+                let nonce = captured_nonce.unwrap();
+                let cid = "conn-reattach-resize-1";
+                let server_key = transport::derive_ws_server_key(&material, cid, &nonce).unwrap();
+                let client_key = transport::derive_ws_client_key(&material, cid, &nonce).unwrap();
+                let mut send_seq = 0u64;
+                let mut recv_seq = 0u64;
+                let seal = |plain: &str, send_seq: &mut u64| -> String {
+                    let s = *send_seq;
+                    let aad = format!("GET /api/pty/ws\n{cid}\n{s}");
+                    let c = transport::seal_stream_event(
+                        &server_key,
+                        s,
+                        aad.as_bytes(),
+                        plain.as_bytes(),
+                    )
+                    .unwrap();
+                    *send_seq += 1;
+                    if s == 0 {
+                        json!({"cid": cid, "seq": s, "c": c}).to_string()
+                    } else {
+                        json!({"seq": s, "c": c}).to_string()
+                    }
+                };
+                let open = |wire: &str, recv_seq: &mut u64| -> Value {
+                    let v: Value = serde_json::from_str(wire).unwrap();
+                    let s = *recv_seq;
+                    let aad = format!("GET /api/pty/ws\n{cid}\n{s}");
+                    let pt = transport::open_stream_event(
+                        &client_key,
+                        s,
+                        aad.as_bytes(),
+                        v["c"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    *recv_seq += 1;
+                    serde_json::from_slice(&pt).unwrap()
+                };
+
+                // Pause handshake before hello so the client's Msg::Resize(145x35)
+                // arrives while Driver::connect is in flight.
+                ws_connected_tx.send(()).unwrap();
+                release_hello_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+
+                socket
+                    .send(Message::text(seal(
+                        &json!({"t": "hello", "connection_id": cid, "protocol": 1}).to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+
+                let open_msg = socket.next().await.unwrap().unwrap();
+                let open_val = open(open_msg.to_text().unwrap(), &mut recv_seq);
+                assert_eq!(open_val["t"], "open");
+                assert_eq!(open_val["terminal_id"], "t-reattach");
+                open_dims_tx
+                    .send((
+                        open_val["cols"].as_u64().unwrap(),
+                        open_val["rows"].as_u64().unwrap(),
+                    ))
+                    .unwrap();
+
+                socket
+                    .send(Message::text(seal(
+                        &json!({
+                            "t": "opened",
+                            "cwd": "/srv/project",
+                            "terminal_id": "t-reattach",
+                            "persistent": true,
+                        })
+                        .to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::text(seal(
+                        &json!({
+                            "t": "output",
+                            "data": base64::engine::general_purpose::STANDARD
+                                .encode(format!("{wide_line_server}\r\n")),
+                        })
+                        .to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+                socket
+                    .send(Message::text(seal(
+                        &json!({"t": "exit", "code": 0}).to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+            });
+        });
+
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let gateway = crate::hub::LocalGateway {
+            url: format!("http://{addr}"),
+            token: "remote-secret-token".into(),
+            device_id: Some("dev-desktop-test".into()),
+            transport_key: Some(transport_key),
+        };
+        let session = Session::start_gateway(
+            None,
+            Spec {
+                credentials: gateway_pty::fixed(gateway),
+                terminal_id: Some("t-reattach".into()),
+                cwd: PathBuf::from("/srv/project"),
+                size: Size {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                label: None,
+            },
+            Colors {
+                fg: crate::term::grid::Rgb(255, 255, 255),
+                bg: crate::term::grid::Rgb(0, 0, 0),
+                cursor: crate::term::grid::Rgb(255, 255, 255),
+                selection: crate::term::grid::Rgb(64, 64, 64),
+                ansi: [crate::term::grid::Rgb(128, 128, 128); 16],
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        ws_connected_rx
+            .recv_timeout(Duration::from_secs(5))
+            .unwrap();
+        session.send(Msg::Resize(Size {
+            cols: 145,
+            rows: 35,
+            cell_w: 8,
+            cell_h: 17,
+        }));
+        // Synchronize with emulate_gateway so Out::Resize(145x35) is queued
+        // before releasing the handshake.
+        let _ = session.dump_plain_text();
+        release_hello_tx.send(()).unwrap();
+
+        let (cols, rows) = open_dims_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert_eq!(
+            (cols, rows),
+            (145, 35),
+            "open frame must carry drained resize dimensions instead of stale 80x24"
+        );
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session.ended().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.ended(), Some(Ended::Shell(Exit::Code(0))));
+        let frame = session.take_frame().expect("final frame published");
+        assert_eq!((frame.cols, frame.rows), (145, 35));
+        assert!(
+            frame
+                .grid
+                .iter()
+                .any(|row| row.plain_text().contains(&wide_line)),
+            "120-column line must sit unbroken on a single row at 145x35, got: {:?}",
+            frame
+                .grid
+                .iter()
+                .map(|r| r.plain_text())
+                .filter(|s| !s.is_empty())
+                .collect::<Vec<_>>()
+        );
+        server.join().unwrap();
+    }
+
+    #[test]
+    #[allow(clippy::result_large_err)]
+    fn gateway_reattach_applies_resize_before_opened_and_sends_resize_before_input() {
+        use base64::Engine as _;
+        use futures::{SinkExt as _, StreamExt as _};
+        use muqun_gateway::connectivity::transport;
+        use serde_json::{json, Value};
+        use tokio_tungstenite::tungstenite::Message;
+
+        let material = [0x7cu8; 32];
+        let transport_key = base64::engine::general_purpose::URL_SAFE_NO_PAD.encode(material);
+        let (addr_tx, addr_rx) = std::sync::mpsc::channel();
+        let (open_seen_tx, open_seen_rx) = std::sync::mpsc::channel();
+        let (release_opened_tx, release_opened_rx) = std::sync::mpsc::channel();
+        let (wire_order_tx, wire_order_rx) = std::sync::mpsc::channel();
+        let wide_line = format!("POST_{}_DONE", "B".repeat(110));
+        let wide_line_server = wide_line.clone();
+
+        let server = std::thread::spawn(move || {
+            let rt = tokio::runtime::Builder::new_current_thread()
+                .enable_all()
+                .build()
+                .unwrap();
+            rt.block_on(async move {
+                let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+                addr_tx.send(listener.local_addr().unwrap()).unwrap();
+                let (tcp, _) = listener.accept().await.unwrap();
+
+                let mut captured_nonce = None;
+                let mut socket = tokio_tungstenite::accept_hdr_async(
+                    tcp,
+                    |req: &tokio_tungstenite::tungstenite::handshake::server::Request,
+                     mut resp: tokio_tungstenite::tungstenite::handshake::server::Response| {
+                        let env_b64 = req
+                            .headers()
+                            .get("x-muqun-envelope")
+                            .and_then(|v| v.to_str().ok())
+                            .unwrap();
+                        let env_bytes = base64::engine::general_purpose::URL_SAFE_NO_PAD
+                            .decode(env_b64)
+                            .unwrap();
+                        let env: transport::Envelope = serde_json::from_slice(&env_bytes).unwrap();
+                        captured_nonce = Some(env.nonce);
+                        resp.headers_mut()
+                            .insert("x-muqun-transport", "1".parse().unwrap());
+                        Ok(resp)
+                    },
+                )
+                .await
+                .unwrap();
+
+                let nonce = captured_nonce.unwrap();
+                let cid = "conn-reattach-mid-opened";
+                let server_key = transport::derive_ws_server_key(&material, cid, &nonce).unwrap();
+                let client_key = transport::derive_ws_client_key(&material, cid, &nonce).unwrap();
+                let mut send_seq = 0u64;
+                let mut recv_seq = 0u64;
+                let seal = |plain: &str, send_seq: &mut u64| -> String {
+                    let s = *send_seq;
+                    let aad = format!("GET /api/pty/ws\n{cid}\n{s}");
+                    let c = transport::seal_stream_event(
+                        &server_key,
+                        s,
+                        aad.as_bytes(),
+                        plain.as_bytes(),
+                    )
+                    .unwrap();
+                    *send_seq += 1;
+                    if s == 0 {
+                        json!({"cid": cid, "seq": s, "c": c}).to_string()
+                    } else {
+                        json!({"seq": s, "c": c}).to_string()
+                    }
+                };
+                let open = |wire: &str, recv_seq: &mut u64| -> Value {
+                    let v: Value = serde_json::from_str(wire).unwrap();
+                    let s = *recv_seq;
+                    let aad = format!("GET /api/pty/ws\n{cid}\n{s}");
+                    let pt = transport::open_stream_event(
+                        &client_key,
+                        s,
+                        aad.as_bytes(),
+                        v["c"].as_str().unwrap(),
+                    )
+                    .unwrap();
+                    *recv_seq += 1;
+                    serde_json::from_slice(&pt).unwrap()
+                };
+
+                socket
+                    .send(Message::text(seal(
+                        &json!({"t": "hello", "connection_id": cid, "protocol": 1}).to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+
+                let open_msg = socket.next().await.unwrap().unwrap();
+                let open_val = open(open_msg.to_text().unwrap(), &mut recv_seq);
+                assert_eq!(open_val["t"], "open");
+                assert_eq!(
+                    (open_val["cols"].as_u64(), open_val["rows"].as_u64()),
+                    (Some(80), Some(24))
+                );
+
+                // Pause before sending `opened`: client queues Resize(145x35) and Input while awaiting opened.
+                open_seen_tx.send(()).unwrap();
+                release_opened_rx
+                    .recv_timeout(Duration::from_secs(5))
+                    .unwrap();
+
+                socket
+                    .send(Message::text(seal(
+                        &json!({
+                            "t": "opened",
+                            "cwd": "/srv/project",
+                            "terminal_id": "t-mid",
+                            "persistent": true,
+                        })
+                        .to_string(),
+                        &mut send_seq,
+                    )))
+                    .await
+                    .unwrap();
+
+                let mut seen = Vec::new();
+                while let Some(Ok(Message::Text(wire))) = socket.next().await {
+                    let msg = open(&wire, &mut recv_seq);
+                    seen.push(msg.clone());
+                    if msg["t"] == "input" {
+                        socket
+                            .send(Message::text(seal(
+                                &json!({
+                                    "t": "output",
+                                    "data": base64::engine::general_purpose::STANDARD
+                                        .encode(format!("{wide_line_server}\r\n")),
+                                })
+                                .to_string(),
+                                &mut send_seq,
+                            )))
+                            .await
+                            .unwrap();
+                        socket
+                            .send(Message::text(seal(
+                                &json!({"t": "exit", "code": 0}).to_string(),
+                                &mut send_seq,
+                            )))
+                            .await
+                            .unwrap();
+                        break;
+                    }
+                }
+                wire_order_tx.send(seen).unwrap();
+            });
+        });
+
+        let addr = addr_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        let gateway = crate::hub::LocalGateway {
+            url: format!("http://{addr}"),
+            token: "remote-secret-token".into(),
+            device_id: Some("dev-desktop-test".into()),
+            transport_key: Some(transport_key),
+        };
+        let session = Session::start_gateway(
+            None,
+            Spec {
+                credentials: gateway_pty::fixed(gateway),
+                terminal_id: Some("t-mid".into()),
+                cwd: PathBuf::from("/srv/project"),
+                size: Size {
+                    cols: 80,
+                    rows: 24,
+                    cell_w: 8,
+                    cell_h: 17,
+                },
+                label: None,
+            },
+            Colors {
+                fg: crate::term::grid::Rgb(255, 255, 255),
+                bg: crate::term::grid::Rgb(0, 0, 0),
+                cursor: crate::term::grid::Rgb(255, 255, 255),
+                selection: crate::term::grid::Rgb(64, 64, 64),
+                ansi: [crate::term::grid::Rgb(128, 128, 128); 16],
+            },
+            Arc::new(|| {}),
+        )
+        .unwrap();
+
+        open_seen_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        session.send(Msg::Text("nvim file.rs\n".into()));
+        session.send(Msg::Resize(Size {
+            cols: 145,
+            rows: 35,
+            cell_w: 8,
+            cell_h: 17,
+        }));
+        let _ = session.dump_plain_text();
+        release_opened_tx.send(()).unwrap();
+
+        let seen = wire_order_rx.recv_timeout(Duration::from_secs(5)).unwrap();
+        assert!(
+            seen.len() >= 2,
+            "expected resize + input after opened, got: {seen:?}"
+        );
+        assert_eq!(seen[0]["t"], "resize");
+        assert_eq!(
+            (seen[0]["cols"].as_u64(), seen[0]["rows"].as_u64()),
+            (Some(145), Some(35))
+        );
+        assert_eq!(seen[1]["t"], "input");
+
+        let deadline = Instant::now() + Duration::from_secs(5);
+        while Instant::now() < deadline {
+            if session.ended().is_some() {
+                break;
+            }
+            std::thread::sleep(Duration::from_millis(20));
+        }
+        assert_eq!(session.ended(), Some(Ended::Shell(Exit::Code(0))));
+        let frame = session.take_frame().expect("final frame published");
+        assert_eq!((frame.cols, frame.rows), (145, 35));
+        assert!(
+            frame
+                .grid
+                .iter()
+                .any(|row| row.plain_text().contains(&wide_line)),
+            "120-column output after FinishReattach must render at 145x35 without 80-col wrapping"
         );
         server.join().unwrap();
     }

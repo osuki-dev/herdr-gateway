@@ -258,9 +258,6 @@ pub(crate) fn fill_terminal_tile(s: &mut UiState, i: usize) {
         .map(|(_, t)| t.term_tab.unwrap_or(s.term.active_tab))
         .collect();
     s.close_terminal();
-    if s.term.session.is_none() && s.term.tabs.is_empty() {
-        s.start_terminal();
-    }
     if !used_tabs.is_empty() {
         // Switching or opening a tab rebinds the focused tile; it keeps its own.
         let keep = (
@@ -285,6 +282,9 @@ pub(crate) fn fill_terminal_tile(s: &mut UiState, i: usize) {
     }
     s.tiles[i].set_terminal_tab(s.term.active_tab);
     s.focus_tile(i);
+    if s.term.session.is_none() && s.term.tabs.is_empty() && !s.should_defer_terminal_spawn() {
+        s.start_terminal();
+    }
     s.persist_tiles();
 }
 

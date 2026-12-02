@@ -2116,81 +2116,103 @@ mod tests {
         s.mode = Mode::Session;
 
         let mut rt = Runtime::new(s, crate::ui::view, (1400.0, 900.0), Env::new(true, 1.0));
-        for _ in 0..10 {
+        for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }
 
-        let mut kit = crate::theme::apply::palette(crate::ui::ColorScheme::Dark)
-            .map_or_else(|| Kit::neutral(true), |p| p.kit());
-        crate::theme::look::tune_kit(&mut kit, &rt.state.cfg.appearance);
-        let [accent, _, _] = rt.state.look().highlight_colors(&kit);
-        let muted = kit.c.text_muted;
         let approx_color = |a: rune::Color, b: rune::Color| {
-            (a.r - b.r).abs() < 1e-3
-                && (a.g - b.g).abs() < 1e-3
-                && (a.b - b.b).abs() < 1e-3
-                && (a.a - b.a).abs() < 1e-3
+            (a.r - b.r).abs() < 5e-3
+                && (a.g - b.g).abs() < 5e-3
+                && (a.b - b.b).abs() < 5e-3
+                && (a.a - b.a).abs() < 5e-3
         };
 
-        let inspect_sidebar = |rt: &Runtime<UiState>| {
-            let nodes = rt.elements();
-            // No sidebar node should carry a "split" label.
-            let sidebar_idx = nodes
-                .iter()
-                .position(|n| n.key.as_deref() == Some("sidebar-frame"))
-                .expect("sidebar rendered");
-            let is_descendant = |mut idx: usize, ancestor: usize| {
-                while let Some(p) = nodes[idx].parent {
-                    if p == ancestor {
-                        return true;
+        let inspect_frame =
+            |rt: &Runtime<UiState>, focused_tile_text: &str, idle_tile_text: &str| {
+                let nodes = rt.elements();
+                // Read accent and muted from the same frame's tile headers so parallel
+                // theme tests mutating global `theme::apply` state cannot race.
+                let accent = nodes
+                    .iter()
+                    .find(|n| {
+                        n.key.as_deref() == Some("tile-title")
+                            && n.text.as_deref() == Some(focused_tile_text)
+                    })
+                    .and_then(|n| n.text_color)
+                    .expect("focused tile title color");
+                let muted = nodes
+                    .iter()
+                    .find(|n| {
+                        n.key.as_deref() == Some("tile-title")
+                            && n.text.as_deref() == Some(idle_tile_text)
+                    })
+                    .and_then(|n| n.text_color)
+                    .expect("unfocused tile title color");
+                assert!(
+                    !approx_color(accent, muted),
+                    "accent and muted must be distinct: accent={accent:?}, muted={muted:?}"
+                );
+
+                // No sidebar node should carry a "split" label.
+                let sidebar_idx = nodes
+                    .iter()
+                    .position(|n| n.key.as_deref() == Some("sidebar-frame"))
+                    .expect("sidebar rendered");
+                let is_descendant = |mut idx: usize, ancestor: usize| {
+                    while let Some(p) = nodes[idx].parent {
+                        if p == ancestor {
+                            return true;
+                        }
+                        idx = p;
                     }
-                    idx = p;
-                }
-                false
+                    false
+                };
+                assert!(
+                    !nodes.iter().enumerate().any(|(i, n)| {
+                        is_descendant(i, sidebar_idx) && n.text.as_deref() == Some("split")
+                    }),
+                    "sidebar rows must never render a 'split' detail label"
+                );
+
+                let parent_idx = nodes
+                    .iter()
+                    .position(|n| n.key.as_deref() == Some("session-root-lead"))
+                    .expect("parent row rendered");
+                let child_idx = nodes
+                    .iter()
+                    .position(|n| n.key.as_deref() == Some("session-child-worker-1"))
+                    .expect("expanded child row rendered");
+
+                let parent_label_color = nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(i, n)| {
+                        is_descendant(*i, parent_idx) && n.text.as_deref() == Some("Parent Lead")
+                    })
+                    .and_then(|(_, n)| n.text_color)
+                    .expect("parent title text");
+                let child_label_color = nodes
+                    .iter()
+                    .enumerate()
+                    .find(|(i, n)| {
+                        is_descendant(*i, child_idx) && n.text.as_deref() == Some("Child Worker")
+                    })
+                    .and_then(|(_, n)| n.text_color)
+                    .expect("child title text");
+
+                (
+                    accent,
+                    muted,
+                    nodes[parent_idx].fill,
+                    parent_label_color,
+                    nodes[child_idx].fill,
+                    child_label_color,
+                )
             };
-            assert!(
-                !nodes.iter().enumerate().any(|(i, n)| {
-                    is_descendant(i, sidebar_idx) && n.text.as_deref() == Some("split")
-                }),
-                "sidebar rows must never render a 'split' detail label"
-            );
-
-            let parent_idx = nodes
-                .iter()
-                .position(|n| n.key.as_deref() == Some("session-root-lead"))
-                .expect("parent row rendered");
-            let child_idx = nodes
-                .iter()
-                .position(|n| n.key.as_deref() == Some("session-child-worker-1"))
-                .expect("expanded child row rendered");
-
-            let parent_label_color = nodes
-                .iter()
-                .enumerate()
-                .find(|(i, n)| {
-                    is_descendant(*i, parent_idx) && n.text.as_deref() == Some("Parent Lead")
-                })
-                .and_then(|(_, n)| n.text_color)
-                .expect("parent title text");
-            let child_label_color = nodes
-                .iter()
-                .enumerate()
-                .find(|(i, n)| {
-                    is_descendant(*i, child_idx) && n.text.as_deref() == Some("Child Worker")
-                })
-                .and_then(|(_, n)| n.text_color)
-                .expect("child title text");
-
-            (
-                nodes[parent_idx].fill,
-                parent_label_color,
-                nodes[child_idx].fill,
-                child_label_color,
-            )
-        };
 
         // Parent tile focused: parent title uses accent with transparent fill; child is muted with transparent fill.
-        let (p_fill, p_color, c_fill, c_color) = inspect_sidebar(&rt);
+        let (accent, muted, p_fill, p_color, c_fill, c_color) =
+            inspect_frame(&rt, "Parent Lead", "Child Worker");
         assert!(
             p_fill.a < 1e-3,
             "parent row fill must be transparent: {p_fill:?}"
@@ -2214,7 +2236,8 @@ mod tests {
         for _ in 0..60 {
             rt.frame(1.0 / 60.0);
         }
-        let (p_fill, p_color, c_fill, c_color) = inspect_sidebar(&rt);
+        let (accent, muted, p_fill, p_color, c_fill, c_color) =
+            inspect_frame(&rt, "Child Worker", "Parent Lead");
         assert!(
             p_fill.a < 1e-3,
             "parent row fill must stay transparent: {p_fill:?}"

@@ -37,6 +37,11 @@ impl UiState {
 
     pub(crate) fn release_plugin_page(&mut self) {
         if let Some(id) = self.active_plugin_page.take() {
+            if id == "terminal" {
+                self.term
+                    .surface_sizes
+                    .remove(&super::terminal_panel::TermSurfaceKey::Page);
+            }
             self.release_plugin_view(&id, "page");
         }
     }
@@ -96,7 +101,10 @@ impl UiState {
         if plugin_id == "sysinfo" {
             self.refresh_runtimes();
         } else if plugin_id == "terminal" {
-            if self.term.session.is_none() && self.term.tabs.is_empty() {
+            if self.term.session.is_none()
+                && self.term.tabs.is_empty()
+                && !self.should_defer_terminal_spawn()
+            {
                 self.start_terminal();
             }
             self.focus_terminal();
@@ -169,6 +177,9 @@ impl UiState {
             }
             self.term.open = false;
             self.term.pane.set_open(false);
+            self.term
+                .surface_sizes
+                .remove(&super::terminal_panel::TermSurfaceKey::Drawer);
             self.term.sink.focused = false;
             self.right_open = false;
             self.right.set_open(false);
@@ -262,6 +273,9 @@ impl UiState {
         if self.term.open {
             self.term.open = false;
             self.term.pane.set_open(false);
+            self.term
+                .surface_sizes
+                .remove(&super::terminal_panel::TermSurfaceKey::Drawer);
             self.term.sink.focused = false;
         }
         self.quick_notes_edit.focused = plugin_id == "quicknotes";

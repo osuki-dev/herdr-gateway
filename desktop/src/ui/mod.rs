@@ -3555,7 +3555,10 @@ impl UiState {
             TileContent::Terminal => {
                 self.term.sink.focused = true;
                 self.draft.focused = false;
-                if self.term.session.is_none() && self.term.tabs.is_empty() {
+                if self.term.session.is_none()
+                    && self.term.tabs.is_empty()
+                    && !self.should_defer_terminal_spawn()
+                {
                     self.start_terminal();
                 }
                 self.sync_tile_terminal_tab(i);
@@ -3587,6 +3590,15 @@ impl UiState {
                     self.term.active_tab = tab_idx;
                     self.term.session = self.term.tabs[tab_idx].session.clone();
                     self.term.frame = self.term.tabs[tab_idx].frame.clone();
+                    if let Some(sz) = self
+                        .term
+                        .tab_sizes
+                        .get(&self.term.tabs[tab_idx].id)
+                        .copied()
+                        .or_else(|| self.measured_terminal_size())
+                    {
+                        self.term.size = Some(sz);
+                    }
                 }
                 return;
             }
@@ -3722,12 +3734,15 @@ impl UiState {
             None => self.focus,
         };
 
-        if self.term.session.is_none() && self.term.tabs.is_empty() {
-            self.start_terminal();
-        }
         self.tiles[at].set_terminal_tab(self.term.active_tab);
         self.mode = Mode::Session;
         self.focus_tile(at);
+        if self.term.session.is_none()
+            && self.term.tabs.is_empty()
+            && !self.should_defer_terminal_spawn()
+        {
+            self.start_terminal();
+        }
         self.persist_tiles();
     }
 
@@ -4011,6 +4026,7 @@ impl UiState {
             }
         }
         let gone = self.tiles.remove(i);
+        self.term.on_tile_closed(i);
         if let TileContent::Custom { id, kind, .. } = &gone.content {
             self.release_plugin_view(kind, id);
         }
@@ -4043,6 +4059,7 @@ impl UiState {
             self.zoomed_tile = None;
             let last_tile = self.tiles.pop();
             self.tiles.clear();
+            self.term.clear_tile_surfaces();
             self.tile_tree = crate::config::TileNode::Leaf(0);
             self.focus = 0;
             if let Some(tile) = last_tile {
@@ -4080,6 +4097,18 @@ impl UiState {
             return;
         }
         self.tiles.swap(i, j);
+        let both_tiled_terminals = self.tiles[i].is_terminal()
+            && self.tiles[j].is_terminal()
+            && !self.tiles[i].popped
+            && !self.tiles[j].popped;
+        if !both_tiled_terminals {
+            self.term
+                .surface_sizes
+                .remove(&terminal_panel::TermSurfaceKey::Tile(i));
+            self.term
+                .surface_sizes
+                .remove(&terminal_panel::TermSurfaceKey::Tile(j));
+        }
         if self.focus == i {
             self.focus = j;
         } else if self.focus == j {

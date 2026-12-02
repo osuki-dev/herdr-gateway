@@ -320,8 +320,8 @@ pub fn view(cx: &Tcx, key: &str, start: usize, end: usize) -> El {
     let shown: Vec<&TimelineItem> = if open {
         items.iter().filter(|i| !activity::invisible(i)).collect()
     } else {
-        // Folded, what needs the owner (or is a picture) stays in view.
-        activity::surfaced(&summary, awaiting)
+        // Folded, only a call waiting for approval stays in view.
+        activity::surfaced(awaiting)
             .into_iter()
             .map(|i| &items[i])
             .collect()

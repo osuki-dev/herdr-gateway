@@ -2,7 +2,8 @@
 //! (and the thinking between them) between two messages reads as one line
 //! showing its newest call and how many it holds, so the owner's and the
 //! agent's words stay the main thing on screen. A folded group still shows
-//! what needs the owner: a call waiting for approval, failures, pictures.
+//! what needs the owner: a call waiting for approval (failures are counted
+//! on the summary line).
 
 use muqun_gateway::agents::{AgentPart, PermissionRequest, TimelineItem, ToolCall, ToolCallStatus};
 
@@ -226,8 +227,6 @@ pub struct Summary {
     /// The newest row: what the folded line shows.
     pub latest: Option<usize>,
     pub first_failed: Option<usize>,
-    /// Calls carrying a picture or presented files: kept in view folded.
-    pub media: Vec<usize>,
     /// First start and last finish of the calls, when they say.
     pub span: Option<(u64, u64)>,
     /// Lines the group's changes add and remove (filled by the timeline,
@@ -246,28 +245,10 @@ impl Summary {
     }
 }
 
-/// Whether a row shows a picture or presented files of its own.
-pub fn has_media(item: &TimelineItem) -> bool {
-    match &item.part {
-        AgentPart::Tool(call) => {
-            !super::media::tool_image_refs(call).is_empty()
-                || item.image_assets.as_ref().is_some_and(|a| !a.is_empty())
-                || tv::muqun(call).is_some_and(|m| !m.files.is_empty())
-        }
-        _ => false,
-    }
-}
-
 /// The rows of a folded group the owner must still see, as offsets in
-/// order: calls showing a picture or presented files, and the call waiting
-/// for approval ([`awaiting`]).
-pub fn surfaced(summary: &Summary, awaiting: Option<usize>) -> Vec<usize> {
-    let mut out = summary.media.clone();
-    if let Some(at) = awaiting.filter(|at| !out.contains(at)) {
-        out.push(at);
-        out.sort_unstable();
-    }
-    out
+/// order: only the call waiting for approval ([`awaiting`]).
+pub fn surfaced(awaiting: Option<usize>) -> Vec<usize> {
+    awaiting.into_iter().collect()
 }
 
 /// The call in `items` an open permission request is for. `tail`: the group
@@ -366,9 +347,6 @@ pub fn summarize(items: &[TimelineItem]) -> Summary {
         }
         if running(item) {
             s.running = Some(i);
-        }
-        if has_media(item) {
-            s.media.push(i);
         }
         if let AgentPart::Tool(call) = &item.part {
             let start = call.time.ran.or(call.time.created);
@@ -532,15 +510,14 @@ mod tests {
             }))
             .unwrap()
         };
-        let shown =
-            |waiting: &[PermissionRequest], tail| surfaced(&s, awaiting(&items, waiting, tail));
-        // Nothing waits: only the picture stays in view.
-        assert_eq!(shown(&[], true), [3]);
+        let shown = |waiting: &[PermissionRequest], tail| surfaced(awaiting(&items, waiting, tail));
+        // Nothing waits: media calls stay folded inside the group.
+        assert_eq!(shown(&[], true), Vec::<usize>::new());
         // A request naming the call surfaces it, wherever the group is.
-        assert_eq!(shown(&[permission(Some("s2"))], false), [3, 4]);
+        assert_eq!(shown(&[permission(Some("s2"))], false), [4]);
         // One naming no call belongs to the newest call under way, in the
         // session's last group only.
-        assert_eq!(shown(&[permission(None)], true), [3, 4]);
-        assert_eq!(shown(&[permission(None)], false), [3]);
+        assert_eq!(shown(&[permission(None)], true), [4]);
+        assert_eq!(shown(&[permission(None)], false), Vec::<usize>::new());
     }
 }

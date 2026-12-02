@@ -80,11 +80,32 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             .get(pid)
             .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
             .unwrap_or_else(|| el().key("empty-plugin-page"));
-        let content = if pid == "terminal" {
-            content
+        let mut content = if pid == "terminal" {
+            let scheme = if k.dark {
+                crate::theme::color_scheme::ColorScheme::Dark
+            } else {
+                crate::theme::color_scheme::ColorScheme::Light
+            };
+            let alpha = if look.see_through {
+                look.surface_alpha(SEE_THROUGH_CARD[usize::from(look.dark)])
+            } else {
+                look.surface_alpha(1.0)
+            };
+            content.fill(
+                super::terminal_panel::surface(s, k, scheme)
+                    .alpha(crate::theme::look::cap_wayland_panel_alpha(alpha)),
+            )
         } else {
             content.fill(k.c.bg_base.alpha(look.surface_alpha(1.0)))
         };
+        if pane_gap > 1.0 {
+            let (radii, sides) = docked_panel_corners(main_inner_edges, pane_gap, k.radius.lg);
+            content = content.corners(radii).clip_corners(radii);
+            if sides.iter().any(|&bw| bw > 0.0) {
+                content = content.border_sides(sides, k.c.border_muted);
+            }
+        }
+        content = look.window_panel_material(content);
         super::card_stage("plugin-page", content)
     } else {
         match s.mode {
@@ -488,6 +509,7 @@ fn card_floor(
         pane_gap,
         k.radius.lg,
     );
+    let fill_alpha = crate::theme::look::cap_wayland_panel_alpha(fill_alpha);
     let mut floor = el()
         .key("card-floor")
         .pin(Some(left), Some(0.0), Some(right), Some(0.0))
@@ -500,6 +522,7 @@ fn card_floor(
             floor = floor.border_sides(sides, k.c.border_muted);
         }
     }
+    floor = s.look().window_panel_material(floor);
     let wall = with_backdrop
         .then(|| {
             s.images.as_ref().and_then(|images| {
@@ -539,16 +562,17 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
     let (radii, sides) = docked_panel_corners([false, true, false, false], pane_gap, k.radius.lg);
     // Composite the theme surface in the same layer as the workspace so the
     // sidebar also picks up palette changes when the OS appearance stays put.
+    let fill_alpha = crate::theme::look::cap_wayland_panel_alpha(if !look.glass {
+        1.0
+    } else if look.see_through {
+        look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)])
+    } else {
+        let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
+        (wash + (1.0 - wash) * tint).min(1.0)
+    });
     let mut panel = col()
         .key("sidebar-panel")
-        .fill(k.c.layer_01.alpha(if !look.glass {
-            1.0
-        } else if look.see_through {
-            look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)])
-        } else {
-            let tint = look.sidebar_alpha(SIDEBAR_TINT[usize::from(look.dark)]);
-            (wash + (1.0 - wash) * tint).min(1.0)
-        }));
+        .fill(k.c.layer_01.alpha(fill_alpha));
     if pane_gap > 1.0 {
         panel = panel
             .corners(radii)
@@ -559,6 +583,7 @@ fn sidebar_panel(s: &UiState, k: &Kit, wash: f32, window: Option<[f32; 2]>) -> E
             .clip_soft(0.0)
             .border_sides([0.0, 1.0, 0.0, 0.0], k.c.border_muted);
     }
+    panel = look.window_panel_material(panel);
     if let (true, Some(images), Some([_, h])) = (open && look.glass, s.images.as_ref(), window) {
         // In see-through mode the window wallpaper only covers the main card.
         let cover = crate::theme::apply::sidebar_cover(s.scheme()).or_else(|| {
@@ -599,7 +624,10 @@ fn panel_surface(k: &Kit, look: &Look, key: &str, wash: f32, side_gap: f32) -> E
     let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
     let surface = col()
         .key(key.to_string())
-        .fill(k.c.bg_deep.alpha(wash))
+        .fill(
+            k.c.bg_deep
+                .alpha(crate::theme::look::cap_wayland_panel_alpha(wash)),
+        )
         .child(
             el().key(format!("{key}-tint"))
                 .pin(Some(0.0), Some(0.0), Some(0.0), Some(0.0))
@@ -633,6 +661,7 @@ fn right_panel(
     if let Some(surface) = surface {
         let gap = if side_gap > 0.0 { side_gap } else { 1.0 };
         let (radii, sides) = docked_panel_corners([false, false, false, true], gap, k.radius.lg);
+        let surface = surface.alpha(crate::theme::look::cap_wayland_panel_alpha(surface.a));
         panel = col().key("right-panel").fill(surface);
         panel = if side_gap > 0.0 {
             panel
@@ -645,6 +674,7 @@ fn right_panel(
                 .clip_soft(0.0)
         };
     }
+    panel = look.window_panel_material(panel);
     col()
         .key("right-frame")
         .w_full()

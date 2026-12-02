@@ -1374,6 +1374,7 @@ fn tile(
             body = body.clip_soft(0.0);
         }
     }
+    body = look.window_panel_material(body);
     let rule = if !floating && split_focus {
         let [c0, _, _] = look.highlight_colors(k);
         super::shell::light_rule(k, c0, 0.85).key("tile-rule")
@@ -3833,5 +3834,137 @@ mod tests {
             (zoomed_col_w - super::super::timeline::FEED_MAX_W).abs() < 1.0,
             "zoomed single tile must restore centered FEED_MAX_W, got {zoomed_col_w}"
         );
+    }
+
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn wayland_panel_materials_cover_only_panels_and_exclude_split_gaps_even_at_full_opacity() {
+        use muqun_gateway::agents::AgentSessionInfo;
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.appearance.split_gap = Some(6.0);
+        let s1: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-left",
+            "agent_id": "claude",
+            "title": "Left session",
+            "status": "idle",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        let s2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-right",
+            "agent_id": "codex",
+            "title": "Right session",
+            "status": "idle",
+            "updated_ms": 2000u64,
+        }))
+        .unwrap();
+        s.sessions = vec![s1, s2];
+        s.open_session("s-left");
+        s.open_in_tile("s-right");
+        s.open_terminal();
+        s.splash = None;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1440.0, 900.0), Env::new(true, 1.0));
+        rt.set_max_native_materials(16);
+        rt.settle_all();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let assert_panel_materials = |rt: &Runtime<UiState>, label: &str| {
+            let nodes = rt.elements();
+            let find = |key: &str| {
+                nodes
+                    .iter()
+                    .find(|n| n.key.as_deref() == Some(key))
+                    .unwrap_or_else(|| panic!("{label}: missing element {key}"))
+            };
+            let sidebar = find("sidebar-panel");
+            let left_tile = find("tile-s-left");
+            let right_tile = find("tile-s-right");
+            let right_panel = find("right-panel");
+
+            let materials = rt.system_materials();
+            assert!(
+                !materials.is_empty(),
+                "{label}: system_materials must be populated on Linux Wayland"
+            );
+
+            let rect_matches = |a: [f32; 4], b: [f32; 4]| {
+                (a[0] - b[0]).abs() < 1.0
+                    && (a[1] - b[1]).abs() < 1.0
+                    && (a[2] - b[2]).abs() < 1.0
+                    && (a[3] - b[3]).abs() < 1.0
+            };
+            for (name, node) in [
+                ("sidebar-panel", sidebar),
+                ("tile-s-left", left_tile),
+                ("tile-s-right", right_tile),
+                ("right-panel", right_panel),
+            ] {
+                assert!(
+                    materials.iter().any(|m| rect_matches(m.rect, node.rect)),
+                    "{label}: expected MaterialDraw matching {name} rect {:?}, got {:?}",
+                    node.rect,
+                    materials.iter().map(|m| m.rect).collect::<Vec<_>>()
+                );
+                assert!(
+                    node.fill.a < 1.0,
+                    "{label}: {name} fill alpha must remain < 1.0 so Wayland blur region stays active, got {:?}",
+                    node.fill
+                );
+            }
+
+            let gaps = [
+                (
+                    "sidebar-to-left-tile",
+                    sidebar.rect[0] + sidebar.rect[2],
+                    left_tile.rect[0],
+                ),
+                (
+                    "left-tile-to-right-tile",
+                    left_tile.rect[0] + left_tile.rect[2],
+                    right_tile.rect[0],
+                ),
+                (
+                    "right-tile-to-right-panel",
+                    right_tile.rect[0] + right_tile.rect[2],
+                    right_panel.rect[0],
+                ),
+            ];
+            for (gap_name, x0, x1) in gaps {
+                assert!(
+                    x1 - x0 >= 5.0,
+                    "{label}: expected ~6pt {gap_name} gap, got {x0}..{x1}"
+                );
+                let inner_x0 = x0 + 0.5;
+                let inner_x1 = x1 - 0.5;
+                for draw in materials {
+                    let dx0 = draw.rect[0];
+                    let dx1 = draw.rect[0] + draw.rect[2];
+                    let overlaps = dx0 < inner_x1 && dx1 > inner_x0;
+                    assert!(
+                        !overlaps,
+                        "{label}: MaterialDraw {:?} overlaps {gap_name} interior strip {inner_x0}..{inner_x1}",
+                        draw.rect
+                    );
+                }
+            }
+        };
+
+        assert_panel_materials(&rt, "default opacity");
+
+        // At window_opacity = 1.0, Wayland blur regions must stay active so
+        // compositors like Hyprland do not fall back to blurring the whole window.
+        rt.state.cfg.appearance.window_opacity = Some(1.0);
+        rt.invalidate();
+        rt.settle_all();
+        for _ in 0..8 {
+            rt.frame(1.0 / 60.0);
+        }
+        assert_panel_materials(&rt, "window_opacity=1.0");
     }
 }

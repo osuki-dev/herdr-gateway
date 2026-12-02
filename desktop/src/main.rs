@@ -161,6 +161,7 @@ fn main() -> anyhow::Result<()> {
         transparent: platform::see_through_window(),
         ..rune::WindowOptions::default()
     })
+    .max_native_materials(16)
     .compositor(ui::fx::Fx::default())
     .on_focus(|s, focused, tx| {
         platform::notify::set_window_focused(focused);

@@ -254,25 +254,25 @@ fn body(s: &UiState, k: &Kit) -> Option<El> {
         session_view(s, k, asid)
     } else if timeline.is_some() {
         let busy = s.session_busy(asid);
-        col()
-            .key("detail-empty")
-            .w_full()
-            .grow(1.0)
-            .center()
-            .gap(10.0)
-            .children(busy.then(|| crate::ui::art::ActivityMark::Standalone.build(k)))
-            .child(
-                text(tr_ref(
-                    language,
-                    if busy {
-                        "Working…"
-                    } else {
-                        "No messages yet."
-                    },
-                ))
-                .font(k.ty.ui)
-                .color(k.c.text_base),
+        if busy {
+            let agent_id = s
+                .session_by_id(asid)
+                .map(|i| i.agent_id.as_str())
+                .filter(|id| !id.is_empty())
+                .unwrap_or(s.start_agent.as_str());
+            col()
+                .key("detail-empty")
+                .w_full()
+                .grow(1.0)
+                .center()
+                .child(crate::ui::agents::working_mark(agent_id, 20.0, k))
+        } else {
+            col().key("detail-empty").w_full().grow(1.0).center().child(
+                text(tr_ref(language, "No messages yet."))
+                    .font(k.ty.ui)
+                    .color(k.c.text_base),
             )
+        }
     } else {
         col()
             .key("detail-loading")

@@ -1041,21 +1041,14 @@ fn top_row(cx: &Tcx) -> El {
 }
 
 fn working_row(cx: &Tcx) -> El {
-    row()
-        .key("tl-working")
-        .gap(8.0)
-        .center_y()
-        .py(4.0)
-        .child(
-            crate::ui::art::ActivityMark::Inline
-                .build(cx.k)
-                .key("work-spin"),
-        )
-        .child(
-            text(cx.t("Working…"))
-                .font(cx.k.ty.small)
-                .color(cx.k.c.text_muted),
-        )
+    let agent_id =
+        cx.s.session_by_id(cx.asid)
+            .map(|i| i.agent_id.as_str())
+            .filter(|id| !id.is_empty())
+            .unwrap_or(cx.s.start_agent.as_str());
+    row().key("tl-working").center_y().py(4.0).child(
+        super::agents::working_mark(agent_id, super::composer::AGENT_ICON, cx.k).key("work-spin"),
+    )
 }
 
 /// Copy message text and fork from here: small icon buttons on a raised chip,
@@ -2088,6 +2081,62 @@ mod tests {
         assert_eq!(
             clipboard.text().as_deref().map(String::as_str),
             Some(selected.text())
+        );
+    }
+
+    #[test]
+    fn busy_timeline_renders_animated_agent_logo_without_working_text() {
+        use muqun_gateway::agents::{AgentSessionInfo, TimelineRole};
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let info: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+            "asid": "s-busy-logo",
+            "agent_id": "antigravity",
+            "title": "Busy session",
+            "status": "busy",
+            "updated_ms": 1000u64,
+        }))
+        .unwrap();
+        let mut user_msg = text_item("u1");
+        user_msg.role = TimelineRole::User;
+        user_msg.part = AgentPart::Text {
+            text: "Hello".into(),
+        };
+        s.sessions = vec![info.clone()];
+        s.open_session("s-busy-logo");
+        s.splash = None;
+        s.apply_updates(vec![crate::model::inbox::Update::Snapshot(Box::new(
+            muqun_gateway::agents::ports::AgentSessionSnapshot {
+                info,
+                timeline: vec![user_msg],
+                permissions: vec![],
+                forms: vec![],
+                inbox: vec![],
+                seq: 1,
+            },
+        ))]);
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1000.0, 800.0), Env::new(false, 1.0));
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let nodes = rt.elements();
+        assert!(
+            nodes.iter().any(|e| e.key.as_deref() == Some("tl-working")),
+            "expected tl-working row while session is busy"
+        );
+        assert!(
+            nodes
+                .iter()
+                .any(|e| e.key.as_deref() == Some("agent-work-mark-antigravity")),
+            "expected session's own animated agent brand mark in tl-working"
+        );
+        assert!(
+            !nodes.iter().any(|e| e.text.as_deref() == Some("Working…")
+                || e.text.as_deref() == Some("Working...")),
+            "Working… text must not be rendered next to the agent logo animation"
         );
     }
 }

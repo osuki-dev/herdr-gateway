@@ -119,6 +119,73 @@ pub fn mark(id: &str, size: f32, dark: bool) -> El {
     icon(mark_icon(id), size).color(color(id, dark))
 }
 
+/// Animated brand mark for an active agent turn: breathes in the agent's own
+/// brand colour with a soft radial halo and luminous crest, without text.
+/// Bounded to 15 fps via `Cycle` so an active turn does not drive 60/120 Hz
+/// full-window redraws; holds steady under reduced motion.
+pub fn working_mark(id: &str, size: f32, k: &rune_kit::Kit) -> El {
+    let brand = color(id, k.dark);
+    let face = mark_icon(id);
+    let inset = (size * 0.22).round().max(2.0);
+    let box_size = size + 2.0 * inset;
+    let glow = rune::el()
+        .absolute(0.0, 0.0)
+        .size(box_size, box_size)
+        .radial_gradient(
+            [0.5, 0.5],
+            box_size * 0.5,
+            [
+                (0.0, brand.alpha(0.32)),
+                (0.58, brand.alpha(0.14)),
+                (1.0, brand.alpha(0.0)),
+            ],
+        )
+        .cycle(rune::Cycle {
+            period: 1.5,
+            phase: 0.0,
+            stops: &[(0.0, 0.20), (0.5, 1.0), (1.0, 0.20)],
+            still: 0.55,
+            fps: 15.0,
+        })
+        .a11y_hidden();
+    let base = icon(face, size)
+        .key(format!("agent-work-mark-{}", brand_id(id)))
+        .absolute(inset, inset)
+        .color(brand)
+        .cycle(rune::Cycle {
+            period: 1.5,
+            phase: 0.0,
+            stops: &[(0.0, 0.45), (0.5, 1.0), (1.0, 0.45)],
+            still: 1.0,
+            fps: 15.0,
+        })
+        .a11y_hidden();
+    let crest = icon(face, size)
+        .absolute(inset, inset)
+        .color(brand.mix(k.c.white, 0.40))
+        .cycle(rune::Cycle {
+            period: 1.5,
+            phase: 0.0,
+            stops: &[
+                (0.0, 0.0),
+                (0.24, 0.0),
+                (0.5, 0.85),
+                (0.76, 0.0),
+                (1.0, 0.0),
+            ],
+            still: 0.0,
+            fps: 15.0,
+        })
+        .a11y_hidden();
+    rune::el()
+        .size(box_size, box_size)
+        .role("progressbar")
+        .label(fallback_name(id))
+        .child(glow)
+        .child(base)
+        .child(crest)
+}
+
 /// A small filled disc in the agent's brand colour.
 #[allow(dead_code)]
 pub fn dot(id: &str, dark: bool) -> El {

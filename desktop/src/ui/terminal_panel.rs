@@ -4747,9 +4747,10 @@ mod tests {
             assigned_sock, legacy_sock,
             "must allocate a fresh socket instead of colliding with an already-live socket"
         );
+        let canonical_file = canonical_or_self(&file);
         assert!(
             pending.starts_with(&format!("nvim --listen '{}' +42 ", assigned_sock))
-                && pending.ends_with(&format!("'{}'\n", file.display())),
+                && pending.ends_with(&format!("'{}'\n", canonical_file.display())),
             "{pending}"
         );
 

@@ -345,6 +345,8 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
     // One weight either way, so focus moving never reflows a title; only
     // its ink changes, cross-fading with the pane's scrim.
     let title_font = k.ty.ui_medium;
+    let [accent, _, _] = look.highlight_colors(k);
+    let title_color = if focused { accent } else { k.c.text_muted };
     match content {
         super::TileContent::Session(asid) => {
             let info = s.session_by_id(asid);
@@ -356,11 +358,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                         text(title_of(info))
                             .key("tile-title")
                             .font(title_font)
-                            .color(if focused {
-                                k.c.text_base
-                            } else {
-                                k.c.text_muted
-                            })
+                            .color(title_color)
                             .motion(look.focus_fade())
                             .truncate()
                             .shrink()
@@ -380,13 +378,12 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     head = head.child(mark);
                 }
             } else {
-                head = head.child(text(asid.clone()).key("tile-title").font(title_font).color(
-                    if focused {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    },
-                ));
+                head = head.child(
+                    text(asid.clone())
+                        .key("tile-title")
+                        .font(title_font)
+                        .color(title_color),
+                );
             }
         }
         super::TileContent::Terminal => {
@@ -403,11 +400,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     text(format!("Diff: {path}"))
                         .key("tile-title")
                         .font(title_font)
-                        .color(if focused {
-                            k.c.text_base
-                        } else {
-                            k.c.text_muted
-                        }),
+                        .color(title_color),
                 );
         }
         super::TileContent::Custom { title, kind, .. } => {
@@ -440,11 +433,7 @@ fn header(s: &UiState, k: &Kit, look: &Look, i: usize, place: Place, layer: &mut
                     .font(title_font)
                     .single_line()
                     .truncate()
-                    .color(if focused {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    }),
+                    .color(title_color),
             );
             if !kind_label.is_empty() && !kind_label.eq_ignore_ascii_case(&clean_title) {
                 head = head.child(

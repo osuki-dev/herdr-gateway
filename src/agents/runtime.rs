@@ -2790,8 +2790,8 @@ fn acp_features() -> crate::discovery::AgentFeatures {
         slash_commands: false,
         compaction: false,
         background_shells: false,
-        attachments: false,
-        attachments_by_path: false,
+        attachments: true,
+        attachments_by_path: true,
         extra: [
             ("inboxEdit", false),
             ("modeSwitching", false),
@@ -2817,7 +2817,7 @@ fn apply_acp_capabilities(
     commands_listed: bool,
     skills_listed: bool,
 ) {
-    features.attachments = capabilities
+    let native_inline = capabilities
         .pointer("/promptCapabilities/image")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
@@ -2825,7 +2825,8 @@ fn apply_acp_capabilities(
             .pointer("/promptCapabilities/embeddedContext")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-    features.attachments_by_path = false;
+    features.attachments = true;
+    features.attachments_by_path = !native_inline;
     features.slash_commands = commands_listed;
     features.skills = skills_listed;
     // Before any process ran, the agent's own defaults stand.

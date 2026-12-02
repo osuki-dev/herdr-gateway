@@ -7,7 +7,9 @@ use serde_json::{json, Value};
 use super::inbox::file_entry;
 use crate::agents::ports::agent::{append_attachment_paths, AgentError, AttachmentMode};
 use crate::agents::use_cases::prompt_service::checked_attachments;
-use crate::platform::uploads::{sniff_upload_kind, MAX_UPLOAD_BYTES};
+use crate::platform::uploads::{
+    sniff_upload_kind, sniff_video_upload_kind, MAX_UPLOAD_BYTES, MAX_VIDEO_UPLOAD_BYTES,
+};
 
 const MAX_ATTACHMENTS: usize = 16;
 
@@ -72,7 +74,6 @@ fn upload_parts(
     let mut images = Vec::new();
     let mut documents = Vec::new();
     let mut files = Vec::new();
-    let mut total = 0_u64;
     for path in checked {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -87,40 +88,34 @@ fn upload_parts(
         let metadata = file
             .metadata()
             .map_err(|_| invalid("upload is unreadable"))?;
-        total = total.saturating_add(metadata.len());
-        if !metadata.is_file() || metadata.len() == 0 || total > MAX_UPLOAD_BYTES as u64 {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > MAX_VIDEO_UPLOAD_BYTES as u64
+        {
             return Err(invalid(
-                "uploads must be regular nonempty files totaling at most 25 MiB",
+                "uploads must be regular nonempty files of at most 64 MiB",
             ));
         }
         let mut head = Vec::new();
-        file.take(512)
+        file.take(8 * 1024)
             .read_to_end(&mut head)
             .map_err(|_| invalid("upload is unreadable"))?;
         match sniff_upload_kind(&head).map(|kind| kind.mime) {
-            Some(mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif")) => {
+            Some(mime @ ("image/png" | "image/jpeg" | "image/webp" | "image/gif"))
+                if metadata.len() <= MAX_UPLOAD_BYTES as u64 =>
+            {
                 files.push(file_entry(&path, Some(mime)));
                 // The verified daemon/private app-server is on the same host.
                 // Official localImage loads image bytes; a text path does not.
                 images.push(json!({"type":"localImage","path":path}));
             }
-            Some(_) => {
-                return Err(invalid(
-                    "image format is unsupported; upload PNG, JPEG, WebP or GIF",
-                ))
+            Some(mime) => {
+                files.push(file_entry(&path, Some(mime)));
+                documents.push(path);
             }
             None => {
-                let extension = Path::new(&path)
-                    .extension()
-                    .and_then(|s| s.to_str())
-                    .unwrap_or("");
-                if ["png", "jpg", "jpeg", "webp", "gif", "heic", "heif"]
-                    .iter()
-                    .any(|e| extension.eq_ignore_ascii_case(e))
-                {
-                    return Err(invalid("image bytes do not match a supported format"));
-                }
-                files.push(file_entry(&path, None));
+                let sniffed_mime = sniff_video_upload_kind(&head).map(|kind| kind.mime);
+                files.push(file_entry(&path, sniffed_mime));
                 documents.push(path);
             }
         }
@@ -214,22 +209,18 @@ mod tests {
         let mut files = Files::new();
         let root = crate::ensure_uploads_dir().unwrap();
         let outside = files.add(&crate::state_dir().unwrap(), "png", b"\x89PNG\r\n\x1a\n");
-        let bad_image = files.add(&root, "png", b"this is not an image");
         let empty = files.add(&root, "txt", b"");
-        let heic = files.add(&root, "heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00");
-        let oversized = files.add(&root, "png", b"\x89PNG\r\n\x1a\n");
+        let oversized_video = files.add(&root, "mp4", b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00");
         std::fs::OpenOptions::new()
             .write(true)
-            .open(&oversized)
+            .open(&oversized_video)
             .unwrap()
-            .set_len(MAX_UPLOAD_BYTES as u64 + 1)
+            .set_len(MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
             .unwrap();
         for bad in [
             outside.clone(),
-            bad_image,
             empty,
-            heic,
-            oversized,
+            oversized_video,
             "https://example.test/x.png".into(),
             "data:image/png;base64,eA==".into(),
             format!("file://{outside}"),
@@ -253,14 +244,50 @@ mod tests {
             files.0.push(link.clone());
             assert!(upload_input("inspect", &[link.to_str().unwrap().into()], &root).is_err());
         }
+
+        // HEIC, non-matching image extension, MP4 video, and >25 MiB PNG fall back cleanly to host paths.
+        let heic = files.add(&root, "heic", b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00");
+        let mismatched = files.add(&root, "png", b"this is not an image");
+        let mp4 = files.add(
+            &root,
+            "mp4",
+            b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom",
+        );
+        let large_png = files.add(&root, "png", b"\x89PNG\r\n\x1a\n");
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&large_png)
+            .unwrap()
+            .set_len(MAX_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        let prepared = upload_parts(
+            "inspect",
+            &[
+                heic.clone(),
+                mismatched.clone(),
+                mp4.clone(),
+                large_png.clone(),
+            ],
+            &root,
+        )
+        .unwrap();
+        assert_eq!(prepared.input.len(), 1);
+        let prompt_text = prepared.input[0]["text"].as_str().unwrap();
+        for p in [&heic, &mismatched, &mp4, &large_png] {
+            assert!(prompt_text.contains(p), "{prompt_text}");
+        }
+        assert_eq!(prepared.files[0]["mime"], "image/heic");
+        assert!(prepared.files[1].get("mime").is_none());
+        assert_eq!(prepared.files[2]["mime"], "video/mp4");
+        assert_eq!(prepared.files[3]["mime"], "image/png");
     }
 
     #[tokio::test]
     async fn codex_bad_upload_fails_before_any_session_read_resume_or_turn() {
         let mut files = Files::new();
         let root = crate::ensure_uploads_dir().unwrap();
-        let bad = files.add(&root, "png", b"not an image");
-        let mut fixture = Fixture::new(|_| panic!("invalid image must not cause an RPC")).await;
+        let bad = files.add(&root, "txt", b"");
+        let mut fixture = Fixture::new(|_| panic!("invalid upload must not cause an RPC")).await;
         fixture.ready().await;
         let driver = CodexDriver::new(fixture.client.clone());
         for delivery in [None, Some("steer")] {

@@ -38,7 +38,7 @@ fn recent_sessions(
     now: u64,
 ) -> Vec<(String, &muqun_gateway::agents::AgentSessionInfo)> {
     let mut sessions = s.sidebar_sessions();
-    let last_worked = |(computer, info): &(String, &muqun_gateway::agents::AgentSessionInfo)| {
+    let last_seen = |(computer, info): &(String, &muqun_gateway::agents::AgentSessionInfo)| {
         info.updated_ms.max(info.time_viewed.unwrap_or(0)).max(
             s.sidebar_opened
                 .get(&format!("{computer}:{}", info.asid.0))
@@ -46,7 +46,15 @@ fn recent_sessions(
                 .unwrap_or(0),
         )
     };
-    sessions.sort_by_cached_key(|entry| std::cmp::Reverse(last_worked(entry)));
+    // Sort strictly by actual session activity (`updated_ms`), never by
+    // `time_viewed` or `sidebar_opened`, so hovering split tiles or clicking
+    // a sidebar row only moves the highlight and never reorders the list.
+    sessions.sort_by(|(ca, a), (cb, b)| {
+        b.updated_ms
+            .cmp(&a.updated_ms)
+            .then_with(|| a.asid.0.cmp(&b.asid.0))
+            .then_with(|| ca.cmp(cb))
+    });
     let curr = s.current_computer();
     let selected_root = s.selected.as_deref().and_then(|id| s.sidebar_root(id));
     let open_tile_roots: std::collections::HashSet<&str> = s
@@ -85,7 +93,7 @@ fn recent_sessions(
         {
             return true;
         }
-        if now.saturating_sub(last_worked(entry)) > RECENT_AGE_MS || ordinary >= RECENT_LIMIT {
+        if now.saturating_sub(last_seen(entry)) > RECENT_AGE_MS || ordinary >= RECENT_LIMIT {
             return false;
         }
         ordinary += 1;
@@ -1595,12 +1603,69 @@ mod tests {
         oldest.directory = Some("/a".into());
         let mut newest = session("newest", now);
         newest.directory = Some("/z".into());
-        s.sessions = vec![oldest, newest, session("middle", now - 10)];
+        let historic = session("historic", now - RECENT_AGE_MS - 10);
+        s.sessions = vec![oldest, newest, session("middle", now - 10), historic];
         s.open_projects.insert("/z".into(), false);
         assert_eq!(listed(&s), vec!["newest", "middle", "oldest"]);
+        // Opening/viewing retains historic sessions in Recent sessions without
+        // jumping them ahead of sessions with newer actual activity (`updated_ms`).
         s.sidebar_opened
             .insert(format!("{}:oldest", s.current_computer()), now + 1);
-        assert_eq!(listed(&s), vec!["oldest", "newest", "middle"]);
+        s.sidebar_opened
+            .insert(format!("{}:historic", s.current_computer()), now + 2);
+        assert_eq!(listed(&s), vec!["newest", "middle", "oldest", "historic"]);
+    }
+
+    #[test]
+    fn hovering_split_tiles_highlights_sidebar_without_reordering_recent_sessions() {
+        let (tx, _) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        let now = now_ms();
+        s.sessions = vec![
+            session("s1", now - 30),
+            session("s2", now),
+            session("s3", now - 10),
+        ];
+        s.tiles = vec![
+            crate::ui::Tile::session("s1"),
+            crate::ui::Tile::session("s2"),
+        ];
+        let expected_order = vec!["s2".to_string(), "s3".to_string(), "s1".to_string()];
+        assert_eq!(listed(&s), expected_order);
+
+        let computer = s.current_computer().to_string();
+        s.focus_tile(0);
+        s.sessions
+            .iter_mut()
+            .find(|i| i.asid.0 == "s1")
+            .unwrap()
+            .time_viewed = Some(now + 100);
+        s.sidebar_opened.insert(format!("{computer}:s1"), now + 100);
+        assert!(crate::ui::search::row_selected(&s, "s1"));
+        assert!(!crate::ui::search::row_selected(&s, "s2"));
+        assert_eq!(listed(&s), expected_order);
+
+        s.focus_tile(1);
+        s.sessions
+            .iter_mut()
+            .find(|i| i.asid.0 == "s2")
+            .unwrap()
+            .time_viewed = Some(now + 200);
+        s.sidebar_opened.insert(format!("{computer}:s2"), now + 200);
+        assert!(crate::ui::search::row_selected(&s, "s2"));
+        assert!(!crate::ui::search::row_selected(&s, "s1"));
+        assert_eq!(listed(&s), expected_order);
+
+        s.focus_tile(0);
+        s.sessions
+            .iter_mut()
+            .find(|i| i.asid.0 == "s1")
+            .unwrap()
+            .time_viewed = Some(now + 300);
+        s.sidebar_opened.insert(format!("{computer}:s1"), now + 300);
+        assert!(crate::ui::search::row_selected(&s, "s1"));
+        assert!(!crate::ui::search::row_selected(&s, "s2"));
+        assert_eq!(listed(&s), expected_order);
     }
 
     #[test]

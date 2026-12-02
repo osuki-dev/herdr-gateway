@@ -2,10 +2,13 @@
 mod account_limits;
 mod async_questions;
 mod budget;
+pub(crate) mod child_usage;
 pub mod client;
 pub(crate) mod daemon;
 mod driver;
 pub(crate) use super::inbox;
+#[cfg(test)]
+pub(crate) use driver::local_runtime;
 mod input;
 mod items;
 mod launch;

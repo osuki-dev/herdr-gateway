@@ -22,27 +22,16 @@ use serde_json::Value;
 
 use super::{lifecycle, service, update};
 use crate::authority::{hash_token, DeviceRecord, PendingPairing};
-use crate::backend::BackendKind;
 use crate::cli::AgentRow;
 use crate::{
     auto_public_url, backend_endpoint, config_changed_since_start, config_dir, configured_port,
-    ensure_pairing_transport_key, load_config, make_backend_default, now_unix_ms, read_devices,
-    read_pairing_file, revoke_device_by_id, start_background_inner, stop_background_inner,
-    upsert_backend_session, validate_session_id, write_config, write_secret_file, SessionConfig,
-    TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT, MANAGE_REFRESH_INTERVAL, PAIRING_FILE,
+    ensure_pairing_transport_key, load_config, now_unix_ms, read_devices, read_pairing_file,
+    revoke_device_by_id, start_background_inner, stop_background_inner, validate_session_id,
+    write_config, write_secret_file, TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT,
+    MANAGE_REFRESH_INTERVAL, PAIRING_FILE,
 };
 
-/// What `status` prints after a session's endpoint: tmux's availability,
-/// judged and labelled the way manage's Overview does.
-fn backend_program_state(session: &SessionConfig, service_path: Option<&str>) -> String {
-    if session.backend != BackendKind::Tmux {
-        return String::new();
-    }
-    tmux_availability(&std::env::var("PATH").unwrap_or_default(), service_path)
-}
-
 pub(crate) fn status() -> anyhow::Result<()> {
-    let service_path = service::installed_path_env();
     let config = load_config(None)?;
     println!("server_id: {}", config.server_id);
     println!("label: {}", config.label);
@@ -55,10 +44,8 @@ pub(crate) fn status() -> anyhow::Result<()> {
     for session in config.sessions {
         let endpoint = backend_endpoint(&session);
         println!(
-            "session {}: backend={} endpoint={endpoint} {}",
-            session.id,
-            session.backend.as_str(),
-            backend_program_state(&session, service_path.as_deref())
+            "session {}: terminal ({}) endpoint={endpoint}",
+            session.id, session.label
         );
     }
     println!("gateway: {}", lifecycle::summary()?);
@@ -336,19 +323,6 @@ pub(crate) fn manage() -> anyhow::Result<()> {
                     ui.scroll = 0;
                     message = String::from("Pairing view closed; paired devices are unchanged.");
                 }
-                (Section::Terminals, "h") => {
-                    message = enable_managed_backend(BackendKind::Herdr)?;
-                }
-                (Section::Terminals, "m") => {
-                    message = enable_managed_backend(BackendKind::Tmux)?;
-                }
-                (Section::Terminals, "enter") => {
-                    message = backend_actions(ui.selected)?;
-                    if message.starts_with("default is now") {
-                        ui.selected = 0;
-                        ui.scroll = 0;
-                    }
-                }
                 (Section::Settings, "enter") => {
                     let setting = Setting::ALL[ui.selected.min(Setting::ALL.len() - 1)];
                     let before = load_config(None)?;
@@ -433,11 +407,9 @@ pub(crate) fn manage() -> anyhow::Result<()> {
                             Some(changed) => message = changed,
                             None => message = String::from("History checkpoints unchanged."),
                         },
-                        Setting::AgentBypass => message = toggle_agent_bypass()?,
-                        Setting::AgentTrust => message = toggle_agent_trust()?,
                         Setting::Mcp => message = toggle_mcp()?,
                         Setting::McpInject => message = toggle_mcp_inject()?,
-                        Setting::StoreEncryption | Setting::AgentEnv | Setting::McpLoopback => {
+                        Setting::StoreEncryption | Setting::McpLoopback => {
                             message = setting.read_only().unwrap_or(IDLE_STATUS).to_owned();
                         }
                     }
@@ -473,27 +445,9 @@ pub(crate) fn manage() -> anyhow::Result<()> {
     Ok(())
 }
 
-pub(crate) fn enable_managed_backend(backend: BackendKind) -> anyhow::Result<String> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let mut config = load_config(None)?;
-    if let Some(session) = config
-        .sessions
-        .iter()
-        .find(|session| session.backend == backend)
-    {
-        return Ok(format!(
-            "{} backend already configured as {}",
-            backend.as_str(),
-            session.id
-        ));
-    }
-    let id = upsert_backend_session(&mut config, backend, None, None, None)?;
-    write_config(&path, &config)?;
-    Ok(format!("added {id}; restart gateway to apply"))
-}
-
 pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
     let path = config_dir()?.join(CONFIG_FILE);
+    let _writer = crate::platform::store::acquire_config_lock(&path)?;
     let mut config = load_config(None)?;
     config.transport_encryption = match config.transport_encryption {
         TransportEncryptionMode::Required => TransportEncryptionMode::Disabled,
@@ -510,43 +464,6 @@ pub(crate) fn toggle_transport_encryption() -> anyhow::Result<String> {
         "encryption {}{warning}; restart gateway to apply",
         mode.as_str()
     ))
-}
-
-pub(crate) fn remove_managed_backend(id: &str) -> anyhow::Result<String> {
-    validate_session_id(id)?;
-    let path = config_dir()?.join(CONFIG_FILE);
-    let mut config = load_config(None)?;
-    anyhow::ensure!(config.sessions.len() > 1, "cannot remove the only backend");
-    let previous_len = config.sessions.len();
-    config.sessions.retain(|session| session.id != id);
-    config.autostart_backends.retain(|item| item != id);
-    anyhow::ensure!(
-        config.sessions.len() != previous_len,
-        "backend {id} not found"
-    );
-    write_config(&path, &config)?;
-    Ok(format!("removed {id}; restart gateway to apply"))
-}
-
-pub(crate) fn set_managed_default_backend(id: &str) -> anyhow::Result<String> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let mut config = load_config(None)?;
-    make_backend_default(&mut config, id)?;
-    write_config(&path, &config)?;
-    Ok(format!("default is now {id}; restart gateway to apply"))
-}
-
-pub(crate) fn confirm_remove_backend(session: &SessionConfig) -> anyhow::Result<bool> {
-    confirm_action(
-        "Remove terminal backend?",
-        &[
-            format!("Selected: {} ({})", session.label, session.backend.as_str()),
-            String::from("Only this Gateway's backend configuration is removed."),
-            String::from("Terminal servers, sessions, and running tasks stay running."),
-            String::from("Restart Gateway after this change."),
-        ],
-        "remove backend",
-    )
 }
 
 pub(crate) fn prompt_public_url(offered: Option<&str>) -> anyhow::Result<Option<String>> {
@@ -894,7 +811,7 @@ struct HeaderStatus<'a> {
     devices: usize,
 }
 
-/// The persistent header: version, where the gateway listens, whether Herdr
+/// The persistent header: version, where the gateway listens, whether the terminal
 /// and the agent service answer, and how many phones are paired. Falls back
 /// to a shorter form when the full one does not fit the width.
 fn header_line(status: &HeaderStatus<'_>, width: usize) -> String {
@@ -904,7 +821,7 @@ fn header_line(status: &HeaderStatus<'_>, width: usize) -> String {
         if status.devices == 1 { "" } else { "s" }
     );
     let links = format!(
-        "Herdr {} · Agents {}",
+        "Terminal {} · Agents {}",
         status.links.herdr.label(),
         status
             .links
@@ -951,7 +868,7 @@ fn connectivity_from_discovery(value: &Value) -> Connectivity {
         .as_array()
         .into_iter()
         .flatten()
-        .filter(|backend| backend["kind"] == "herdr")
+        .filter(|backend| matches!(backend["kind"].as_str(), Some("herdr" | "herdr-core")))
         .map(|backend| backend["connected"] == true)
         .collect();
     let agents: Vec<&str> = planes["agents"]["agents"]
@@ -1043,7 +960,6 @@ fn spawn_link_poller() -> std::sync::mpsc::Receiver<Connectivity> {
 /// What the footer depends on besides the view.
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 struct FooterContext {
-    no_backends: bool,
     no_devices: bool,
     /// `Some` while the pairing flow is shown instead of the device list.
     pairing: Option<PairingStage>,
@@ -1062,21 +978,21 @@ fn footer(section: Section, context: &FooterContext) -> Footer {
     let enter = match (section, context.pairing) {
         (Section::Devices, Some(_)) => "Enter back",
         (Section::Agents, _) => "Enter show/hide in App",
-        (Section::Terminals, _) if context.no_backends => "Enter add tmux",
-        (Section::Terminals, _) => "Enter actions",
         (Section::Devices, None) if context.no_devices => "Enter pair",
         (Section::Devices, None) => "Enter details",
         _ => "Enter change",
     };
     let navigation = if section == Section::Overview {
         String::from("Tab next view · q quit")
+    } else if section == Section::Terminals {
+        String::from("↑↓ select · Tab next view · q quit")
     } else {
         format!("↑↓ select · {enter} · Tab next view · q quit")
     };
     let actions = match (section, context.pairing) {
         (Section::Overview, _) => Some("s start · t stop · r restart"),
         (Section::Agents, _) => Some("e turn off/on · a all · r restart"),
-        (Section::Terminals, _) => Some("h add Herdr · m add tmux"),
+        (Section::Terminals, _) => None,
         (Section::Devices, Some(PairingStage::Done)) => Some("p pair another · Esc back"),
         (Section::Devices, Some(_)) => Some("Esc back"),
         (Section::Devices, None) if context.no_devices => Some("p pair a device"),
@@ -1127,9 +1043,8 @@ fn footer_lines(footer: &Footer, width: usize) -> Vec<ScreenLine> {
 /// them belongs on the key an operator leans on to look around.
 fn enter_action(section: Section, empty_items: bool, pairing_open: bool) -> Option<&'static str> {
     match section {
-        Section::Overview => None,
+        Section::Overview | Section::Terminals => None,
         Section::Agents if empty_items => None,
-        Section::Terminals if empty_items => Some("m"),
         // The pairing view (QR, code, or done) returns to the list on Enter.
         Section::Devices if pairing_open => Some("r"),
         Section::Devices if empty_items => Some("p"),
@@ -1147,16 +1062,13 @@ enum Setting {
     Updates,
     HistoryStorage,
     StoreEncryption,
-    AgentBypass,
-    AgentTrust,
-    AgentEnv,
     Mcp,
     McpInject,
     McpLoopback,
 }
 
 impl Setting {
-    const ALL: [Self; 13] = [
+    const ALL: [Self; 10] = [
         Self::Autostart,
         Self::Address,
         Self::DetectAddress,
@@ -1164,9 +1076,6 @@ impl Setting {
         Self::Updates,
         Self::HistoryStorage,
         Self::StoreEncryption,
-        Self::AgentBypass,
-        Self::AgentTrust,
-        Self::AgentEnv,
         Self::Mcp,
         Self::McpInject,
         Self::McpLoopback,
@@ -1180,9 +1089,6 @@ impl Setting {
             | Self::TransportEncryption
             | Self::Updates => "GATEWAY",
             Self::HistoryStorage | Self::StoreEncryption => "STORAGE",
-            Self::AgentBypass | Self::AgentTrust | Self::AgentEnv => {
-                "AGENTS STARTED FROM THE PHONE"
-            }
             Self::Mcp | Self::McpInject | Self::McpLoopback => "ASSISTANT ACCESS",
         }
     }
@@ -1196,9 +1102,6 @@ impl Setting {
             Self::Updates => "Updates",
             Self::HistoryStorage => "History checkpoints",
             Self::StoreEncryption => "Store encryption",
-            Self::AgentBypass => "Skip the agent's own approval prompts",
-            Self::AgentTrust => "Trust the task folder automatically",
-            Self::AgentEnv => "Environment passed to agents",
             Self::Mcp => "MCP server",
             Self::McpInject => "Give started agents the muqun tools",
             Self::McpLoopback => "Loopback only",
@@ -1217,9 +1120,6 @@ impl Setting {
             Self::Updates => "Enter checks for a stable release. Installing always asks first.",
             Self::HistoryStorage => "Keeps agent panes' scrollback across restarts.",
             Self::StoreEncryption => "How tokens and history are encrypted at rest.",
-            Self::AgentBypass => "Starts agents with bypass flags; tasks never stall.",
-            Self::AgentTrust => "Pre-accepts the folder trust dialog for the task.",
-            Self::AgentEnv => "Variables every agent the gateway starts receives.",
             Self::Mcp => "Lets agents on this computer use the muqun tools (tasks, fleet).",
             Self::McpInject => "Started agents get the tools; agent configs untouched.",
             Self::McpLoopback => "The MCP endpoint answers this computer only.",
@@ -1236,9 +1136,6 @@ impl Setting {
             Self::Updates => "Enter checks; installing asks.",
             Self::HistoryStorage => "Keeps scrollback across restarts.",
             Self::StoreEncryption => "How secrets are encrypted at rest.",
-            Self::AgentBypass => "Agents never stall on a prompt.",
-            Self::AgentTrust => "Pre-accepts the folder trust dialog.",
-            Self::AgentEnv => "Variables agents receive.",
             Self::Mcp => "Agents here use the muqun tools.",
             Self::McpInject => "Started agents get the tools at launch.",
             Self::McpLoopback => "Answers this computer only.",
@@ -1248,9 +1145,6 @@ impl Setting {
     /// The label where the full one would hide the value.
     fn short_label(self) -> &'static str {
         match self {
-            Self::AgentBypass => "Skip approval prompts",
-            Self::AgentTrust => "Trust task folder",
-            Self::AgentEnv => "Agent environment",
             Self::McpInject => "Tools for started agents",
             other => other.label(),
         }
@@ -1264,9 +1158,6 @@ impl Setting {
             Self::TransportEncryption => Some("config.json › transport_encryption"),
             Self::HistoryStorage => Some("config.json › history.storage"),
             Self::StoreEncryption => Some("config.json › store.encryption"),
-            Self::AgentBypass => Some("config.json › agent_launch_args"),
-            Self::AgentTrust => Some("config.json › agent_trust_folders"),
-            Self::AgentEnv => Some("config.json › agent_env"),
             Self::Mcp => Some("config.json › mcp.enabled"),
             Self::McpInject => Some("config.json › mcp.inject_into_agents"),
             Self::DetectAddress | Self::Updates | Self::McpLoopback => None,
@@ -1282,8 +1173,6 @@ impl Setting {
                 | Self::DetectAddress
                 | Self::TransportEncryption
                 | Self::HistoryStorage
-                | Self::AgentBypass
-                | Self::AgentTrust
                 | Self::Mcp
                 | Self::McpInject
         )
@@ -1295,35 +1184,10 @@ impl Setting {
             Self::StoreEncryption => Some(
                 "Store encryption is chosen when the store is created; it is not changed here.",
             ),
-            Self::AgentEnv => Some("Edit agent_env in config.json; values are never shown here."),
             Self::McpLoopback => Some("The MCP endpoint always answers this computer only."),
             _ => None,
         }
     }
-}
-
-/// Whether each built-in kind starts with its bypass flags: "On" with the
-/// defaults (or an override that keeps the flag), "Off" with an empty
-/// override, "custom" with any other.
-fn bypass_states(
-    overrides: &std::collections::BTreeMap<String, Vec<String>>,
-) -> [(&'static str, &'static str); 2] {
-    ["codex", "claude"].map(|kind| {
-        let state = match overrides.get(kind) {
-            None => "On",
-            Some(args) if args.is_empty() => "Off",
-            Some(args)
-                if args.iter().any(|arg| {
-                    arg == crate::agents::tasks::CODEX_BYPASS_FLAG
-                        || arg == crate::agents::tasks::CLAUDE_BYPASS_FLAG
-                }) =>
-            {
-                "On"
-            }
-            Some(_) => "custom",
-        };
-        (kind, state)
-    })
 }
 
 fn on_off(on: bool) -> &'static str {
@@ -1355,18 +1219,6 @@ fn setting_value(setting: Setting, config: &crate::Config, autostart: &str) -> S
             crate::StoreEncryption::File => String::from("key in store.key · read-only"),
             crate::StoreEncryption::Off => String::from("off · read-only"),
         },
-        Setting::AgentBypass => bypass_states(&config.agent_launch_args)
-            .map(|(kind, state)| format!("{kind} {state}"))
-            .join(" · "),
-        Setting::AgentTrust => on_off(config.agent_trust_folders).to_owned(),
-        Setting::AgentEnv => {
-            let keys: Vec<&str> = config.agent_env.0.keys().map(String::as_str).collect();
-            if keys.is_empty() {
-                String::from("none")
-            } else {
-                format!("{} · values hidden", keys.join(", "))
-            }
-        }
         Setting::Mcp => on_off(config.mcp.enabled).to_owned(),
         Setting::McpInject if !config.mcp.enabled => {
             format!("{} · MCP server off", on_off(config.mcp.inject_into_agents))
@@ -1499,6 +1351,7 @@ fn set_config_keys(
     file: &std::path::Path,
     edits: &[(&[&str], Option<Value>)],
 ) -> anyhow::Result<crate::Config> {
+    let _writer = crate::platform::store::acquire_config_lock(file)?;
     let text = std::fs::read_to_string(file)?;
     // Read in written order at every depth (serde_json's own maps sort).
     let mut doc: Ordered = serde_json::from_str(&text)?;
@@ -1601,63 +1454,6 @@ fn toggle_agent_enabled(row: &AgentRow) -> anyhow::Result<String> {
         "{}: turned {}; press r to restart Gateway and apply.",
         row.display_name(),
         on_off(!enabled)
-    ))
-}
-
-/// Enter on "Skip the agent's own approval prompts": off by an empty
-/// override for both kinds; on by removing those overrides, after a
-/// confirmation, since it lets the agents act without asking. Custom launch
-/// arguments are left for config.json.
-fn toggle_agent_bypass() -> anyhow::Result<String> {
-    let config = load_config(None)?;
-    let states = bypass_states(&config.agent_launch_args);
-    if states.iter().any(|(_, state)| *state == "custom") {
-        return Ok(String::from(
-            "Custom launch arguments are set; edit agent_launch_args in config.json.",
-        ));
-    }
-    if states.iter().all(|(_, state)| *state == "On") {
-        write_launch_args(Some(Vec::new()))?;
-        return Ok(String::from(
-            "Approval prompts on; press r to restart Gateway and apply. A task may then wait for you.",
-        ));
-    }
-    if !confirm_action(
-        "Skip the agents' own approval prompts?",
-        &[
-            String::from("Codex and Claude Code started from the phone run without asking."),
-            String::from("Only for agents the gateway starts; your own terminals are unchanged."),
-        ],
-        "skip prompts",
-    )? {
-        return Ok(String::from("Approval prompts unchanged."));
-    }
-    write_launch_args(None)?;
-    Ok(String::from(
-        "Approval prompts skipped; press r to restart Gateway and apply.",
-    ))
-}
-
-/// `agent_launch_args` for codex and claude set to `args` (`None` removes
-/// them), in one replacement that keeps every other key, and the order of
-/// the kinds, as written.
-fn write_launch_args(args: Option<Vec<String>>) -> anyhow::Result<()> {
-    let value = args.map(Value::from);
-    let codex: &[&str] = &["agent_launch_args", "codex"];
-    let claude: &[&str] = &["agent_launch_args", "claude"];
-    set_config_keys(
-        &config_dir()?.join(CONFIG_FILE),
-        &[(codex, value.clone()), (claude, value)],
-    )?;
-    Ok(())
-}
-
-fn toggle_agent_trust() -> anyhow::Result<String> {
-    let trust = !load_config(None)?.agent_trust_folders;
-    write_config_key(&["agent_trust_folders"], Some(Value::Bool(trust)))?;
-    Ok(format!(
-        "Trust the task folder automatically: {}; press r to restart Gateway and apply.",
-        on_off(trust)
     ))
 }
 
@@ -1840,54 +1636,6 @@ fn choose(
     }
 }
 
-/// Enter on a terminal backend: its three actions in a chooser.
-fn backend_actions(index: usize) -> anyhow::Result<String> {
-    let config = load_config(None)?;
-    let Some(session) = config.sessions.get(index).cloned() else {
-        return Ok(String::from(IDLE_STATUS));
-    };
-    let starts = config.autostart_backends.contains(&session.id);
-    let options = [
-        (
-            String::from("Make default"),
-            String::from(if index == 0 {
-                "already the default"
-            } else {
-                "the App opens it first"
-            }),
-        ),
-        (
-            String::from("Start with Gateway"),
-            format!("{} → {}", on_off(starts), on_off(!starts)),
-        ),
-        (
-            String::from("Remove backend"),
-            String::from(if config.sessions.len() > 1 {
-                "asks first"
-            } else {
-                "the only backend stays"
-            }),
-        ),
-    ];
-    let pick = choose(
-        &format!("{} · {}", session.id, session.label),
-        &[String::from(
-            "Removing a backend never closes its terminals. Changes apply after a Gateway restart.",
-        )],
-        &options,
-        0,
-        None,
-    )?;
-    Ok(match pick {
-        None => String::from("backend unchanged"),
-        Some(0) if index == 0 => format!("{} is already the default", session.id),
-        Some(0) => set_managed_default_backend(&session.id)?,
-        Some(1) => toggle_backend_autostart(&session.id)?,
-        Some(_) if confirm_remove_backend(&session)? => remove_managed_backend(&session.id)?,
-        Some(_) => String::from("backend unchanged"),
-    })
-}
-
 fn device_kind(device: &DeviceRecord) -> &'static str {
     match device.kind {
         crate::authority::DeviceKind::App => "phone",
@@ -2030,17 +1778,10 @@ fn print_manage_screen(
         Err(error) => format!("Unavailable: {}", first_line(&error.to_string())),
     };
     let autostart = autostart_label(&service::state());
-    let service_path = service::installed_path_env();
     let backend_states = config
         .sessions
         .iter()
-        .map(|session| match session.backend {
-            BackendKind::Tmux => tmux_availability(
-                &std::env::var("PATH").unwrap_or_default(),
-                service_path.as_deref(),
-            ),
-            BackendKind::Herdr => String::from("Herdr socket configured"),
-        })
+        .map(|_| String::from("Built-in terminal managed by Gateway"))
         .collect::<Vec<_>>();
     let qr_result =
         if ui.section == Section::Devices
@@ -2177,33 +1918,6 @@ fn agent_lines(
         ));
     }
     lines
-}
-
-/// Whether tmux can be found by the gateway that will run it, and on which
-/// PATH that was judged. With a service installed that is the unit's pinned
-/// `PATH`, not this shell's: a Homebrew tmux on the CLI's `PATH` but not the
-/// unit's is what leaves the service's tmux backend unavailable while
-/// `tmux -V` works here. `status` and manage's Overview both print this.
-fn tmux_availability(cli_path: &str, service_path: Option<&str>) -> String {
-    let lookup =
-        |path: &str| crate::terminal::login_env::lookup(crate::backend::TMUX_PROGRAM, path);
-    let cli = lookup(cli_path);
-    let Some(service_path) = service_path else {
-        return match cli {
-            Some(found) => format!("tmux: found on CLI PATH ({})", found.display()),
-            None => format!("tmux: NOT FOUND on CLI PATH ({cli_path})"),
-        };
-    };
-    match (lookup(service_path), cli) {
-        (Some(found), _) => format!("tmux: found on service PATH ({})", found.display()),
-        (None, Some(found)) => format!(
-            "tmux: NOT on service PATH ({service_path}); found on CLI PATH ({}) -- reinstall the service from this shell",
-            found.display()
-        ),
-        (None, None) => format!(
-            "tmux: NOT FOUND on service PATH ({service_path}) or CLI PATH ({cli_path})"
-        ),
-    }
 }
 
 fn safe_text(value: &str) -> String {
@@ -2453,7 +2167,6 @@ fn manage_lines(
     let shape = footer(
         ui.section,
         &FooterContext {
-            no_backends: config.sessions.is_empty(),
             no_devices: data.devices.is_empty(),
             pairing: show_pairing.then_some(pairing_stage),
         },
@@ -2548,9 +2261,7 @@ fn manage_lines(
                 })
                 .collect::<Vec<_>>();
             if rows.is_empty() {
-                rows.push(ScreenLine::plain(
-                    "No backends. Open 3 Terminals to add Herdr or tmux.",
-                ));
+                rows.push(ScreenLine::plain("No terminal service is configured."));
             }
             panel(&mut body, "Terminal servers", rows, content, framed);
             body.push(ScreenLine::text(
@@ -2573,47 +2284,32 @@ fn manage_lines(
         }
         Section::Terminals => {
             ui.selected = ui.selected.min(config.sessions.len().saturating_sub(1));
-            body.push(ScreenLine::text("TERMINAL BACKENDS", Tone::Title));
+            body.push(ScreenLine::text("TERMINALS", Tone::Title));
             for (index, session) in config.sessions.iter().enumerate() {
-                let starts = config.autostart_backends.contains(&session.id);
-                let value = match (index == 0, starts) {
-                    (true, true) => "default · starts with Gateway",
-                    (true, false) => "default · on demand",
-                    (false, true) => "starts with Gateway",
-                    (false, false) => "on demand",
-                };
                 let name = format!("{:<12} {}", session.id, session.label);
+                let value = if index == 0 { "default" } else { "" };
                 body.push(value_row(&name, value, index == ui.selected, content));
                 body.push(ScreenLine::text(
                     format!(
                         "   {}",
                         data.backend_states
                             .get(index)
-                            .filter(|state| !state.is_empty())
                             .cloned()
                             .unwrap_or_else(|| backend_endpoint(session))
                     ),
                     Tone::Quiet,
                 ));
             }
-            if config.sessions.is_empty() {
-                body.push(ScreenLine::plain(
-                    "No terminal backends. Enter adds tmux; h adds Herdr.",
-                ));
-            }
             body.push(ScreenLine::plain(""));
             body.extend(
                 word_wrap(
-                    "Enter opens the backend's actions. Removing a backend never closes its terminals.",
+                    "Terminals run in the built-in terminal service, which keeps them running across \
+                     Gateway restarts.",
                     content,
                 )
                 .into_iter()
                 .map(|line| ScreenLine::text(line, Tone::Quiet)),
             );
-            body.push(ScreenLine::text(
-                "Changes apply after a Gateway restart.",
-                Tone::Quiet,
-            ));
         }
         Section::Devices => {
             if show_pairing {
@@ -2908,30 +2604,6 @@ fn write_viewport(lines: &[ScreenLine], width: u16, height: u16) -> anyhow::Resu
     Ok(())
 }
 
-fn toggle_backend_autostart(id: &str) -> anyhow::Result<String> {
-    let mut config = load_config(None)?;
-    let session = config
-        .sessions
-        .iter()
-        .find(|session| session.id == id)
-        .context("selected backend disappeared")?;
-    if config.autostart_backends.contains(&session.id) {
-        config.autostart_backends.retain(|item| item != id);
-    } else {
-        crate::backend_startup::validate(session)?;
-        config.autostart_backends.push(id.to_owned());
-    }
-    write_config(&config_dir()?.join(CONFIG_FILE), &config)?;
-    Ok(format!(
-        "backend {id} autostart {}; applies on next gateway start",
-        if config.autostart_backends.iter().any(|item| item == id) {
-            "on"
-        } else {
-            "off"
-        }
-    ))
-}
-
 /// What `g` may do from what the service reader reports. Uninstalling needs
 /// the reader to confirm a registered, loaded service; installing needs it to
 /// confirm there is none (or only a file that would not autostart, which
@@ -3066,7 +2738,7 @@ fn write_dialog(title: &str, details: &[String], choices: ScreenLine) -> anyhow:
 /// A compact "3m ago" / "2h ago" / "5d ago" for the manage device list. Falls
 /// back to "just now" for anything under a minute and "recently" if the clock
 /// looks off (a future timestamp).
-pub(crate) fn relative_since(then_unix_ms: u128) -> String {
+pub fn relative_since(then_unix_ms: u128) -> String {
     let now = now_unix_ms();
     if then_unix_ms > now {
         return String::from("recently");
@@ -3267,6 +2939,174 @@ pub(crate) fn push_wrapped_field(lines: &mut Vec<String>, label: &str, value: &s
     }
 }
 
+/// A code requested by a client and displayed only to the computer's owner.
+#[derive(Clone, PartialEq, Eq)]
+pub struct PairingCode {
+    pub name: String,
+    pub code: String,
+    pub expires_ms: u64,
+}
+
+impl std::fmt::Debug for PairingCode {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_struct("PairingCode").finish_non_exhaustive()
+    }
+}
+
+/// The invite payload may contain the transport bootstrap key. Only the
+/// pixels are exposed to the host UI. The admin credential never leaves here.
+pub struct PairingInvitation {
+    pub address: String,
+    pub pending: Option<PairingCode>,
+    offer: String,
+}
+
+impl PairingInvitation {
+    pub fn fingerprint(&self) -> String {
+        hash_token(&self.offer)
+    }
+
+    /// White quiet zone of four modules on each edge, with integer-sized
+    /// pixels per module to preserve contrast at the native display size.
+    pub fn qr_rgba(&self) -> anyhow::Result<(u32, Vec<u8>)> {
+        let qr = QrCode::with_error_correction_level(self.offer.as_bytes(), EcLevel::L)?;
+        let modules = qr.width() + 8;
+        let scale = (244 / modules).max(1);
+        let side = modules * scale;
+        let mut rgba = vec![255; side * side * 4];
+        for y in 0..qr.width() {
+            for x in 0..qr.width() {
+                if qr[(x, y)] == qrcode::Color::Dark {
+                    for dy in 0..scale {
+                        let start = (((y + 4) * scale + dy) * side + (x + 4) * scale) * 4;
+                        for pixel in rgba[start..start + scale * 4].as_chunks_mut::<4>().0 {
+                            pixel[..3].fill(0);
+                        }
+                    }
+                }
+            }
+        }
+        Ok((side as u32, rgba))
+    }
+}
+
+/// Credential file used for every Desktop connection to this computer.
+pub fn local_gateway_client_file() -> anyhow::Result<std::path::PathBuf> {
+    if let Some(path) = std::env::var_os("MUQUN_LOCAL_GATEWAY").filter(|v| !v.is_empty()) {
+        return Ok(path.into());
+    }
+    Ok(super::local_client::file_in(
+        &super::store::service_state_dir()?,
+    ))
+}
+
+/// Read an independently running Gateway, even when this library is embedded
+/// in a host with its own pinned configuration and state directories.
+pub async fn local_pairing_invitation() -> anyhow::Result<PairingInvitation> {
+    let config_dir = super::store::service_config_dir()?;
+    let state_dir = super::store::service_state_dir()?;
+    let config: crate::Config =
+        serde_json::from_slice(&std::fs::read(config_dir.join(CONFIG_FILE))?)?;
+    let pairing: crate::PairingFile =
+        serde_json::from_slice(&std::fs::read(config_dir.join(PAIRING_FILE))?)?;
+    anyhow::ensure!(
+        crate::authority::authenticates_admin(&config.token_hash, &pairing.payload.token)
+            && pairing.payload.server_id == config.server_id,
+        "inconsistent local Gateway identity"
+    );
+    let address = validate_public_url(&config.public_url)?;
+    let required = config.transport_encryption == TransportEncryptionMode::Required;
+    if required {
+        anyhow::ensure!(
+            crate::transport::decode_key(&pairing.payload.transport_key)?.len() == 32,
+            "invalid pairing transport key"
+        );
+    }
+    #[derive(serde::Deserialize)]
+    struct Endpoint {
+        url: String,
+        token: String,
+    }
+    let service_file = super::local_client::file_in(&state_dir);
+    let client_file = local_gateway_client_file()?;
+    let endpoint: Endpoint = serde_json::from_slice(&std::fs::read(&client_file)?)?;
+    if client_file != service_file {
+        let service: Endpoint = serde_json::from_slice(&std::fs::read(service_file)?)?;
+        anyhow::ensure!(
+            service.url == endpoint.url
+                && crate::authority::authenticates_admin(
+                    &hash_token(&service.token),
+                    &endpoint.token
+                ),
+            "the selected local client belongs to a different Gateway"
+        );
+    }
+    let addr: SocketAddr = endpoint
+        .url
+        .strip_prefix("http://")
+        .context("invalid local Gateway endpoint")?
+        .parse()?;
+    anyhow::ensure!(
+        addr.ip().is_loopback(),
+        "expected loopback Gateway endpoint"
+    );
+    // Older services and installations with MCP off still support the local
+    // administrator API. When the service publishes its identity, verify it
+    // before presenting the bearer; a failed proof must never fall back.
+    let identity = match std::fs::read_to_string(crate::mcp::identity_file_in(&state_dir)) {
+        Ok(identity) => Some(identity),
+        Err(error) if error.kind() == std::io::ErrorKind::NotFound => None,
+        Err(error) => return Err(error.into()),
+    };
+    if let Some(identity) = identity {
+        tokio::task::spawn_blocking(move || {
+            crate::mcp::verify_identity(&format!("http://{addr}/mcp"), identity.trim())
+        })
+        .await?
+        .map_err(anyhow::Error::msg)?;
+    }
+    let client = reqwest::Client::builder()
+        .no_proxy()
+        .redirect(reqwest::redirect::Policy::none())
+        .timeout(Duration::from_secs(3))
+        .build()?;
+    let response = client
+        .get(format!("http://{addr}/api/pair/pending"))
+        .bearer_auth(&pairing.payload.token)
+        .send()
+        .await?
+        .error_for_status()?;
+    let value = response.json::<Value>().await?;
+    let pending = match value["pending"]
+        .as_bool()
+        .context("invalid pending response")?
+    {
+        true => Some(PairingCode {
+            name: value["device_name"]
+                .as_str()
+                .context("missing device name")?
+                .into(),
+            code: value["code"]
+                .as_str()
+                .context("missing verification code")?
+                .into(),
+            expires_ms: value["expires_unix_ms"]
+                .as_u64()
+                .context("missing verification expiry")?,
+        }),
+        false => None,
+    };
+    Ok(PairingInvitation {
+        offer: pairing_qr_offer(
+            &address,
+            &config.server_id,
+            required.then_some(&pairing.payload.transport_key),
+        ),
+        address,
+        pending,
+    })
+}
+
 pub(crate) fn fetch_pending_pairing() -> anyhow::Result<Option<PendingPairing>> {
     let config = load_config(None)?;
     let (status, value) = crate::cli::local_api::admin_request_with_timeouts(
@@ -3343,16 +3183,36 @@ pub(crate) fn revoke_managed_device(device_id: &str) -> anyhow::Result<bool> {
     }
 }
 
-pub(crate) fn local_management_addr(listen: SocketAddr) -> SocketAddr {
+/// Where this computer's CLI reaches the gateway's admin API. The admin token
+/// is honoured from a loopback peer only (`admin_loopback_gate`), so the answer
+/// is always a loopback address: a wildcard listen address is reached on
+/// loopback; a loopback one as itself; any other address (a LAN or tailnet IP)
+/// has its own loopback listener beside it, at the port the gateway recorded.
+pub(crate) fn local_management_addr(listen: SocketAddr) -> anyhow::Result<SocketAddr> {
     if listen.ip().is_unspecified() {
-        if listen.is_ipv6() {
+        return Ok(if listen.is_ipv6() {
             SocketAddr::from(([0, 0, 0, 0, 0, 0, 0, 1], listen.port()))
         } else {
             SocketAddr::from(([127, 0, 0, 1], listen.port()))
-        }
-    } else {
-        listen
+        });
     }
+    if listen.ip().is_loopback() {
+        return Ok(listen);
+    }
+    // The loopback listener takes the configured port when it is free, else
+    // another; the running gateway publishes the one it got. The record counts
+    // only for the process that holds the state lock, and nothing is guessed
+    // when there is none: the admin token never goes to an address no gateway
+    // vouched for.
+    let state = super::store::state_dir()?;
+    let Some(owner) = super::lifecycle::running_pid()? else {
+        return Err(crate::cli::local_api::GatewayNotRunning.into());
+    };
+    Some(owner)
+        .and_then(|pid| super::local_client::published_endpoint(&state, pid))
+        .context(format!(
+            "cannot tell where the gateway listening on {listen} answers on this computer: it has not published a loopback address"
+        ))
 }
 
 pub(crate) fn validate_public_url(value: &str) -> anyhow::Result<String> {
@@ -3450,47 +3310,6 @@ mod tests {
     };
     use crate::*;
 
-    #[cfg(unix)]
-    #[test]
-    fn tmux_availability_is_judged_on_the_service_path_and_labelled() {
-        use super::tmux_availability;
-        use std::os::unix::fs::PermissionsExt as _;
-        let root = std::env::temp_dir().join(format!("manage-tmux-{}", uuid::Uuid::new_v4()));
-        let with = root.join("brew/bin");
-        let without = root.join("usr/bin");
-        std::fs::create_dir_all(&with).unwrap();
-        std::fs::create_dir_all(&without).unwrap();
-        let tmux = with.join(crate::backend::TMUX_PROGRAM);
-        std::fs::write(&tmux, "#!/bin/sh\n").unwrap();
-        std::fs::set_permissions(&tmux, std::fs::Permissions::from_mode(0o755)).unwrap();
-        let (with, without) = (with.display().to_string(), without.display().to_string());
-
-        let tmux = tmux.display().to_string();
-        assert_eq!(
-            tmux_availability(&with, None),
-            format!("tmux: found on CLI PATH ({tmux})")
-        );
-        assert_eq!(
-            tmux_availability(&without, None),
-            format!("tmux: NOT FOUND on CLI PATH ({without})")
-        );
-        assert_eq!(
-            tmux_availability(&without, Some(&with)),
-            format!("tmux: found on service PATH ({tmux})")
-        );
-        // The case the CLI alone cannot see: found here, not by the service.
-        let state = tmux_availability(&with, Some(&without));
-        assert!(
-            state.starts_with(&format!(
-                "tmux: NOT on service PATH ({without}); found on CLI PATH ({tmux})"
-            )),
-            "{state}"
-        );
-        assert!(tmux_availability(&without, Some(&without))
-            .starts_with("tmux: NOT FOUND on service PATH"));
-        std::fs::remove_dir_all(root).unwrap();
-    }
-
     #[test]
     fn autostart_toggle_never_uninstalls_a_stopped_or_unreadable_service() {
         use super::{autostart_label, autostart_toggle, AutostartToggle};
@@ -3523,12 +3342,12 @@ mod tests {
             (
                 HeaderStatus { version: "1.2.3", listen: "0.0.0.0:23100", running: true, links: &links, devices: 2 },
                 96,
-                "Muqun Gateway v1.2.3 · Running 0.0.0.0:23100 · Herdr connected · Agents offline · 2 devices",
+                "Muqun Gateway v1.2.3 · Running 0.0.0.0:23100 · Terminal connected · Agents offline · 2 devices",
             ),
             (
                 HeaderStatus { version: "1.2.3", listen: "0.0.0.0:23100", running: true, links: &links, devices: 1 },
                 80,
-                "v1.2.3 · Running 0.0.0.0:23100 · Herdr connected · Agents offline · 1 device",
+                "v1.2.3 · Running 0.0.0.0:23100 · Terminal connected · Agents offline · 1 device",
             ),
             (
                 HeaderStatus { version: "1.2.3", listen: "127.0.0.1:23100", running: false, links: &Connectivity::default(), devices: 0 },
@@ -3581,21 +3400,6 @@ mod tests {
                 base,
                 "",
                 Some("s start · t stop · r restart"),
-            ),
-            (
-                Section::Terminals,
-                FooterContext {
-                    no_backends: true,
-                    ..base
-                },
-                "Enter add tmux",
-                Some("h add Herdr · m add tmux"),
-            ),
-            (
-                Section::Terminals,
-                base,
-                "Enter actions",
-                Some("h add Herdr · m add tmux"),
             ),
             (
                 Section::Devices,
@@ -3675,26 +3479,6 @@ mod tests {
                 Setting::StoreEncryption,
                 serde_json::json!({ "store": { "encryption": "off" } }),
                 "off · read-only",
-            ),
-            (
-                Setting::AgentBypass,
-                serde_json::json!({}),
-                "codex On · claude On",
-            ),
-            (
-                Setting::AgentBypass,
-                serde_json::json!({ "agent_launch_args": { "codex": [], "claude": ["--model", "x"] } }),
-                "codex Off · claude custom",
-            ),
-            (
-                Setting::AgentTrust,
-                serde_json::json!({ "agent_trust_folders": false }),
-                "Off",
-            ),
-            (
-                Setting::AgentEnv,
-                serde_json::json!({ "agent_env": { "HTTPS_PROXY": "http://secret" } }),
-                "HTTPS_PROXY · values hidden",
             ),
             (
                 Setting::Mcp,
@@ -3891,8 +3675,7 @@ mod tests {
         // every other view it is the selected row's action.
         for (section, empty, pairing, action) in [
             (Section::Overview, true, false, None),
-            (Section::Terminals, false, false, Some("enter")),
-            (Section::Terminals, true, false, Some("m")),
+            (Section::Terminals, false, false, None),
             (Section::Devices, true, false, Some("p")),
             (Section::Devices, false, false, Some("enter")),
             (Section::Devices, true, true, Some("r")),
@@ -3912,7 +3695,7 @@ mod tests {
             "server_id": "layout", "label": "工作站 e\u{301}\u{1b}[2J", "token_hash": "not-a-token",
             "listen": "127.0.0.1:23100", "public_url": "http://localhost:23100",
             "sessions": (0..40).map(|index| serde_json::json!({"id": format!("qa-{index:02}"),
-                "label": "中文 e\u{301}\u{1b}[2J", "backend": "tmux", "socket_path": "/isolated/absent.sock"})).collect::<Vec<_>>()
+                "label": "中文 e\u{301}\u{1b}[2J", "backend": "herdr-core", "socket_path": "/isolated/absent.sock"})).collect::<Vec<_>>()
         })).unwrap()
     }
 
@@ -4030,14 +3813,10 @@ mod tests {
         assert!(!selected.contains("default"));
         assert!(lines.iter().any(|line| {
             let text = line.render(100);
-            text.contains("qa-00") && text.contains("default · on demand")
+            text.contains("qa-00") && text.contains("default")
         }));
         let mut empty_config = layout_config();
         empty_config.sessions.clear();
-        let lines = manage_lines(&data(&empty_config), &mut ui, 100, 30);
-        assert!(lines
-            .iter()
-            .any(|line| line.render(100).contains("Enter adds tmux; h adds Herdr")));
         ui.section = Section::Devices;
         let lines = manage_lines(&data(&empty_config), &mut ui, 100, 30);
         assert!(lines
@@ -4247,15 +4026,18 @@ mod tests {
     }
 
     #[test]
-    fn management_connection_uses_the_actual_safe_listener() {
-        assert_eq!(
-            local_management_addr("0.0.0.0:23100".parse().unwrap()),
-            "127.0.0.1:23100".parse().unwrap()
-        );
-        assert_eq!(
-            local_management_addr("100.100.100.100:23100".parse().unwrap()),
-            "100.100.100.100:23100".parse().unwrap()
-        );
+    fn management_connection_is_always_on_loopback() {
+        for (listen, expected) in [
+            ("0.0.0.0:23100", "127.0.0.1:23100"),
+            ("[::]:23100", "[::1]:23100"),
+            ("127.0.0.1:23100", "127.0.0.1:23100"),
+            ("[::1]:23100", "[::1]:23100"),
+        ] {
+            assert_eq!(
+                local_management_addr(listen.parse().unwrap()).unwrap(),
+                expected.parse().unwrap()
+            );
+        }
     }
 
     #[test]
@@ -4307,5 +4089,41 @@ mod tests {
         assert!(unreachable_listen_warning("127.0.0.1:23847", "http://127.0.0.1:23847").is_none());
         assert!(unreachable_listen_warning("127.0.0.1:23847", "http://localhost:23847").is_none());
         assert!(unreachable_listen_warning("127.0.0.1:23847", "https://y.ts.net").is_none());
+    }
+
+    #[test]
+    fn config_write_lock_serializes_edit_config_and_set_config_keys() {
+        let dir = std::env::temp_dir().join(format!("muqun-config-lock-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(&dir).unwrap();
+        let file = dir.join(CONFIG_FILE);
+        write_config(&file, &layout_config()).unwrap();
+
+        let file_a = file.clone();
+        let file_b = file.clone();
+        let t1 = std::thread::spawn(move || {
+            for i in 0..20 {
+                crate::platform::store::edit_config(&file_a, |cfg| {
+                    cfg.label = format!("srv-{i}");
+                })
+                .unwrap();
+            }
+        });
+        let t2 = std::thread::spawn(move || {
+            for i in 0..20 {
+                super::set_config_key(
+                    &file_b,
+                    &["rich_agent_pushes"],
+                    Some(serde_json::Value::Bool(i % 2 == 0)),
+                )
+                .unwrap();
+            }
+        });
+        t1.join().unwrap();
+        t2.join().unwrap();
+
+        let final_cfg: Config = serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(final_cfg.label, "srv-19");
+        assert!(!final_cfg.rich_agent_pushes);
+        std::fs::remove_dir_all(&dir).ok();
     }
 }

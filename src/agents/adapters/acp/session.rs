@@ -13,6 +13,7 @@ use super::idle::{IdleSignals, IdleVerdict, Warm};
 use super::mapper::{self, Permission, Projection};
 use super::operations::{self, PromptCapabilities};
 use super::recovery::{self, Checkpoint, NativeSnapshot, TurnEvidence};
+use super::session_models;
 use super::{AcpClient, AcpEvent};
 use crate::agents::adapters::codex::process_tree::ProcessKey;
 use crate::agents::adapters::inbox::{Delivery, Inbox, Queued};
@@ -25,6 +26,17 @@ use crate::agents::ports::mirror::{AgentSessionSnapshot, SessionMirrorPort};
 use std::marker::PhantomData;
 use std::path::PathBuf;
 
+fn is_orchestration_title_noise(title: &str) -> bool {
+    let trimmed = title.trim_start();
+    trimmed.starts_with("[MAO ")
+        || trimmed.starts_with("MAO Rework")
+        || trimmed.starts_with("MAO Automated Rework")
+        || trimmed.starts_with("MAO Manual Rework")
+        || trimmed.starts_with("MAO Code Review")
+        || trimmed.starts_with("Implement and verify the user goal carefully.")
+        || trimmed.starts_with("You are the designated **Read-Only Code Reviewer**")
+}
+
 /// Native launch and verified differences; protocol lifecycle is shared.
 /// An agent whose bypass is a launch flag: the session's child is started
 /// again with `before` ahead of and `after` behind its arguments, and `env`
@@ -35,13 +47,23 @@ pub struct LaunchBypass {
     pub env: &'static [(&'static str, &'static str)],
 }
 
+/// The agent's independent select-valued permission control.
+pub struct ConfigBypass {
+    pub id: &'static str,
+    pub enabled: &'static str,
+    pub disabled: &'static str,
+}
+
 pub trait AcpProvider: Send + Sync + 'static {
     const KIND: &'static str;
     const LABEL: &'static str;
     const ARGS: &'static [&'static str];
+    /// Provider-specific launch policy; never persisted to the user's environment.
+    const ENV: &'static [(&'static str, &'static str)] = &[];
     const REQUIRE_MESSAGE_ID: bool;
     const MODEL_SELECTION: bool;
     const SESSION_NOTICES: bool = false;
+    const TRANSCRIPT_USAGE: bool = false;
     const IDLE_RETIREMENT: bool = false;
     /// How long a child stays warm after its last turn or explicit open
     /// before idle retirement is considered, unless the agent's
@@ -59,6 +81,10 @@ pub trait AcpProvider: Send + Sync + 'static {
     /// auto-approve switch selects the first one the live session offers
     /// (`session/set_mode`); empty where the agent has no such mode.
     const BYPASS_MODES: &'static [&'static str] = &[];
+    /// An independent session permission selector, separate from autonomy modes.
+    const BYPASS_CONFIG: Option<ConfigBypass> = None;
+    /// Advertised informational commands whose reply repeats prior turn usage.
+    const NON_INFERENCE_COMMANDS: &'static [&'static str] = &[];
     /// The agent's bypass is a launch flag, not a session mode: the App's
     /// switch relaunches that session's child with the flag added or removed
     /// and loads the same session again.
@@ -150,12 +176,50 @@ pub trait AcpProvider: Send + Sync + 'static {
     fn session_store_fingerprint() -> Option<u64> {
         None
     }
+    /// Tracked via live ACP notifications (`observe_*`) and RPC errors so
+    /// `AgentSessionManager`'s 30s `AccountLimitsCache` invalidates immediately.
+    const USES_LIVE_LIMITS_EPOCH: bool = false;
+    fn observe_authenticate(_store: &ObservedLimitsStore, _result: &Value) {}
+    /// An opaque key of the account the agent's single stored login names
+    /// now, which a child started now runs as. A child started as another
+    /// account than the limits read last saw ([`ObservedLimitsStore::account`])
+    /// is retired once idle (`retire_idle`): `agy` writes the login it holds
+    /// back to the shared slot, so a kept child would bring an old login back.
+    fn signed_in_account<'a>(_stop: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(None) })
+    }
+    fn observe_usage_update(_store: &ObservedLimitsStore, _update: &Value) {}
+    fn observe_notice(_store: &ObservedLimitsStore, _update: &Value) {}
+    /// Whether an error notice proves this ACP child's in-memory model catalog
+    /// lost the session's active model mapping (for example `agy acp`'s
+    /// `unknown model key MODEL_PLACEHOLDER_M*: model not found` after a failed
+    /// background `fetchAvailableModels` refresh), requiring the child process
+    /// to be parked and reloaded cleanly before the next turn.
+    fn is_poisoned_model_catalog_notice(_update: &Value) -> bool {
+        false
+    }
+    /// Optional provider-specific clarification of a cryptic native notice
+    /// before it is projected onto the user-facing timeline.
+    fn rewrite_notice(_update: &Value) -> Option<Value> {
+        None
+    }
+    fn observe_turn_end(_store: &ObservedLimitsStore) {}
+    fn observe_rpc_error(_store: &ObservedLimitsStore, _error: &Value) {}
     fn account_limits<'a>(
         _binary: &'a str,
         _directory: &'a str,
         _stop: &'a CancellationToken,
     ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
         unsupported("ACP account limits")
+    }
+    fn account_limits_with_state<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        _store: &'a ObservedLimitsStore,
+        _signin_failure: Option<u64>,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Self::account_limits(binary, directory, stop)
     }
     fn safe_error_message(_: &Value) -> Option<&'static str> {
         None
@@ -173,13 +237,27 @@ pub trait AcpProvider: Send + Sync + 'static {
     ) -> AgentFuture<'a, Vec<TimelineItem>> {
         unsupported("reading a session held by a terminal")
     }
+    /// Whether [`Self::preview_timeline`] can read recent messages directly
+    /// from the native store without spawning an ACP child.
+    const PREVIEW_TIMELINE: bool = false;
+    /// Whether [`Self::preview_timeline`] requires the session's working
+    /// directory to locate the transcript on disk (true for Claude Code).
+    const PREVIEW_NEEDS_DIRECTORY: bool = false;
+    fn preview_timeline<'a>(
+        _directory: &'a str,
+        _id: &'a str,
+        _limit: usize,
+        _stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, Vec<TimelineItem>> {
+        Box::pin(async { Ok(Vec::new()) })
+    }
     /// The model and effort the native store says the session last ran
     /// with, applied when it is loaded so it does not fall back to the
     /// agent's default. `None` when the store records none.
     fn transcript_model<'a>(
         _directory: &'a str,
         _id: &'a str,
-    ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+    ) -> AgentFuture<'a, Option<TranscriptModel>> {
         Box::pin(async { Ok(None) })
     }
     /// The session's cumulative token usage as the native store records it,
@@ -230,30 +308,19 @@ pub trait AcpProvider: Send + Sync + 'static {
 
 /// A session that another process on this computer (a terminal) has open.
 /// The driver never starts a second agent process for it: history is read
-/// from the native store and input goes into that terminal.
+/// from the native store, and input belongs to that terminal, not here.
 #[derive(Clone, Debug)]
 pub struct TerminalLive {
     pub runtime: SessionRuntime,
-    /// Where typed input goes; `None` when no terminal pane holds the process.
-    pub route: Option<TerminalRoute>,
 }
 
-#[derive(Clone, Debug, PartialEq, Eq)]
-pub struct TerminalRoute {
-    /// The Gateway terminal session (tmux/Herdr) and pane.
-    pub session: String,
-    pub pane: String,
-}
-
-/// Correlates sessions with terminal processes and reaches their panes.
+/// Finds the sessions another process on this computer holds open.
 pub trait TerminalBridge: Send + Sync {
     fn live<'a>(&'a self, ids: &'a [String]) -> AgentFuture<'a, HashMap<String, TerminalLive>>;
     /// Conversations the terminals hold, listed or not.
     fn held(&self) -> AgentFuture<'_, Vec<String>> {
         Box::pin(async { Ok(Vec::new()) })
     }
-    fn send<'a>(&'a self, route: &'a TerminalRoute, text: &'a str) -> AgentFuture<'a, ()>;
-    fn interrupt<'a>(&'a self, route: &'a TerminalRoute) -> AgentFuture<'a, ()>;
 }
 
 type TerminalHistory = (Option<std::time::SystemTime>, Vec<TimelineItem>);
@@ -338,10 +405,15 @@ impl SessionMetadata {
 
 struct SessionState {
     info: AgentSessionInfo,
+    /// ACP `sessionId` for RPC. Equals `info.asid` except after an empty
+    /// launch-bypass rebind, where the App keeps the old asid and ACP talks
+    /// to a fresh native identity that was never saved under the old one.
+    native_id: String,
     catalog: AgentCatalog,
     config: Value,
     owned_mutations: bool,
     usage: mapper::SessionUsage,
+    ignore_turn_usage: bool,
     projection: Projection,
     permissions: HashMap<String, Permission>,
     last_activity: tokio::time::Instant,
@@ -364,6 +436,12 @@ struct SessionState {
     /// The permission mode the session ran in before auto-approve put it
     /// into a bypass mode, so switching auto-approve off restores it.
     restore_mode: Option<String>,
+}
+
+impl SessionState {
+    fn acp_id(&self) -> &str {
+        &self.native_id
+    }
 }
 
 /// The mode the App's auto-approve switch selects, if a change is needed.
@@ -519,19 +597,71 @@ impl DormantSession {
     }
 }
 
+/// Shared per-driver store for account rate-limit & tier facts observed on
+/// live ACP traffic (`authenticate`, `usage_update`, `notice`, RPC errors).
+#[derive(Default)]
+pub struct ObservedLimitsStore {
+    inner: StdMutex<Value>,
+    epoch: AtomicU64,
+}
+
+impl ObservedLimitsStore {
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
+    /// The account the stored login named at the last limits read.
+    pub fn account(&self) -> Option<u64> {
+        self.read(|state| state.get("account").and_then(Value::as_u64))
+    }
+
+    pub fn record_account(&self, account: u64) {
+        self.update(|state| {
+            if !state.is_object() {
+                *state = json!({});
+            }
+            let Some(root) = state.as_object_mut() else {
+                return false;
+            };
+            root.insert("account".into(), json!(account)) != Some(json!(account))
+        });
+    }
+
+    pub fn update(&self, f: impl FnOnce(&mut Value) -> bool) {
+        let mut guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        if f(&mut guard) {
+            self.epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub fn read<R>(&self, f: impl FnOnce(&Value) -> R) -> R {
+        let guard = self.inner.lock().unwrap_or_else(|p| p.into_inner());
+        f(&guard)
+    }
+}
+
 struct Session {
     client: Arc<AcpClient>,
     state: Mutex<SessionState>,
     busy: AtomicBool,
     connected: AtomicBool,
+    catalog_poisoned: AtomicBool,
     completions: mpsc::UnboundedSender<Result<Value, String>>,
     native_capabilities: Value,
     commands_observed: Arc<AtomicBool>,
+    limits_store: Arc<ObservedLimitsStore>,
+    /// The account the child was started as (`P::signed_in_account`).
+    account: Option<u64>,
+    /// Where the model selected in this session is remembered.
+    store: Option<Arc<crate::platform::store::sqlite::SqliteStore>>,
     prompt_capabilities: PromptCapabilities,
     finished: CancellationToken,
     retirement: Mutex<()>,
+    usage_read: Mutex<()>,
+    /// A token refresh is waiting to read (`refresh_tokens`).
+    usage_refresh: AtomicBool,
     /// Prompts sent while a turn runs, handed over when it ends normally.
-    inbox: StdMutex<Inbox<QueuedPrompt>>,
+    inbox: Arc<StdMutex<Inbox<QueuedPrompt>>>,
     /// Serializes queueing against a turn's end and a queued delivery, so
     /// a prompt is either queued behind a running turn or sent now.
     turn_gate: Arc<Mutex<()>>,
@@ -553,7 +683,7 @@ impl Session {
 }
 
 /// A prompt validated for its session, ready to start a turn.
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 struct QueuedPrompt {
     prepared: operations::PreparedPrompt,
     attachments: bool,
@@ -588,6 +718,19 @@ impl Drop for Admission<'_> {
             self.busy.store(false, Ordering::Release);
         }
     }
+}
+
+const WARM_STANDBY_TTL: Duration = Duration::from_secs(90);
+/// How often an open turn's token total is read again (`P::TRANSCRIPT_USAGE`).
+const USAGE_REFRESH: Duration = Duration::from_secs(15);
+
+struct WarmStandby {
+    directory: String,
+    bypass: bool,
+    client: Arc<AcpClient>,
+    events: broadcast::Receiver<AcpEvent>,
+    capabilities: Value,
+    created_at: tokio::time::Instant,
 }
 
 /// The sessions this Gateway created (or forked), kept across restarts in a
@@ -684,9 +827,24 @@ pub struct AcpDriver<P: AcpProvider> {
     skills_observed: AtomicBool,
     launch: StdMutex<Option<AcpLaunch>>,
     /// Sessions whose child is launched with the provider's bypass flag
-    /// (`P::LAUNCH_BYPASS`). In memory: a restart of the Gateway forgets it.
+    /// (`P::LAUNCH_BYPASS`). Backed by `acp_launch_bypass` in SQLite when
+    /// a store is attached (`attach_store`) so per-session choices survive restarts.
     launch_bypass: StdMutex<HashSet<String>>,
+    /// The shared store: launch-bypass flags, selected session models and queued prompts.
+    store: std::sync::OnceLock<Arc<crate::platform::store::sqlite::SqliteStore>>,
+    /// Driver-wide prompt queue shared with loaded sessions and persisted in `store`.
+    inbox: Arc<StdMutex<Inbox<QueuedPrompt>>>,
+    /// App-facing asid → current ACP `sessionId` after an empty launch-bypass
+    /// rebind. Later `session/load`s must use the native id; the App keeps
+    /// the original asid.
+    native_ids: StdMutex<HashMap<String, String>>,
     mcp_servers: StdMutex<Value>,
+    /// Sessions started for a task that may not hold the driver-wide
+    /// credential (`create_scoped_session`): app asid → their own
+    /// `mcpServers`, given again whenever the session is loaded or resumed in
+    /// this process. After a restart the store says such a session is
+    /// isolated and it gets none ([`AcpDriver::start_servers`]).
+    scoped_servers: StdMutex<HashMap<String, Value>>,
     terminal: StdMutex<Option<Arc<dyn TerminalBridge>>>,
     /// Terminal-held history read by `loaded_timeline`, with the store
     /// modification it was read at.
@@ -705,6 +863,9 @@ pub struct AcpDriver<P: AcpProvider> {
     /// When `session/new` or `session/load` last answered ACP's
     /// `auth_required`; cleared by the next one that succeeds.
     signin_failure: StdMutex<Option<u64>>,
+    limits_store: Arc<ObservedLimitsStore>,
+    warm_standby: StdMutex<Option<WarmStandby>>,
+    warming: Mutex<()>,
     stop: CancellationToken,
 }
 
@@ -714,12 +875,49 @@ fn is_auth_required(error: &str) -> bool {
     error.contains("ACP request rejected (code -32000)")
 }
 
+/// Maximum remembered per-session launch-bypass flags per ACP agent.
+const MAX_LAUNCH_BYPASS: usize = 4096;
+
+/// Persisted per-session launch-bypass flags (`P::LAUNCH_BYPASS`), so enabling
+/// auto-approve on an existing Antigravity/Cursor/FX session survives Gateway
+/// and Desktop restarts without altering defaults for newly created sessions.
+pub(crate) const LAUNCH_BYPASS_MIGRATION: crate::platform::store::sqlite::Migration =
+    crate::platform::store::sqlite::Migration {
+        namespace: "acp_launch_bypass",
+        steps: &["CREATE TABLE acp_launch_bypass (
+            agent_id TEXT NOT NULL,
+            asid TEXT NOT NULL,
+            updated_ms INTEGER NOT NULL,
+            PRIMARY KEY (agent_id, asid)
+        );"],
+    };
+
+/// The model a session's last reply ran with, from its native store.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TranscriptModel {
+    pub model: String,
+    pub effort: Option<String>,
+    /// When that reply was written, when the store says.
+    pub at_ms: Option<u64>,
+}
+
 fn unsupported<'a, T: Send + 'a>(feature: &'static str) -> AgentFuture<'a, T> {
     Box::pin(async move { Err(AgentError::Unsupported(feature.into())) })
 }
 
 fn protocol(message: &str) -> AgentError {
     AgentError::Protocol(message.into())
+}
+
+/// Host paths from a prepared prompt's inbox file entries (`file://…`).
+fn attachment_paths(files: &[Value]) -> Option<Vec<String>> {
+    let paths: Vec<String> = files
+        .iter()
+        .filter_map(|file| file.get("uri").and_then(Value::as_str))
+        .map(|uri| uri.strip_prefix("file://").unwrap_or(uri).to_owned())
+        .filter(|path| !path.is_empty())
+        .collect();
+    (!paths.is_empty()).then_some(paths)
 }
 
 pub(crate) async fn read_metadata_output(
@@ -816,7 +1014,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             skills_observed: AtomicBool::new(false),
             launch: StdMutex::new(None),
             launch_bypass: StdMutex::new(HashSet::new()),
+            store: std::sync::OnceLock::new(),
+            inbox: Arc::new(StdMutex::new(Inbox::default())),
+            native_ids: StdMutex::new(HashMap::new()),
             mcp_servers: StdMutex::new(json!([])),
+            scoped_servers: StdMutex::new(HashMap::new()),
             terminal: StdMutex::new(None),
             terminal_history: StdMutex::new(HashMap::new()),
             followers: StdMutex::new(HashMap::new()),
@@ -825,6 +1027,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             owned: StdMutex::new(OwnedSessions::default()),
             instructions: StdMutex::new(HashMap::new()),
             signin_failure: StdMutex::new(None),
+            limits_store: Arc::new(ObservedLimitsStore::default()),
+            warm_standby: StdMutex::new(None),
+            warming: Mutex::new(()),
             stop: CancellationToken::new(),
         })
     }
@@ -840,12 +1045,102 @@ impl<P: AcpProvider> AcpDriver<P> {
         *self.owned.lock().unwrap() = OwnedSessions::load(path);
     }
 
+    fn queue(&self) -> std::sync::MutexGuard<'_, Inbox<QueuedPrompt>> {
+        self.inbox.lock().unwrap_or_else(|p| p.into_inner())
+    }
+
+    fn has_queued(&self, id: &str) -> bool {
+        !self.queue().is_empty(id)
+    }
+
+    /// Keep per-session choices (selected models, launch-bypass flags, queued
+    /// prompts) in `db` from now on, and load what a previous run left.
+    pub(crate) async fn attach_store(&self, db: Arc<crate::platform::store::sqlite::SqliteStore>) {
+        let _ = self.store.set(db.clone());
+        let restored_inboxes =
+            crate::agents::adapters::inbox::load_agent_inboxes::<QueuedPrompt>(&db, P::KIND).await;
+        if !restored_inboxes.is_empty() {
+            let mut queue = self.queue();
+            for (session_id, items) in restored_inboxes {
+                queue.restore_if_empty(&session_id, items);
+            }
+        }
+        if P::LAUNCH_BYPASS.is_none() {
+            return;
+        }
+        let agent = P::KIND;
+        let loaded = db
+            .call(move |conn| {
+                let mut stmt = conn.prepare(
+                    "SELECT asid FROM acp_launch_bypass WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2",
+                )?;
+                let ids: Vec<String> = stmt
+                    .query_map(rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64], |row| {
+                        row.get(0)
+                    })?
+                    .collect::<Result<_, _>>()?;
+                Ok(ids)
+            })
+            .await;
+        match loaded {
+            Ok(ids) => {
+                let mut flags = self.launch_bypass.lock().unwrap();
+                for id in ids {
+                    flags.insert(id);
+                }
+            }
+            Err(error) => tracing::warn!(
+                agent = P::KIND,
+                "ACP launch-bypass flags could not be loaded: {error:#}"
+            ),
+        }
+    }
+
+    async fn save_launch_bypass(&self, id: &str, enabled: bool) {
+        let Some(db) = self.store.get() else {
+            return;
+        };
+        let agent = P::KIND;
+        let asid = id.to_owned();
+        let written = db
+            .call(move |conn| {
+                if enabled {
+                    conn.execute(
+                        "INSERT OR REPLACE INTO acp_launch_bypass(agent_id, asid, updated_ms) VALUES(?1, ?2, ?3)",
+                        rusqlite::params![agent, asid, crate::tasks::domain::now_ms() as i64],
+                    )?;
+                    conn.execute(
+                        "DELETE FROM acp_launch_bypass WHERE agent_id=?1 AND asid NOT IN (SELECT asid FROM acp_launch_bypass WHERE agent_id=?1 ORDER BY updated_ms DESC LIMIT ?2)",
+                        rusqlite::params![agent, MAX_LAUNCH_BYPASS as i64],
+                    )?;
+                } else {
+                    conn.execute(
+                        "DELETE FROM acp_launch_bypass WHERE agent_id=?1 AND asid=?2",
+                        rusqlite::params![agent, asid],
+                    )?;
+                }
+                Ok(())
+            })
+            .await;
+        if let Err(error) = written {
+            tracing::warn!(
+                agent = P::KIND,
+                asid = id,
+                enabled,
+                "ACP launch-bypass flag could not be saved: {error:#}"
+            );
+        }
+    }
+
     fn launch_bypassed(&self, id: &str) -> bool {
         self.launch_bypass.lock().unwrap().contains(id)
     }
 
-    /// Relaunch `id`'s child with the bypass flag on or off and load the same
-    /// session again. A running turn is never killed for it.
+    /// Relaunch `id`'s child with the bypass flag on or off. A session that
+    /// already has turns is `session/load`'d again. A brand-new empty one
+    /// (Cursor/FX have not saved it yet) is replaced through `session/new`
+    /// under the same App-facing asid — `session/load` would answer -32602
+    /// and leave the conversation broken. A running turn is never killed.
     async fn set_launch_bypass(&self, id: &str, enabled: bool) -> Result<(), AgentError> {
         if self.launch_bypassed(id) == enabled {
             return Ok(());
@@ -864,6 +1159,18 @@ impl<P: AcpProvider> AcpDriver<P> {
         let Some(session) = live else {
             // No child to change: the flag applies to the next launch.
             set(enabled);
+            let mapped = self.native_ids.lock().unwrap().get(id).cloned();
+            if enabled {
+                self.save_launch_bypass(id, true).await;
+                if let Some(native) = mapped.as_deref().filter(|n| *n != id) {
+                    self.save_launch_bypass(native, true).await;
+                }
+            } else {
+                self.save_launch_bypass(id, false).await;
+                if let Some(native) = mapped.filter(|n| n != id) {
+                    self.save_launch_bypass(&native, false).await;
+                }
+            }
             return Ok(());
         };
         let busy = || {
@@ -884,25 +1191,128 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        if session.state.lock().await.info.status == AgentSessionStatus::Busy {
+        let (status, empty, directory) = {
+            let state = session.state.lock().await;
+            (
+                state.info.status,
+                state.projection.is_empty(),
+                state.info.directory.clone(),
+            )
+        };
+        if status == AgentSessionStatus::Busy {
             return Err(busy());
         }
         set(enabled);
         // The listener resolves the old child's pending requests and parks
-        // the session; the load below starts the new child.
+        // the session; the start below opens a new child.
         session.client.shutdown().await;
-        let reloaded =
+        let restarted =
             match tokio::time::timeout(RETIREMENT_TIMEOUT, session.finished.cancelled()).await {
+                Ok(()) if empty => {
+                    // Unsaved empty identity: session/new under the new flag, keep
+                    // the App-facing asid (see adopt_empty_launch_rebind).
+                    self.sessions.lock().unwrap().remove(id);
+                    let Some(directory) = directory else {
+                        set(!enabled);
+                        return Err(AgentError::NotAvailable(format!(
+                            "{} empty session has no workspace; try again",
+                            P::LABEL
+                        )));
+                    };
+                    // The same identity: it keeps its credential.
+                    let servers = self.start_servers(Some(id)).await;
+                    match self
+                        .open_launch(&directory, None, self.launch_bypassed(id), Some(servers))
+                        .await
+                    {
+                        Ok(fresh) => self.adopt_empty_launch_rebind(id, fresh).await,
+                        Err(error) => Err(error),
+                    }
+                }
                 Ok(()) => self.load_once(id).await.map(|_| ()),
                 Err(_) => Err(AgentError::NotAvailable(format!(
                     "{} did not stop; try again",
                     P::LABEL
                 ))),
             };
-        if reloaded.is_err() {
+        if restarted.is_err() {
             set(!enabled);
+        } else {
+            let mapped = self.native_ids.lock().unwrap().get(id).cloned();
+            if enabled {
+                self.save_launch_bypass(id, true).await;
+                if let Some(native) = mapped.as_deref().filter(|n| *n != id) {
+                    self.save_launch_bypass(native, true).await;
+                }
+            } else {
+                self.save_launch_bypass(id, false).await;
+                if let Some(native) = mapped.filter(|n| n != id) {
+                    self.save_launch_bypass(&native, false).await;
+                }
+            }
         }
-        reloaded
+        restarted
+    }
+
+    /// Move a freshly `session/new`'d child onto `app_id` so the App keeps
+    /// its open conversation while ACP talks to the new native identity.
+    async fn adopt_empty_launch_rebind(
+        &self,
+        app_id: &str,
+        fresh: Arc<Session>,
+    ) -> Result<(), AgentError> {
+        let native_id = {
+            let mut state = fresh.state.lock().await;
+            let native = state.info.asid.0.clone();
+            state.native_id = native.clone();
+            if native != app_id {
+                state.info.asid = AgentSessionId::from(app_id);
+            }
+            state.owned_mutations = true;
+            native
+        };
+        let previous_native = self
+            .native_ids
+            .lock()
+            .unwrap()
+            .insert(app_id.to_owned(), native_id.clone());
+        if let Some(prev) = previous_native.filter(|p| p != &native_id) {
+            self.save_launch_bypass(&prev, false).await;
+        }
+        if self.launch_bypassed(app_id) {
+            self.save_launch_bypass(app_id, true).await;
+            self.save_launch_bypass(&native_id, true).await;
+        } else {
+            self.save_launch_bypass(app_id, false).await;
+            self.save_launch_bypass(&native_id, false).await;
+        }
+        if native_id != app_id {
+            {
+                let mut sessions = self.sessions.lock().unwrap();
+                sessions.remove(&native_id);
+                sessions.insert(app_id.to_owned(), fresh.clone());
+            }
+            {
+                let mut owned = self.owned.lock().unwrap();
+                owned.forget(&native_id);
+                owned.mark(app_id);
+            }
+            self.mirror
+                .remove_session(&AgentSessionId::from(native_id.as_str()))
+                .await;
+        }
+        let info = fresh.state.lock().await.info.clone();
+        let seq = self.mirror.update_session(info.clone()).await;
+        Self::emit(
+            &self.mirror,
+            &self.tx,
+            AgentDomainEvent::SessionUpdated {
+                asid: info.asid.clone(),
+                info: Box::new(info),
+                seq,
+            },
+        );
+        Ok(())
     }
 
     fn owns(&self, id: &str) -> bool {
@@ -937,30 +1347,74 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
-    /// Add `mcpServers` and the provider's [`AcpProvider::session_meta`] to
-    /// the params of a session start.
-    fn add_mcp_servers(&self, params: &mut Value) {
-        let servers = self.mcp_servers.lock().unwrap().clone();
+    fn has_muqun_mcp(&self) -> bool {
+        self.mcp_servers
+            .lock()
+            .unwrap()
+            .as_array()
+            .is_some_and(|servers| {
+                servers
+                    .iter()
+                    .any(|server| server["name"] == crate::mcp::hosts::SERVER_NAME)
+            })
+    }
+
+    /// Add `servers` as `mcpServers`, and the provider's
+    /// [`AcpProvider::session_meta`] for them, to the params of a session start.
+    fn add_mcp_servers(params: &mut Value, servers: Value) {
         if let Some(meta) = P::session_meta(&servers) {
             params["_meta"] = meta;
         }
         params["mcpServers"] = servers;
     }
 
-    pub fn set_terminal_bridge(&self, bridge: Arc<dyn TerminalBridge>) {
-        *self.terminal.lock().unwrap() = Some(bridge);
+    /// The `mcpServers` for (re)starting the session the App knows as
+    /// `app_id` (`None`: a new session). A session started with its own
+    /// credential gets that again; one the store says is isolated -- started
+    /// for another computer's work, here or by an earlier run -- gets none,
+    /// and so does any session when the store cannot answer. Only other
+    /// sessions get the driver-wide credential.
+    async fn start_servers(&self, app_id: Option<&str>) -> Value {
+        let Some(id) = app_id else {
+            return self.mcp_servers.lock().unwrap().clone();
+        };
+        if let Some(servers) = self.scoped_servers.lock().unwrap().get(id) {
+            return servers.clone();
+        }
+        if self.isolated(id).await {
+            return json!([]);
+        }
+        self.mcp_servers.lock().unwrap().clone()
     }
 
-    /// Link sessions to the Herdr panes whose agent reports them.
-    pub(crate) fn observe_terminals(
-        &self,
-        observer: Option<Arc<crate::agents::terminal_runtime::TerminalRuntime>>,
-    ) {
-        if let Some(observer) = observer {
-            self.set_terminal_bridge(Arc::new(
-                crate::agents::terminal_runtime::TerminalLink::new(observer, P::KIND),
-            ));
+    /// Whether session `id` may not hold the driver-wide credential.
+    async fn isolated(&self, id: &str) -> bool {
+        if self.scoped_servers.lock().unwrap().contains_key(id) {
+            return true;
         }
+        // Without the store nothing proves the session is an ordinary one.
+        let Some(db) = self.store.get() else {
+            tracing::warn!(
+                provider = P::KIND,
+                "no store to tell whether a session is isolated; giving it no tools"
+            );
+            return true;
+        };
+        let (agent, asid) = (P::KIND, id.to_owned());
+        match db
+            .call(move |c| crate::mcp::session_tokens::session_isolated(c, agent, &asid))
+            .await
+        {
+            Ok(isolated) => isolated,
+            Err(error) => {
+                tracing::warn!(%error, "could not read whether a session is isolated; giving it no tools");
+                true
+            }
+        }
+    }
+
+    pub fn set_terminal_bridge(&self, bridge: Arc<dyn TerminalBridge>) {
+        *self.terminal.lock().unwrap() = Some(bridge);
     }
 
     fn terminal_bridge(&self) -> Option<Arc<dyn TerminalBridge>> {
@@ -1125,51 +1579,6 @@ impl<P: AcpProvider> AcpDriver<P> {
         Ok(())
     }
 
-    /// Input for a terminal-held session goes into that terminal: the user
-    /// there sees it typed. Without a known pane it cannot be delivered.
-    async fn send_to_terminal(
-        &self,
-        id: &str,
-        live: TerminalLive,
-        text: &str,
-        attachments: &[String],
-    ) -> Result<(), AgentError> {
-        let Some(route) = live.route else {
-            return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
-        };
-        if !attachments.is_empty() {
-            return Err(AgentError::Unsupported(
-                "attachments for a conversation open in a terminal".into(),
-            ));
-        }
-        let bridge = self
-            .terminal_bridge()
-            .ok_or_else(|| AgentError::NotAvailable("No terminal bridge".into()))?;
-        bridge.send(&route, text).await?;
-        // Acknowledge the reader's send as native prompts are; the next
-        // transcript refresh replaces this row with the terminal's own.
-        let native = format!("terminal-submission:{}", uuid::Uuid::new_v4());
-        let row = TimelineItem {
-            id: native.clone(),
-            message_id: native,
-            role: TimelineRole::User,
-            part: AgentPart::Text { text: text.into() },
-            seq: 0,
-            updated_ms: mapper::now_ms(),
-            ordinal: 0,
-            attachments: None,
-            image_assets: None,
-            generation: None,
-        };
-        let event = self
-            .mirror
-            .record_timeline_upsert(&AgentSessionId::from(id), vec![row])
-            .await;
-        Self::emit(&self.mirror, &self.tx, event);
-        self.follow_terminal(id.to_owned());
-        Ok(())
-    }
-
     /// Follow a terminal-held transcript after input from here, so readers
     /// see the turn the terminal runs.
     ///
@@ -1222,6 +1631,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                     continue;
                 }
                 seen = modified;
+                // Keep following as long as the terminal transcript is actively advancing;
+                // otherwise a long-running conversation would silently stop streaming after
+                // TERMINAL_FOLLOW elapsed since the initial prepare.
+                if let Some(deadline) = driver.followers.lock().unwrap().get_mut(&id) {
+                    *deadline = tokio::time::Instant::now() + TERMINAL_FOLLOW;
+                }
                 let Some(live) = driver.terminal_live(&id).await else {
                     driver.followers.lock().unwrap().remove(&id);
                     return;
@@ -1555,7 +1970,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             .request_with_timeout(
                 "session/set_config_option",
                 json!({
-                    "sessionId": state.info.asid.0, "configId": config_id, "value": value
+                    "sessionId": state.acp_id(), "configId": config_id, "value": value
                 }),
                 RPC_TIMEOUT,
             )
@@ -1619,7 +2034,7 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     async fn send_set_mode(&self, session: &Session, mode: &str) -> Result<(), AgentError> {
-        let id = session.state.lock().await.info.asid.0.clone();
+        let id = session.state.lock().await.acp_id().to_owned();
         session
             .client
             .request_with_timeout(
@@ -1693,6 +2108,13 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.select_config(session, P::EFFORT_CONFIG, effort)
                 .await?;
         }
+        let (asid, selected) = {
+            let state = session.state.lock().await;
+            (state.info.asid.0.clone(), state.info.model.clone())
+        };
+        if let (Some(db), Some(selected)) = (&session.store, selected) {
+            session_models::save(db, P::KIND, &asid, &selected).await;
+        }
         Ok(())
     }
 
@@ -1704,12 +2126,53 @@ impl<P: AcpProvider> AcpDriver<P> {
     }
 
     /// `bypass`: start the child with the provider's launch bypass flag.
+    fn take_warm_standby(
+        &self,
+        directory: &str,
+        bypass: bool,
+    ) -> Option<(Arc<AcpClient>, broadcast::Receiver<AcpEvent>, Value)> {
+        let mut slot = self.warm_standby.lock().unwrap();
+        let entry = slot.take()?;
+        let valid = entry.created_at.elapsed() < WARM_STANDBY_TTL && entry.client.is_running();
+        if valid && entry.directory == directory && entry.bypass == bypass {
+            return Some((entry.client, entry.events, entry.capabilities));
+        }
+        if valid {
+            *slot = Some(entry);
+        } else {
+            tokio::spawn(async move {
+                entry.client.shutdown().await;
+            });
+        }
+        None
+    }
+
     async fn initialized_for(
         &self,
         directory: &str,
         bypass: bool,
     ) -> Result<(Arc<AcpClient>, broadcast::Receiver<AcpEvent>, Value), AgentError> {
         let _starting = self.starting.read().await;
+        if self.stop.is_cancelled() {
+            return Err(AgentError::NotAvailable("ACP runtime stopped".into()));
+        }
+        if let Some(warm) = self.take_warm_standby(directory, bypass) {
+            tracing::debug!(
+                provider = P::KIND,
+                directory,
+                bypass,
+                "reusing pre-warmed ACP child"
+            );
+            return Ok(warm);
+        }
+        self.spawn_initialized_for(directory, bypass).await
+    }
+
+    async fn spawn_initialized_for(
+        &self,
+        directory: &str,
+        bypass: bool,
+    ) -> Result<(Arc<AcpClient>, broadcast::Receiver<AcpEvent>, Value), AgentError> {
         if self.stop.is_cancelled() {
             return Err(AgentError::NotAvailable("ACP runtime stopped".into()));
         }
@@ -1733,6 +2196,11 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
         }
         let mut launch = self.launch.lock().unwrap().clone().unwrap_or_default();
+        launch.env.extend(
+            P::ENV
+                .iter()
+                .map(|(name, value)| (name.to_string(), value.to_string())),
+        );
         let mut args: Vec<&str> = if launch.args.is_empty() {
             P::ARGS.to_vec()
         } else {
@@ -1747,13 +2215,18 @@ impl<P: AcpProvider> AcpDriver<P> {
                     .map(|(key, value)| ((*key).to_owned(), (*value).to_owned())),
             );
         }
-        let client = AcpClient::spawn_with_env(
+        let limits_store = self.limits_store.clone();
+        let rpc_error_hook: super::client::RpcErrorHook = Arc::new(move |error| {
+            P::observe_rpc_error(&limits_store, error);
+        });
+        let client = AcpClient::spawn_with_env_and_error_hook(
             &self.binary,
             &args,
             &launch.env,
             directory,
             P::LABEL,
             P::safe_error_message,
+            Some(rpc_error_hook),
         )
         .await
         .map_err(AgentError::NotAvailable)?;
@@ -1797,16 +2270,21 @@ impl<P: AcpProvider> AcpDriver<P> {
                             .iter()
                             .any(|method| method["id"].as_str() == Some(auth.method))
                     });
-                    let authenticated = offered
-                        && client
+                    let auth_result = if offered {
+                        client
                             .request_with_timeout(
                                 "authenticate",
                                 json!({ "methodId": auth.method }),
                                 auth.timeout,
                             )
                             .await
-                            .is_ok();
-                    if !authenticated {
+                    } else {
+                        Err("auth method not offered".into())
+                    };
+                    if let Ok(ref auth_value) = auth_result {
+                        P::observe_authenticate(&self.limits_store, auth_value);
+                    }
+                    if auth_result.is_err() {
                         client.shutdown().await;
                         return Err(AgentError::NotAvailable(auth.refusal.into()));
                     }
@@ -2139,8 +2617,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                 let mut state = known.state.lock().await;
                 let mut changed = false;
                 if !known.busy.load(Ordering::Acquire) && row["title"].is_string() {
-                    changed = state.info.title != info.title;
-                    state.info.title = info.title;
+                    let has_real_title = !state.info.title.trim().is_empty()
+                        && state.info.title != state.info.asid.0;
+                    if !(has_real_title && is_orchestration_title_noise(&info.title)) {
+                        changed = state.info.title != info.title;
+                        state.info.title = info.title;
+                    }
                     state.info.updated_ms = state.info.updated_ms.max(info.updated_ms);
                 }
                 info = state.info.clone();
@@ -2260,7 +2742,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             timeline: Vec::new(),
             permissions: Vec::new(),
             forms: Vec::new(),
-            inbox: Vec::new(),
+            inbox: self.queue().items(id),
             seq: 0,
         };
         if self
@@ -2294,7 +2776,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             let _mutation = self.mutations.lock().await;
             if let Some(session) = self.retained(id) {
                 let retirement = session.retirement.lock().await;
-                if session.connected.load(Ordering::Acquire) {
+                if session.connected.load(Ordering::Acquire)
+                    && !session.catalog_poisoned.load(Ordering::Acquire)
+                {
                     if reserve_prompt
                         && session
                             .busy
@@ -2416,15 +2900,55 @@ impl<P: AcpProvider> AcpDriver<P> {
         let directory = info.directory.clone()
             .filter(|cwd| std::path::Path::new(cwd).is_absolute())
             .ok_or_else(|| AgentError::NotAvailable("The native session has no verified working directory; open it in Qoder or FX once before loading it here".into()))?;
-        let session = self.open(&directory, Some(info)).await?;
-        if dormant
+        // The model to come back on: the one this run held the session with,
+        // else the newer of the one last selected in it (kept across
+        // restarts) and the one its transcript's last reply ran with -- a
+        // switch made where the Gateway cannot see it (a terminal) shows
+        // only as a later reply.
+        let held = dormant
             .as_ref()
-            .is_none_or(|entry| entry.info.model.is_none())
-        {
-            if let Ok(Some((model, effort))) = P::transcript_model(&directory, id).await {
-                self.restore_recorded_model(&session, id, &model, effort.as_deref())
-                    .await;
+            .is_some_and(|entry| entry.info.model.is_some());
+        let (selected, recorded) = if held {
+            (None, None)
+        } else {
+            let selected = match self.store.get() {
+                Some(db) => session_models::load(db, P::KIND, id).await,
+                None => None,
+            };
+            let recorded = P::transcript_model(&directory, id).await.ok().flatten();
+            match (selected, recorded) {
+                (Some((_, selected_ms)), Some(recorded))
+                    if recorded.at_ms.is_some_and(|at| at > selected_ms) =>
+                {
+                    (None, Some(recorded))
+                }
+                (Some((model, _)), _) => (Some(model), None),
+                (None, recorded) => (None, recorded),
             }
+        };
+        let session = self.open(&directory, Some(info)).await?;
+        if let Some(model) = selected {
+            let provider = session
+                .state
+                .lock()
+                .await
+                .info
+                .model
+                .as_ref()
+                .map(|current| current.provider_id.clone());
+            if P::PROVIDER_CONFIG && provider.as_ref() != Some(&model.provider_id) {
+                if let Err(error) = self
+                    .select_config(&session, "provider", &model.provider_id)
+                    .await
+                {
+                    tracing::warn!(session = id, %error, "could not restore the selected provider");
+                }
+            }
+            self.restore_recorded_model(&session, id, &model.model_id, model.variant.as_deref())
+                .await;
+        } else if let Some(recorded) = recorded {
+            self.restore_recorded_model(&session, id, &recorded.model, recorded.effort.as_deref())
+                .await;
         }
         if let Some(entry) = dormant {
             session.state.lock().await.owned_mutations = entry.owned_mutations || self.owns(id);
@@ -2437,8 +2961,10 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             self.dormant.lock().unwrap().remove(id);
         }
-        if let Some(tokens) = Self::transcript_tokens(&session).await {
-            Self::publish_tokens(&session, &self.mirror, &self.tx, Some(tokens)).await;
+        if P::TRANSCRIPT_USAGE {
+            // Restoring the conversation must not wait for a lifetime usage
+            // scan. Publish its result through the ordinary session event.
+            Self::refresh_tokens(&session, &self.mirror, &self.tx);
         }
         Ok(session)
     }
@@ -2486,10 +3012,111 @@ impl<P: AcpProvider> AcpDriver<P> {
         Ok(info)
     }
 
+    /// A new session; `scoped`: its own `mcpServers`, kept for its later
+    /// starts in this process (`create_scoped_session`).
+    async fn create_with(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        scoped: Option<Value>,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        if model.is_some() && !P::MODEL_SELECTION {
+            return Err(AgentError::Unsupported("ACP model selection".into()));
+        }
+        if mode.is_some() && !P::SESSION_MODES {
+            return Err(AgentError::Unsupported("ACP mode selection".into()));
+        }
+        let directory = directory.unwrap_or(&self.default_directory);
+        if !std::path::Path::new(directory).is_dir() {
+            return Err(AgentError::WorkspaceMissing(directory.into()));
+        }
+        let _mutation = self.mutations.lock().await;
+        self.invalidate_session_lists().await;
+        let launch_bypass = P::LAUNCH_BYPASS.is_some()
+            && (auto_approve
+                || mode.is_some_and(|m| crate::agents::auto_approve::is_elevating(P::KIND, m)));
+        let opened = self
+            .open_launch(directory, None, launch_bypass, scoped.clone())
+            .await;
+        self.invalidate_session_lists().await;
+        let session = opened?;
+        if let Some(servers) = scoped {
+            let id = session.state.lock().await.info.asid.0.clone();
+            self.scoped_servers.lock().unwrap().insert(id, servers);
+        }
+        if launch_bypass {
+            let id = session.state.lock().await.info.asid.0.clone();
+            self.launch_bypass.lock().unwrap().insert(id.clone());
+            self.save_launch_bypass(&id, true).await;
+        }
+        if let Some(model) = model {
+            if let Err(error) = self.select_model(&session, model).await {
+                let id = session.state.lock().await.info.asid.0.clone();
+                return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
+            }
+        }
+        // An elevating mode (a remembered one, sent back by the App) is
+        // applied only when this session's own list offers it; otherwise
+        // the session keeps the adapter's default.
+        let mode = match mode {
+            Some(mode) if crate::agents::session_defaults::ELEVATING_MODES.contains(&mode) => {
+                let state = session.state.lock().await;
+                let offered = state.catalog.modes.iter().any(|m| m.id == mode);
+                if !offered {
+                    tracing::info!(
+                        mode,
+                        "the new session does not offer this mode; keeping its default"
+                    );
+                }
+                offered.then_some(mode)
+            }
+            other => other,
+        };
+        if let Some(mode) = mode {
+            if let Err(error) = self.select_mode(&session, mode).await {
+                let id = session.state.lock().await.info.asid.0.clone();
+                return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but mode selection failed: {error}; do not retry creation")));
+            }
+        }
+        let info = session.state.lock().await.info.clone();
+        drop(_mutation);
+        if auto_approve && !launch_bypass {
+            let _ = self.set_auto_approve(&info.asid.0, true).await;
+        }
+        Ok(info)
+    }
+
     async fn open(
         &self,
         directory: &str,
         existing: Option<AgentSessionInfo>,
+    ) -> Result<Arc<Session>, AgentError> {
+        let bypass = existing.as_ref().is_some_and(|info| {
+            self.launch_bypassed(&info.asid.0)
+                || (!info.backend_session_id.is_empty()
+                    && self.launch_bypassed(&info.backend_session_id))
+                || self
+                    .native_ids
+                    .lock()
+                    .unwrap()
+                    .get(&info.asid.0)
+                    .is_some_and(|native| self.launch_bypassed(native))
+        });
+        self.open_launch(directory, existing, bypass, None).await
+    }
+
+    /// `bypass`: start the child with the provider's launch bypass flag. Used
+    /// for an empty launch-bypass rebind that must `session/new` under the
+    /// flag (there is no existing native id to load). `servers`: the
+    /// `mcpServers` to start it with instead of [`AcpDriver::start_servers`].
+    async fn open_launch(
+        &self,
+        directory: &str,
+        existing: Option<AgentSessionInfo>,
+        bypass: bool,
+        servers: Option<Value>,
     ) -> Result<Arc<Session>, AgentError> {
         {
             let sessions = self.sessions.lock().unwrap();
@@ -2510,8 +3137,18 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
         }
         let new_session = existing.is_none();
-        let id = existing.as_ref().map(|info| info.asid.0.clone());
-        let revision = match &id {
+        // App-facing asid (stable across empty launch-bypass rebinds).
+        let app_id = existing.as_ref().map(|info| info.asid.0.clone());
+        // ACP identity to load: the rebound native id when one was recorded.
+        let acp_id = app_id.as_ref().map(|id| {
+            self.native_ids
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.clone())
+        });
+        let revision = match &app_id {
             Some(id) => {
                 self.mirror
                     .native_reload_revision(&AgentSessionId::from(id.as_str()))
@@ -2519,30 +3156,33 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             None => Default::default(),
         };
-        if let Some(id) = &id {
+        if let Some(id) = &app_id {
             if let Some(live) = self.terminal_live(id).await {
                 return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
             }
         }
-        let bypass = id.as_deref().is_some_and(|id| self.launch_bypassed(id));
         let (client, mut events, capabilities) = self.initialized_for(directory, bypass).await?;
-        if id.is_some() && capabilities["loadSession"].as_bool() != Some(true) {
+        if acp_id.is_some() && capabilities["loadSession"].as_bool() != Some(true) {
             client.shutdown().await;
             return Err(AgentError::Unsupported(
                 "ACP native session history loading".into(),
             ));
         }
-        let method = if id.is_some() {
+        let method = if acp_id.is_some() {
             "session/load"
         } else {
             "session/new"
         };
         let mut params = json!({ "cwd": directory });
-        self.add_mcp_servers(&mut params);
-        if let Some(id) = &id {
+        let servers = match servers {
+            Some(servers) => servers,
+            None => self.start_servers(app_id.as_deref()).await,
+        };
+        Self::add_mcp_servers(&mut params, servers);
+        if let Some(id) = &acp_id {
             params["sessionId"] = json!(id);
         }
-        if let Some(prompt) = self.system_prompt(id.as_deref()) {
+        if let Some(prompt) = self.system_prompt(app_id.as_deref()) {
             params["systemPrompt"] = prompt;
         }
         let request = client
@@ -2561,7 +3201,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 biased;
                 event = events.recv() => match event {
                     Ok(AcpEvent::Notification { method, params }) if method == "session/update" => {
-                        if let Err(error) = Self::absorb_replay(id.as_deref(), params, &mut projection, &mut deferred, &mut deferred_bytes) {
+                        if let Err(error) = Self::absorb_replay(acp_id.as_deref(), params, &mut projection, &mut deferred, &mut deferred_bytes) {
                             client.shutdown().await;
                             return Err(error);
                         }
@@ -2592,7 +3232,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             match event {
                 AcpEvent::Notification { method, params } if method == "session/update" => {
                     if let Err(error) = Self::absorb_replay(
-                        id.as_deref(),
+                        acp_id.as_deref(),
                         params,
                         &mut projection,
                         &mut deferred,
@@ -2613,14 +3253,24 @@ impl<P: AcpProvider> AcpDriver<P> {
                 _ => {}
             }
         }
-        let id = id.or_else(|| value["sessionId"].as_str().map(str::to_owned)).ok_or_else(|| protocol("ACP session creation returned no sessionId; do not retry creation automatically"))?;
-        if id.is_empty() || id.len() > 256 || id.chars().any(char::is_control) {
+        let native_id = acp_id
+            .or_else(|| value["sessionId"].as_str().map(str::to_owned))
+            .ok_or_else(|| {
+                protocol(
+                    "ACP session creation returned no sessionId; do not retry creation automatically",
+                )
+            })?;
+        if native_id.is_empty() || native_id.len() > 256 || native_id.chars().any(char::is_control)
+        {
             client.shutdown().await;
             return Err(protocol(
                 "ACP returned an invalid native session identity; do not retry creation",
             ));
         }
+        // App-facing asid: keep a rebound identity; otherwise the native one.
+        let id = app_id.unwrap_or_else(|| native_id.clone());
         let mut info = existing.unwrap_or_else(|| mapper::session(&id, directory, &value));
+        info.asid = AgentSessionId::from(id.as_str());
         info.status = AgentSessionStatus::Idle;
         info.runtime = None;
         info.error = None;
@@ -2635,17 +3285,20 @@ impl<P: AcpProvider> AcpDriver<P> {
         let mut catalog = mapper::catalog_for(&value, P::KIND);
         if P::SESSION_MODES {
             (catalog.modes, catalog.defaults.mode) = mapper::session_modes(&value);
+            info.mode.clone_from(&catalog.defaults.mode);
         }
         if new_session {
             self.owned.lock().unwrap().mark(&id);
         }
         let (completions, completed) = mpsc::unbounded_channel();
         let mut state = SessionState {
+            native_id: native_id.clone(),
             info,
             catalog,
             config: value.clone(),
             owned_mutations: self.owns(&id),
             usage: mapper::SessionUsage::new(new_session),
+            ignore_turn_usage: false,
             projection,
             permissions: HashMap::new(),
             last_activity: tokio::time::Instant::now(),
@@ -2664,7 +3317,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             restore_mode: None,
         };
         for params in deferred {
-            if params["sessionId"].as_str() != Some(id.as_str()) {
+            if params["sessionId"].as_str() != Some(native_id.as_str()) {
                 client.shutdown().await;
                 return Err(protocol("ACP history replay changed session identity"));
             }
@@ -2686,18 +3339,6 @@ impl<P: AcpProvider> AcpDriver<P> {
                 "ACP runtime stopped while loading a session".into(),
             ));
         }
-        if P::IDLE_RETIREMENT {
-            let _inspection = self.inspection.lock().await;
-            if let Ok(snapshot) =
-                P::recovery_snapshot(&self.binary, directory, &id, &self.stop).await
-            {
-                if snapshot.session_id == id
-                    && Self::snapshot_matches_projection(&snapshot, &state.projection)
-                {
-                    state.recovery = Some(RecoveryEvidence::Loaded(snapshot.checkpoint()));
-                }
-            }
-        }
         // Native replay ids need not survive a load. Only a fully validated
         // replacement may replace the old snapshot; no replay row is broadcast.
         let snapshot = AgentSessionSnapshot {
@@ -2713,7 +3354,7 @@ impl<P: AcpProvider> AcpDriver<P> {
                 .collect(),
             permissions: Vec::new(),
             forms: Vec::new(),
-            inbox: Vec::new(),
+            inbox: self.queue().items(&id),
             seq: 0,
         };
         // No other generation of this session runs while it loads, so what
@@ -2744,11 +3385,13 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.commands_observed.store(true, Ordering::Release);
         }
         state.last_activity = tokio::time::Instant::now();
+        let account = P::signed_in_account(&self.stop).await.ok().flatten();
         let session = Arc::new(Session {
             client,
             state: Mutex::new(state),
             busy: AtomicBool::new(false),
             connected: AtomicBool::new(true),
+            catalog_poisoned: AtomicBool::new(false),
             completions,
             prompt_capabilities: PromptCapabilities {
                 images: capabilities
@@ -2762,9 +3405,14 @@ impl<P: AcpProvider> AcpDriver<P> {
             },
             native_capabilities: capabilities,
             commands_observed: self.commands_observed.clone(),
+            limits_store: self.limits_store.clone(),
+            account,
+            store: self.store.get().cloned(),
             finished: CancellationToken::new(),
             retirement: Mutex::new(()),
-            inbox: StdMutex::new(Inbox::default()),
+            usage_read: Mutex::new(()),
+            usage_refresh: AtomicBool::new(false),
+            inbox: self.inbox.clone(),
             turn_gate: Arc::new(Mutex::new(())),
         });
         self.sessions
@@ -2794,6 +3442,34 @@ impl<P: AcpProvider> AcpDriver<P> {
             self.tx.clone(),
             self.stop.child_token(),
         );
+        // Compute idle-retirement recovery evidence asynchronously so opening
+        // a cold session does not block first paint on a second full-file parse.
+        if P::IDLE_RETIREMENT {
+            let session = session.clone();
+            let inspection = self.inspection.clone();
+            let binary = self.binary.clone();
+            let directory = directory.to_owned();
+            let native_id = native_id.clone();
+            let stop = self.stop.child_token();
+            tokio::spawn(async move {
+                let _inspection = inspection.lock().await;
+                if stop.is_cancelled() || session.finished.is_cancelled() {
+                    return;
+                }
+                if let Ok(snapshot) =
+                    P::recovery_snapshot(&binary, &directory, &native_id, &stop).await
+                {
+                    let mut state = session.state.lock().await;
+                    if !state.prompted
+                        && state.recovery.is_none()
+                        && snapshot.session_id == native_id
+                        && Self::snapshot_matches_projection(&snapshot, &state.projection)
+                    {
+                        state.recovery = Some(RecoveryEvidence::Loaded(snapshot.checkpoint()));
+                    }
+                }
+            });
+        }
         Ok(session)
     }
 
@@ -2911,7 +3587,11 @@ impl<P: AcpProvider> AcpDriver<P> {
         match update["sessionUpdate"].as_str() {
             Some("session_info_update") => {
                 if let Some(title) = update["title"].as_str() {
-                    state.info.title = title.into();
+                    let has_real_title = !state.info.title.trim().is_empty()
+                        && state.info.title != state.info.asid.0;
+                    if !(has_real_title && is_orchestration_title_noise(title)) {
+                        state.info.title = title.into();
+                    }
                 }
                 Ok(None)
             }
@@ -2968,7 +3648,7 @@ impl<P: AcpProvider> AcpDriver<P> {
     ) {
         let mut state = session.state.lock().await;
         let asid = state.info.asid.clone();
-        if params["sessionId"].as_str() != Some(asid.0.as_str()) {
+        if params["sessionId"].as_str() != Some(state.acp_id()) {
             session.connected.store(false, Ordering::Release);
             state.info.status = AgentSessionStatus::Unknown;
             if let Some(seq) = mirror
@@ -2999,6 +3679,18 @@ impl<P: AcpProvider> AcpDriver<P> {
         if P::starts_background_work(&params["update"]) {
             state.background_work = true;
         }
+        match params["update"]["sessionUpdate"].as_str() {
+            Some("usage_update") => {
+                P::observe_usage_update(&session.limits_store, &params["update"])
+            }
+            Some("notice") => {
+                P::observe_notice(&session.limits_store, &params["update"]);
+                if P::is_poisoned_model_catalog_notice(&params["update"]) {
+                    session.catalog_poisoned.store(true, Ordering::Release);
+                }
+            }
+            _ => {}
+        }
         if session.busy.load(Ordering::Acquire)
             && params["update"]["sessionUpdate"].as_str() == Some("agent_message_chunk")
             && params["update"]["content"]["text"]
@@ -3009,7 +3701,21 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
         let old_info = state.info.clone();
         let old_commands = state.catalog.commands.clone();
-        match Self::reduce(&mut state, &params["update"]) {
+        let rewritten_notice = (params["update"]["sessionUpdate"].as_str() == Some("notice"))
+            .then(|| P::rewrite_notice(&params["update"]))
+            .flatten();
+        let reduced = Self::reduce(
+            &mut state,
+            rewritten_notice.as_ref().unwrap_or(&params["update"]),
+        );
+        // A switch made inside the agent (Claude Code's `/model` typed as a
+        // prompt) is the session's selection as much as one made here.
+        if let (Ok(_), Some(db), Some(model)) = (&reduced, &session.store, &state.info.model) {
+            if old_info.model.as_ref() != Some(model) {
+                session_models::save(db, P::KIND, &asid.0, model).await;
+            }
+        }
+        match reduced {
             Ok(Some(row)) => {
                 let event = mirror.record_timeline_upsert(&asid, vec![row]).await;
                 Self::emit(mirror, tx, event);
@@ -3078,6 +3784,66 @@ impl<P: AcpProvider> AcpDriver<P> {
         }
     }
 
+    /// Cursor checklist extension: project into `AgentPart::Todo` and ack.
+    async fn cursor_todos(
+        session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+        rpc_id: Option<Value>,
+        params: Value,
+    ) {
+        let mut state = session.state.lock().await;
+        if let Some(sid) = params["sessionId"].as_str() {
+            if sid != state.acp_id() {
+                tracing::warn!(
+                    session = %state.info.asid.0,
+                    agent = P::KIND,
+                    requested = sid,
+                    "cursor/update_todos names another session; ignored"
+                );
+                if let Some(id) = rpc_id {
+                    let _ = session
+                        .client
+                        .respond_error(id, -32602, "Session identity mismatch")
+                        .await;
+                }
+                return;
+            }
+        }
+        match state.projection.apply_todos(&params) {
+            Ok(Some(row)) => {
+                let asid = state.info.asid.clone();
+                let event = mirror.record_timeline_upsert(&asid, vec![row]).await;
+                drop(state);
+                Self::emit(mirror, tx, event);
+                if let Some(id) = rpc_id {
+                    let _ = session.client.respond(id, json!({})).await;
+                }
+            }
+            Ok(None) => {
+                drop(state);
+                if let Some(id) = rpc_id {
+                    let _ = session.client.respond(id, json!({})).await;
+                }
+            }
+            Err(error) => {
+                tracing::warn!(
+                    session = %state.info.asid.0,
+                    agent = P::KIND,
+                    %error,
+                    "cursor/update_todos could not be applied"
+                );
+                drop(state);
+                if let Some(id) = rpc_id {
+                    let _ = session
+                        .client
+                        .respond_error(id, -32602, "Invalid todo update")
+                        .await;
+                }
+            }
+        }
+    }
+
     async fn event(
         session: &Session,
         mirror: &MemoryMirror,
@@ -3090,7 +3856,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             AcpEvent::Request { id, method, params } if method == "session/request_permission" => {
                 let mut state = session.state.lock().await;
-                if params["sessionId"].as_str() != Some(state.info.asid.0.as_str()) {
+                if params["sessionId"].as_str() != Some(state.acp_id()) {
                     tracing::warn!(
                         session = %state.info.asid.0,
                         agent = P::KIND,
@@ -3216,6 +3982,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                     }
                 }
             }
+            AcpEvent::Request { id, method, params } if method == "cursor/update_todos" => {
+                Self::cursor_todos(session, mirror, tx, Some(id), params).await;
+            }
+            AcpEvent::Notification { method, params } if method == "cursor/update_todos" => {
+                Self::cursor_todos(session, mirror, tx, None, params).await;
+            }
             AcpEvent::Request { id, .. } => {
                 let _ = session
                     .client
@@ -3288,6 +4060,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         tx: &broadcast::Sender<AgentDomainEvent>,
         response: Option<&Value>,
     ) {
+        if session.state.lock().await.ignore_turn_usage {
+            return;
+        }
+        let _read = session.usage_read.lock().await;
         let recorded = Self::transcript_tokens(session).await;
         let total = {
             let mut state = session.state.lock().await;
@@ -3305,11 +4081,35 @@ impl<P: AcpProvider> AcpDriver<P> {
         Self::publish_tokens(session, mirror, tx, total).await;
     }
 
+    /// Read the native store's token total again in the background and
+    /// publish it if it changed. One read runs at a time per session; asks
+    /// made while one waits fold into it, and one made during a read gets
+    /// one more read after it, so the total ends current without piling up.
+    fn refresh_tokens(
+        session: &Arc<Session>,
+        mirror: &Arc<MemoryMirror>,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+    ) {
+        if session.usage_refresh.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let (session, mirror, tx) = (session.clone(), mirror.clone(), tx.clone());
+        tokio::spawn(async move {
+            let _read = session.usage_read.lock().await;
+            session.usage_refresh.store(false, Ordering::Release);
+            if let Some(tokens) = Self::transcript_tokens(&session).await {
+                if session.connected.load(Ordering::Acquire) {
+                    Self::publish_tokens(&session, &mirror, &tx, Some(tokens)).await;
+                }
+            }
+        });
+    }
+
     /// The native store's token total for this session, when it keeps one.
     async fn transcript_tokens(session: &Session) -> Option<TokensUsage> {
         let (directory, id) = {
             let state = session.state.lock().await;
-            (state.info.directory.clone()?, state.info.asid.0.clone())
+            (state.info.directory.clone()?, state.acp_id().to_owned())
         };
         P::transcript_usage(&directory, &id).await.ok().flatten()
     }
@@ -3389,12 +4189,8 @@ impl<P: AcpProvider> AcpDriver<P> {
             })?),
         };
         // Prompts left queued by a turn that did not end normally (stopped,
-        // failed) still go first: a new one waits behind them.
-        let queued = queued.or_else(|| {
-            self.retained(id)
-                .is_some_and(|session| session.queue().next(id).is_some())
-                .then_some(Delivery::Queue)
-        });
+        // failed, or across a Gateway restart) still go first: a new one waits behind them.
+        let queued = queued.or_else(|| self.has_queued(id).then_some(Delivery::Queue));
         if let Some(delivery) = queued {
             if self
                 .enqueue(id, text, attachments, native_command, delivery)
@@ -3441,8 +4237,8 @@ impl<P: AcpProvider> AcpDriver<P> {
         })
     }
 
-    /// Queue a prompt behind the running turn. `Ok(false)`: no turn runs,
-    /// nothing was queued.
+    /// Queue a prompt behind the running turn (or behind prompts restored
+    /// from disk). `Ok(false)`: no turn runs and nothing was queued.
     async fn enqueue(
         &self,
         id: &str,
@@ -3451,8 +4247,10 @@ impl<P: AcpProvider> AcpDriver<P> {
         native_command: bool,
         delivery: Delivery,
     ) -> Result<bool, AgentError> {
-        let Some(session) = self.retained(id) else {
-            return Ok(false);
+        let session = match self.retained(id) {
+            Some(session) => session,
+            None if self.has_queued(id) => self.ensure_loaded(id).await?,
+            None => return Ok(false),
         };
         let prompt = Self::prepare(&session, text, attachments, native_command).await?;
         let gate = session.turn_gate.lock().await;
@@ -3509,19 +4307,36 @@ impl<P: AcpProvider> AcpDriver<P> {
         result
     }
 
-    async fn publish_inbox(
-        session: &Session,
+    async fn publish_inbox_for(
+        inbox: &StdMutex<Inbox<QueuedPrompt>>,
+        store: Option<&Arc<crate::platform::store::sqlite::SqliteStore>>,
         mirror: &MemoryMirror,
         tx: &broadcast::Sender<AgentDomainEvent>,
+        asid: AgentSessionId,
     ) {
-        let asid = session.state.lock().await.info.asid.clone();
-        let items = session.queue().items(&asid.0);
+        let (items, serialized) = {
+            let queue = inbox.lock().unwrap_or_else(|p| p.into_inner());
+            (queue.items(&asid.0), queue.serialized_thread(&asid.0))
+        };
+        if let Some(db) = store {
+            crate::agents::adapters::inbox::save_serialized_inbox(db, P::KIND, &asid.0, serialized)
+                .await;
+        }
         let (seq, items) = mirror.set_inbox(&asid, items).await;
         Self::emit(
             mirror,
             tx,
             AgentDomainEvent::InboxChanged { asid, items, seq },
         );
+    }
+
+    async fn publish_inbox(
+        session: &Session,
+        mirror: &MemoryMirror,
+        tx: &broadcast::Sender<AgentDomainEvent>,
+    ) {
+        let asid = session.state.lock().await.info.asid.clone();
+        Self::publish_inbox_for(&session.inbox, session.store.as_ref(), mirror, tx, asid).await;
     }
 
     /// A queued prompt left the queue: published, and when its delivery
@@ -3565,23 +4380,23 @@ impl<P: AcpProvider> AcpDriver<P> {
         prompt: &QueuedPrompt,
     ) -> Result<(), AgentError> {
         let prepared = &prompt.prepared;
-        let (id, initial_empty, directory) = {
+        let (acp_id, initial_empty, directory) = {
             let state = session.state.lock().await;
             (
-                state.info.asid.0.clone(),
+                state.acp_id().to_owned(),
                 state.owned_mutations && state.projection.is_empty(),
                 state.info.directory.clone().unwrap_or_default(),
             )
         };
         let checkpoint = if P::IDLE_RETIREMENT && !prompt.attachments {
             if initial_empty {
-                Some(NativeSnapshot::empty(&id).checkpoint())
+                Some(NativeSnapshot::empty(&acp_id).checkpoint())
             } else {
                 let _inspection = inspection.lock().await;
-                P::recovery_snapshot(binary, &directory, &id, stop)
+                P::recovery_snapshot(binary, &directory, &acp_id, stop)
                     .await
                     .ok()
-                    .filter(|snapshot| snapshot.session_id == id)
+                    .filter(|snapshot| snapshot.session_id == acp_id)
                     .map(|snapshot| snapshot.checkpoint())
             }
         } else {
@@ -3593,6 +4408,15 @@ impl<P: AcpProvider> AcpDriver<P> {
         let mut state = session.state.lock().await;
         state.recovery = None;
         state.hidden_command = false;
+        state.ignore_turn_usage = !prompt.attachments
+            && P::NON_INFERENCE_COMMANDS.iter().any(|command| {
+                prepared.transcript == format!("/{command}")
+                    && state
+                        .catalog
+                        .commands
+                        .iter()
+                        .any(|offered| offered.name == *command)
+            });
         state.prompt_checkpoint = checkpoint;
         state.prompt_user_digest = Some(recovery::text_digest(&prepared.transcript));
         state.turn_had_output = false;
@@ -3614,7 +4438,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             .client
             .start_request(
                 "session/prompt",
-                json!({ "sessionId": id, "prompt": prepared.content }),
+                json!({ "sessionId": acp_id, "prompt": prepared.content }),
             )
             .await;
         match request {
@@ -3637,7 +4461,10 @@ impl<P: AcpProvider> AcpDriver<P> {
                         },
                     );
                 }
-                let row = state.projection.submitted(&prepared.transcript);
+                let attachments = attachment_paths(&prepared.files);
+                let row = state
+                    .projection
+                    .submitted(&prepared.transcript, attachments);
                 let event = mirror
                     .record_timeline_upsert(&state.info.asid, vec![row])
                     .await;
@@ -3693,15 +4520,16 @@ impl<P: AcpProvider> AcpDriver<P> {
     async fn steer(
         &self,
         session: &Session,
-        id: &str,
+        _id: &str,
         prepared: &operations::PreparedPrompt,
     ) -> Result<bool, AgentError> {
+        let acp_id = session.state.lock().await.acp_id().to_owned();
         let outcome = session
             .client
             .request_with_timeout(
                 "_session/steering",
                 json!({
-                    "sessionId": id,
+                    "sessionId": acp_id,
                     "prompt": prepared.content,
                     "_meta": { "steering": { "idleBehavior": "promptRequired" } },
                 }),
@@ -3718,7 +4546,8 @@ impl<P: AcpProvider> AcpDriver<P> {
                 let mut state = session.state.lock().await;
                 state.hidden_command = false;
                 state.last_activity = tokio::time::Instant::now();
-                let row = state.projection.steered(&prepared.transcript);
+                let attachments = attachment_paths(&prepared.files);
+                let row = state.projection.steered(&prepared.transcript, attachments);
                 let event = self
                     .mirror
                     .record_timeline_upsert(&state.info.asid, vec![row])
@@ -3741,12 +4570,16 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        session.state.lock().await.hidden_command = true;
+        let acp_id = {
+            let mut state = session.state.lock().await;
+            state.hidden_command = true;
+            state.acp_id().to_owned()
+        };
         let result = session
             .client
             .request_with_timeout(
                 "session/prompt",
-                json!({ "sessionId": id, "prompt": [{ "type": "text", "text": format!("{command} {title}") }] }),
+                json!({ "sessionId": acp_id, "prompt": [{ "type": "text", "text": format!("{command} {title}") }] }),
                 RPC_TIMEOUT,
             )
             .await;
@@ -3799,16 +4632,17 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        let (directory, model, mode) = {
+        let (directory, model, mode, acp_id) = {
             let state = session.state.lock().await;
             (
                 state.info.directory.clone().unwrap_or_default(),
                 state.info.model.clone(),
                 state.info.mode.clone(),
+                state.acp_id().to_owned(),
             )
         };
-        let mut params = json!({ "sessionId": id, "cwd": directory });
-        self.add_mcp_servers(&mut params);
+        let mut params = json!({ "sessionId": acp_id, "cwd": directory });
+        Self::add_mcp_servers(&mut params, self.start_servers(Some(id)).await);
         if let Some(prompt) = self.system_prompt(Some(id)) {
             params["systemPrompt"] = prompt;
         }
@@ -3928,7 +4762,7 @@ impl<P: AcpProvider> AcpDriver<P> {
 
     fn snapshot_matches_projection(snapshot: &NativeSnapshot, projection: &Projection) -> bool {
         if projection.is_empty() {
-            return snapshot.entries.is_empty();
+            return snapshot.is_empty();
         }
         snapshot.last_user.as_deref() == projection.latest_text(TimelineRole::User)
             && snapshot.last_assistant.as_deref().is_some_and(|text| {
@@ -3960,8 +4794,19 @@ impl<P: AcpProvider> AcpDriver<P> {
             busy: &session.busy,
             handed_off: false,
         };
-        let window = Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire));
-        let (id, directory, evidence, baseline) = {
+        // A child started as an account the login no longer names is let go
+        // as soon as it is idle, not after the warm window.
+        let signed_out = session.account.is_some()
+            && session
+                .limits_store
+                .account()
+                .is_some_and(|now| Some(now) != session.account);
+        let window = if signed_out {
+            Duration::ZERO
+        } else {
+            Duration::from_secs(context.idle_timeout_secs.load(Ordering::Acquire))
+        };
+        let (id, acp_id, directory, evidence, baseline) = {
             let state = session.state.lock().await;
             let warm = Warm {
                 in_turn: state.info.status != AgentSessionStatus::Idle,
@@ -3974,6 +4819,7 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             (
                 state.info.asid.0.clone(),
+                state.acp_id().to_owned(),
                 state.info.directory.clone()?,
                 state.recovery.clone(),
                 state.process_baseline.clone(),
@@ -3984,7 +4830,7 @@ impl<P: AcpProvider> AcpDriver<P> {
         let mark = session.client.live_work_mark();
         let process = session.client.process_id()?;
         let signals = {
-            let (directory, id) = (directory.clone(), id.clone());
+            let (directory, id) = (directory.clone(), acp_id.clone());
             tokio::task::spawn_blocking(move || IdleSignals {
                 registry: P::registry_work(&directory, &id, process),
                 processes: super::idle::process_work(
@@ -4130,6 +4976,14 @@ impl<P: AcpProvider> AcpDriver<P> {
         tokio::spawn(async move {
             let mut tick = tokio::time::interval(Duration::from_secs(30));
             tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+            // Subagents spend while the main agent reports nothing (a turn
+            // held open on background work), so an open turn's total is
+            // also read on a timer.
+            let mut usage_tick = tokio::time::interval_at(
+                tokio::time::Instant::now() + USAGE_REFRESH,
+                USAGE_REFRESH,
+            );
+            usage_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
             let mut dormant_kind = DormantKind::Unexpected;
             let mut ended = "idle ACP session released its process";
             loop {
@@ -4147,7 +5001,12 @@ impl<P: AcpProvider> AcpDriver<P> {
                             (dormant_kind, ended) = (DormantKind::Parked, "ACP session process stopped by the Gateway");
                             break;
                         }
-                        Ok(event) => if !Self::event(&session, &mirror, &tx, event).await { break; },
+                        Ok(event) => {
+                            let usage = P::TRANSCRIPT_USAGE && matches!(&event, AcpEvent::Notification { method, params }
+                                if method == "session/update" && params["update"]["sessionUpdate"] == "usage_update");
+                            if !Self::event(&session, &mirror, &tx, event).await { break; }
+                            if usage { Self::refresh_tokens(&session, &mirror, &tx); }
+                        }
                         Err(_) => { Self::status(&session, &mirror, &tx, AgentSessionStatus::Unknown, None).await; break; }
                     },
                     Some(result) = completed.recv() => {
@@ -4155,7 +5014,14 @@ impl<P: AcpProvider> AcpDriver<P> {
                         while let Ok(event) = events.try_recv() { if !Self::event(&session, &mirror, &tx, event).await { break; } }
                         if !session.connected.load(Ordering::Acquire) { break; }
                         Self::finish_usage(&session, &mirror, &tx, result.as_ref().ok()).await;
+                        if let Some(db) = &session.store {
+                            let asid = session.state.lock().await.info.asid.0.clone();
+                            session_models::touch(db, P::KIND, &asid).await;
+                        }
                         let normal_end = result.as_ref().is_ok_and(|value| value["stopReason"].as_str() == Some("end_turn"));
+                        if normal_end {
+                            P::observe_turn_end(&session.limits_store);
+                        }
                         let refused_permission = session.state.lock().await.refused_permission.take();
                         let (status, error) = match result {
                             Ok(value) => match value["stopReason"].as_str() {
@@ -4184,11 +5050,30 @@ impl<P: AcpProvider> AcpDriver<P> {
                                 }
                             } else { None };
                         }
-                        // Only a turn that ended normally sends what waits behind it.
-                        let id = session.state.lock().await.info.asid.0.clone();
-                        let next = (status == AgentSessionStatus::Idle).then(|| session.queue().next(&id).cloned()).flatten();
+                        // Only a turn that ended normally on a healthy catalog sends what waits behind it.
+                        let poisoned = session.catalog_poisoned.load(Ordering::Acquire);
+                        let (id, can_recycle_poisoned) = {
+                            let state = session.state.lock().await;
+                            (
+                                state.info.asid.0.clone(),
+                                poisoned
+                                    && !state.background_work
+                                    && state.permissions.is_empty()
+                                    && state.forms.is_empty(),
+                            )
+                        };
+                        let next = (status == AgentSessionStatus::Idle && !poisoned)
+                            .then(|| session.queue().next(&id).cloned())
+                            .flatten();
                         let Some(item) = next else {
                             session.busy.store(false, Ordering::Release);
+                            if can_recycle_poisoned && session.queue().next(&id).is_none() {
+                                (dormant_kind, ended) = (
+                                    DormantKind::Parked,
+                                    "ACP session process recycled after upstream model catalog refresh lost active model key",
+                                );
+                                break;
+                            }
                             continue;
                         };
                         // `busy` stays held: the next turn takes it over.
@@ -4202,6 +5087,9 @@ impl<P: AcpProvider> AcpDriver<P> {
                             Self::settle_queued(&session, &mirror, &tx, &item.id, &result).await;
                         });
                     }
+                    _ = usage_tick.tick(), if P::TRANSCRIPT_USAGE => {
+                        if session.in_turn().await { Self::refresh_tokens(&session, &mirror, &tx); }
+                    }
                     _ = tick.tick(), if P::IDLE_RETIREMENT => {
                         if let Some(kind) = Self::retire_idle(&session, &context, &mut events, &mirror, &tx, &stop).await {
                             dormant_kind = kind; break;
@@ -4211,9 +5099,9 @@ impl<P: AcpProvider> AcpDriver<P> {
             }
             session.connected.store(false, Ordering::Release);
             Self::clear_permissions(&session, &mirror, &tx).await;
-            {
-                // Nothing waits for a process that is gone; the gate lets a
-                // queueing in progress finish first.
+            if matches!(dormant_kind, DormantKind::Unexpected) {
+                // Only an unexpected child exit drops queued prompts; intentional
+                // Gateway stops and idle/relaunch parking preserve the inbox.
                 let _gate = session.turn_gate.lock().await;
                 let id = session.state.lock().await.info.asid.0.clone();
                 if session.queue().clear(&id) {
@@ -4321,7 +5209,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn account_limits(
         &self,
     ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
-        P::account_limits(&self.binary, &self.default_directory, &self.stop)
+        let limits_store = self.limits_store.clone();
+        let signin_failure = self.signin_failure();
+        Box::pin(async move {
+            P::account_limits_with_state(
+                &self.binary,
+                &self.default_directory,
+                &limits_store,
+                signin_failure,
+                &self.stop,
+            )
+            .await
+        })
+    }
+    fn account_limits_cache_key(&self) -> Option<u64> {
+        if P::USES_LIVE_LIMITS_EPOCH {
+            Some((self.limits_store.epoch() << 1) ^ u64::from(self.signin_failure().is_some()))
+        } else {
+            Some(0)
+        }
     }
     fn attachment_mode(&self) -> AttachmentMode {
         AttachmentMode::NativeUploads
@@ -4435,59 +5341,120 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             Ok(sessions)
         })
     }
+    fn warm_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        auto_approve: bool,
+    ) -> AgentFuture<'a, ()> {
+        Box::pin(async move {
+            let dir = directory.unwrap_or(&self.default_directory);
+            if !std::path::Path::new(dir).is_dir() {
+                return Ok(());
+            }
+            let bypass = P::LAUNCH_BYPASS.is_some() && auto_approve;
+            let Ok(_warming) = self.warming.try_lock() else {
+                return Ok(());
+            };
+            {
+                let slot = self.warm_standby.lock().unwrap();
+                if let Some(entry) = slot.as_ref() {
+                    if entry.directory == dir
+                        && entry.bypass == bypass
+                        && entry.created_at.elapsed() < WARM_STANDBY_TTL
+                        && entry.client.is_running()
+                    {
+                        return Ok(());
+                    }
+                }
+            }
+            let _starting = self.starting.read().await;
+            let Ok((client, events, capabilities)) = self.spawn_initialized_for(dir, bypass).await
+            else {
+                return Ok(());
+            };
+            let warm_client = Arc::clone(&client);
+            let replaced = self.warm_standby.lock().unwrap().replace(WarmStandby {
+                directory: dir.to_string(),
+                bypass,
+                client,
+                events,
+                capabilities,
+                created_at: tokio::time::Instant::now(),
+            });
+            if let Some(prev) = replaced {
+                tokio::spawn(async move {
+                    prev.client.shutdown().await;
+                });
+            }
+            let me = self.me.clone();
+            let stop = self.stop.clone();
+            tokio::spawn(async move {
+                tokio::select! {
+                    _ = tokio::time::sleep(WARM_STANDBY_TTL + Duration::from_secs(5)) => {}
+                    _ = stop.cancelled() => {}
+                }
+                if let Some(driver) = me.upgrade() {
+                    let expired = {
+                        let mut slot = driver.warm_standby.lock().unwrap();
+                        if slot
+                            .as_ref()
+                            .is_some_and(|e| Arc::ptr_eq(&e.client, &warm_client))
+                        {
+                            slot.take()
+                        } else {
+                            None
+                        }
+                    };
+                    if let Some(entry) = expired {
+                        entry.client.shutdown().await;
+                    }
+                }
+            });
+            Ok(())
+        })
+    }
     fn create_session<'a>(
         &'a self,
         directory: Option<&'a str>,
         model: Option<&'a ModelRef>,
         mode: Option<&'a str>,
     ) -> AgentFuture<'a, AgentSessionInfo> {
+        self.create_session_with_auto_approve(directory, model, mode, false)
+    }
+    fn create_session_with_auto_approve<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
+        Box::pin(self.create_with(directory, model, mode, auto_approve, None))
+    }
+    fn scoped_session_credentials(&self) -> bool {
+        true
+    }
+    fn create_scoped_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a ModelRef>,
+        mode: Option<&'a str>,
+        auto_approve: bool,
+        mcp_servers: &'a Value,
+    ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
-            if model.is_some() && !P::MODEL_SELECTION {
-                return Err(AgentError::Unsupported("ACP model selection".into()));
+            if !mcp_servers.is_array() {
+                return Err(AgentError::InvalidRequest(
+                    "mcpServers must be a list".into(),
+                ));
             }
-            if mode.is_some() && !P::SESSION_MODES {
-                return Err(AgentError::Unsupported("ACP mode selection".into()));
-            }
-            let directory = directory.unwrap_or(&self.default_directory);
-            if !std::path::Path::new(directory).is_dir() {
-                return Err(AgentError::WorkspaceMissing(directory.into()));
-            }
-            let _mutation = self.mutations.lock().await;
-            self.invalidate_session_lists().await;
-            let opened = self.open(directory, None).await;
-            self.invalidate_session_lists().await;
-            let session = opened?;
-            if let Some(model) = model {
-                if let Err(error) = self.select_model(&session, model).await {
-                    let id = session.state.lock().await.info.asid.0.clone();
-                    return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but model selection failed: {error}; do not retry creation")));
-                }
-            }
-            // An elevating mode (a remembered one, sent back by the App) is
-            // applied only when this session's own list offers it; otherwise
-            // the session keeps the adapter's default.
-            let mode = match mode {
-                Some(mode) if crate::agents::session_defaults::ELEVATING_MODES.contains(&mode) => {
-                    let state = session.state.lock().await;
-                    let offered = state.catalog.modes.iter().any(|m| m.id == mode);
-                    if !offered {
-                        tracing::info!(
-                            mode,
-                            "the new session does not offer this mode; keeping its default"
-                        );
-                    }
-                    offered.then_some(mode)
-                }
-                other => other,
-            };
-            if let Some(mode) = mode {
-                if let Err(error) = self.select_mode(&session, mode).await {
-                    let id = session.state.lock().await.info.asid.0.clone();
-                    return Err(AgentError::RequestFailed(format!("ACP session {id} was created, but mode selection failed: {error}; do not retry creation")));
-                }
-            }
-            let info = session.state.lock().await.info.clone();
-            Ok(info)
+            self.create_with(
+                directory,
+                model,
+                mode,
+                auto_approve,
+                Some(mcp_servers.clone()),
+            )
+            .await
         })
     }
     fn get_session<'a>(&'a self, id: &'a str) -> AgentFuture<'a, AgentSessionInfo> {
@@ -4539,7 +5506,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {
-                return self.send_to_terminal(id, live, text, attachments).await;
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
             }
             self.submit_prompt(id, text, attachments, delivery, false)
                 .await
@@ -4548,10 +5515,7 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     fn interrupt<'a>(&'a self, id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
             if let Some(live) = self.terminal_live(id).await {
-                let (Some(route), Some(bridge)) = (live.route, self.terminal_bridge()) else {
-                    return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
-                };
-                return bridge.interrupt(&route).await;
+                return Err(AgentError::TerminalInteraction(Box::new(live.runtime)));
             }
             let session = self
                 .retained(id)
@@ -4559,9 +5523,10 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             if !session.connected.load(Ordering::Acquire) {
                 return Err(AgentError::NotAvailable("ACP connection ended".into()));
             }
+            let acp_id = session.state.lock().await.acp_id().to_owned();
             session
                 .client
-                .notify("session/cancel", json!({"sessionId":id}))
+                .notify("session/cancel", json!({"sessionId": acp_id}))
                 .await
                 .map_err(AgentError::Network)
         })
@@ -4668,6 +5633,17 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.rename(id, command, &title).await
         })
     }
+    fn adds_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp()
+    }
+    fn mcp_server_connected<'a>(
+        &'a self,
+        name: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, bool> {
+        let connected = name == crate::mcp::hosts::SERVER_NAME && self.has_muqun_mcp();
+        Box::pin(async move { Ok(connected) })
+    }
     fn takes_session_instructions(&self) -> bool {
         P::SYSTEM_PROMPT
     }
@@ -4752,8 +5728,9 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                         catalog.defaults.mode = None;
                         return Ok(catalog);
                     }
-                    self.observed_snapshot(id).await?;
-                    return self.available_catalog(directory).await;
+                    if self.observed_snapshot(id).await?.is_some() {
+                        return self.available_catalog(directory).await;
+                    }
                 }
                 let session = self.retained(id).ok_or_else(|| {
                     AgentError::NotAvailable(
@@ -4811,6 +5788,45 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 })
                 .collect();
             Ok(timeline)
+        })
+    }
+    fn preview_timeline<'a>(
+        &'a self,
+        id: &'a str,
+        limit: usize,
+    ) -> AgentFuture<'a, Option<Vec<TimelineItem>>> {
+        Box::pin(async move {
+            if !P::PREVIEW_TIMELINE {
+                return Ok(None);
+            }
+            let directory = if P::PREVIEW_NEEDS_DIRECTORY {
+                let info = match self.mirror.session_info(&AgentSessionId::from(id)).await {
+                    Some(info) => info,
+                    None => match self.native_session_info(id).await {
+                        Ok(info) => info,
+                        Err(_) => return Ok(None),
+                    },
+                };
+                let Some(directory) = info.directory else {
+                    return Ok(None);
+                };
+                directory
+            } else {
+                self.mirror
+                    .session_info(&AgentSessionId::from(id))
+                    .await
+                    .and_then(|info| info.directory)
+                    .unwrap_or_default()
+            };
+            let native_id = self
+                .native_ids
+                .lock()
+                .unwrap()
+                .get(id)
+                .cloned()
+                .unwrap_or_else(|| id.to_owned());
+            let items = P::preview_timeline(&directory, &native_id, limit, &self.stop).await?;
+            Ok((!items.is_empty()).then_some(items))
         })
     }
     /// ACP's `pending` covers a tool call the agent is already executing:
@@ -4879,7 +5895,14 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
                 .as_deref()
                 .ok_or_else(|| protocol("source session has no directory"))?;
             let mut params = operations::fork_params(id, directory, message_id)?;
-            self.add_mcp_servers(&mut params);
+            // A fork of an isolated session is a new session no task is
+            // bound to: it gets no credential at all.
+            let servers = if self.isolated(id).await {
+                json!([])
+            } else {
+                self.start_servers(None).await
+            };
+            Self::add_mcp_servers(&mut params, servers);
             let (client, _events, capabilities) = self.initialized(directory).await?;
             if !operations::supports_operation(&capabilities, "fork") {
                 client.shutdown().await;
@@ -4935,6 +5958,18 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             self.dormant.lock().unwrap().remove(id);
             self.owned.lock().unwrap().forget(id);
             self.instructions.lock().unwrap().remove(id);
+            self.launch_bypass.lock().unwrap().remove(id);
+            let mapped_native = self.native_ids.lock().unwrap().remove(id);
+            self.save_launch_bypass(id, false).await;
+            let _ = self.queue().clear(id);
+            if let Some(db) = self.store.get() {
+                session_models::forget(db, P::KIND, id).await;
+                crate::agents::adapters::inbox::save_serialized_inbox(db, P::KIND, id, None).await;
+            }
+            if let Some(native) = mapped_native.filter(|n| n != id) {
+                self.launch_bypass.lock().unwrap().remove(&native);
+                self.save_launch_bypass(&native, false).await;
+            }
             if let Some(metadata) = self.session_metadata.lock().await.as_mut() {
                 metadata.sessions.remove(id);
             }
@@ -4942,25 +5977,27 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
         })
     }
     fn get_inbox<'a>(&'a self, id: &'a str) -> AgentFuture<'a, Vec<Value>> {
-        Box::pin(async move {
-            Ok(self
-                .retained(id)
-                .map(|session| session.queue().items(id))
-                .unwrap_or_default())
-        })
+        Box::pin(async move { Ok(self.queue().items(id)) })
     }
     fn cancel_inbox_item<'a>(&'a self, id: &'a str, inbox_id: &'a str) -> AgentFuture<'a, ()> {
         Box::pin(async move {
-            let session = self
-                .retained(id)
-                .ok_or_else(|| inbox_item_not_found(inbox_id))?;
-            // Waits for an in-flight delivery: a delivered item is not cancelled.
-            let _gate = session.turn_gate.lock().await;
-            session
-                .queue()
+            let session = self.retained(id);
+            // Waits for an in-flight delivery when the session is loaded.
+            let _gate = match &session {
+                Some(session) => Some(session.turn_gate.lock().await),
+                None => None,
+            };
+            self.queue()
                 .remove(id, inbox_id)
                 .ok_or_else(|| inbox_item_not_found(inbox_id))?;
-            Self::publish_inbox(&session, &self.mirror, &self.tx).await;
+            Self::publish_inbox_for(
+                &self.inbox,
+                self.store.get(),
+                &self.mirror,
+                &self.tx,
+                AgentSessionId(id.to_owned()),
+            )
+            .await;
             Ok(())
         })
     }
@@ -4976,9 +6013,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
             let delivery = Delivery::parse(delivery).ok_or_else(|| {
                 AgentError::InvalidRequest("delivery must be steer or queue".into())
             })?;
-            let session = self
-                .retained(id)
-                .ok_or_else(|| inbox_item_not_found(inbox_id))?;
+            if delivery == Delivery::Queue && self.retained(id).is_none() {
+                if !self.queue().set_delivery(id, inbox_id, Delivery::Queue) {
+                    return Err(inbox_item_not_found(inbox_id));
+                }
+                Self::publish_inbox_for(
+                    &self.inbox,
+                    self.store.get(),
+                    &self.mirror,
+                    &self.tx,
+                    AgentSessionId(id.to_owned()),
+                )
+                .await;
+                return Ok(());
+            }
+            let session = match self.retained(id) {
+                Some(session) => session,
+                None if self.queue().get(id, inbox_id).is_some() => self.ensure_loaded(id).await?,
+                None => return Err(inbox_item_not_found(inbox_id)),
+            };
             let _gate = session.turn_gate.lock().await;
             let item = session
                 .queue()
@@ -5051,6 +6104,20 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn set_auto_approve<'a>(&'a self, id: &'a str, enabled: bool) -> AgentFuture<'a, ()> {
         Box::pin(async move {
+            if let Some(config) = P::BYPASS_CONFIG {
+                let session = self.ensure_loaded(id).await?;
+                return self
+                    .select_config(
+                        &session,
+                        config.id,
+                        if enabled {
+                            config.enabled
+                        } else {
+                            config.disabled
+                        },
+                    )
+                    .await;
+            }
             if P::LAUNCH_BYPASS.is_some() {
                 return self.set_launch_bypass(id, enabled).await;
             }
@@ -5086,8 +6153,25 @@ impl<P: AcpProvider> AgentPort for AcpDriver<P> {
     }
     fn auto_approve<'a>(&'a self, id: &'a str) -> AgentFuture<'a, Option<bool>> {
         Box::pin(async move {
+            if let Some(config) = P::BYPASS_CONFIG {
+                let session = self.ensure_loaded(id).await?;
+                let state = session.state.lock().await;
+                let current = mapper::config_option(&state.config, config.id)
+                    .and_then(|option| option["currentValue"].as_str());
+                return match current {
+                    Some(value) if value == config.enabled => Ok(Some(true)),
+                    Some(value) if value == config.disabled => Ok(Some(false)),
+                    _ => Err(AgentError::Unsupported(format!(
+                        "{} did not report its session permission setting",
+                        P::LABEL
+                    ))),
+                };
+            }
             if P::LAUNCH_BYPASS.is_some() {
-                return Ok(Some(self.launch_bypassed(id)));
+                let mapped = self.native_ids.lock().unwrap().get(id).cloned();
+                let bypassed = self.launch_bypassed(id)
+                    || mapped.as_deref().is_some_and(|m| self.launch_bypassed(m));
+                return Ok(Some(bypassed));
             }
             if P::BYPASS_MODES.is_empty() {
                 return Ok(None);
@@ -6298,8 +7382,407 @@ mod inbox_tests {
         assert_eq!(mirrored.mode.as_deref(), Some("plan"));
         driver.shutdown().await;
     }
+
+    #[tokio::test]
+    async fn queued_prompts_survive_gateway_restart_and_drain_in_order() {
+        use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
+
+        let fixture = Fixture::new().await;
+        let db_path = fixture.directory.join("gateway.sqlite3");
+        let db = SqliteStore::open(&db_path, None, ALL_MIGRATIONS).unwrap();
+        let driver = fixture.driver.clone();
+        driver.attach_store(db.clone()).await;
+
+        let info = driver.create_session(None, None, None).await.unwrap();
+        let id = info.asid.0.clone();
+        driver
+            .send_prompt(&id, "approval", &[], None)
+            .await
+            .unwrap();
+        until("permission asked", async || {
+            !driver
+                .get_pending_permissions(&id)
+                .await
+                .unwrap()
+                .is_empty()
+        })
+        .await;
+
+        for (text, delivery) in [
+            ("queued-1", "queue"),
+            ("queued-cancel", "queue"),
+            ("queued-next", "steer"),
+        ] {
+            driver
+                .send_prompt(&id, text, &[], Some(delivery))
+                .await
+                .unwrap();
+        }
+        assert_eq!(
+            texts(&driver.get_inbox(&id).await.unwrap()),
+            ["queued-1", "queued-cancel", "queued-next"]
+        );
+
+        // Simulate graceful Gateway restart (`systemctl restart`): stops the ACP
+        // driver without wiping persisted queues, then attaches a fresh driver.
+        driver.shutdown().await;
+        drop(db);
+
+        let reopened_db = SqliteStore::open(&db_path, None, ALL_MIGRATIONS).unwrap();
+        let (tx, _) = broadcast::channel(256);
+        let restarted = AcpDriver::<crate::agents::adapters::fx::driver::FxProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        restarted.set_session_store(|| None);
+        restarted.attach_store(reopened_db).await;
+
+        // Cold read before any child process is spawned returns the full restored queue.
+        let cold_inbox = restarted.get_inbox(&id).await.unwrap();
+        assert_eq!(
+            texts(&cold_inbox),
+            ["queued-1", "queued-cancel", "queued-next"]
+        );
+        let cancel_id = cold_inbox[1]["id"].as_str().unwrap().to_owned();
+        restarted.cancel_inbox_item(&id, &cancel_id).await.unwrap();
+        assert_eq!(
+            texts(&restarted.get_inbox(&id).await.unwrap()),
+            ["queued-1", "queued-next"]
+        );
+
+        // Sending a new prompt loads the session and drains restored prompts first.
+        restarted
+            .send_prompt(&id, "after-restart", &[], None)
+            .await
+            .unwrap();
+        until("restored queue drained in order", async || {
+            received(&fixture, &id).len() == 4 && restarted.get_inbox(&id).await.unwrap().is_empty()
+        })
+        .await;
+        assert_eq!(
+            received(&fixture, &id),
+            ["approval", "queued-next", "queued-1", "after-restart"]
+        );
+        restarted.shutdown().await;
+    }
+}
+
+#[cfg(all(test, unix))]
+mod session_model_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+    use crate::platform::store::sqlite::{SqliteStore, ALL_MIGRATIONS};
+
+    /// What the provider's transcript says the last reply ran with.
+    static TRANSCRIPT: StdMutex<Option<TranscriptModel>> = StdMutex::new(None);
+
+    struct TranscriptProvider;
+    impl AcpProvider for TranscriptProvider {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        fn transcript_model<'a>(
+            _directory: &'a str,
+            _id: &'a str,
+        ) -> AgentFuture<'a, Option<TranscriptModel>> {
+            let recorded = TRANSCRIPT.lock().unwrap().clone();
+            Box::pin(async move { Ok(recorded) })
+        }
+    }
+
+    fn model(id: &str, effort: &str) -> ModelRef {
+        ModelRef {
+            provider_id: "mock-provider".into(),
+            model_id: id.into(),
+            variant: Some(effort.into()),
+        }
+    }
+
+    fn driver(fixture: &Fixture, db: Arc<SqliteStore>) -> Arc<AcpDriver<TranscriptProvider>> {
+        let (tx, _) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptProvider>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let _ = driver.store.set(db);
+        driver
+    }
+
+    /// The transcript's last reply, relative to the stored choice.
+    enum Reply<'a> {
+        /// Before the choice, on the agent's default.
+        BeforeChoice,
+        /// After it, in a turn the Gateway ran, recorded under another
+        /// spelling of the model (an id where the choice was an alias).
+        InGatewayTurn(&'a str),
+        /// After it, on a model switched to in a terminal.
+        InTerminal(&'a str, &'a str),
+    }
+
+    /// Select `chosen` in a new session, then load it again as after a
+    /// restart (a new driver, the store file reopened, a new agent process
+    /// that starts on its default) and say which model it came back on.
+    async fn restored_after_restart(
+        fixture: &Fixture,
+        chosen: &ModelRef,
+        reply: Reply<'_>,
+    ) -> Option<ModelRef> {
+        let path = crate::test_state_dir().join(format!("{}.sqlite3", uuid::Uuid::new_v4()));
+        let open = || SqliteStore::open(&path, None, ALL_MIGRATIONS).unwrap();
+        let first = driver(fixture, open());
+        let id = first.create_session(None, None, None).await.unwrap().asid.0;
+        first.switch_model(&id, chosen).await.unwrap();
+        let recorded = |model: &str, effort: Option<&str>, at_ms| TranscriptModel {
+            model: model.into(),
+            effort: effort.map(Into::into),
+            at_ms: Some(at_ms),
+        };
+        *TRANSCRIPT.lock().unwrap() = Some(match reply {
+            Reply::BeforeChoice => recorded("mock-model", Some("low"), 1),
+            Reply::InGatewayTurn(model) => {
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                let at = crate::tasks::domain::now_ms();
+                tokio::time::sleep(Duration::from_millis(5)).await;
+                first.send_prompt(&id, "hello", &[], None).await.unwrap();
+                tokio::time::timeout(Duration::from_secs(5), async {
+                    while first.get_session(&id).await.unwrap().status != AgentSessionStatus::Idle {
+                        tokio::time::sleep(Duration::from_millis(5)).await;
+                    }
+                })
+                .await
+                .unwrap();
+                recorded(model, None, at)
+            }
+            Reply::InTerminal(model, effort) => {
+                recorded(model, Some(effort), crate::tasks::domain::now_ms() + 60_000)
+            }
+        });
+        first.shutdown().await;
+        let second = driver(fixture, open());
+        second.prepare_selected_session(&id).await.unwrap();
+        let model = second.get_session(&id).await.unwrap().model;
+        second.shutdown().await;
+        model
+    }
+
+    /// The model selected in a session comes back after a Gateway restart
+    /// ahead of the transcript's last reply, which ran before the choice.
+    #[tokio::test]
+    async fn the_selected_model_survives_a_restart_ahead_of_the_transcript() {
+        let fixture = Fixture::new().await;
+        let chosen = model("other-model", "high");
+        let restored = restored_after_restart(&fixture, &chosen, Reply::BeforeChoice).await;
+        assert_eq!(restored, Some(chosen));
+    }
+
+    /// A reply the Gateway's own turn produced on the choice is no switch:
+    /// the stored choice still comes back, not the reply's spelling of it.
+    #[tokio::test]
+    async fn a_gateway_turn_after_the_choice_keeps_the_choice() {
+        let fixture = Fixture::new().await;
+        let chosen = model("other-model", "high");
+        let restored =
+            restored_after_restart(&fixture, &chosen, Reply::InGatewayTurn("mock-model")).await;
+        assert_eq!(restored, Some(chosen));
+    }
+
+    /// A reply after the stored choice ran on another model (switched where
+    /// the Gateway cannot see, a terminal): that newer model comes back.
+    #[tokio::test]
+    async fn a_reply_after_the_stored_choice_wins_over_it() {
+        let fixture = Fixture::new().await;
+        let restored = restored_after_restart(
+            &fixture,
+            &model("mock-model", "low"),
+            Reply::InTerminal("other-model", "high"),
+        )
+        .await;
+        assert_eq!(restored, Some(model("other-model", "high")));
+    }
+}
+
+#[cfg(all(test, unix))]
+mod live_usage_tests {
+    use super::*;
+    use crate::agents::adapters::fx::tests::integration::Fixture;
+
+    /// Reads Claude Code's transcript layout, with `<id>.jsonl` (and its
+    /// `subagents/`) directly in the session's directory.
+    struct TranscriptUsage;
+    impl AcpProvider for TranscriptUsage {
+        const KIND: &'static str = "fx";
+        const LABEL: &'static str = "Transcript usage";
+        const ARGS: &'static [&'static str] = &["acp"];
+        const REQUIRE_MESSAGE_ID: bool = true;
+        const MODEL_SELECTION: bool = true;
+        const TRANSCRIPT_USAGE: bool = true;
+        fn transcript_usage<'a>(
+            directory: &'a str,
+            id: &'a str,
+        ) -> AgentFuture<'a, Option<TokensUsage>> {
+            let main = std::path::Path::new(directory).join(format!("{id}.jsonl"));
+            Box::pin(async move {
+                Ok(tokio::task::spawn_blocking(move || {
+                    crate::agents::adapters::claude::recovery::session_usage(&main)
+                })
+                .await
+                .unwrap())
+            })
+        }
+    }
+
+    /// A long turn's total moves while it runs: a usage report mid-turn
+    /// publishes what the transcript has spent so far, before the turn ends.
+    #[tokio::test]
+    async fn the_session_total_moves_while_its_turn_runs() {
+        let fixture = Fixture::new().await;
+        let (tx, mut events) = broadcast::channel(256);
+        let driver = AcpDriver::<TranscriptUsage>::new(
+            fixture
+                .directory
+                .join("mock-fx")
+                .to_string_lossy()
+                .into_owned(),
+            fixture.directory.to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("fx")),
+            tx,
+        );
+        driver.set_session_store(|| None);
+        let id = driver
+            .create_session(None, None, None)
+            .await
+            .unwrap()
+            .asid
+            .0;
+        let record = json!({"type":"assistant","message":{"id":"msg-1","usage":{
+            "input_tokens":7,"output_tokens":5,"cache_read_input_tokens":900}}});
+        std::fs::write(
+            fixture.directory.join(format!("{id}.jsonl")),
+            format!("{record}\n"),
+        )
+        .unwrap();
+        driver.send_prompt(&id, "spend", &[], None).await.unwrap();
+        let info = tokio::time::timeout(Duration::from_secs(5), async {
+            loop {
+                if let Ok(AgentDomainEvent::SessionUpdated { info, .. }) = events.recv().await {
+                    if info.tokens.is_some() {
+                        return info;
+                    }
+                }
+            }
+        })
+        .await
+        .expect("a token update during the turn");
+        let tokens = info.tokens.unwrap();
+        assert_eq!(
+            (tokens.input, tokens.output, tokens.cache_read),
+            (7, 5, Some(900))
+        );
+        assert_eq!(
+            driver.get_session(&id).await.unwrap().status,
+            AgentSessionStatus::Busy
+        );
+        driver.shutdown().await;
+    }
 }
 
 #[cfg(all(test, unix))]
 #[path = "idle_tests.rs"]
 mod idle_tests;
+
+#[cfg(test)]
+mod isolation_tests {
+    use super::*;
+    use crate::agents::adapters::qoder::driver::QoderProvider;
+
+    fn driver() -> Arc<AcpDriver<QoderProvider>> {
+        let driver = AcpDriver::<QoderProvider>::new(
+            "/nonexistent/qoder".into(),
+            std::env::temp_dir().to_string_lossy().into_owned(),
+            Arc::new(MemoryMirror::for_agent("qoder")),
+            broadcast::channel(16).0,
+        );
+        driver.set_mcp_servers(json!([{ "name": "muqun", "owner": true }]));
+        driver
+    }
+
+    /// Which `mcpServers` a session is (re)started with: the shared
+    /// credential only for a session the store proves ordinary; a session
+    /// with a credential of its own gets that; anything the store cannot
+    /// vouch for -- no store, a failed read, a recorded task session -- gets
+    /// none.
+    #[tokio::test]
+    async fn only_a_session_the_store_proves_ordinary_gets_the_shared_credential() {
+        let owner = json!([{ "name": "muqun", "owner": true }]);
+        let none = json!([]);
+
+        // No store: a new session is the owner's; an existing one is not proven.
+        let bare = driver();
+        assert_eq!(bare.start_servers(None).await, owner);
+        assert_eq!(bare.start_servers(Some("loaded")).await, none);
+        assert!(bare.isolated("loaded").await);
+
+        let path =
+            crate::test_state_dir().join(format!("isolation-{}.sqlite3", uuid::Uuid::new_v4()));
+        let db = crate::platform::store::sqlite::SqliteStore::open(
+            &path,
+            None,
+            crate::platform::store::sqlite::ALL_MIGRATIONS,
+        )
+        .unwrap();
+        let driver = driver();
+        driver.attach_store(db.clone()).await;
+        assert_eq!(driver.start_servers(Some("ordinary")).await, owner);
+        assert!(!driver.isolated("ordinary").await);
+
+        // A session started for a task: its own servers in this process,
+        // none once only the store remembers it (after a restart).
+        let own = json!([{ "name": "muqun", "task": true }]);
+        driver
+            .scoped_servers
+            .lock()
+            .unwrap()
+            .insert("scoped".into(), own.clone());
+        assert_eq!(driver.start_servers(Some("scoped")).await, own);
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('qoder', 'recorded', 't_x', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.start_servers(Some("recorded")).await, none);
+        assert!(
+            driver.isolated("recorded").await,
+            "a fork of it gets none too"
+        );
+
+        // The store cannot answer: no session is proven ordinary.
+        db.call(|c| {
+            c.execute("DROP TABLE task_scoped_sessions", [])?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(driver.start_servers(Some("ordinary")).await, none);
+        assert_eq!(driver.start_servers(None).await, owner);
+    }
+}

@@ -1,7 +1,7 @@
 //! Shared test fixtures and fakes, compiled only for test builds.
 
 // The test prelude: names every test module sees through `use crate::*`.
-pub(crate) use crate::backend::{AgentStatus as BackendAgentStatus, BackendKind, TerminalBackend};
+pub(crate) use crate::backend::{BackendKind, TerminalBackend};
 pub(crate) use crate::i18n::Locale;
 pub(crate) use axum::body::Body;
 pub(crate) use axum::extract::{Path, Query, State};
@@ -19,18 +19,15 @@ pub(crate) use std::process::Command as ProcessCommand;
 pub(crate) use std::time::{Duration, Instant, SystemTime};
 pub(crate) use tower_http::compression::predicate::{DefaultPredicate, SizeAbove};
 
-use crate::agents::session_routes::SpawnBody;
 use crate::authority::PairingCodeError;
 use crate::*;
 use axum::http::HeaderValue;
-use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
 
 pub(crate) fn test_config(token: &str) -> Config {
     Config {
         history: Default::default(),
         server_id: "server-1".into(),
         label: "test".into(),
-        autostart_backends: Vec::new(),
         listen: "127.0.0.1:23100".into(),
         public_url: "http://127.0.0.1:23100".into(),
         token_hash: hash_token(token),
@@ -39,15 +36,14 @@ pub(crate) fn test_config(token: &str) -> Config {
         sessions: vec![SessionConfig {
             id: "default".into(),
             label: "Default".into(),
+            // Not a herdr-core socket (no private directory): a test never
+            // reaches a real server unless it names one.
             socket_path: "/tmp/herdr.sock".into(),
-            backend: BackendKind::Herdr,
+            backend: BackendKind::HerdrCore,
         }],
         agent_commands: BTreeMap::new(),
         agent_visibility: BTreeMap::new(),
-        agent_launch_args: BTreeMap::new(),
         allow_remote_auto_approve: true,
-        agent_env: Default::default(),
-        agent_trust_folders: true,
         rich_agent_pushes: false,
         opencode: agents::OpencodeConfig::default(),
         deepseek: agents::DeepseekConfig::default(),
@@ -68,6 +64,7 @@ pub(crate) fn test_config(token: &str) -> Config {
             ..Default::default()
         },
         claude: agents::runtime::ClaudeConfig::disabled(),
+        copilot: agents::runtime::CopilotConfig::default(),
         antigravity: agents::runtime::AntigravityConfig::disabled(),
         cursor: agents::runtime::CursorConfig::disabled(),
         agent_runtime: crate::platform::config::AgentRuntimeConfig { enabled: false },
@@ -132,6 +129,10 @@ pub(crate) fn test_peer_device(id: &str, token: &str) -> DeviceRecord {
 pub(crate) fn named(mut state: AppState, id: &str, label: &str) -> AppState {
     state.config.server_id = id.into();
     state.config.label = label.into();
+    *state
+        .live_label
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = label.into();
     state
 }
 
@@ -143,6 +144,7 @@ pub(crate) fn peer_router(state: AppState) -> Router {
     let app = crate::agents::ws_routes::mount(app);
     let app = crate::fleet::routes::mount(app);
     let app = crate::fleet::peer_routes::mount(app);
+    let app = crate::mcp::transfer::mount(app);
     crate::tasks::routes::mount(app)
         .layer(axum::middleware::from_fn(
             crate::platform::server::envelope_compression_gate,
@@ -185,8 +187,11 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
         None,
         presence,
     ));
+    let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
     AppState {
         config,
+        live_label,
+        system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),
         push_tokens: Arc::new(Mutex::new(Vec::new())),
@@ -196,21 +201,24 @@ pub(crate) fn test_state(admin_token: &str, devices: Vec<DeviceRecord>) -> AppSt
             scrollback.clone(),
         )),
         scrollback,
-        agent_events: Arc::new(Mutex::new(agent_events::AgentEventLog::default())),
-        approval_events: tokio::sync::broadcast::channel(APPROVAL_EVENT_CAPACITY).0,
         activity: Arc::new(Mutex::new(HashMap::new())),
         session_liveness: Arc::new(Mutex::new(SessionLivenessCache::default())),
         agent_runtime: agents::AgentRuntime::disabled(),
         ws_connections: Arc::new(agents::ws_routes::WsRegistry::default()),
+        pty_connections: Arc::new(terminal::pty_ws::PtyRegistry::default()),
         generation: new_generation(),
         message_images: Arc::default(),
+        preview_cache: Arc::default(),
         mcp_tokens: Arc::new(crate::mcp::tokens_sqlite::SqliteTokenStore::new(db.clone())),
+        mcp_hub: Arc::new(crate::mcp::hub::McpHub::new(Vec::new(), None)),
         fleet: Arc::default(),
         peers,
         tasks,
         task_events,
         home_overview: Default::default(),
         search: Arc::new(crate::search::SearchService::disabled()),
+        #[cfg(test)]
+        system_ops: None,
         db,
     }
 }
@@ -485,9 +493,8 @@ pub(crate) fn test_asset_entry(path: &FsPath, root: &FsPath, modified_unix_ms: u
 /// under test stay as they were put in. Their mtimes are what the ordering
 /// is asserted on, which a run of files written in the same millisecond
 /// could not give.
-pub(crate) fn asset_listing_state(root: &FsPath, entries: Vec<AssetEntry>) -> AppState {
-    let mut state = test_state("admin", vec![test_device("d1", "token")]);
-    state.config.sessions[0].socket_path = root.join("herdr.sock").to_string_lossy().to_string();
+pub(crate) fn asset_listing_state(entries: Vec<AssetEntry>) -> AppState {
+    let state = test_state("admin", vec![test_device("d1", "token")]);
     {
         let mut index = state.assets.lock().unwrap();
         for entry in entries {
@@ -513,10 +520,10 @@ pub(crate) async fn listed_asset_names(
     kind: Option<&str>,
     limit: usize,
 ) -> Vec<String> {
-    // `test_asset_entry` puts every fixture in workspace "wA".
+    // `test_asset_entry` puts every fixture in tab "wA:t1".
     let response = session_assets(
         State(state.clone()),
-        Path(("default".into(), "wA".into())),
+        Path(("default".into(), "wA:t1".into())),
         Query(asset_listing_query(kind, limit)),
         bearer_headers("token"),
     )
@@ -619,22 +626,6 @@ pub(crate) async fn read_output_range(state: &AppState, start: u32, end: u32) ->
     pane_read_text(&response.0).unwrap_or_default()
 }
 
-pub(crate) fn spawn_body(agent: &str, cwd: Option<&str>) -> SpawnBody {
-    SpawnBody {
-        agent: agent.to_owned(),
-        cwd: cwd.map(str::to_owned),
-        tab_id: None,
-        prompt: None,
-    }
-}
-
-pub(crate) fn status_event(pane_id: &str, agent: &str, status: &str) -> Value {
-    json!({
-        "event": "pane.agent_status_changed",
-        "data": { "pane_id": pane_id, "agent": agent, "agent_status": status }
-    })
-}
-
 /// The drawn-menu spelling, which is what every existing assertion means.
 pub(crate) fn approval_data_menu(
     session_id: &str,
@@ -645,162 +636,90 @@ pub(crate) fn approval_data_menu(
     approval_data(session_id, pane_id, agent, approval, "menu")
 }
 
-/// A Herdr socket that answers from a script.
-///
-/// Every gateway request is its own short-lived connection, so this accepts
-/// in a loop and answers one line per connection. `pane.read` walks the
-/// scripted screens and then repeats the last one forever, which is what
-/// lets a test say "and from here on the pane holds still".
-///
-/// `agent.list` is scripted by how many Enters have arrived rather than by
-/// call count, because that is the real relationship: the agent's state
-/// sequence moves when a keystroke is finally taken, not after some number
-/// of polls.
-pub(crate) struct FakeHerdr {
-    pub(crate) socket_path: PathBuf,
-    socket: TestSocket,
-    serving: tokio::task::JoinHandle<()>,
-    pub(crate) calls: Arc<Mutex<Vec<Value>>>,
-    /// What `pane.list` answers once set (entries may carry a test-only
-    /// `shell_pid` that `pane.process_info` answers with); unset, both
-    /// methods answer a bare `ok` as before.
+/// The in-process terminal backends the tests register, by the
+/// `socket_path` their session names: `terminal_backend` answers with one of
+/// these before it would dial herdr-core.
+static FAKE_TERMINALS: std::sync::LazyLock<Mutex<HashMap<String, Arc<FakeTerminalState>>>> =
+    std::sync::LazyLock::new(|| Mutex::new(HashMap::new()));
+
+/// The fake registered for `socket_path`, as a backend (`terminal_backend`).
+pub(crate) fn fake_terminal(socket_path: &str) -> Option<Box<dyn TerminalBackend>> {
+    let state = FAKE_TERMINALS.lock().unwrap().get(socket_path).cloned()?;
+    Some(Box::new(FakeTerminalBackend(state)))
+}
+
+#[derive(Default)]
+struct FakeTerminalState {
+    screens: Mutex<Vec<String>>,
+    reads: Mutex<usize>,
+    calls: Arc<Mutex<Vec<Value>>>,
     panes: Arc<Mutex<Option<Value>>>,
-    agents: Arc<Mutex<Option<Value>>>,
     process_shells: Arc<Mutex<VecDeque<Option<u32>>>>,
-    /// What `pane.get` and `agent.get` answer once set: one pane running an
-    /// agent.
+    pane: Arc<Mutex<Option<Value>>>,
+    /// Holds the next read: says it started, then waits to be released.
+    held_read: HeldRead,
+}
+
+type HeldRead = Mutex<
+    Option<(
+        tokio::sync::oneshot::Sender<()>,
+        tokio::sync::oneshot::Receiver<()>,
+    )>,
+>;
+
+/// A terminal backend that answers from a script, in process.
+///
+/// `read_pane` walks the scripted screens and then repeats the last one
+/// forever, which is what lets a test say "and from here on the pane holds
+/// still". Every call is recorded in `calls` as `{"method", "params"}`, named
+/// as the pane operations are (`pane.read`, `pane.send_keys`, ...).
+pub(crate) struct FakeHerdr {
+    state: Arc<FakeTerminalState>,
+    pub(crate) socket_path: PathBuf,
+    pub(crate) calls: Arc<Mutex<Vec<Value>>>,
+    panes: Arc<Mutex<Option<Value>>>,
+    process_shells: Arc<Mutex<VecDeque<Option<u32>>>>,
     pane: Arc<Mutex<Option<Value>>>,
 }
 
 impl FakeHerdr {
-    /// `advance_after` is the number of Enters it takes for the agent's
-    /// state sequence to move; `None` makes `agent.list` come back empty,
-    /// which is a pane running no agent Herdr knows.
-    pub(crate) fn start(screens: Vec<&str>, advance_after: Option<usize>) -> Self {
-        let socket = TestSocket::new();
-        let socket_path = socket.path.clone();
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
-        let calls: Arc<Mutex<Vec<Value>>> = Arc::new(Mutex::new(Vec::new()));
-        let recorded = Arc::clone(&calls);
-        let panes: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let listed = Arc::clone(&panes);
-        let agents: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let listed_agents = agents.clone();
-        let process_shells = Arc::new(Mutex::new(VecDeque::<Option<u32>>::new()));
-        let shells = process_shells.clone();
-        let pane: Arc<Mutex<Option<Value>>> = Arc::new(Mutex::new(None));
-        let one_pane = pane.clone();
-        let screens: Vec<String> = screens.into_iter().map(str::to_owned).collect();
-        let serving = tokio::spawn(async move {
-            let mut reads = 0usize;
-            let mut enters = 0usize;
-            while let Ok((stream, _)) = listener.accept().await {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap();
-                let method = request["method"].as_str().unwrap_or_default().to_owned();
-                let panes = listed.lock().unwrap().clone();
-                let result = match (method.as_str(), panes) {
-                    ("pane.list", Some(panes)) => json!({ "panes": panes }),
-                    ("pane.process_info", Some(panes)) => {
-                        let pane = panes.as_array().and_then(|all| {
-                            all.iter()
-                                .find(|p| p["pane_id"] == request["params"]["pane_id"])
-                        });
-                        let shell = shells
-                            .lock()
-                            .unwrap()
-                            .pop_front()
-                            .map(|pid| json!(pid))
-                            .unwrap_or_else(|| {
-                                pane.map(|p| p["shell_pid"].clone()).unwrap_or(Value::Null)
-                            });
-                        json!({ "process_info": { "shell_pid": shell } })
-                    }
-                    ("pane.read", _) => {
-                        let screen = screens
-                            .get(reads)
-                            .or_else(|| screens.last())
-                            .cloned()
-                            .unwrap_or_default();
-                        reads += 1;
-                        json!({ "read": { "text": screen, "revision": reads } })
-                    }
-                    ("agent.list", _) if listed_agents.lock().unwrap().is_some() => {
-                        json!({"agents": listed_agents.lock().unwrap().clone().unwrap()})
-                    }
-                    ("agent.list", _) => {
-                        let agents = match advance_after {
-                            None => json!([]),
-                            Some(threshold) => {
-                                let seq = FAKE_AGENT_SEQ + u64::from(enters >= threshold);
-                                json!([
-                                    { "pane_id": "wZ:p9", "state_change_seq": 1 },
-                                    {
-                                        "pane_id": "w1:p1",
-                                        "agent": "claude",
-                                        "agent_status": "idle",
-                                        "state_change_seq": seq
-                                    }
-                                ])
-                            }
-                        };
-                        json!({ "agents": agents })
-                    }
-                    ("pane.send_keys", _) => {
-                        enters += 1;
-                        json!({ "ok": true })
-                    }
-                    // One new tab with one pane, for `exec.run`.
-                    ("tab.create", _) => json!({
-                        "tab": {
-                            "tab_id": "w1:t9",
-                            "workspace_id": "w1",
-                            "active_pane_id": "w1:p9",
-                        }
-                    }),
-                    ("pane.get" | "agent.get", _) if one_pane.lock().unwrap().is_some() => {
-                        let pane = one_pane.lock().unwrap().clone().unwrap();
-                        if method == "pane.get" {
-                            json!({ "pane": pane })
-                        } else {
-                            json!({ "agent": pane })
-                        }
-                    }
-                    ("pane.get", Some(panes)) => json!({
-                        "pane": panes.as_array().and_then(|panes| panes.iter()
-                            .find(|pane| pane["pane_id"] == request["params"]["pane_id"]))
-                    }),
-                    ("pane.get", _) => json!({
-                        "pane": {
-                            "pane_id": request["params"]["pane_id"],
-                            "workspace_id": "w1",
-                            "tab_id": "w1:t1",
-                        }
-                    }),
-                    _ => json!({ "ok": true }),
-                };
-                recorded.lock().unwrap().push(request.clone());
-                let response = json!({ "id": request["id"], "result": result }).to_string();
-                let mut stream = reader.into_inner();
-                stream.write_all(response.as_bytes()).await.unwrap();
-                stream.write_all(b"\n").await.unwrap();
-                stream.flush().await.unwrap();
-            }
+    pub(crate) fn start(screens: Vec<&str>) -> Self {
+        let state = Arc::new(FakeTerminalState {
+            screens: Mutex::new(screens.into_iter().map(str::to_owned).collect()),
+            ..Default::default()
         });
+        // Under root-owned /tmp: should a session outlive its fake, herdr-core
+        // refuses the directory rather than reaching any real server.
+        let socket_path = PathBuf::from("/tmp").join(format!(
+            "fake-terminal-{}.sock",
+            uuid::Uuid::new_v4().simple()
+        ));
+        FAKE_TERMINALS
+            .lock()
+            .unwrap()
+            .insert(socket_path.to_string_lossy().into_owned(), state.clone());
         Self {
+            state: state.clone(),
             socket_path,
-            socket,
-            serving,
-            calls,
-            panes,
-            agents,
-            process_shells,
-            pane,
+            calls: state.calls.clone(),
+            panes: state.panes.clone(),
+            process_shells: state.process_shells.clone(),
+            pane: state.pane.clone(),
         }
+    }
+
+    /// Hold the next read in the backend: `started` fires once it is in
+    /// flight, and it answers once `release` is sent.
+    pub(crate) fn hold_next_read(
+        &self,
+    ) -> (
+        tokio::sync::oneshot::Receiver<()>,
+        tokio::sync::oneshot::Sender<()>,
+    ) {
+        let (started_tx, started) = tokio::sync::oneshot::channel();
+        let (release, release_rx) = tokio::sync::oneshot::channel();
+        *self.state.held_read.lock().unwrap() = Some((started_tx, release_rx));
+        (started, release)
     }
 
     /// Script successive fresh shell identity proofs; fall back to `panes` afterwards.
@@ -808,18 +727,20 @@ impl FakeHerdr {
         *self.process_shells.lock().unwrap() = shells.into_iter().collect();
     }
 
-    /// Answer `pane.get` and `agent.get` with `pane` from now on.
+    /// Answer `get_pane` with `pane` from now on.
     pub(crate) fn set_pane(&self, pane: Value) {
         *self.pane.lock().unwrap() = Some(pane);
     }
 
-    pub(crate) fn set_agents(&self, agents: Value) {
-        *self.agents.lock().unwrap() = Some(agents);
-    }
-
-    /// Answer `pane.list` (and `pane.process_info`) from `panes` from now on.
+    /// Answer `list_panes` (and the shell proofs) from `panes` from now on.
     pub(crate) fn set_panes(&self, panes: Value) {
         *self.panes.lock().unwrap() = Some(panes);
+    }
+
+    /// Replace the scripted screens and reset the read cursor.
+    pub(crate) fn set_screens(&self, screens: Vec<&str>) {
+        *self.state.screens.lock().unwrap() = screens.into_iter().map(str::to_owned).collect();
+        *self.state.reads.lock().unwrap() = 0;
     }
 
     pub(crate) fn session(&self) -> SessionConfig {
@@ -827,21 +748,8 @@ impl FakeHerdr {
             id: "default".into(),
             label: "Default".into(),
             socket_path: self.socket_path.to_string_lossy().into_owned(),
-            backend: BackendKind::Herdr,
+            backend: BackendKind::HerdrCore,
         }
-    }
-
-    /// The call order with the state polling filtered out, so a test can say
-    /// what happened to the pane without counting how many times the agent
-    /// was asked about.
-    pub(crate) fn pane_methods(&self) -> Vec<String> {
-        self.calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|call| call["method"].as_str().unwrap_or_default().to_owned())
-            .filter(|method| method != "agent.list")
-            .collect()
     }
 
     pub(crate) fn enters(&self) -> Vec<Value> {
@@ -852,6 +760,294 @@ impl FakeHerdr {
             .filter(|call| call["method"] == "pane.send_keys")
             .cloned()
             .collect()
+    }
+}
+
+impl Drop for FakeHerdr {
+    fn drop(&mut self) {
+        FAKE_TERMINALS
+            .lock()
+            .unwrap()
+            .remove(self.socket_path.to_string_lossy().as_ref());
+    }
+}
+
+/// A pane as the fake describes it in JSON: `pane_id`, `workspace_id`,
+/// `tab_id`, `cwd`, `label`, `agent`, `shell_pid`, `scroll`, ...
+fn fake_pane(value: &Value) -> crate::backend::Pane {
+    let text = |key: &str| value.get(key).and_then(Value::as_str).map(str::to_owned);
+    let number = |pointer: &str| {
+        value
+            .pointer(pointer)
+            .and_then(Value::as_u64)
+            .and_then(|v| u32::try_from(v).ok())
+    };
+    crate::backend::Pane {
+        history_identity: text("history_identity"),
+        id: crate::backend::PaneId::new(text("pane_id").unwrap_or_default()),
+        terminal_id: text("terminal_id"),
+        workspace_id: crate::backend::WorkspaceId::new(
+            text("workspace_id").unwrap_or_else(|| "w1".into()),
+        ),
+        tab_id: crate::backend::TabId::new(text("tab_id").unwrap_or_else(|| "w1:t1".into())),
+        label: text("label"),
+        terminal_title: text("terminal_title"),
+        cwd: text("cwd")
+            .or_else(|| text("foreground_cwd"))
+            .filter(|cwd| !cwd.is_empty())
+            .map(PathBuf::from),
+        focused: value
+            .get("focused")
+            .and_then(Value::as_bool)
+            .unwrap_or(false),
+        width: number("/width"),
+        height: number("/height").or_else(|| number("/scroll/viewport_rows")),
+        revision: value.get("revision").and_then(Value::as_u64),
+        foreground_command: text("foreground_command"),
+        agent: text("agent"),
+        max_offset_from_bottom: number("/scroll/max_offset_from_bottom"),
+        viewport_rows: number("/scroll/viewport_rows"),
+        alternate_on: None,
+        cursor_x: None,
+        cursor_y: None,
+        shell_pid: number("/shell_pid"),
+    }
+}
+
+struct FakeTerminalBackend(Arc<FakeTerminalState>);
+
+impl FakeTerminalBackend {
+    fn record(&self, method: &str, params: Value) {
+        self.0
+            .calls
+            .lock()
+            .unwrap()
+            .push(json!({ "method": method, "params": params }));
+    }
+
+    fn panes(&self) -> Vec<crate::backend::Pane> {
+        let panes = self.0.panes.lock().unwrap().clone();
+        let mut shells = self.0.process_shells.lock().unwrap();
+        panes
+            .as_ref()
+            .and_then(Value::as_array)
+            .map(|all| {
+                all.iter()
+                    .map(|value| {
+                        let mut pane = fake_pane(value);
+                        if let Some(shell) = shells.pop_front() {
+                            pane.shell_pid = shell;
+                        }
+                        pane
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+}
+
+fn ok<'a, T: Send + 'a>(value: T) -> crate::backend::BackendFuture<'a, T> {
+    Box::pin(async move { Ok(value) })
+}
+
+impl TerminalBackend for FakeTerminalBackend {
+    fn metadata(&self) -> crate::backend::BackendFuture<'_, crate::backend::BackendMetadata> {
+        ok(crate::backend::BackendMetadata {
+            kind: BackendKind::HerdrCore,
+            version: Some("0.0.0-test".into()),
+            protocol: Some(1),
+            compatibility_response: None,
+        })
+    }
+    fn activity_stream(
+        &self,
+    ) -> crate::backend::BackendFuture<'_, crate::backend::BackendActivityStream> {
+        ok(Box::pin(futures::stream::pending()) as crate::backend::BackendActivityStream)
+    }
+    fn list_workspaces(&self) -> crate::backend::BackendFuture<'_, Vec<crate::backend::Workspace>> {
+        ok(Vec::new())
+    }
+    fn list_tabs(&self) -> crate::backend::BackendFuture<'_, Vec<crate::backend::Tab>> {
+        ok(Vec::new())
+    }
+    fn list_panes(&self) -> crate::backend::BackendFuture<'_, Vec<crate::backend::Pane>> {
+        self.record("pane.list", json!({}));
+        ok(self.panes())
+    }
+    fn get_pane<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+    ) -> crate::backend::BackendFuture<'a, crate::backend::Pane> {
+        self.record("pane.get", json!({ "pane_id": id.as_str() }));
+        if let Some(pane) = self.0.pane.lock().unwrap().clone() {
+            return ok(fake_pane(&pane));
+        }
+        if self.0.panes.lock().unwrap().is_some() {
+            return match self.panes().into_iter().find(|pane| &pane.id == id) {
+                Some(pane) => ok(pane),
+                None => {
+                    Box::pin(async { Err(crate::backend::BackendError::InvalidTarget("pane")) })
+                }
+            };
+        }
+        ok(fake_pane(&json!({ "pane_id": id.as_str() })))
+    }
+    fn read_pane<'a>(
+        &'a self,
+        request: &'a crate::backend::ReadPane,
+    ) -> crate::backend::BackendFuture<'a, crate::backend::PaneOutput> {
+        self.record(
+            "pane.read",
+            json!({ "pane_id": request.pane_id.as_str(), "lines": request.lines }),
+        );
+        let held = self.0.held_read.lock().unwrap().take();
+        let mut reads = self.0.reads.lock().unwrap();
+        let screens = self.0.screens.lock().unwrap();
+        let screen = screens
+            .get(*reads)
+            .or_else(|| screens.last())
+            .cloned()
+            .unwrap_or_default();
+        drop(screens);
+        *reads += 1;
+        let revision = *reads as u64;
+        Box::pin(async move {
+            if let Some((started, release)) = held {
+                let _ = started.send(());
+                let _ = release.await;
+            }
+            Ok(crate::backend::PaneOutput {
+                text: screen,
+                revision: Some(revision),
+                range: None,
+            })
+        })
+    }
+    fn create_workspace<'a>(
+        &'a self,
+        _request: &'a crate::backend::CreateWorkspace,
+    ) -> crate::backend::BackendFuture<'a, crate::backend::Workspace> {
+        self.record("workspace.create", json!({}));
+        Box::pin(async {
+            Err(crate::backend::BackendError::Refused {
+                code: None,
+                message: "the fake has no workspaces".into(),
+            })
+        })
+    }
+    fn focus_workspace<'a>(
+        &'a self,
+        id: &'a crate::backend::WorkspaceId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("workspace.focus", json!({ "workspace_id": id.as_str() }));
+        ok(())
+    }
+    fn rename_workspace<'a>(
+        &'a self,
+        id: &'a crate::backend::WorkspaceId,
+        _label: &'a str,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("workspace.rename", json!({ "workspace_id": id.as_str() }));
+        ok(())
+    }
+    fn close_workspace<'a>(
+        &'a self,
+        id: &'a crate::backend::WorkspaceId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("workspace.close", json!({ "workspace_id": id.as_str() }));
+        ok(())
+    }
+    /// One new tab with one pane, for `exec.run`.
+    fn create_tab<'a>(
+        &'a self,
+        request: &'a crate::backend::CreateTab,
+    ) -> crate::backend::BackendFuture<'a, crate::backend::Tab> {
+        self.record(
+            "tab.create",
+            json!({ "label": request.label, "focus": request.focus, "cwd": request.cwd }),
+        );
+        ok(crate::backend::Tab {
+            id: crate::backend::TabId::new("w1:t9"),
+            workspace_id: crate::backend::WorkspaceId::new("w1"),
+            label: request.label.clone().unwrap_or_default(),
+            focused: request.focus,
+            active_pane_id: Some(crate::backend::PaneId::new("w1:p9")),
+            pane_count: Some(1),
+        })
+    }
+    fn focus_tab<'a>(
+        &'a self,
+        id: &'a crate::backend::TabId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("tab.focus", json!({ "tab_id": id.as_str() }));
+        ok(())
+    }
+    fn rename_tab<'a>(
+        &'a self,
+        id: &'a crate::backend::TabId,
+        _label: &'a str,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("tab.rename", json!({ "tab_id": id.as_str() }));
+        ok(())
+    }
+    fn close_tab<'a>(
+        &'a self,
+        id: &'a crate::backend::TabId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("tab.close", json!({ "tab_id": id.as_str() }));
+        ok(())
+    }
+    fn focus_pane<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("pane.focus", json!({ "pane_id": id.as_str() }));
+        ok(())
+    }
+    fn rename_pane<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+        _label: &'a str,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("pane.rename", json!({ "pane_id": id.as_str() }));
+        ok(())
+    }
+    fn close_pane<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record("pane.close", json!({ "pane_id": id.as_str() }));
+        ok(())
+    }
+    fn split_pane<'a>(
+        &'a self,
+        request: &'a crate::backend::SplitPane,
+    ) -> crate::backend::BackendFuture<'a, crate::backend::Pane> {
+        self.record("pane.split", json!({ "pane_id": request.pane_id.as_str() }));
+        ok(fake_pane(&json!({ "pane_id": "w1:p8" })))
+    }
+    fn send_text<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+        text: &'a str,
+        _mode: crate::backend::SendTextMode,
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record(
+            "pane.send_text",
+            json!({ "pane_id": id.as_str(), "text": text }),
+        );
+        ok(())
+    }
+    fn send_keys<'a>(
+        &'a self,
+        id: &'a crate::backend::PaneId,
+        keys: &'a [String],
+    ) -> crate::backend::BackendFuture<'a, ()> {
+        self.record(
+            "pane.send_keys",
+            json!({ "pane_id": id.as_str(), "keys": keys }),
+        );
+        ok(())
     }
 }
 
@@ -868,65 +1064,27 @@ pub(crate) fn repainting_screens() -> Vec<String> {
         .collect()
 }
 
-/// A Herdr socket that answers `pane.list` with a fixed set of panes (or
-/// none), for driving the real `HerdrBackend` -> `list_panes` path that
-/// `sessions()` probes end to end, without needing Herdr installed or a
-/// live tmux server.
-pub(crate) struct FakePaneListHerdr {
-    pub(crate) socket_path: PathBuf,
-    panes: Arc<Mutex<Value>>,
-}
+/// A [`FakeHerdr`] that answers a fixed set of panes (or none), for driving
+/// the real `list_panes` path that `sessions()` probes end to end.
+pub(crate) struct FakePaneListHerdr(FakeHerdr);
 
 impl FakePaneListHerdr {
     pub(crate) fn start(panes: Value) -> Self {
-        let socket_path = std::env::temp_dir().join(format!(
-            "herdr-panelist-{}.sock",
-            uuid::Uuid::new_v4().simple()
-        ));
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
-        let panes = Arc::new(Mutex::new(panes));
-        let live = Arc::clone(&panes);
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap_or_default();
-                let panes = live.lock().unwrap().clone();
-                // `pane.process_info` answers with the `shell_pid` the pane
-                // entry carries (a test-only field `pane.list` consumers ignore).
-                let result = if request["method"] == "pane.process_info" {
-                    let pane = panes.as_array().and_then(|all| {
-                        all.iter()
-                            .find(|p| p["pane_id"] == request["params"]["pane_id"])
-                    });
-                    json!({ "process_info": { "shell_pid": pane.map(|p| p["shell_pid"].clone()) } })
-                } else {
-                    json!({ "panes": panes })
-                };
-                let response = json!({ "id": request["id"], "result": result }).to_string();
-                let mut stream = reader.into_inner();
-                let _ = stream.write_all(response.as_bytes()).await;
-                let _ = stream.write_all(b"\n").await;
-                let _ = stream.flush().await;
-            }
-        });
-        Self { socket_path, panes }
+        let fake = FakeHerdr::start(Vec::new());
+        fake.set_panes(panes);
+        Self(fake)
     }
 
-    /// Replace what `pane.list` answers from now on (a pane closing).
+    /// Replace what `list_panes` answers from now on (a pane closing).
     pub(crate) fn set_panes(&self, panes: Value) {
-        *self.panes.lock().unwrap() = panes;
+        self.0.set_panes(panes);
     }
 
     pub(crate) fn session(&self, id: &str) -> SessionConfig {
         SessionConfig {
             id: id.into(),
             label: id.into(),
-            socket_path: self.socket_path.to_string_lossy().into_owned(),
-            backend: BackendKind::Herdr,
+            ..self.0.session()
         }
     }
 }
@@ -1003,16 +1161,6 @@ pub(crate) fn write_test_install(dir: &std::path::Path, server_id: &str, token: 
     .unwrap();
 }
 
-/// Seq the fake agent sits on until it accepts an Enter. Arbitrary, but not
-/// zero, so "advanced past the baseline" cannot pass by accident.
-pub(crate) const FAKE_AGENT_SEQ: u64 = 100;
-
-impl Drop for FakeHerdr {
-    fn drop(&mut self) {
-        self.serving.abort();
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1045,15 +1193,6 @@ mod tests {
                 second.dir.exists(),
                 "cleanup must not remove another fixture"
             );
-            let fake = FakeHerdr::start(vec!["synthetic screen"], None);
-            let fake_dir = fake.socket.dir.clone();
-            assert!(fake.socket_path.as_os_str().as_bytes().len() <= max_bytes);
-            assert_eq!(
-                read_output(&output_state(&fake), 1).await,
-                "synthetic screen"
-            );
-            drop(fake);
-            assert!(!fake_dir.exists());
             return;
         }
 
@@ -1063,16 +1202,18 @@ mod tests {
         let alias = root.join("alias");
         std::fs::create_dir(&long).unwrap();
         std::os::unix::fs::symlink(&long, &alias).unwrap();
-        let outputs: Vec<_> = [
-            "test_support::tests::socket_fixtures_bind_and_clean_up_with_a_long_tmpdir",
-            "tasks::service::tests::terminal_start_retries_only_before_a_typed_goal_can_be_delivered",
-        ].into_iter().map(|test| {
-            ProcessCommand::new(std::env::current_exe().unwrap())
-                .args(["--exact", test, "--nocapture"])
-                .env(CHILD, "1")
-                .env("TMPDIR", &alias)
-                .output().unwrap()
-        }).collect();
+        let outputs: Vec<_> =
+            ["test_support::tests::socket_fixtures_bind_and_clean_up_with_a_long_tmpdir"]
+                .into_iter()
+                .map(|test| {
+                    ProcessCommand::new(std::env::current_exe().unwrap())
+                        .args(["--exact", test, "--nocapture"])
+                        .env(CHILD, "1")
+                        .env("TMPDIR", &alias)
+                        .output()
+                        .unwrap()
+                })
+                .collect();
         std::fs::remove_dir_all(root).unwrap();
         for output in outputs {
             assert!(
@@ -1122,6 +1263,18 @@ pub(crate) struct FakeAgent {
     pub session_deletion: bool,
     /// An agent whose service takes MCP servers at runtime.
     pub mcp: Option<Arc<Mutex<FakeMcp>>>,
+    /// When true, `reply_permission` answers as if another client already
+    /// cleared the request (G3 R4 duplicate-reply coverage).
+    pub reply_permission_gone: bool,
+    /// Same idea for forms.
+    pub reply_form_gone: bool,
+    /// Optional canned `account_limits` response for orchestration failover tests.
+    pub account_limits: Option<agents::domain::account_limits::AccountLimits>,
+    /// When true, `find_files` returns `AgentError::Unsupported` (like ACP/T3/Pi).
+    pub unsupported_find_files: bool,
+    /// An agent that gives a session MCP servers of its own (as the ACP
+    /// drivers do): the `mcpServers` each scoped session was created with.
+    pub scoped: Option<Arc<Mutex<Vec<serde_json::Value>>>>,
 }
 
 /// A fake agent service's MCP registration.
@@ -1154,7 +1307,12 @@ impl FakeAgent {
             deliveries: Arc::default(),
             http_404: Vec::new(),
             session_deletion: false,
+            scoped: None,
             mcp: None,
+            reply_permission_gone: false,
+            reply_form_gone: false,
+            account_limits: None,
+            unsupported_find_files: false,
         }
     }
 
@@ -1232,6 +1390,29 @@ impl agents::ports::agent::AgentPort for FakeAgent {
 
     fn adds_mcp_servers(&self) -> bool {
         self.mcp.is_some()
+    }
+
+    fn scoped_session_credentials(&self) -> bool {
+        self.scoped.is_some()
+    }
+
+    fn create_scoped_session<'a>(
+        &'a self,
+        directory: Option<&'a str>,
+        model: Option<&'a agents::domain::ModelRef>,
+        mode: Option<&'a str>,
+        _auto_approve: bool,
+        mcp_servers: &'a serde_json::Value,
+    ) -> agents::ports::agent::AgentFuture<'a, agents::domain::AgentSessionInfo> {
+        Box::pin(async move {
+            let Some(scoped) = &self.scoped else {
+                return Err(agents::ports::agent::AgentError::Unsupported(
+                    "scoped".into(),
+                ));
+            };
+            scoped.lock().unwrap().push(mcp_servers.clone());
+            self.create_session(directory, model, mode).await
+        })
     }
 
     fn mcp_server_connected<'a>(
@@ -1463,25 +1644,44 @@ impl agents::ports::agent::AgentPort for FakeAgent {
     ) -> agents::ports::agent::AgentFuture<'a, Vec<serde_json::Value>> {
         Box::pin(async move {
             self.record(&format!("find_files:{}", directory.unwrap_or("")));
+            if self.unsupported_find_files {
+                return Err(agents::ports::AgentError::Unsupported("find_files".into()));
+            }
             Ok(Vec::new())
         })
     }
     fn reply_permission<'a>(
         &'a self,
-        _session_id: &'a str,
-        _request_id: &'a str,
+        session_id: &'a str,
+        request_id: &'a str,
         _decision: agents::domain::PermissionDecision,
         _message: Option<&'a str>,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.record(&format!("reply_permission:{session_id}:{request_id}"));
+            if self.reply_permission_gone {
+                return Err(agents::ports::agent::AgentError::InvalidRequest(
+                    "permission is no longer pending".into(),
+                ));
+            }
+            Ok(())
+        })
     }
     fn reply_form<'a>(
         &'a self,
-        _session_id: &'a str,
-        _form_id: &'a str,
+        session_id: &'a str,
+        form_id: &'a str,
         _answers: serde_json::Value,
     ) -> agents::ports::agent::AgentFuture<'a, ()> {
-        Box::pin(async { Ok(()) })
+        Box::pin(async move {
+            self.record(&format!("reply_form:{session_id}:{form_id}"));
+            if self.reply_form_gone {
+                return Err(agents::ports::agent::AgentError::InvalidRequest(
+                    "form is no longer pending".into(),
+                ));
+            }
+            Ok(())
+        })
     }
     fn get_catalog<'a>(
         &'a self,
@@ -1536,6 +1736,18 @@ impl agents::ports::agent::AgentPort for FakeAgent {
                 .get(session_id)
                 .unwrap_or(&self.timeline)
                 .clone())
+        })
+    }
+    fn account_limits<'a>(
+        &'a self,
+    ) -> agents::ports::agent::AgentFuture<'a, agents::domain::account_limits::AccountLimits> {
+        Box::pin(async move {
+            match &self.account_limits {
+                Some(limits) => Ok(limits.clone()),
+                None => Err(agents::ports::agent::AgentError::Unsupported(
+                    "account limits".into(),
+                )),
+            }
         })
     }
 }

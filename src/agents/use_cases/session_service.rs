@@ -6,6 +6,22 @@ use crate::agents::domain::{
 use crate::agents::ports::agent::{AgentError, AgentPort, FileDiffItem};
 use crate::agents::ports::mirror::{AgentSessionSnapshot, SessionMirrorPort};
 
+/// Newest timeline items a snapshot / refresh opens with. Older pages come
+/// from [`Self::load_earlier_timeline`] (scroll-to-top or "Load earlier").
+/// Shared by every client: the desktop shows fewer rows on open by trimming
+/// client-side, not by shrinking what the gateway reads.
+const INITIAL_TIMELINE_LIMIT: usize = 100;
+/// Items per older-history provider read batch.
+const EARLIER_TIMELINE_LIMIT: usize = 80;
+/// Minimum visible blocks (messages + folded activity groups) a window or page
+/// aims to expose when a long tool-call run compresses raw items into 1-2 rows.
+const MIN_VISIBLE_PAGE_BLOCKS: usize = 12;
+
+fn is_activity_compressed(raw_len: usize, visible_blocks: usize, target_blocks: usize) -> bool {
+    visible_blocks < target_blocks.min(MIN_VISIBLE_PAGE_BLOCKS)
+        && raw_len > visible_blocks.saturating_add(10)
+}
+
 pub struct SessionService {
     agent: Arc<dyn AgentPort>,
     mirror: Arc<dyn SessionMirrorPort>,
@@ -16,6 +32,14 @@ pub struct SessionService {
 }
 
 impl SessionService {
+    /// Read retained request identities only. Does not prepare or wake a provider.
+    pub async fn pending_snapshots(&self) -> Vec<crate::agents::ports::AgentPendingSnapshot> {
+        match &self.memory {
+            Some(memory) => memory.pending_snapshots().await,
+            None => Vec::new(),
+        }
+    }
+
     pub fn new(agent: Arc<dyn AgentPort>, mirror: Arc<dyn SessionMirrorPort>) -> Self {
         Self {
             agent,
@@ -106,7 +130,44 @@ impl SessionService {
         model: Option<&ModelRef>,
         mode: Option<&str>,
     ) -> Result<AgentSessionInfo, AgentError> {
-        let mut info = self.agent.create_session(directory, model, mode).await?;
+        self.create_session_with_auto_approve(directory, model, mode, false)
+            .await
+    }
+
+    pub async fn create_session_with_auto_approve(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        let mut info = self
+            .agent
+            .create_session_with_auto_approve(directory, model, mode, auto_approve)
+            .await?;
+        self.stamp(&mut info);
+        self.observe_runtime(&mut info).await;
+        self.mirror.update_session(info.clone()).await;
+        if let Some(memory) = &self.memory {
+            memory.mark_history_initialized(&info.asid).await;
+        }
+        Ok(info)
+    }
+
+    /// [`Self::create_session_with_auto_approve`] with MCP servers of the
+    /// session's own (`AgentPort::create_scoped_session`).
+    pub async fn create_scoped_session(
+        &self,
+        directory: Option<&str>,
+        model: Option<&ModelRef>,
+        mode: Option<&str>,
+        auto_approve: bool,
+        mcp_servers: &serde_json::Value,
+    ) -> Result<AgentSessionInfo, AgentError> {
+        let mut info = self
+            .agent
+            .create_scoped_session(directory, model, mode, auto_approve, mcp_servers)
+            .await?;
         self.stamp(&mut info);
         self.observe_runtime(&mut info).await;
         self.mirror.update_session(info.clone()).await;
@@ -153,6 +214,51 @@ impl SessionService {
         })?
     }
 
+    /// Read canonical history already retained by this service without waking
+    /// the agent. Session metadata and live deltas alone are not a history read;
+    /// callers must use `get_snapshot` when this returns `None`.
+    pub async fn retained_snapshot(&self, asid: &AgentSessionId) -> Option<AgentSessionSnapshot> {
+        let memory = self.memory.as_ref()?;
+        if !memory.history_initialized(asid).await {
+            return None;
+        }
+        let mut snapshot = self.mirror.get_snapshot(asid).await?;
+        self.observe_runtime(&mut snapshot.info).await;
+        Some(snapshot)
+    }
+
+    /// Fast read-only preview of recent messages from local native storage
+    /// without waking the agent or marking the mirror initialized.
+    pub async fn preview_snapshot(&self, asid: &AgentSessionId) -> Option<AgentSessionSnapshot> {
+        let timeline = self
+            .agent
+            .preview_timeline(&asid.0, 100)
+            .await
+            .ok()
+            .flatten()?;
+        if timeline.is_empty() {
+            return None;
+        }
+        let cached_info = match &self.memory {
+            Some(memory) => memory.session_info(asid).await,
+            None => None,
+        };
+        let mut info = match cached_info {
+            Some(info) => info,
+            None => self.agent.get_session(&asid.0).await.ok()?,
+        };
+        self.stamp(&mut info);
+        self.observe_runtime(&mut info).await;
+        Some(AgentSessionSnapshot {
+            info,
+            timeline,
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            inbox: Vec::new(),
+            seq: 0,
+        })
+    }
+
     pub async fn get_snapshot(
         &self,
         asid: &AgentSessionId,
@@ -190,15 +296,31 @@ impl SessionService {
         // history read, as it was when these ran one after another.
         let (info, prepared, permissions, forms) = tokio::join!(
             self.agent.get_session(&asid.0),
-            self.agent.prepare_timeline(&asid.0, 100),
+            self.agent.prepare_timeline(&asid.0, INITIAL_TIMELINE_LIMIT),
             self.agent.get_pending_permissions(&asid.0),
             self.agent.get_pending_forms(&asid.0),
         );
         let mut info = info?;
+        let prepared = prepared?;
+        if info.context_usage.is_none() {
+            if let Some(mut observed) = self.agent.observed_context_usage(&asid.0) {
+                if observed.limit.is_none() {
+                    observed.limit = info.limit.clone();
+                } else if let (
+                    Some(serde_json::Value::Object(dst)),
+                    Some(serde_json::Value::Object(src)),
+                ) = (observed.limit.as_mut(), info.limit.as_ref())
+                {
+                    for (k, v) in src {
+                        dst.entry(k.clone()).or_insert_with(|| v.clone());
+                    }
+                }
+                info.context_usage = Some(observed);
+            }
+        }
         self.stamp(&mut info);
         self.observe_runtime(&mut info).await;
         self.mirror.update_session(info.clone()).await;
-        let prepared = prepared?;
         let timeline = prepared.items;
         if let (Some(memory), Some(gate)) = (&self.memory, &history_gate) {
             if !memory
@@ -241,6 +363,15 @@ impl SessionService {
         });
         if !permissions.is_empty() || !forms.is_empty() {
             self.mirror_pending(asid, permissions, forms).await;
+        }
+        if let Some(memory) = &self.memory {
+            if memory.inbox(asid).await.is_empty() {
+                if let Ok(inbox) = self.agent.get_inbox(&asid.0).await {
+                    if !inbox.is_empty() {
+                        memory.set_inbox(asid, inbox).await;
+                    }
+                }
+            }
         }
 
         if let Some(mut snapshot) = self.mirror.get_snapshot(asid).await {
@@ -290,16 +421,24 @@ impl SessionService {
             .ok_or_else(|| AgentError::Unsupported("explicit session refresh".into()))?;
         let (expected, incarnation) = memory.snapshot_read_revision(asid).await;
         let info = self.get_session(&asid.0).await?;
-        let prepared = self.agent.prepare_timeline(&asid.0, 100).await?;
+        let prepared = self
+            .agent
+            .prepare_timeline(&asid.0, INITIAL_TIMELINE_LIMIT)
+            .await?;
         let timeline = prepared.items;
         let permissions = self.agent.get_pending_permissions(&asid.0).await?;
         let forms = self.agent.get_pending_forms(&asid.0).await?;
+        let inbox = if memory.inbox(asid).await.is_empty() {
+            self.agent.get_inbox(&asid.0).await.unwrap_or_default()
+        } else {
+            Vec::new()
+        };
         let snapshot = AgentSessionSnapshot {
             info,
             timeline,
             permissions,
             forms,
-            inbox: Vec::new(),
+            inbox,
             seq: 0,
         };
         memory
@@ -317,22 +456,74 @@ impl SessionService {
         asid: &AgentSessionId,
         cursor: Option<&str>,
         refresh: bool,
+        limit: usize,
+        if_seq: Option<u64>,
     ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryWindow, AgentError>
     {
+        use crate::agents::adapters::memory_mirror::history_window::MAX_WINDOW_RAW_ROWS;
         let memory = self
             .memory
             .as_ref()
             .ok_or_else(|| AgentError::Unsupported("history windows".into()))?;
-        if refresh {
+        let just_loaded_cold = if refresh {
             self.refresh_history(asid).await?;
+            true
         } else if !memory.history_initialized(asid).await {
             self.get_snapshot(asid).await?;
+            true
         } else {
             self.agent.prepare_observed_session(&asid.0).await?;
+            false
+        };
+        if just_loaded_cold && cursor.is_none() && self.agent.supports_earlier_timeline() {
+            use crate::agents::domain::SOFT_MAX_SLICE_BYTES;
+            for _ in 0..4 {
+                let Some((raw_len, visible_blocks, retained_bytes)) =
+                    memory.retained_density(asid).await
+                else {
+                    break;
+                };
+                if raw_len >= MAX_WINDOW_RAW_ROWS
+                    || retained_bytes >= SOFT_MAX_SLICE_BYTES
+                    || !is_activity_compressed(raw_len, visible_blocks, limit)
+                {
+                    break;
+                }
+                match self.load_earlier_single_batch(asid).await {
+                    Ok(batch) if !batch.is_empty() => {}
+                    _ => break,
+                }
+            }
         }
-        let mut window = memory.history_window(asid, cursor).await?;
+        let mut window = memory.history_window(asid, cursor, limit, if_seq).await?;
         self.observe_runtime(&mut window.snapshot.info).await;
         Ok(window)
+    }
+
+    /// The newest window of what the mirror already holds, or `None` when it
+    /// holds no read history for the session. Never reads or wakes the agent.
+    pub(crate) async fn retained_window(
+        &self,
+        asid: &AgentSessionId,
+        cursor: Option<&str>,
+        limit: usize,
+        if_seq: Option<u64>,
+    ) -> Result<
+        Option<crate::agents::adapters::memory_mirror::history_window::HistoryWindow>,
+        AgentError,
+    > {
+        let Some(memory) = self.memory.as_ref() else {
+            return Ok(None);
+        };
+        if !memory.history_initialized(asid).await {
+            return Ok(None);
+        }
+        match memory.history_window(asid, cursor, limit, if_seq).await {
+            Ok(window) => Ok(Some(window)),
+            // Evicted between the check and the read.
+            Err(AgentError::HistoryCursorLost) if cursor.is_none() => Ok(None),
+            Err(error) => Err(error),
+        }
     }
 
     pub(crate) async fn history_page(
@@ -341,6 +532,10 @@ impl SessionService {
         cursor: &str,
     ) -> Result<crate::agents::adapters::memory_mirror::history_window::HistoryPage, AgentError>
     {
+        use crate::agents::adapters::memory_mirror::history_window::{
+            MAX_PAGE_RAW_ROWS, PAGE_ROWS,
+        };
+        use crate::agents::domain::{count_visible_blocks, slice_wire_bytes, SOFT_MAX_SLICE_BYTES};
         let memory = self
             .memory
             .as_ref()
@@ -352,17 +547,37 @@ impl SessionService {
             .history_page(asid, cursor, &boundary, &[], false)
             .await?;
         if !cached.items.is_empty() {
-            return Ok(cached);
+            let cached_visible = count_visible_blocks(&cached.items);
+            let cached_bytes = slice_wire_bytes(&cached.items);
+            let at_oldest = match cached.items.first() {
+                Some(first) => memory.page_reaches_oldest_retained(asid, &first.id).await,
+                None => true,
+            };
+            if !at_oldest
+                || cached_bytes >= SOFT_MAX_SLICE_BYTES
+                || !self.agent.supports_earlier_timeline()
+                || !is_activity_compressed(cached.items.len(), cached_visible, PAGE_ROWS)
+            {
+                return Ok(cached);
+            }
         }
-        // A refresh may rewind the provider cursor into already cached rows.
+        let had_cached = !cached.items.is_empty();
+        let mut accumulated_fetched = Vec::new();
+        let mut last_exhausted = false;
+        // A refresh may rewind the provider cursor into already cached rows, or
+        // a single 80-item batch may land entirely inside one long tool-call run.
         // Bound the work per request without treating overlap as end of history.
-        for _ in 0..4 {
+        for step in 0..6 {
             let revision = memory
                 .history_read_revision(asid)
                 .await
                 .ok_or(AgentError::HistoryCursorLost)?;
-            let prepared = self.agent.prepare_earlier_timeline(&asid.0, 80).await?;
+            let prepared = self
+                .agent
+                .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+                .await?;
             let exhausted = prepared.items.is_empty();
+            last_exhausted = exhausted;
             let source_ids: std::collections::HashSet<_> =
                 prepared.items.iter().map(|row| row.id.clone()).collect();
             let mut fetched = memory
@@ -375,20 +590,46 @@ impl SessionService {
                 )
                 .await?;
             fetched.retain(|row| source_ids.contains(&row.id));
-            let page = memory
-                .fetched_history_page(asid, cursor, &boundary, fetched, exhausted)
+            if !had_cached && step == 0 {
+                let page = memory
+                    .fetched_history_page(asid, cursor, &boundary, fetched.clone(), exhausted)
+                    .await?;
+                let vis = count_visible_blocks(&page.items);
+                if page.exhausted
+                    || (!page.items.is_empty()
+                        && (!is_activity_compressed(page.items.len(), vis, PAGE_ROWS)
+                            || page.items.len() >= MAX_PAGE_RAW_ROWS
+                            || slice_wire_bytes(&page.items) >= SOFT_MAX_SLICE_BYTES))
+                {
+                    return Ok(page);
+                }
+            }
+            accumulated_fetched.extend(fetched);
+            let merged = memory
+                .history_page(asid, cursor, &boundary, &accumulated_fetched, exhausted)
                 .await?;
-            if !page.items.is_empty() || page.exhausted {
-                return Ok(page);
+            let vis = count_visible_blocks(&merged.items);
+            if exhausted
+                || merged.items.len() >= MAX_PAGE_RAW_ROWS
+                || slice_wire_bytes(&merged.items) >= SOFT_MAX_SLICE_BYTES
+                || (!merged.items.is_empty()
+                    && !is_activity_compressed(merged.items.len(), vis, PAGE_ROWS))
+            {
+                return Ok(merged);
             }
         }
         memory
-            .history_page(asid, cursor, &boundary, &[], false)
+            .history_page(
+                asid,
+                cursor,
+                &boundary,
+                &accumulated_fetched,
+                last_exhausted,
+            )
             .await
     }
 
-    /// One older history page, kept in the mirror so a later snapshot still has it.
-    pub async fn load_earlier_timeline(
+    async fn load_earlier_single_batch(
         &self,
         asid: &AgentSessionId,
     ) -> Result<Vec<crate::agents::domain::TimelineItem>, AgentError> {
@@ -399,12 +640,18 @@ impl SessionService {
                 .history_read_revision(asid)
                 .await
                 .ok_or(AgentError::HistoryCursorLost)?;
-            let prepared = self.agent.prepare_earlier_timeline(&asid.0, 80).await?;
+            let prepared = self
+                .agent
+                .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+                .await?;
             return memory
                 .accept_earlier_history(asid, &gate, revision, prepared.items, prepared.commit)
                 .await;
         }
-        let prepared = self.agent.prepare_earlier_timeline(&asid.0, 80).await?;
+        let prepared = self
+            .agent
+            .prepare_earlier_timeline(&asid.0, EARLIER_TIMELINE_LIMIT)
+            .await?;
         if prepared.commit.is_some() {
             return Err(AgentError::Unsupported(
                 "stateful history requires atomic mirror acceptance".into(),
@@ -416,6 +663,35 @@ impl SessionService {
                 .await;
         }
         Ok(prepared.items)
+    }
+
+    /// One older history page, kept in the mirror so a later snapshot still has it.
+    pub async fn load_earlier_timeline(
+        &self,
+        asid: &AgentSessionId,
+    ) -> Result<Vec<crate::agents::domain::TimelineItem>, AgentError> {
+        use crate::agents::adapters::memory_mirror::history_window::MAX_PAGE_RAW_ROWS;
+        use crate::agents::domain::{count_visible_blocks, slice_wire_bytes, SOFT_MAX_SLICE_BYTES};
+        let mut combined = self.load_earlier_single_batch(asid).await?;
+        if combined.is_empty() {
+            return Ok(combined);
+        }
+        for _ in 0..4 {
+            let vis = count_visible_blocks(&combined);
+            if combined.len() >= MAX_PAGE_RAW_ROWS
+                || slice_wire_bytes(&combined) >= SOFT_MAX_SLICE_BYTES
+                || !is_activity_compressed(combined.len(), vis, EARLIER_TIMELINE_LIMIT)
+            {
+                break;
+            }
+            let mut older = match self.load_earlier_single_batch(asid).await {
+                Ok(batch) if !batch.is_empty() => batch,
+                _ => break,
+            };
+            older.append(&mut combined);
+            combined = older;
+        }
+        Ok(combined)
     }
 
     /// Re-read the permissions and forms OpenCode still considers pending.
@@ -486,7 +762,7 @@ impl SessionService {
         self.agent.revert_session(&asid.0, message_id).await?;
         let timeline = self
             .agent
-            .get_timeline(&asid.0, 100)
+            .get_timeline(&asid.0, INITIAL_TIMELINE_LIMIT)
             .await
             .unwrap_or_default();
         if !timeline.is_empty() {
@@ -502,6 +778,56 @@ pub(crate) mod tests {
     use crate::agents::domain::*;
     use crate::agents::ports::agent::AgentFuture;
     use std::sync::Mutex;
+
+    #[tokio::test]
+    async fn retained_snapshot_requires_canonical_history_and_preserves_known_empty() {
+        let row = TimelineItem {
+            id: "answer".into(),
+            message_id: "answer".into(),
+            role: TimelineRole::Assistant,
+            part: AgentPart::Text {
+                text: "retained answer".into(),
+            },
+            seq: 1,
+            updated_ms: 1,
+            ordinal: 0,
+            attachments: None,
+            image_assets: None,
+            generation: None,
+            origin: None,
+        };
+        for history in [vec![row], vec![]] {
+            let preparation_log = Arc::new(Mutex::new(Vec::new()));
+            let mut agent = crate::test_support::FakeAgent::new("codex")
+                .with_sessions(&[("restored", 1)])
+                .with_timeline(history.clone());
+            agent.preparation_log = Some(preparation_log.clone());
+            let mirror =
+                Arc::new(crate::agents::adapters::memory_mirror::MemoryMirror::for_agent("codex"));
+            let asid = AgentSessionId("restored".into());
+            mirror
+                .update_session(crate::test_support::fake_session("restored", 1))
+                .await;
+            let service = SessionService::with_memory_mirror(Arc::new(agent), mirror);
+
+            // Metadata exists before opening, but must not truncate history.
+            assert!(service.retained_snapshot(&asid).await.is_none());
+            assert!(preparation_log.lock().unwrap().is_empty());
+            let loaded = service.get_snapshot(&asid).await.unwrap();
+            assert_eq!(loaded.timeline.len(), history.len());
+            assert_eq!(
+                loaded.timeline.first().map(|item| &item.part),
+                history.first().map(|item| &item.part)
+            );
+            preparation_log.lock().unwrap().clear();
+
+            // A genuinely empty canonical read is retained too, without
+            // activating another follower when the desktop peeks or refreshes.
+            let retained = service.retained_snapshot(&asid).await.unwrap();
+            assert_eq!(retained.timeline, loaded.timeline);
+            assert!(preparation_log.lock().unwrap().is_empty());
+        }
+    }
 
     /// A page-capable fake kept here so route tests exercise the same service.
     pub(crate) struct PageAgent {

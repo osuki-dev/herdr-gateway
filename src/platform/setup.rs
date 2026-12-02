@@ -1,4 +1,4 @@
-//! Setup, backend configuration, Herdr plugin import, and service lifecycle.
+//! Setup, Herdr plugin import, and service lifecycle.
 
 use std::collections::BTreeMap;
 use std::path::PathBuf;
@@ -13,53 +13,21 @@ use serde_json::Value;
 
 use super::{lifecycle, service, state_lock};
 use crate::authority::DeviceRecord;
-use crate::backend::BackendKind;
 use crate::platform::metadata::transport_protection;
-use crate::terminal::factory::{
-    backend_endpoint, backend_registry, default_backend_label, default_backend_socket,
-};
 use crate::{
-    agents, backend_startup, config_dir, default_herdr_plugin_config_dir,
-    default_herdr_plugin_state_dir, gateway_listener_pids, generate_token, hash_token,
-    hostname_label, listen_for_explicit_public_url, load_config, login_env, read_devices_at,
-    remove_pid_file, standalone_config_dir, standalone_state_dir, state_dir, stop_pid, transport,
-    validate_public_url, write_config, write_secret_file, BackendAutostartMode, BackendCommand,
-    Config, PairingFile, PairingPayload, PublicUrlSelection, PushTokenRecord, ServiceCommand,
-    SessionConfig, TransportEncryptionMode, CONFIG_FILE, DEFAULT_PORT, DEVICES_FILE,
-    HERDR_PLUGIN_IMPORT_MARKER, LOG_FILE, MAX_WORKSPACE_LABEL_CHARS, PAIRING_FILE, PID_FILE,
-    PUSH_TOKENS_FILE,
+    agents, config_dir, default_herdr_plugin_config_dir, default_herdr_plugin_state_dir,
+    gateway_listener_pids, generate_token, hash_token, hostname_label,
+    listen_for_explicit_public_url, load_config, login_env, read_devices_at, remove_pid_file,
+    standalone_config_dir, standalone_state_dir, state_dir, stop_pid, transport,
+    validate_public_url, write_config, write_secret_file, Config, PairingFile, PairingPayload,
+    PublicUrlSelection, PushTokenRecord, ServiceCommand, SessionConfig, TransportEncryptionMode,
+    CONFIG_FILE, DEFAULT_PORT, DEVICES_FILE, HERDR_PLUGIN_IMPORT_MARKER, LOG_FILE, PAIRING_FILE,
+    PID_FILE, PUSH_TOKENS_FILE,
 };
-
-/// What `setup --backend` configures when the flag is left off.
-///
-/// An omitted `--backend` must never flip what an existing install already
-/// runs -- that is the whole complaint this default used to earn ("Herdr
-/// wins whenever it is installed, regardless of ... what the reader wants").
-/// So "no backend named" means "keep doing what this install already does"
-/// whenever there is an existing install to keep doing it: the same rule a
-/// bare `herdr plugin action invoke *.setup` (no CLI flags available to it)
-/// relies on to stay a no-op on every Herdr-plugin update. Only a genuinely
-/// fresh install -- nothing configured yet -- falls back to a hard default,
-/// and tmux is the honest one: it is the primary backend everywhere else
-/// (the app, the website, the store listing), and it needs nothing beyond
-/// tmux itself.
-pub(crate) fn resolve_setup_backend(
-    explicit: Option<BackendKind>,
-    existing: Option<&Config>,
-) -> BackendKind {
-    explicit.unwrap_or_else(|| {
-        existing
-            .and_then(|config| config.sessions.first())
-            .map(|session| session.backend)
-            .unwrap_or(BackendKind::Tmux)
-    })
-}
 
 pub(crate) fn setup(
     public_url: Option<String>,
     port: u16,
-    socket_path: Option<String>,
-    backend: Option<BackendKind>,
     transport_encryption: Option<TransportEncryptionMode>,
 ) -> anyhow::Result<()> {
     let config_dir = config_dir()?;
@@ -74,9 +42,6 @@ pub(crate) fn setup(
         &config_dir.join(CONFIG_FILE),
         &config_dir.join(PAIRING_FILE),
     );
-
-    let backend = resolve_setup_backend(backend, existing.as_ref().map(|install| &install.config));
-    ensure_backend_available(backend)?;
 
     let (server_id, token, token_hash) = match &existing {
         Some(install) => (
@@ -131,13 +96,9 @@ pub(crate) fn setup(
             transport_encryption: TransportEncryptionMode::Required,
             dev_unauthenticated: false,
             sessions: Vec::new(),
-            autostart_backends: Vec::new(),
             agent_commands: BTreeMap::new(),
             agent_visibility: BTreeMap::new(),
-            agent_launch_args: BTreeMap::new(),
             allow_remote_auto_approve: true,
-            agent_env: Default::default(),
-            agent_trust_folders: true,
             rich_agent_pushes: false,
             opencode: agents::OpencodeConfig::default(),
             deepseek: agents::DeepseekConfig::default(),
@@ -146,6 +107,7 @@ pub(crate) fn setup(
             codex: agents::runtime::CodexConfig::default(),
             fx: agents::runtime::FxConfig::default(),
             qoder: agents::runtime::QoderConfig::default(),
+            copilot: agents::runtime::CopilotConfig::default(),
             claude: agents::runtime::ClaudeConfig::default(),
             antigravity: agents::runtime::AntigravityConfig::default(),
             cursor: agents::runtime::CursorConfig::default(),
@@ -160,7 +122,8 @@ pub(crate) fn setup(
     if let Some(mode) = transport_encryption {
         config.transport_encryption = mode;
     }
-    upsert_backend_session(&mut config, backend, None, None, socket_path)?;
+    ensure_terminal_session(&mut config);
+    let retired = crate::platform::config::retired_sessions();
 
     let path = config_dir.join(CONFIG_FILE);
     write_config(&path, &config)?;
@@ -202,6 +165,7 @@ pub(crate) fn setup(
             println!("warning: HTTP exposes bearer tokens on the network; configure HTTPS or bind only to Tailscale");
         }
     }
+    print_retired_sessions(&retired);
     println!("pairing identity is ready");
     println!("run `muqun-gateway manage` in any terminal to scan the QR code");
     Ok(())
@@ -230,189 +194,37 @@ pub(crate) fn load_existing_install(
     Some(ExistingInstall { config, pairing })
 }
 
-pub(crate) fn ensure_backend_available(backend: BackendKind) -> anyhow::Result<()> {
-    backend_registry().ensure_available(backend)
+/// Give `config` the built-in herdr-core session when it has no terminal
+/// session at all (a fresh install); an existing one is left as it is.
+pub(crate) fn ensure_terminal_session(config: &mut Config) {
+    if config.sessions.is_empty() {
+        config.sessions.push(SessionConfig::herdr_core("default"));
+    }
+}
+
+/// Say once, where a person reads it, that sessions of the removed tmux,
+/// older terminal and Desktop-terminal backends are no longer managed.
+pub(crate) fn print_retired_sessions(retired: &[String]) {
+    if retired.is_empty() {
+        return;
+    }
+    println!(
+        "note: terminal sessions of removed backends are no longer managed: {}",
+        retired.join(", ")
+    );
+    println!(
+        "      any tmux or older terminal session still running keeps running outside the gateway;"
+    );
+    println!("      terminals now use the built-in terminal.");
 }
 
 pub(crate) fn validate_session_id(id: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(
-        !id.is_empty() && id.len() <= 64,
-        "backend id must be 1 to 64 bytes"
-    );
+    anyhow::ensure!(!id.is_empty() && id.len() <= 64, "id must be 1 to 64 bytes");
     anyhow::ensure!(
         id.bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.')),
-        "backend id may contain only letters, numbers, '.', '-', and '_'"
+        "id may contain only letters, numbers, '.', '-', and '_'"
     );
-    Ok(())
-}
-
-pub(crate) fn next_backend_id(config: &Config, backend: BackendKind) -> String {
-    if config.sessions.is_empty() {
-        return String::from("default");
-    }
-    let base = backend.as_str();
-    if config.sessions.iter().all(|session| session.id != base) {
-        return base.to_owned();
-    }
-    (2..)
-        .map(|suffix| format!("{base}-{suffix}"))
-        .find(|candidate| {
-            config
-                .sessions
-                .iter()
-                .all(|session| session.id != *candidate)
-        })
-        .expect("an unused backend id exists")
-}
-
-pub(crate) fn upsert_backend_session(
-    config: &mut Config,
-    backend: BackendKind,
-    requested_id: Option<String>,
-    label: Option<String>,
-    socket_path: Option<String>,
-) -> anyhow::Result<String> {
-    ensure_backend_available(backend)?;
-    if let Some(session) = config.sessions.iter_mut().find(|session| {
-        session.backend == backend && requested_id.as_deref().is_none_or(|id| session.id == id)
-    }) {
-        if let Some(label) = label {
-            validate_label(&label)?;
-            session.label = label;
-        }
-        if let Some(socket_path) = socket_path {
-            session.socket_path = socket_path;
-        }
-        return Ok(session.id.clone());
-    }
-
-    let id = requested_id.unwrap_or_else(|| next_backend_id(config, backend));
-    validate_session_id(&id)?;
-    anyhow::ensure!(
-        config.sessions.iter().all(|session| session.id != id),
-        "backend id {id} already exists"
-    );
-    let label = label.unwrap_or_else(|| default_backend_label(backend).to_owned());
-    validate_label(&label)?;
-    config.sessions.push(SessionConfig {
-        id: id.clone(),
-        label,
-        socket_path: socket_path.unwrap_or_else(|| default_backend_socket(backend)),
-        backend,
-    });
-    // Appended, and nothing already in the list is moved.
-    //
-    // This used to re-sort every entry tmux-first on each add, which was
-    // harmless while the stored order decided nothing. It is not harmless any
-    // more: `session_order_key` breaks a liveness tie by config position, so
-    // position 0 is the session the app opens. A reader who ran
-    // `muqun-gateway backend default herdr-1` and then added a tmux backend
-    // had the tmux entry sorted in front of their stated default, and their
-    // phone quietly changed which backend it opened.
-    //
-    // Adding a backend is not a statement about which one should be first.
-    // `backend default` is, and it is the only thing that reorders now.
-    Ok(id)
-}
-
-pub(crate) fn validate_label(label: &str) -> anyhow::Result<()> {
-    anyhow::ensure!(!label.trim().is_empty(), "backend label cannot be empty");
-    anyhow::ensure!(
-        label.chars().count() <= MAX_WORKSPACE_LABEL_CHARS,
-        "backend label is too long"
-    );
-    anyhow::ensure!(
-        !label.chars().any(char::is_control),
-        "backend label cannot contain control characters"
-    );
-    Ok(())
-}
-
-pub(crate) fn configure_backend(command: BackendCommand) -> anyhow::Result<()> {
-    let path = config_dir()?.join(CONFIG_FILE);
-    let mut config = load_config(None)?;
-    match command {
-        BackendCommand::Autostart { id, mode } => {
-            let session = config
-                .sessions
-                .iter()
-                .find(|session| session.id == id)
-                .with_context(|| format!("backend {id} not found"))?;
-            if matches!(mode, BackendAutostartMode::On) {
-                backend_startup::validate(session)?;
-                if !config.autostart_backends.contains(&id) {
-                    config.autostart_backends.push(id.clone());
-                }
-            } else {
-                config.autostart_backends.retain(|item| item != &id);
-            }
-            write_config(&path, &config)?;
-            println!(
-                "backend {id} autostart {}; applies on the next gateway start",
-                if matches!(mode, BackendAutostartMode::On) {
-                    "on"
-                } else {
-                    "off"
-                }
-            );
-        }
-        BackendCommand::List => {
-            for session in &config.sessions {
-                let endpoint = backend_endpoint(session);
-                println!(
-                    "{}\t{}\t{}\t{}",
-                    session.id,
-                    session.backend.as_str(),
-                    session.label,
-                    endpoint
-                );
-            }
-            return Ok(());
-        }
-        BackendCommand::Add {
-            backend,
-            id,
-            label,
-            socket_path,
-        } => {
-            let id = upsert_backend_session(&mut config, backend.into(), id, label, socket_path)?;
-            write_config(&path, &config)?;
-            println!("backend {id} configured; restart the gateway to apply changes");
-        }
-        BackendCommand::Remove { id } => {
-            validate_session_id(&id)?;
-            anyhow::ensure!(config.sessions.len() > 1, "cannot remove the only backend");
-            let previous_len = config.sessions.len();
-            config.sessions.retain(|session| session.id != id);
-            config.autostart_backends.retain(|item| item != &id);
-            anyhow::ensure!(
-                config.sessions.len() != previous_len,
-                "backend {id} not found"
-            );
-            write_config(&path, &config)?;
-            println!("backend {id} removed; restart the gateway to apply changes");
-        }
-        BackendCommand::Default { id } => {
-            make_backend_default(&mut config, &id)?;
-            write_config(&path, &config)?;
-            println!("backend {id} is now the default; restart the gateway to apply changes");
-        }
-    }
-    Ok(())
-}
-
-pub(crate) fn make_backend_default(config: &mut Config, id: &str) -> anyhow::Result<()> {
-    validate_session_id(id)?;
-    let position = config
-        .sessions
-        .iter()
-        .position(|session| session.id == id)
-        .with_context(|| format!("backend {id} not found"))?;
-    if position > 0 {
-        let session = config.sessions.remove(position);
-        config.sessions.insert(0, session);
-    }
     Ok(())
 }
 
@@ -480,15 +292,7 @@ pub(crate) fn import_herdr_plugin(
         &source_config_dir.join(CONFIG_FILE),
         &source_config_dir.join(PAIRING_FILE),
     )
-    .context("Herdr plugin config and pairing files are missing or inconsistent")?;
-    anyhow::ensure!(
-        source
-            .config
-            .sessions
-            .iter()
-            .any(|session| session.backend == BackendKind::Herdr),
-        "the source installation does not configure a Herdr backend"
-    );
+    .context("plugin config and pairing files are missing or inconsistent")?;
     let target_config_dir = target_config_dir.unwrap_or(standalone_config_dir()?);
     let target_state_dir = target_state_dir.unwrap_or(standalone_state_dir()?);
     std::fs::create_dir_all(&target_config_dir)?;
@@ -507,7 +311,7 @@ pub(crate) fn import_herdr_plugin(
         gateway_listener_pids(source.config.port())
             .unwrap_or_default()
             .is_empty(),
-        "stop the running Herdr plugin gateway before importing its pairing identity"
+        "stop the running plugin gateway before importing its pairing identity"
     );
     let target_config_path = target_config_dir.join(CONFIG_FILE);
     let target_pairing_path = target_config_dir.join(PAIRING_FILE);
@@ -523,55 +327,16 @@ pub(crate) fn import_herdr_plugin(
 
     let mut merged = source.config;
     if let Some(target) = &target {
-        for session in &target.config.sessions {
-            if merged
-                .sessions
-                .iter()
-                .any(|existing| existing.backend == session.backend)
-            {
-                continue;
-            }
-            upsert_backend_session(
-                &mut merged,
-                session.backend,
-                None,
-                Some(session.label.clone()),
-                Some(session.socket_path.clone()),
-            )?;
-        }
+        merged.sessions = target.config.sessions.clone();
         for (kind, command) in &target.config.agent_commands {
             merged
                 .agent_commands
                 .entry(kind.clone())
                 .or_insert_with(|| command.clone());
         }
-        for (kind, args) in &target.config.agent_launch_args {
-            merged
-                .agent_launch_args
-                .entry(kind.clone())
-                .or_insert_with(|| args.clone());
-        }
-        for (key, value) in &target.config.agent_env.0 {
-            merged
-                .agent_env
-                .0
-                .entry(key.clone())
-                .or_insert_with(|| value.clone());
-        }
         merged.rich_agent_pushes |= target.config.rich_agent_pushes;
-        for session in &target.config.sessions {
-            if !target.config.autostart_backends.contains(&session.id) {
-                continue;
-            }
-            if let Some(imported) = merged.sessions.iter().find(|item| {
-                item.backend == session.backend && item.socket_path == session.socket_path
-            }) {
-                if !merged.autostart_backends.contains(&imported.id) {
-                    merged.autostart_backends.push(imported.id.clone());
-                }
-            }
-        }
     }
+    ensure_terminal_session(&mut merged);
 
     backup_secret_file(&target_config_path)?;
     backup_secret_file(&target_pairing_path)?;
@@ -597,14 +362,11 @@ pub(crate) fn import_herdr_plugin(
     )?;
 
     println!(
-        "imported Herdr plugin pairing into {}",
+        "imported plugin pairing into {}",
         target_config_dir.display()
     );
     println!("preserved server id: {}", merged.server_id);
-    println!("configured backends:");
-    for session in &merged.sessions {
-        println!("  {} ({})", session.id, session.backend.as_str());
-    }
+    print_retired_sessions(&crate::platform::config::retired_sessions());
     println!("source files were retained; run `muqun-gateway start` when ready");
     Ok(())
 }
@@ -828,7 +590,7 @@ pub(crate) fn change_gateway_autostart(enabled: bool) -> anyhow::Result<()> {
         }
         service::install(&service_paths()?)?;
         lifecycle::wait_for(std::time::Duration::from_secs(15), || {
-            Ok(lifecycle::running_pid()?.is_some() && crate::fetch_pending_pairing().is_ok())
+            lifecycle::gateway_ready(None)
         }).context("gateway autostart was installed, but readiness failed; inspect the user service before retrying")?;
         println!("The gateway now starts when you log in, and restarts if it stops.");
     } else {
@@ -958,7 +720,7 @@ pub(crate) fn start_detached_at(exe: &std::path::Path) -> anyhow::Result<()> {
                 state_dir.join(LOG_FILE).display()
             );
         }
-        Ok(lifecycle::running_pid()? == Some(pid) && crate::fetch_pending_pairing().is_ok())
+        lifecycle::gateway_ready(Some(pid))
     });
     if outcome.is_err() {
         // Only the child we just spawned. Never signal a discovered listener or
@@ -1040,185 +802,6 @@ mod tests {
     use crate::*;
 
     #[test]
-    fn backend_autostart_is_explicit_and_old_configs_stay_off() {
-        let mut config = test_config("test");
-        let old = serde_json::to_value(&config).unwrap();
-        assert!(old.get("autostart_backends").is_none());
-        assert!(serde_json::from_value::<Config>(old)
-            .unwrap()
-            .autostart_backends
-            .is_empty());
-        config.autostart_backends.push("default".into());
-        let loaded: Config =
-            serde_json::from_value(serde_json::to_value(&config).unwrap()).unwrap();
-        assert_eq!(loaded.autostart_backends, ["default"]);
-    }
-
-    #[test]
-    fn a_tmux_session_is_explicit_while_old_sessions_stay_herdr() {
-        let old: SessionConfig = serde_json::from_value(json!({
-            "id": "default", "label": "Default", "socket_path": "/tmp/herdr.sock"
-        }))
-        .unwrap();
-        assert_eq!(old.backend, BackendKind::Herdr);
-        assert!(serde_json::to_value(&old).unwrap().get("backend").is_none());
-
-        let tmux = SessionConfig {
-            id: "default".into(),
-            label: "Default".into(),
-            socket_path: String::new(),
-            backend: BackendKind::Tmux,
-        };
-        assert_eq!(serde_json::to_value(tmux).unwrap()["backend"], "tmux");
-    }
-
-    /// Config position is what breaks a liveness tie in `session_order_key`,
-    /// so position 0 is the session the app opens. Adding a backend must
-    /// therefore leave the existing order alone: it appends.
-    #[test]
-    fn adding_a_backend_appends_and_never_reorders_the_existing_ones() {
-        let mut config = test_config("token");
-        config.sessions.clear();
-        upsert_backend_session(&mut config, BackendKind::Herdr, None, None, None).unwrap();
-        upsert_backend_session(&mut config, BackendKind::Tmux, None, None, None).unwrap();
-        assert_eq!(config.sessions[0].backend, BackendKind::Herdr);
-        assert_eq!(config.sessions[1].backend, BackendKind::Tmux);
-    }
-
-    /// The bug this closes: `backend default` moves an entry to position 0,
-    /// and the next `backend add` used to sort tmux back in front of it --
-    /// silently changing which backend the reader's phone opens.
-    #[test]
-    fn a_chosen_default_survives_adding_another_backend() {
-        let mut config = test_config("token");
-        config.sessions.clear();
-        let herdr =
-            upsert_backend_session(&mut config, BackendKind::Herdr, None, None, None).unwrap();
-        upsert_backend_session(&mut config, BackendKind::Tmux, None, None, None).unwrap();
-        make_backend_default(&mut config, &herdr).unwrap();
-        assert_eq!(config.sessions[0].id, herdr);
-
-        upsert_backend_session(
-            &mut config,
-            BackendKind::Tmux,
-            Some("tmux-late".into()),
-            None,
-            None,
-        )
-        .unwrap();
-        assert_eq!(
-            config.sessions[0].id, herdr,
-            "adding a backend must not overrule `backend default`"
-        );
-    }
-
-    #[test]
-    fn adding_a_backend_preserves_the_primary_session_and_is_idempotent() {
-        let mut config = test_config("token");
-        config.sessions[0] = SessionConfig {
-            id: "default".into(),
-            label: "tmux".into(),
-            socket_path: String::new(),
-            backend: BackendKind::Tmux,
-        };
-
-        let id = upsert_backend_session(
-            &mut config,
-            BackendKind::Herdr,
-            None,
-            None,
-            Some("/tmp/herdr.sock".into()),
-        )
-        .unwrap();
-        assert_eq!(id, "herdr");
-        assert_eq!(config.sessions[0].id, "default");
-        assert_eq!(config.sessions[1].backend, BackendKind::Herdr);
-
-        let id = upsert_backend_session(
-            &mut config,
-            BackendKind::Herdr,
-            None,
-            Some("Herdr local".into()),
-            Some("/tmp/new.sock".into()),
-        )
-        .unwrap();
-        assert_eq!(id, "herdr");
-        assert_eq!(config.sessions.len(), 2);
-        assert_eq!(config.sessions[1].label, "Herdr local");
-        assert_eq!(config.sessions[1].socket_path, "/tmp/new.sock");
-    }
-
-    #[test]
-    fn choosing_a_default_backend_only_reorders_sessions() {
-        let mut config = test_config("token");
-        config.sessions.push(SessionConfig {
-            id: "tmux".into(),
-            label: "Local tmux".into(),
-            socket_path: String::new(),
-            backend: BackendKind::Tmux,
-        });
-        make_backend_default(&mut config, "tmux").unwrap();
-        assert_eq!(config.sessions[0].id, "tmux");
-        assert_eq!(config.sessions[1].id, "default");
-        assert!(make_backend_default(&mut config, "missing").is_err());
-    }
-
-    #[test]
-    fn a_fresh_install_with_no_backend_named_defaults_to_tmux() {
-        assert_eq!(
-            resolve_setup_backend(None, None),
-            BackendKind::Tmux,
-            "nothing configured yet, and nothing asked for -- tmux is primary"
-        );
-    }
-
-    #[test]
-    fn an_explicit_backend_always_wins_over_whatever_already_exists() {
-        let herdr_only = test_config("token"); // sessions[0] is Herdr, see test_config
-        assert_eq!(
-            resolve_setup_backend(Some(BackendKind::Tmux), Some(&herdr_only)),
-            BackendKind::Tmux
-        );
-    }
-
-    #[test]
-    fn an_existing_herdr_install_stays_herdr_when_backend_is_left_off() {
-        // The exact case the old `default_value_t = SetupBackend::Herdr` was
-        // protecting: a bare `setup` (e.g. the Herdr-plugin action, which has
-        // no way to pass --backend) on a machine already running Herdr must
-        // not start asking for tmux, which might not even be installed.
-        let herdr_only = test_config("token");
-        assert_eq!(
-            resolve_setup_backend(None, Some(&herdr_only)),
-            BackendKind::Herdr
-        );
-    }
-
-    #[test]
-    fn an_existing_tmux_install_stays_tmux_when_backend_is_left_off() {
-        let mut tmux_only = test_config("token");
-        tmux_only.sessions[0] = SessionConfig {
-            id: "default".into(),
-            label: "tmux".into(),
-            socket_path: String::new(),
-            backend: BackendKind::Tmux,
-        };
-        assert_eq!(
-            resolve_setup_backend(None, Some(&tmux_only)),
-            BackendKind::Tmux
-        );
-    }
-
-    #[test]
-    fn backend_ids_and_labels_reject_terminal_control_input() {
-        assert!(validate_session_id("tmux-2").is_ok());
-        assert!(validate_session_id("../tmux").is_err());
-        assert!(validate_session_id("tmux\nforged").is_err());
-        assert!(validate_label("Local tmux").is_ok());
-        assert!(validate_label("tmux\x1b[2J").is_err());
-    }
-
-    #[test]
     fn an_existing_install_requires_one_consistent_pairing_identity() {
         let dir =
             std::env::temp_dir().join(format!("gateway-existing-install-{}", uuid::Uuid::new_v4()));
@@ -1267,7 +850,7 @@ mod tests {
     }
 
     #[test]
-    fn plugin_import_keeps_the_paired_identity_and_merges_tmux() {
+    fn plugin_import_keeps_the_paired_identity_and_the_standalone_terminal_session() {
         let root = std::env::temp_dir().join(format!("gateway-import-{}", uuid::Uuid::new_v4()));
         let source_config_dir = root.join("plugin-config");
         let source_state_dir = root.join("plugin-state");
@@ -1305,12 +888,7 @@ mod tests {
 
         let mut standalone = test_config("tmux-token");
         standalone.server_id = "discarded-tmux-identity".into();
-        standalone.sessions[0] = SessionConfig {
-            id: "default".into(),
-            label: "tmux".into(),
-            socket_path: String::new(),
-            backend: BackendKind::Tmux,
-        };
+        standalone.sessions[0] = SessionConfig::herdr_core("mine");
         let standalone_pairing = PairingFile {
             payload: PairingPayload {
                 kind: "muqun-gateway".into(),
@@ -1340,13 +918,16 @@ mod tests {
             serde_json::from_slice(&std::fs::read(target_config_dir.join(CONFIG_FILE)).unwrap())
                 .unwrap();
         assert_eq!(merged.server_id, "paired-herdr");
-        assert_eq!(merged.sessions.len(), 2);
-        // The install being imported *into* keeps position 0, because that is
-        // the session the reader's phone already opens (`session_order_key`
-        // breaks a liveness tie by config position). Importing a plugin's
-        // backend adds one; it does not re-point the app at it.
-        assert_eq!(merged.sessions[0].backend, BackendKind::Herdr);
-        assert_eq!(merged.sessions[1].backend, BackendKind::Tmux);
+        // The install being imported *into* keeps its terminal session, the
+        // one the reader's phone already opens.
+        assert_eq!(
+            merged
+                .sessions
+                .iter()
+                .map(|s| s.id.as_str())
+                .collect::<Vec<_>>(),
+            ["mine"]
+        );
         assert!(target_config_dir.join(HERDR_PLUGIN_IMPORT_MARKER).exists());
         std::fs::remove_dir_all(root).ok();
     }

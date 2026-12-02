@@ -386,7 +386,9 @@ mod tests {
             std::fs::read_to_string(dir.join(LOCK_FILE)).unwrap(),
             "12345\n"
         );
-        let held = StateLock::acquire(&dir).unwrap();
+        // The probes above took a shared lock; a thread of this process that
+        // forked mid-probe holds an inherited copy until it execs.
+        let held = acquire_within(&dir, RELEASE_VISIBLE_WITHIN).unwrap();
         assert_eq!(running_owner(&dir).unwrap(), Some(std::process::id()));
         drop(held);
         retry_while_directory_is_busy(|| {

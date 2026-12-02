@@ -129,12 +129,14 @@ impl AntigravityState {
             Some(version),
             runtime.events_tx.clone(),
         );
-        driver.observe_terminals(runtime.terminal_runtime.get().cloned());
         driver.set_idle_timeout(std::time::Duration::from_secs(
             self.config.idle_timeout_secs.max(1),
         ));
         if let Some(servers) = runtime.antigravity_mcp_servers().await {
             driver.set_mcp_servers(servers);
+        }
+        if let Some(db) = runtime.store() {
+            driver.attach_store(db).await;
         }
         let _ = self.driver.set(driver);
         runtime
@@ -227,29 +229,8 @@ impl AgentRuntime {
     /// token could not be minted. Earlier such tokens belonged to children of
     /// a previous Gateway run and are revoked.
     async fn antigravity_mcp_servers(&self) -> Option<serde_json::Value> {
-        let wiring = self.mcp.get()?;
-        match super::issue_agent_env_for(
-            wiring.tokens.as_ref(),
-            &wiring.url,
-            "antigravity",
-            "antigravity (native sessions)",
-        )
-        .await
-        {
-            Ok((env, previous)) => {
-                super::settle_agent_tokens(wiring.tokens.as_ref(), &env, &previous, true).await;
-                Some(serde_json::json!([{
-                    "type": "http",
-                    "name": crate::mcp::hosts::SERVER_NAME,
-                    "url": env.url,
-                    "headers": [{ "name": "Authorization", "value": format!("Bearer {}", env.token) }],
-                }]))
-            }
-            Err(error) => {
-                tracing::warn!("could not mint Antigravity's MCP token: {error}");
-                None
-            }
-        }
+        self.acp_muqun_mcp_servers("antigravity", "Antigravity")
+            .await
     }
 }
 
@@ -263,7 +244,11 @@ fn features_for_models(models: &[crate::discovery::AgentModelInfo]) -> AgentFeat
 }
 
 pub(super) fn features() -> AgentFeatures {
-    super::acp_features()
+    let mut found = super::acp_features();
+    found
+        .extra
+        .insert("accountLimits".into(), serde_json::json!(true));
+    found
 }
 
 #[cfg(test)]

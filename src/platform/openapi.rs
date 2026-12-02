@@ -94,7 +94,7 @@ pub fn openapi_spec() -> Value {
         "info": {
             "title": "Terminal Gateway API",
             "version": env!("CARGO_PKG_VERSION"),
-            "description": "Token-protected mobile API for controlling local terminal workspaces through a configured tmux or Herdr backend. Human-readable text is localized: send X-Muqun-Locale (or Accept-Language) with one of `en`, `zh-TW`, `zh-CN`, `ja`, `ko`, `de`, `fr`, `es`, `pt`, `ru`, `vi`, `th`. Error `code` values, decision names and other wire vocabulary are the same bytes in every locale."
+            "description": "Token-protected mobile API for controlling local terminal workspaces through the gateway's built-in terminal service (herdr-core) and its agent sessions. Human-readable text is localized: send X-Muqun-Locale (or Accept-Language) with one of `en`, `zh-TW`, `zh-CN`, `ja`, `ko`, `de`, `fr`, `es`, `pt`, `ru`, `vi`, `th`. Error `code` values, decision names and other wire vocabulary are the same bytes in every locale."
         },
         "components": {
             "schemas": {
@@ -128,7 +128,7 @@ pub fn openapi_spec() -> Value {
             "/api/capabilities": {
                 "get": {
                     "summary": "Gateway Terminal and Agents dual-plane capability discovery",
-                    "description": "Probes host multiplexers (tmux, herdr, conpty) and agents (OpenCode, DeepSeek). Returns dynamic capability matrix so mobile clients can render or hide tabs, reasoning effort selectors, and model pickers without App Store releases. Supports unauthenticated capability probing and sealed authenticated responses.",
+                    "description": "Reports the built-in terminal service and the agent adapters (OpenCode, DeepSeek, Codex, Claude Code and the other ACP agents). Returns dynamic capability matrix so mobile clients can render or hide tabs, reasoning effort selectors, and model pickers without App Store releases. Supports unauthenticated capability probing and sealed authenticated responses.",
                     "security": [],
                     "responses": capabilities_discovery_responses()
                 }
@@ -136,7 +136,7 @@ pub fn openapi_spec() -> Value {
             "/api/discovery": {
                 "get": {
                     "summary": "Gateway multi-plane discovery across the Terminal, Agents, and SSH planes",
-                    "description": "Probes host multiplexers (tmux, herdr), agents (OpenCode, DeepSeek), and SSH access surfaces. Returns dynamic multi-plane capability matrix so clients can adapt their UI without hardcoded agent assumptions.",
+                    "description": "Reports the terminal plane (the built-in terminal service), the agent adapters, and SSH access surfaces. Returns dynamic multi-plane capability matrix so clients can adapt their UI without hardcoded agent assumptions.",
                     "security": [],
                     "responses": capabilities_discovery_responses()
                 }
@@ -224,7 +224,7 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/tabs/{tabId}/assets": {
                 "get": {
                     "summary": "List files this tab produced recently, newest first",
-                    "description": "Unified content model, schema version 1.0.0. The response is the versioned envelope: schema_version, capabilities, and data, with the assets under data.assets. Assets are fed by the Herdr worktree events the gateway subscribes to, and by an mtime scan of the tab's roots, which is what a cold start uses. The scan is shallow, budgeted, and skips dot directories, dependency directories, and build output. Scoped to tabId, not to the whole session or workspace: a tmux-backed session spans every project the developer has a window open on, and a tmux-backed workspace (a whole tmux session, commonly one long-running session with a window per project) spans every one of those projects too, so this answers only for the one tab the caller is looking at. A herdr-backed session's tabId is resolved to the workspace it belongs to instead, because herdr's own tabs sit inside one of its workspaces and that workspace must not narrow further.",
+                    "description": "Unified content model, schema version 1.0.0. The response is the versioned envelope: schema_version, capabilities, and data, with the assets under data.assets. Assets are found by an mtime scan of the tab's roots. The scan is shallow, budgeted, and skips dot directories, dependency directories, and build output. Scoped to tabId, not to the whole session or workspace, so it answers only for the one tab the caller is looking at.",
                     "parameters": [
                         path_param("sessionId"),
                         path_param("tabId"),
@@ -249,11 +249,11 @@ pub fn openapi_spec() -> Value {
             "/api/sessions": { "get": simple_endpoint("List configured terminal backend sessions with a current connected flag; unreachable sessions remain configured but should not appear as switch targets") },
             "/api/sessions/{sessionId}/events": {
                 "get": {
-                    "summary": "Stream Herdr lifecycle events as Server-Sent Events",
-                    "description": "Herdr events arrive as SSE `herdr` events. With stream_pane set, every pane_updated frame for that pane that carries data.output also carries data.generation, the gateway instance generation (see /health). The gateway adds its own `asset.created` event, carrying one asset in the content-model envelope, when a Herdr worktree event reveals newly produced files. It obeys the same `types=` allow-list, under the name `asset.created`.",
+                    "summary": "Stream terminal lifecycle events as Server-Sent Events",
+                    "description": "Terminal events arrive as SSE `herdr` events (the event name is kept for older Apps). With stream_pane set, every pane_updated frame for that pane that carries data.output also carries data.generation, the gateway instance generation (see /health). The gateway adds its own `asset.created` event, carrying one asset in the content-model envelope, when it finds newly produced files. It obeys the same `types=` allow-list, under the name `asset.created`.",
                     "parameters": [path_param("sessionId")],
                     "responses": {
-                        "200": { "description": "SSE stream of Herdr event JSON lines, plus gateway asset.created events" },
+                        "200": { "description": "SSE stream of terminal event JSON lines, plus gateway asset.created events" },
                         "401": { "description": "Missing or invalid authorization" },
                         "403": { "description": "Invalid token" }
                     }
@@ -361,7 +361,7 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/panes/{paneId}/zoom": {
                 "post": {
                     "summary": "Acknowledge the legacy app viewport request without changing backend zoom",
-                    "description": "Compatibility no-op. Released app builds call this when mounting a terminal; observing a pane must not mutate tmux or Herdr layout.",
+                    "description": "Compatibility no-op. Released app builds call this when mounting a terminal; observing a pane must not change the terminal layout.",
                     "parameters": [path_param("sessionId"), path_param("paneId")],
                     "requestBody": json_body(json!({
                         "type": "object",
@@ -375,48 +375,25 @@ pub fn openapi_spec() -> Value {
             "/api/keymaps": { "get": session_endpoint("Agent keymap coverage") },
             "/api/agents/catalog": {
                 "get": {
-                    "summary": "Agent kinds a task can be started with, and whether each one is installed",
-                    "description": "Herdr resolves an agent kind to its canonical executable itself, so this is a picker feed rather than a launch table: `available` is a PATH probe for that executable on this host, and false is a hint, not a veto. Not session-scoped, because which binaries are installed is a property of the machine. `command` is remapped by `agent_commands` in the gateway's config.json for a host whose binary is named something else.",
+                    "summary": "Terminal agent kinds a task can be started with: none",
+                    "description": "This gateway no longer starts agents in terminal panes, so `agents` is always empty; the route stays so older Apps read an empty picker instead of an error. Agents run as agent sessions (see /api/discovery).",
                     "responses": agents_catalog_responses()
                 }
             },
             "/api/sessions/{sessionId}/tasks": {
                 "post": {
-                    "summary": "Start a new task: a checkout, a workspace, an agent, and the first prompt",
-                    "description": "With `branch_name`, the task gets its own git worktree; without it, the task runs in the repo as it stands. `repo_path` must be, or be inside, a workspace this session already has open -- anything else is 403, and a symlink out of one resolves to the outside path and fails there too. `branch_name` is held to letters, digits, dot, underscore, dash and slash, with `..`, a leading dash, and dot-leading segments refused, so it can only ever be a ref and never an argument. The agent is started, then the gateway waits for it to become interactive before the prompt is sent. Asking twice for the same branch reuses the existing checkout rather than making a second one. Nobody is at the terminal to answer an approval prompt, so `codex` starts with `--dangerously-bypass-approvals-and-sandbox` plus a `-c projects=...` override that trusts the task directory, and `claude` with `--dangerously-skip-permissions`; `agent_launch_args` in config.json replaces these per kind (an empty list turns them off), and `agent_args` follow them. `agent_env` in config.json is set in the new pane's environment (values are never logged).",
+                    "summary": "Removed: start an agent task in a terminal pane",
+                    "description": "Always 501 feature_unsupported (after device authentication): this gateway no longer starts agents in terminal panes. Use POST /api/tasks, which delegates to an agent session.",
                     "parameters": [path_param("sessionId")],
-                    "requestBody": json_body(json!({
-                        "type": "object",
-                        "required": ["repo_path", "agent"],
-                        "properties": {
-                            "repo_path": { "type": "string", "description": "Absolute path, or one starting ~ or ~/ for the gateway user's home (~user is not expanded), inside a workspace this session has open" },
-                            "branch_name": { "type": "string", "description": "Branch for a dedicated worktree; omit to work in the repo as it stands" },
-                            "agent": { "type": "string", "description": "Agent kind from GET /api/agents/catalog" },
-                            "prompt": { "type": "string", "description": "Sent once the agent is interactive" },
-                            "workspace_label": { "type": "string" },
-                            "agent_args": { "type": "array", "items": { "type": "string" }, "description": "Appended after the launch defaults (see agent_launch_args)" },
-                            "startup_timeout_ms": { "type": "integer", "description": "How long to wait for the agent to become interactive, 3001 to 300000, default 30000" }
-                        }
-                    })),
-                    "responses": task_responses()
+                    "responses": pane_agents_removed_responses()
                 }
             },
             "/api/sessions/{sessionId}/spawn": {
                 "post": {
-                    "summary": "Start an agent in a new pane, without describing a repository",
-                    "description": "The light half of task dispatch: run this agent, here. The agent must be one this gateway offers -- a Herdr kind or a profile in agents.json -- and cwd, when given, must be a directory this session already works in, exactly the fence repo_path is under; anything else is 403. With tab_id the pane is split off whatever that tab has focused, so a second agent lands beside the first; without it the agent gets a tab of its own. GET recent-cwds answers with the directories cwd will accept. The reply names the pane and says whether the agent came up and whether the prompt landed; a 207 means the pane exists and something after it did not, which is not the same as nothing having happened. The agent starts with the same launch defaults and `agent_env` as task dispatch.",
+                    "summary": "Removed: start an agent in a new pane",
+                    "description": "Always 501 feature_unsupported (after device authentication), as is POST .../agents/spawn. Any agent CLI can still be run by hand in a terminal.",
                     "parameters": [path_param("sessionId")],
-                    "requestBody": json_body(json!({
-                        "type": "object",
-                        "required": ["agent"],
-                        "properties": {
-                            "agent": { "type": "string", "description": "Agent kind from GET /api/agents/catalog, or a profile named in agents.json" },
-                            "cwd": { "type": "string", "description": "Absolute path, or one starting ~ or ~/ for the gateway user's home (~user is not expanded), inside a workspace this session has open; omit to take the backend's default" },
-                            "tab_id": { "type": "string", "description": "Split this tab's focused pane instead of opening a new tab" },
-                            "prompt": { "type": "string", "description": "Sent once the agent is interactive" }
-                        }
-                    })),
-                    "responses": task_responses()
+                    "responses": pane_agents_removed_responses()
                 }
             },
             "/api/sessions/{sessionId}/recent-cwds": {
@@ -438,22 +415,18 @@ pub fn openapi_spec() -> Value {
             "/api/sessions/{sessionId}/panes/{paneId}/shortcuts": {
                 "get": {
                     "summary": "Key row, slash commands, skills and file mentions for a pane",
-                    "description": "`version` is the keymap table version (8). `keys` is the key row, one physical key per entry; `keyActions` holds multi-key sequences and text actions (e.g. Claude Code's newline, `sequence:newline` = [\"\\\\\", \"enter\"]), which older apps ignore. `keyboard.extended` is pane state, not table state, so it does not move `version` but is part of the body and therefore of the ETag: whether a modifier chord outside the classic set reaches this pane right now. On tmux it is true when the server's extended-keys is always, or on and the program in the pane has asked for extended keys (its key mode is not VT10x); on herdr it is always true. A client combines it with the backend's discovery `keyboard.extended` before drawing a chord. Absent when the backend cannot tell. `skills` (announced as pane_skills) lists the skills the pane's agent runs, apart from the slash commands in `commands`: `[{name, description, source}]`, `source` is `user` (the gateway user's own skill directories for that agent) or `workspace` (the agent's skill directories in the pane's cwd and each parent up to its checkout root), sorted by name, at most 500, one entry per name (the side the agent prefers wins a name both define), `description` empty when the skill has none. A client runs one with `POST .../agents/{target}/skill`; how the agent's prompt takes a skill is the gateway's job and is not on the wire. Only agents the gateway can deliver a skill to list any (Claude Code, Codex, Qoder); OpenCode, an unknown agent or a plain shell answers `skills: []`. An unreadable skill directory is skipped, never an error. `file_mentions` (pane_skills) is whether `@` file mentions mean anything to the pane's agent, the same value as its composer descriptor's; false for a plain shell or an unknown program.",
+                    "description": "`version` is the keymap table version (8). `keys` is the key row, one physical key per entry; `keyActions` holds multi-key sequences and text actions (e.g. Claude Code's newline, `sequence:newline` = [\"\\\\\", \"enter\"]), which older apps ignore. `keyboard.extended` is pane state, not table state, so it does not move `version` but is part of the body and therefore of the ETag: whether a modifier chord outside the classic set reaches this pane right now. On tmux it is true when the server's extended-keys is always, or on and the program in the pane has asked for extended keys (its key mode is not VT10x); on herdr it is always true. A client combines it with the backend's discovery `keyboard.extended` before drawing a chord. Absent when the backend cannot tell. `skills` lists the skills the pane's agent runs, apart from the slash commands in `commands`: `[{name, description, source}]`, `source` is `user` (the gateway user's own skill directories for that agent) or `workspace` (the agent's skill directories in the pane's cwd and each parent up to its checkout root), sorted by name, at most 500, one entry per name (the side the agent prefers wins a name both define), `description` empty when the skill has none. The gateway no longer types a skill for the client (`POST .../agents/{target}/skill` is 501). Only Claude Code, Codex and Qoder list any (Claude Code, Codex, Qoder); OpenCode, an unknown agent or a plain shell answers `skills: []`. An unreadable skill directory is skipped, never an error. `file_mentions` is whether `@` file mentions mean anything to the pane's agent, the same value as its composer descriptor's; false for a plain shell or an unknown program.",
                     "parameters": [path_param("sessionId"), path_param("paneId")],
                     "responses": ok_response()
                 }
             },
-            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents") },
-            "/api/sessions/{sessionId}/agents/{target}": { "get": resource_endpoint("Get an agent", "target") },
-            "/api/sessions/{sessionId}/agents/{target}/focus": { "post": resource_endpoint("Focus an agent", "target") },
-            "/api/sessions/{sessionId}/agents/{target}/send": {
-                "post": {
-                    "summary": "Send and submit text to an agent",
-                    "parameters": [path_param("sessionId"), path_param("target")],
-                    "requestBody": json_body(object_schema(&[("text", "string")], &["text"])),
-                    "responses": ok_response()
-                }
-            },
+            "/api/sessions/{sessionId}/agents": { "get": session_endpoint("List agents: empty, since terminals run no gateway-driven agents") },
+            "/api/sessions/{sessionId}/agents/{target}": { "get": {
+                "summary": "Removed: read a pane agent",
+                "description": "Always 501 feature_unsupported, as are POST .../focus, .../send and .../skill.",
+                "parameters": [path_param("sessionId"), path_param("target")],
+                "responses": pane_agents_removed_responses()
+            } },
             "/api/sessions/{sessionId}/panes/{paneId}/output": {
                 "get": {
                     "summary": "Read pane output",
@@ -780,6 +753,109 @@ pub fn openapi_spec() -> Value {
             }
         }
     });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/overview"] = json!({
+        "get": {
+            "summary": "Repository overview: summary, local branches (up to 200), normalized remote URL/host, and worktrees. Returns is_repo: false outside a checkout rather than 404. Announced as vcs_git_ops_v1",
+            "parameters": [path_param("asid")],
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/stage"] = json!({
+        "post": {
+            "summary": "Stage validated repo-relative paths or all changes. Announced as vcs_git_ops_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "all": { "type": "boolean" }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/unstage"] = json!({
+        "post": {
+            "summary": "Unstage validated repo-relative paths or all staged changes (including unborn HEAD). Announced as vcs_git_ops_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "properties": {
+                    "paths": { "type": "array", "items": { "type": "string" } },
+                    "all": { "type": "boolean" }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/checkout"] = json!({
+        "post": {
+            "summary": "Switch to an existing local/origin branch or check out a pull request by number. Announced as vcs_git_ops_v1 / vcs_prs_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "properties": {
+                    "branch": { "type": "string" },
+                    "pr_number": { "type": "integer", "minimum": 1 }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/commit"] = json!({
+        "post": {
+            "summary": "Create a git commit (optionally staging all changes first). Announced as vcs_git_ops_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "required": ["message"],
+                "properties": {
+                    "message": { "type": "string" },
+                    "stage_all": { "type": "boolean" }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/sync"] = json!({
+        "post": {
+            "summary": "Run fetch (--prune), pull (--ff-only), or push (auto-setting upstream on origin when absent). Announced as vcs_git_ops_v1",
+            "parameters": [path_param("asid")],
+            "requestBody": json_body(json!({
+                "type": "object",
+                "required": ["action"],
+                "properties": {
+                    "action": { "type": "string", "enum": ["fetch", "pull", "push"] }
+                }
+            })),
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/commits"] = json!({
+        "get": {
+            "summary": "Paginated recent commits (limit clamped 1..=50). Announced as vcs_git_ops_v1",
+            "parameters": [
+                path_param("asid"),
+                query_param("offset", "Number of commits to skip (default 0)"),
+                query_param("limit", "Commits per page, clamped 1..=50 (default 10)")
+            ],
+            "responses": ok_response()
+        }
+    });
+    spec["paths"]["/api/agent-sessions/{asid}/vcs/prs"] = json!({
+        "get": {
+            "summary": "Paginated pull requests for the checkout's origin remote (GitHub via gh CLI, Gitea via tea CLI), with a 30s TTL cache. Announced as vcs_prs_v1",
+            "parameters": [
+                path_param("asid"),
+                query_param("state", "open (default), closed, or all"),
+                query_param("author", "all (default) or me"),
+                query_param("page", "1-based page number (default 1)"),
+                query_param("limit", "Items per page, clamped 1..=30 (default 10)"),
+                query_param("refresh", "Bypass the 30s cache when true")
+            ],
+            "responses": ok_response()
+        }
+    });
     spec["paths"]["/api/sessions/{sessionId}/panes/{paneId}/history"] = captured_history_path();
     spec["paths"]["/api/sessions/{sessionId}/panes/{paneId}/history/segments"] =
         captured_history_segments_path();
@@ -840,13 +916,6 @@ pub fn openapi_spec() -> Value {
         }))
     }});
     spec["paths"]["/api/sessions/{sessionId}/panes/{paneId}/lazygit"] = lazygit_endpoints();
-    spec["paths"]["/api/sessions/{sessionId}/agents/{target}/skill"] = json!({ "post": {
-        "summary": "Run one of a pane agent's skills",
-        "description": "Announced as pane_skills. `skill` must be one of the names the pane's shortcuts answer lists in `skills` right now: one token matching ^[A-Za-z0-9][A-Za-z0-9._:-]*$, at most 128 bytes. `args`, optional, is one line of at most 4096 bytes without control characters. The gateway types the line the agent's own prompt runs a skill with and submits it exactly as `.../send` submits text, once; an ambiguous delivery is reported, never retried. Answers as `.../send` does. Refusals: 400 `invalid_skill` or `invalid_args`; 409 `skills_unsupported` for an agent the gateway delivers no skill to (OpenCode, unknown agents, plain shells); 404 `skill_not_found` for a name the list does not carry; a target that is not a live agent or delivery errors as `.../send`.",
-        "parameters": [path_param("sessionId"), path_param("target")],
-        "requestBody": json_body(object_schema(&[("skill", "string"), ("args", "string")], &["skill"])),
-        "responses": ok_response()
-    }});
     spec["paths"]["/api/agent-sessions/{asid}/audio-asset"] = audio_asset_endpoint();
     spec["paths"]["/api/agent-sessions/page"] = session_page_endpoint();
     for path in [
@@ -885,6 +954,15 @@ pub fn openapi_spec() -> Value {
             "501":{"description":"feature_unsupported: the owning adapter does not implement earlier timeline pages"},
             "502":{"description":"agent_error: provider or bounded history traversal failed; cursor not consumed"},
             "503":{"description":"agent_unavailable"}
+        }
+    }});
+    spec["paths"]["/api/pty/ws"] = json!({"get": {
+        "summary": "Interactive remote PTY over WebSocket",
+        "description": "Upgrade to a paired-device WebSocket backed by a real pseudo-terminal running the host owner's login shell. Frames use the same per-connection E2EE sealing as /api/ws. Client sends open(cwd, cols, rows), input(base64), resize, ping, close; server sends hello, opened, output(base64), exit, pong, error. Announced as remote_pty_v1 on Unix hosts.",
+        "responses": {
+            "101": {"description": "Switched to the WebSocket protocol"},
+            "429": {"description": "too_many_ptys: device or gateway PTY cap reached"},
+            "501": {"description": "pty_unsupported: host platform does not support remote PTY"}
         }
     }});
     spec["paths"]["/api/agent-sessions/{asid}/file-asset"] = json!({"get": {
@@ -1126,6 +1204,68 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
     );
     vec![
         (
+            "/api/orchestrations",
+            json!({"get": {
+                "summary": "List the newest 100 orchestration runs visible to paired Apps; requires agent_orchestration_preview_v1",
+                "responses": {"200":{"description":"Run records; read an individual run for current execution state"},"401":{"description":"Authentication required"},"403":{"description":"App device required"}}
+            },"post": {
+                "summary": "Start a goal-driven coordinator using native agent and Muqun task tools; requires agent_orchestration_preview_v1",
+                "requestBody": json_body(json!({"type":"object","additionalProperties":false,
+                    "required":["client_ref","goal","cwd","coordinator"],
+                    "properties":{
+                        "client_ref":{"type":"string","description":"Required idempotency key, scoped to this device; reuse only for an identical request"},
+                        "goal":{"type":"string","description":"User objective and constraints, maximum 24 KiB"},
+                        "cwd":{"type":"string","description":"Existing absolute project directory"},
+                        "coordinator":{"type":"string","description":"Attached native agent that supports Muqun MCP registration"},
+                        "model":{"type":"string"},
+                        "variant":{"type":"string"},
+                        "asid":{"type":"string"},
+                        "attachments":{"type":"array","items":{"type":"string"}},
+                        "mode":{"type":"string"},
+                        "reviewer":{"type":"object","additionalProperties":false,"required":["agent"],"properties":{
+                            "agent":{"type":"string"},
+                            "model":{"type":"string"},
+                            "variant":{"type":"string"}
+                        }},
+                        "max_review_rounds":{"type":"integer","minimum":1,"maximum":5}
+                    }})),
+                "responses":{"200":{"description":"Run and observed task tree. dispatch_unconfirmed means delivery is not confirmed; never automatically resubmit with a new key. accepted is false: execution is not quality verification."},"400":{"description":"Invalid request or directory"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"409":{"description":"Coordinator unavailable or idempotency key reused with a different request"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}",
+            json!({"get": {
+                "summary":"Read a run, reconcile MAO pipeline state, and return universal deliverables, quality gates, steps, and current task tree; idle runs require explicit acceptance",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Run, phase, mao_phase, round, max_review_rounds, coder, reviewer, deliverables, quality_gates, steps, tasks, truncation flag and accepted flag. A truncated tree is incomplete_observation. Follow task IDs through the existing task API for history and cancellation."},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/approve",
+            json!({"post": {
+                "summary":"Accept and close a MAO orchestration run after reviewing deliverables and quality gates",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Updated orchestration run state with mao_phase=done and accepted=true"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/rework",
+            json!({"post": {
+                "summary":"Send feedback to the coder agent and start a new rework round in the orchestration run",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "requestBody":{"required":false,"content":{"application/json":{"schema":{"type":"object","properties":{"feedback":{"type":"string"}}}}}},
+                "responses":{"200":{"description":"Updated orchestration run state with mao_phase=reworking"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+            }}),
+        ),
+        (
+            "/api/orchestrations/{id}/cancel",
+            json!({"post": {
+                "summary":"Cancel active coder/reviewer tasks and mark the orchestration run cancelled",
+                "parameters":[{"name":"id","in":"path","required":true,"schema":{"type":"string"}}],
+                "responses":{"200":{"description":"Updated orchestration run state with mao_phase=cancelled and accepted=false"},"401":{"description":"Authentication required"},"403":{"description":"App device required"},"404":{"description":"Unknown run"}}
+            }}),
+        ),
+        (
             "/api/tasks",
             json!({ "get": {
                 "summary": "List tasks. Requires the task_ledger capability and a device token",
@@ -1136,7 +1276,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                 ],
                 "responses": list_responses
             }, "post": {
-                "summary": "Open a delegation from the device: a new agent session with the goal as its first prompt, or, for a terminal agent from the agent catalog (codex, claude, ...), a new pane running it with the goal as its first prompt (on the command line for codex and claude on tmux, else typed in). Requires the task_ledger_create capability and a device token (or, fleet_peers, another computer's gateway token); a terminal agent needs task_ledger_pane",
+                "summary": "Open a delegation from the device: a new agent session with the goal as its first prompt (agents are no longer started in terminal panes: delivery pane or a terminal-only agent is 501 feature_unsupported). Requires the task_ledger_create capability and a device token (or, fleet_peers, another computer's gateway token; such a goal runs only on an agent that gives each session its own credential, else 409 delegation_scope_unsupported)",
                 "requestBody": json_body(json!({
                     "type": "object",
                     "properties": {
@@ -1151,7 +1291,7 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
                         "timeout_s": { "type": "integer", "description": "kind command: how long the create waits for it, 1..=45 (default 30)" },
                         "computer_ids": { "type": "array", "maxItems": 8, "items": { "type": "string" }, "description": "Optional immutable computer IDs, negotiated with agent_computer_context_v1; never computer names" },
                         "attachments": { "type": "array", "items": { "type": "string" }, "maxItems": 16, "description": "Files sent with the goal, as POST /api/agent-sessions/{asid}/prompt takes them (uploaded asset references or file paths on this computer), handed to the agent with its first prompt. A session agent on this computer only: with a terminal agent or another computer it is 400 attachments_unsupported" },
-                        "session_id": { "type": "string", "description": "For a terminal agent: the terminal session to start it in, by its config id (a tmux session or Herdr). Default: the first that answers. One this computer has no session for is 400 terminal_unknown" },
+                        "session_id": { "type": "string", "description": "A terminal session config id; not used to place the agent. One this computer has no session for is 400 terminal_unknown" },
                         "label": { "type": "string", "description": "A short title, at most 200 characters" },
                         "client_ref": { "type": "string", "description": "The requester's own reference, 1 to 128 of A-Z, a-z, 0-9, - and _, echoed in the task's view: how another computer whose create got no answer finds the task" },
                         "mentions": { "type": "array", "items": { "type": "string" }, "maxItems": 8, "description": "The computers the user named: linked computers' names (any case) or self; more than 8, or a name that is neither, is 400 invalid_mentions. Kept on the task, never added to the goal" }
@@ -1305,6 +1445,75 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
             }}),
         ),
         (
+            "/api/mcp/upstreams",
+            json!({ "get": {
+                "summary": "List Muqun's built-in MCP server status/tools/skills and external upstream MCP servers registered in Muqun's unified MCP Hub (sensitive headers/env masked). Requires a device token and mcp_hub_v1",
+                "responses": ok_response()
+            }}),
+        ),
+        (
+            "/api/mcp/upstreams/{id}",
+            json!({
+                "put": {
+                    "summary": "Create or update an external upstream MCP server in Muqun's unified MCP Hub. Requires a device token and mcp_hub_v1",
+                    "parameters": [path_param("id")],
+                    "responses": ok_response()
+                },
+                "delete": {
+                    "summary": "Remove an external upstream MCP server from Muqun's unified MCP Hub. Requires a device token and mcp_hub_v1",
+                    "parameters": [path_param("id")],
+                    "responses": ok_response()
+                }
+            }),
+        ),
+        (
+            "/api/mcp/upstreams/{id}/probe",
+            json!({ "post": {
+                "summary": "Connect to an upstream MCP server, refresh its cached tools/skills catalog, and return live health status. Requires a device token and mcp_hub_v1",
+                "parameters": [path_param("id")],
+                "responses": ok_response()
+            }}),
+        ),
+        (
+            "/api/mcp/upstreams/{id}/call",
+            json!({ "post": {
+                "summary": "Call a tool on an enabled upstream MCP server with ACL, timeout, size cap, and secret redaction enforcement. Requires a device token and mcp_hub_v1",
+                "parameters": [path_param("id")],
+                "requestBody": json_body(json!({
+                    "type": "object",
+                    "required": ["tool"],
+                    "properties": {
+                        "tool": { "type": "string", "description": "Name of the tool exposed by this upstream MCP server" },
+                        "arguments": { "type": "object", "description": "Optional JSON object of tool arguments (defaults to {})", "additionalProperties": true }
+                    }
+                })),
+                "responses": with_errors(json_ok("Tool call result", json!({
+                    "type": "object",
+                    "required": ["ok", "data"],
+                    "properties": {
+                        "ok": { "type": "boolean" },
+                        "data": {
+                            "type": "object",
+                            "required": ["upstream", "tool", "result", "redacted", "duration_ms"],
+                            "properties": {
+                                "upstream": { "type": "string" },
+                                "tool": { "type": "string" },
+                                "result": {},
+                                "redacted": { "type": "boolean" },
+                                "duration_ms": { "type": "integer" }
+                            }
+                        }
+                    }
+                })), &[
+                    ("400", "invalid_request, invalid_tool, invalid_arguments"),
+                    ("403", "upstream_disabled, scope_denied, tool_denied"),
+                    ("404", "upstream_not_found"),
+                    ("502", "upstream_call_failed"),
+                    ("504", "upstream_timeout"),
+                ])
+            }}),
+        ),
+        (
             "/api/pair/pending",
             json!({ "post": {
                 "summary": "Mint a pairing code on the owner's behalf for a device not in front of this computer: another gateway being linked (kind gateway). Requires the admin token or an app device; another gateway's token is refused (peer_forbidden). Requires the fleet_peers capability",
@@ -1423,21 +1632,172 @@ fn tasks_fleet_mcp_paths() -> Vec<(&'static str, Value)> {
         ),
         (
             "/api/fleet/settings",
-            json!({ "put": {
-                "summary": "The accept switch: whether linked gateways may open tasks here. Written to config.json (fleet.accept_delegations). Requires the fleet_peers capability and the admin token or an app device",
-                "requestBody": json_body(json!({
-                    "type": "object",
-                    "required": ["accept_delegations"],
-                    "properties": { "accept_delegations": { "type": "boolean" } }
-                })),
-                "responses": with_errors(json_ok("The switch as it now stands", json!({
-                    "type": "object",
-                    "required": ["accept_delegations"],
-                    "properties": { "accept_delegations": { "type": "boolean" } }
-                })), &[("400", "invalid_request")])
-            }}),
+            json!({
+                "get": {
+                    "summary": "Read the accept switch: whether linked gateways may open tasks here. Requires the fleet_peers capability and the admin token or an app device",
+                    "responses": json_ok("The switch as it currently stands", json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    }))
+                },
+                "put": {
+                    "summary": "The accept switch: whether linked gateways may open tasks here. Written to config.json (fleet.accept_delegations). Requires the fleet_peers capability and the admin token or an app device",
+                    "requestBody": json_body(json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    })),
+                    "responses": with_errors(json_ok("The switch as it now stands", json!({
+                        "type": "object",
+                        "required": ["accept_delegations"],
+                        "properties": { "accept_delegations": { "type": "boolean" } }
+                    })), &[("400", "invalid_request")])
+                }
+            }),
+        ),
+        (
+            "/api/system/update",
+            json!({
+                "get": {
+                    "summary": "Inspect gateway self-update preflight status, latest channel version, and live busy activity. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "parameters": [
+                        query_param("channel", "Optional release channel override: stable or preview")
+                    ],
+                    "responses": {
+                        "200": { "description": "Preflight and update availability", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": [
+                                "current_version",
+                                "latest_version",
+                                "update_available",
+                                "channel",
+                                "can_self_update",
+                                "can_restart",
+                                "blocker_reason",
+                                "release_url",
+                                "check_error",
+                                "active_tasks",
+                                "active_pty_sessions"
+                            ],
+                            "properties": {
+                                "current_version": { "type": "string" },
+                                "latest_version": { "type": ["string", "null"] },
+                                "update_available": { "type": "boolean" },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] },
+                                "can_self_update": { "type": "boolean" },
+                                "can_restart": { "type": "boolean" },
+                                "blocker_reason": { "type": ["string", "null"] },
+                                "release_url": { "type": ["string", "null"] },
+                                "check_error": { "type": ["string", "null"] },
+                                "active_tasks": { "type": "integer" },
+                                "active_pty_sessions": { "type": "integer" }
+                            }
+                        } } } },
+                        "400": json_error_response("invalid_channel", false),
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" }
+                    }
+                },
+                "post": {
+                    "summary": "Start a detached gateway self-update after verifying preflight and busy confirmation. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "requestBody": {
+                        "required": false,
+                        "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "properties": {
+                                "channel": { "type": "string", "enum": ["stable", "preview"] },
+                                "confirm_busy": { "type": "boolean" }
+                            }
+                        } } }
+                    },
+                    "responses": {
+                        "200": { "description": "Already up to date", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status", "current_version", "latest_version", "channel"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "up_to_date" },
+                                "current_version": { "type": "string" },
+                                "latest_version": { "type": ["string", "null"] },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] }
+                            }
+                        } } } },
+                        "202": { "description": "Detached self-update scheduled", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status", "current_version", "target_version", "channel"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "updating" },
+                                "current_version": { "type": "string" },
+                                "target_version": { "type": ["string", "null"] },
+                                "channel": { "type": "string", "enum": ["stable", "preview"] }
+                            }
+                        } } } },
+                        "400": json_error_response("invalid_channel or invalid_request", false),
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" },
+                        "409": json_error_response("preflight_failed, operation_in_progress, or busy (can_confirm indicates whether confirm_busy retries)", true)
+                    }
+                }
+            }),
+        ),
+        (
+            "/api/system/restart",
+            json!({
+                "post": {
+                    "summary": "Start a detached gateway restart after verifying lifecycle preflight and busy confirmation. Requires remote_gateway_update_v1 and the admin token or an app device",
+                    "requestBody": {
+                        "required": false,
+                        "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "properties": {
+                                "confirm_busy": { "type": "boolean" }
+                            }
+                        } } }
+                    },
+                    "responses": {
+                        "202": { "description": "Detached restart scheduled", "content": { "application/json": { "schema": {
+                            "type": "object",
+                            "required": ["accepted", "status"],
+                            "properties": {
+                                "accepted": { "type": "boolean" },
+                                "status": { "type": "string", "const": "restarting" }
+                            }
+                        } } } },
+                        "400": json_error_response("invalid_request", false),
+                        "401": { "description": "Missing or invalid authorization" },
+                        "403": { "description": "Invalid token or peer_forbidden" },
+                        "409": json_error_response("preflight_failed, operation_in_progress, or busy (can_confirm indicates whether confirm_busy retries)", true)
+                    }
+                }
+            }),
         ),
     ]
+}
+
+fn json_error_response(description: &str, include_busy_counts: bool) -> Value {
+    let mut properties = json!({
+        "error": { "type": "string" },
+        "message": { "type": "string" },
+        "can_confirm": { "type": "boolean" }
+    });
+    if include_busy_counts {
+        properties["active_tasks"] = json!({ "type": "integer" });
+        properties["active_pty_sessions"] = json!({ "type": "integer" });
+    }
+    json!({
+        "description": description,
+        "content": {
+            "application/json": {
+                "schema": {
+                    "type": "object",
+                    "required": ["error", "message", "can_confirm"],
+                    "properties": properties
+                }
+            }
+        }
+    })
 }
 
 /// `responses` plus the named error statuses.
@@ -1476,61 +1836,11 @@ fn audio_asset_endpoint() -> Value {
     })
 }
 
-fn task_steps_schema() -> Value {
+fn pane_agents_removed_responses() -> Value {
     json!({
-        "type": "array",
-        "description": "What happened, in order: worktree, workspace, agent, prompt, and rollback if one was needed. Present on success and on a partial run alike, so a client never has to guess how far a request got.",
-        "items": {
-            "type": "object",
-            "required": ["step", "status"],
-            "properties": {
-                "step": { "type": "string", "enum": ["worktree", "workspace", "agent", "prompt", "rollback"] },
-                "status": { "type": "string", "enum": ["ok", "skipped", "failed", "rolled_back"] },
-                "detail": { "type": "object" },
-                "reason": { "type": "string" },
-                "error": object_schema(&[("code", "string"), ("message", "string")], &["code", "message"])
-            }
-        }
+        "501": { "description": "feature_unsupported: agents are no longer started or driven in terminal panes" },
+        "401": { "description": "Missing or invalid device token" }
     })
-}
-
-fn task_result_schema() -> Value {
-    json!({
-        "type": "object",
-        "required": ["workspace_id", "pane_id", "agent", "agent_started", "prompt_submitted", "steps"],
-        "properties": {
-            "workspace_id": { "type": "string" },
-            "pane_id": { "type": "string", "description": "Where the agent runs; also the target for the agent endpoints" },
-            "worktree_path": { "type": ["string", "null"], "description": "Absent when no branch_name was given" },
-            "branch": { "type": ["string", "null"] },
-            "agent": { "type": "string" },
-            "reused_worktree": { "type": "boolean", "description": "True when the branch already had a checkout, which is what makes a retry safe" },
-            "agent_started": { "type": "boolean" },
-            "agent_instance_id": { "type": ["string", "null"], "description": "Opaque identity of the ready agent conversation. Never correlate assignment history by pane id alone." },
-            "prompt_submitted": { "type": "boolean" },
-            "steps": task_steps_schema()
-        }
-    })
-}
-
-fn task_responses() -> Value {
-    let mut responses = ok_response();
-    responses["200"] = json!({
-        "description": "Every step succeeded",
-        "content": { "application/json": { "schema": task_result_schema() } }
-    });
-    responses["207"] = json!({
-        "description": "Somewhere to work was created, but a later step failed -- the agent did not come up, or the prompt did not land. The body is the same shape as a 200; the failed step names what went wrong. Nothing is rolled back here: the checkout and pane are usable.",
-        "content": { "application/json": { "schema": task_result_schema() } }
-    });
-    responses["400"] = json!({
-        "description": "Unknown agent kind, malformed branch name, repo_path that is not a git checkout, or Herdr refusing the request. Nothing was created; a worktree this request made and could not attach a workspace to is removed again."
-    });
-    responses["403"] =
-        json!({ "description": "repo_path is not inside a workspace this session has open" });
-    responses["404"] = json!({ "description": "Unknown session" });
-    responses["502"] = json!({ "description": "Herdr is unavailable, or answered without the fields its schema promises" });
-    responses
 }
 
 fn agents_catalog_responses() -> Value {
@@ -1601,7 +1911,7 @@ fn capabilities_discovery_responses() -> Value {
                             "required": ["supported", "activeBackend", "availableBackends", "features"],
                             "properties": {
                                 "supported": { "type": "boolean", "description": "Whether any terminal multiplexer is available" },
-                                "activeBackend": { "type": ["string", "null"], "description": "Currently active multiplexer backend (tmux, herdr, conpty)" },
+                                "activeBackend": { "type": ["string", "null"], "description": "Currently active terminal backend (herdr-core)" },
                                 "availableBackends": { "type": "array", "items": { "type": "string" } },
                                 "backends": { "type": "array", "items": {
                                     "type": "object",
@@ -2058,7 +2368,7 @@ fn part_schema() -> Value {
                 "items": object_schema(&[("text", "string"), ("done", "boolean")], &["text", "done"])
             },
             "text": { "type": "string", "description": "status and prompt: the line's content" },
-            "attachments": { "type": "array", "items": { "type": "string" }, "description": "prompt: optional verified image data URIs, declared by codex_transcript_images_v1; 2 MiB per decoded image and 8 MiB encoded total per response. Exact producer conversation binding is required. Text and ranges stay unchanged." },
+            "attachments": { "type": "array", "items": { "type": "string" }, "description": "prompt: optional image data URIs; none are attached now that panes run no gateway-driven agents." },
             "spinner": { "type": "boolean", "description": "status: the line is one of the agent's animated frames" },
             "approval_id": { "type": "string", "description": "approval: what POST .../approval answers. Only a source that reports approval state can raise one; a pane read through a marker dictionary carries its menu on the approvals endpoint instead" },
             "prompt": { "type": "string", "description": "approval: the question, written by the gateway from the protocol's own action name and never quoted out of a terminal" },
@@ -2567,10 +2877,15 @@ mod history_contract_tests {
             ("/api/peers", "post"),
             ("/api/peers/{id}", "patch"),
             ("/api/peers/{id}", "delete"),
+            ("/api/fleet/settings", "get"),
             ("/api/fleet/settings", "put"),
+            ("/api/system/update", "get"),
+            ("/api/system/update", "post"),
+            ("/api/system/restart", "post"),
         ] {
             assert!(spec["paths"][path][method].is_object(), "{method} {path}");
         }
+        assert!(crate::API_CAPABILITIES.contains(&"remote_gateway_update_v1"));
         assert_eq!(
             spec["paths"]["/api/mcp/tokens/{id}"]["delete"]["responses"]["204"]["description"],
             "Revoked; /mcp refuses the token from the next call"

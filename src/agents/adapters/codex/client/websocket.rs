@@ -828,9 +828,7 @@ pub(crate) mod tests {
     ) -> CodexDriver {
         let mut driver = CodexDriver::new(fixture.client.clone());
         driver.restore_native_sessions(Some(registry));
-        driver.observe_terminals(Some(crate::agents::terminal_runtime::TerminalRuntime::new(
-            &[],
-        )));
+        driver.observe_runtime();
         driver
     }
 
@@ -2055,8 +2053,6 @@ pub(crate) mod tests {
         .await;
             let registry = native_registry(&fixture);
             registry.record(&fixture._home.0, ID).await.unwrap();
-            let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-            herdr.set_agents(json!([{"pane_id":"w1:p1","terminal_id":"fixture-terminal","agent":"codex","agent_status":"idle","shell_pid":42,"agent_session":{"kind":"id","agent":"codex","value":ID}}]));
             // Hold Attached until a later preparation barrier is observed.
             // This forces the problematic scheduler order without sleeps:
             // resume already returned, but no mirror publication happened yet.
@@ -2085,9 +2081,7 @@ pub(crate) mod tests {
                 fixture.client.clone(),
                 consumer,
                 tx,
-                Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[
-                    herdr.session(),
-                ])),
+                true,
                 Some(registry),
             ));
             if mode != "cold" {
@@ -2102,7 +2096,7 @@ pub(crate) mod tests {
                     .runtime
                     .unwrap()
                     .source,
-                RuntimeSource::Terminal
+                RuntimeSource::Unobserved
             );
             assert!(!fixture.client.is_subscribed(ID));
             let asid = AgentSessionId(ID.into());
@@ -2236,7 +2230,7 @@ pub(crate) mod tests {
             fixture.client.clone(),
             std::mem::replace(&mut fixture.events, events::channel(1).1),
             tx,
-            Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[])),
+            true,
             Some(registry),
         );
         manager.view_session(ID, 1).await.unwrap();
@@ -2483,47 +2477,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn a_joined_shared_thread_keeps_native_control_and_links_its_herdr_pane() {
-        const HELD: &str = "00000000-0000-4000-8000-000000000041";
-        const OTHER: &str = "00000000-0000-4000-8000-000000000042";
-        let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-        herdr.set_agents(json!([{"pane_id":"w1:p1","terminal_id":"fixture-terminal","agent":"codex","agent_status":"idle","agent_session":{"kind":"id","agent":"codex","value":HELD}}]));
-        let fixture = Fixture::new(|request| {
-            let id = request["params"]["threadId"].as_str().unwrap_or(HELD);
-            let thread = json!({"id":id,"historyMode":"paginated","status":{"type":"idle"}});
-            match request["method"].as_str().unwrap() {
-                "thread/read" | "thread/resume" => json!({"thread":thread}),
-                "thread/items/list" | "thread/turns/list" => json!({"data":[],"nextCursor":null}),
-                other => panic!("unexpected RPC {other}"),
-            }
-        })
-        .await;
-        let mut driver = CodexDriver::new(fixture.client.clone());
-        driver.observe_terminals(Some(crate::agents::terminal_runtime::TerminalRuntime::new(
-            &[herdr.session()],
-        )));
-        for (id, linked_pane) in [(HELD, Some("w1:p1")), (OTHER, None)] {
-            driver.get_timeline(id, 10).await.unwrap();
-            assert!(fixture.client.is_subscribed(id));
-            for fresh in [true, false] {
-                let runtime = driver.runtime(id, fresh).await.unwrap();
-                assert_eq!(
-                    runtime.interaction,
-                    crate::agents::domain::RuntimeInteraction::Native
-                );
-                assert_eq!(runtime.source, RuntimeSource::Native);
-                assert_eq!(
-                    runtime.terminal.as_ref().map(|t| t.pane_id.as_str()),
-                    linked_pane
-                );
-            }
-            // The event pump reads the cache the fresh read above filled.
-            let cached = driver.cached_runtime(id).await.unwrap();
-            assert_eq!(cached.terminal.is_some(), linked_pane.is_some());
-        }
-    }
-
-    #[tokio::test]
     async fn shared_rejoin_initial_status_replaces_unknown_and_completion_wins() {
         use crate::agents::domain::{AgentDomainEvent, AgentSessionId, AgentSessionStatus};
         use crate::agents::manager::AgentManager;
@@ -2538,7 +2491,6 @@ pub(crate) mod tests {
             fixture.client.clone(),
             std::mem::replace(&mut fixture.events, events::channel(1).1),
             tx,
-            Some(crate::agents::terminal_runtime::TerminalRuntime::new(&[])),
         );
         assert_eq!(
             manager.sessions().get_session("live").await.unwrap().status,
@@ -2582,82 +2534,6 @@ pub(crate) mod tests {
     }
 
     #[tokio::test]
-    async fn shared_terminal_start_keeps_context_in_thread_and_returns_exact_remote_resume() {
-        let fixture = Fixture::new(|request| {
-            if request["method"] == "thread/name/set" {
-                assert_eq!(request["params"]["threadId"], "00000000-0000-4000-8000-000000000001");
-                assert_eq!(request["params"]["name"], "Synthetic task title");
-                return json!({});
-            }
-            assert_eq!(request["method"], "thread/start");
-            assert_eq!(request["params"]["developerInstructions"], "Synthetic owner instructions. Synthetic task completion rule.");
-            assert_eq!(request["params"]["config"]["mcp_servers.muqun.http_headers_helper"], "fixture-helper --task-id synthetic-task");
-            assert_eq!(request["params"]["cwd"], "/synthetic/project");
-            json!({"thread":{"id":"00000000-0000-4000-8000-000000000001","historyMode":"paginated","status":{"type":"idle"}}})
-        }).await;
-        let registry = native_registry(&fixture);
-        let driver = recovering_driver(&fixture, registry.clone());
-        let arguments = ["-c", "projects={ '/synthetic/project' = { trust_level = 'trusted' } }", "-c", "developer_instructions='Synthetic owner instructions. Synthetic task completion rule.'", "-c", "mcp_servers.muqun.http_headers_helper='fixture-helper --task-id synthetic-task'"]
-            .into_iter().map(str::to_owned).collect::<Vec<_>>();
-        let prepared = driver
-            .prepare_terminal_launch("/synthetic/project", "Synthetic task title", &arguments)
-            .await
-            .unwrap();
-        assert_eq!(
-            prepared.arguments,
-            [
-                "--remote".to_owned(),
-                format!(
-                    "unix://{}",
-                    std::fs::read_link(
-                        fixture
-                            ._home
-                            .0
-                            .join("app-server-control/app-server-control.sock")
-                    )
-                    .unwrap()
-                    .display()
-                ),
-                "resume".into(),
-                prepared.session.asid.0.clone()
-            ]
-        );
-        assert!(fixture.client.is_subscribed(&prepared.session.asid.0));
-        assert!(!registry
-            .contains(&fixture._home.0, &prepared.session.asid.0)
-            .await
-            .unwrap());
-        assert_eq!(prepared.session.title, "Synthetic task title");
-        let methods: Vec<String> = locked(&fixture.requests)
-            .iter()
-            .filter_map(|request| request["method"].as_str())
-            .filter(|method| method.starts_with("thread/") || method.starts_with("turn/"))
-            .map(str::to_owned)
-            .collect();
-        assert_eq!(methods, ["thread/start", "thread/name/set"]);
-        assert!(!locked(&fixture.requests)
-            .iter()
-            .any(|r| r["method"] == "turn/start"));
-        assert!(matches!(
-            driver
-                .prepare_terminal_launch(
-                    "/synthetic/project",
-                    "Synthetic task title",
-                    &["--no-daemon".into()]
-                )
-                .await,
-            Err(AgentError::Unsupported(_))
-        ));
-        assert_eq!(
-            locked(&fixture.requests)
-                .iter()
-                .filter(|r| r["method"] == "thread/start")
-                .count(),
-            1
-        );
-    }
-
-    #[tokio::test]
     async fn shared_terminal_does_not_attach_before_persistence_ack_or_retry_a_disconnect() {
         let gate = Arc::new(tokio::sync::Notify::new());
         let fixture = Fixture::with_deferred(
@@ -2696,185 +2572,6 @@ pub(crate) mod tests {
                 .count(),
             1
         );
-    }
-
-    #[tokio::test]
-    async fn shared_task_launcher_submits_once_and_stops_after_cancellation_or_uncertain_creation()
-    {
-        use crate::agents::manager::AgentManager;
-        use crate::agents::session_routes::{
-            start_agent_in_place, type_agent_prompt, PlacedAgent, PromptDelivery, SpawnPlace,
-            TaskLaunch,
-        };
-        use crate::tasks::domain::Task;
-        for (cancelled, invalid_response, invalid_task, invalid_persistence) in [
-            (false, false, false, false),
-            (true, false, false, false),
-            (false, true, false, false),
-            (false, false, true, false),
-            (false, false, false, true),
-        ] {
-            let task_id = if invalid_task {
-                crate::tasks::domain::TaskId("invalid".into())
-            } else {
-                crate::tasks::domain::TaskId::new()
-            };
-            let expected_task_id = task_id.0.clone();
-            let mut fixture = Fixture::new(move |request| {
-                if request["method"] == "thread/name/set" {
-                    assert_eq!(request["params"]["threadId"], "00000000-0000-4000-8000-000000000001");
-                    assert_eq!(request["params"]["name"], "Named task");
-                    return if invalid_persistence { Value::Null } else { json!({}) };
-                }
-                assert_eq!(request["method"], "thread/start");
-                let helper = request["params"]["config"]["mcp_servers.muqun.http_headers_helper"].as_str().unwrap();
-                assert!(helper.ends_with(&format!("--task-id '{expected_task_id}'")));
-                assert!(!helper.contains("--pid"));
-                assert!(!helper.contains("synthetic-admin"));
-                assert!(request["params"]["developerInstructions"].as_str().unwrap().contains("Synthetic owner instructions."));
-                assert!(request["params"].get("input").is_none());
-                if invalid_response { return json!({"thread":{"id":"invalid-returned-id","status":{"type":"idle"}}}); }
-                json!({"thread":{"id":"00000000-0000-4000-8000-000000000001","historyMode":"paginated","status":{"type":"idle"}}})
-            }).await;
-            let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-            let mut state = crate::test_support::test_state("synthetic-admin", vec![]);
-            state.config.sessions = vec![herdr.session()];
-            state.config.mcp.inject_into_agents = true;
-            let cwd = dirs::home_dir().unwrap().join(format!(
-                ".muqun-shared-start-test-{}",
-                uuid::Uuid::new_v4().simple()
-            ));
-            std::fs::create_dir(&cwd).unwrap();
-            let _cwd = TestDirectory(cwd.clone());
-            state.config.agent_launch_args.insert(
-                "codex".into(),
-                vec![
-                    "-c".into(),
-                    format!(
-                        "projects={}",
-                        toml::Value::try_from(
-                            json!({cwd.to_str().unwrap(): {"trust_level":"trusted"}})
-                        )
-                        .unwrap()
-                    ),
-                    "-c".into(),
-                    "developer_instructions=\"Synthetic owner instructions.\"".into(),
-                ],
-            );
-            let task: Task = serde_json::from_value(json!({
-                "id":task_id.0, "kind":"delegation", "goal":"synthetic goal", "label":"Named task", "cwd":cwd,
-                "binding":{"kind":"pane","session_id":"default","pane_id":"w1:p1","tab_id":"w1:t1","agent_id":"codex"},
-                "state":if cancelled {"cancelled"} else {"dispatching"},
-                "created_by":{"kind":"assistant","id":"synthetic"}, "created_ms":1,"updated_ms":1,"seq":1,"origin":"mcp"
-            })).unwrap();
-            state.tasks.insert_for_test(&task).await;
-            let (tx, _) = tokio::sync::broadcast::channel(64);
-            let manager = AgentManager::connect_codex(
-                fixture.client.clone(),
-                std::mem::replace(&mut fixture.events, events::channel(1).1),
-                tx,
-            );
-            state.agent_runtime.attach_for_test(Arc::new(manager)).await;
-            let placed = PlacedAgent {
-                place: SpawnPlace {
-                    pane_id: "w1:p1".into(),
-                    tab_id: Some("w1:t1".into()),
-                    cwd: Some(cwd.clone()),
-                    env_applied: true,
-                },
-                payload: json!({"agent_started":false,"prompt_submitted":false}),
-                steps: crate::agents::tasks::StepLog::new(),
-            };
-            let (mut launch, to_type) = start_agent_in_place(
-                &state,
-                &herdr.session(),
-                "codex",
-                cwd.to_str(),
-                placed,
-                Some("synthetic goal"),
-                Some(TaskLaunch {
-                    task_id: &task.id.0,
-                    out_of_band: true,
-                    model_args: &[],
-                    fleet: None,
-                }),
-            )
-            .await;
-            if let Some(started) = to_type {
-                assert!(!cancelled && !invalid_response && !invalid_task && !invalid_persistence);
-                type_agent_prompt(
-                    &herdr.session(),
-                    &started,
-                    Some("synthetic goal"),
-                    &mut launch,
-                )
-                .await;
-            }
-            assert!(!launch.steps.value().to_string().contains("synthetic-admin"));
-            let calls = herdr.calls.lock().unwrap();
-            assert!(!serde_json::to_string(&*calls)
-                .unwrap()
-                .contains("synthetic-admin"));
-            let starts: Vec<_> = calls
-                .iter()
-                .filter(|r| r["method"] == "agent.start")
-                .collect();
-            assert_eq!(
-                starts.len(),
-                usize::from(
-                    !cancelled && !invalid_response && !invalid_task && !invalid_persistence
-                )
-            );
-            if cancelled || invalid_response || invalid_task || invalid_persistence {
-                assert_eq!(launch.prompt_delivery, PromptDelivery::NotAttempted);
-                assert_eq!(launch.payload["prompt_submitted"], false);
-            } else {
-                assert_eq!(launch.prompt_delivery, PromptDelivery::Attempted);
-                assert_eq!(
-                    starts[0]["params"]["args"],
-                    json!([
-                        "--remote",
-                        format!(
-                            "unix://{}",
-                            std::fs::read_link(
-                                fixture
-                                    ._home
-                                    .0
-                                    .join("app-server-control/app-server-control.sock")
-                            )
-                            .unwrap()
-                            .display()
-                        ),
-                        "resume",
-                        "00000000-0000-4000-8000-000000000001"
-                    ])
-                );
-                assert_eq!(launch.payload["prompt_submitted"], true);
-            }
-            let prompts: Vec<_> = calls
-                .iter()
-                .filter(|r| r["method"] == "agent.prompt")
-                .collect();
-            assert_eq!(
-                prompts.len(),
-                usize::from(
-                    !cancelled && !invalid_response && !invalid_task && !invalid_persistence
-                )
-            );
-            if let Some(prompt) = prompts.first() {
-                assert_eq!(prompt["params"]["text"], "synthetic goal");
-            }
-            assert!(!calls
-                .iter()
-                .any(|r| r["method"] == "pane.send_text" || r["method"] == "pane.focus"));
-            assert_eq!(
-                locked(&fixture.requests)
-                    .iter()
-                    .filter(|r| r["method"] == "thread/start")
-                    .count(),
-                usize::from(!invalid_task)
-            );
-        }
     }
 
     #[tokio::test]

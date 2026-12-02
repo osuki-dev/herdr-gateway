@@ -18,11 +18,11 @@ use crate::agents::adapters::deepseek::stream::{
     DeepseekInteractions, DeepseekStreamEvent, DeepseekStreamListener, EventsFrame,
     PendingApproval, PendingQuestion,
 };
-use crate::agents::adapters::deepseek::{mapper, DeepseekDriver};
+use crate::agents::adapters::deepseek::{child_usage, mapper, DeepseekDriver};
 use crate::agents::adapters::memory_mirror::{MemoryMirror, SessionPatch, ToolPatch};
 use crate::agents::domain::{
     reasoning_item_id, text_item_id, AgentDomainEvent, AgentErrorInfo, AgentPart, AgentSessionId,
-    AgentSessionStatus, CompactionStatus, SessionQuery, TimelineItem, ToolCallStatus,
+    AgentSessionStatus, CompactionStatus, SessionQuery, TimelineItem, TokensUsage, ToolCallStatus,
 };
 use crate::agents::ports::agent::AgentPort;
 use crate::agents::ports::mirror::SessionMirrorPort;
@@ -46,6 +46,9 @@ struct ActiveAttempt {
     row_ids: Vec<String>,
 }
 
+/// One model call's usage, with the `(turn, step)` that names the call.
+type CallUsage = ((u64, u64), TokensUsage);
+
 pub(crate) struct DeepseekEventContext {
     pub driver: Arc<DeepseekDriver>,
     pub mirror: Arc<MemoryMirror>,
@@ -55,6 +58,10 @@ pub(crate) struct DeepseekEventContext {
     attempts: Mutex<HashMap<String, ActiveAttempt>>,
     /// `(session id, call id)` -> the message id the call's card lives under.
     tool_owners: Mutex<HashMap<(String, String), String>>,
+    /// Per session, the last model call's usage with its `(turn, step)`:
+    /// the harness's own total (`tokenUsage`) adds each call once, a later
+    /// sample of the same call replacing the earlier one.
+    step_usage: Mutex<HashMap<String, CallUsage>>,
 }
 
 impl DeepseekEventContext {
@@ -92,6 +99,7 @@ impl DeepseekEventContext {
             interactions,
             attempts: Mutex::new(HashMap::new()),
             tool_owners: Mutex::new(HashMap::new()),
+            step_usage: Mutex::new(HashMap::new()),
         }
     }
 
@@ -285,6 +293,7 @@ async fn seed_followed_sessions(ctx: &DeepseekEventContext) {
     };
     for summary in summaries.iter().filter(|s| summary_is_live(s)) {
         if let Some(mut info) = mapper::map_session(summary) {
+            child_usage::roll_up(&summaries, std::slice::from_mut(&mut info)).await;
             let asid = info.asid.clone();
             let seq = ctx.mirror.update_session(info.clone()).await;
             ctx.mirror.overlay_read_markers(&mut info).await;
@@ -510,7 +519,11 @@ async fn handle_snapshot(asid: &AgentSessionId, frame: &Value, ctx: &DeepseekEve
     if projections.pointer("/values/inbox").is_some() {
         ctx.inbox_projection(asid, &projections).await;
     }
+    // The snapshot's total already holds every call so far.
+    ctx.step_usage.lock().await.remove(&asid.0);
     if let Some(mut info) = mapper::map_snapshot_session(&asid.0, &header, &projections) {
+        // The header lists no children: the shares last read stand for them.
+        child_usage::roll_up(&[], std::slice::from_mut(&mut info)).await;
         let seq = ctx.mirror.update_session(info.clone()).await;
         ctx.mirror.overlay_read_markers(&mut info).await;
         ctx.emit(AgentDomainEvent::SessionUpdated {
@@ -545,6 +558,49 @@ async fn handle_snapshot(asid: &AgentSessionId, frame: &Value, ctx: &DeepseekEve
     }
 }
 
+fn turn_step(data: &Value) -> Option<(u64, u64)> {
+    Some((data.get("turn")?.as_u64()?, data.get("step")?.as_u64()?))
+}
+
+/// One model call's usage into the session's cumulative total.
+async fn add_call_usage(
+    asid: &AgentSessionId,
+    data: &Value,
+    sample: TokensUsage,
+    ctx: &DeepseekEventContext,
+) {
+    let step = turn_step(data);
+    let previous = {
+        let mut steps = ctx.step_usage.lock().await;
+        let previous = steps
+            .get(&asid.0)
+            .filter(|(last, _)| Some(*last) == step)
+            .map(|(_, usage)| usage.clone());
+        match step {
+            Some(step) => steps.insert(asid.0.clone(), (step, sample.clone())),
+            None => steps.remove(&asid.0),
+        };
+        previous
+    };
+    if previous.as_ref() == Some(&sample) {
+        return;
+    }
+    let total = ctx
+        .mirror
+        .session_info(asid)
+        .await
+        .and_then(|info| info.tokens)
+        .unwrap_or_default()
+        .moved_on(&previous.unwrap_or_default(), &sample);
+    if let Some((seq, info)) = ctx.mirror.update_usage(asid, None, Some(total)).await {
+        ctx.emit(AgentDomainEvent::SessionUpdated {
+            asid: asid.clone(),
+            info: Box::new(info),
+            seq,
+        });
+    }
+}
+
 /// One durable `SessionWireEvent`.
 async fn handle_session_event(asid: &AgentSessionId, event: &Value, ctx: &DeepseekEventContext) {
     let event_type = event.get("type").and_then(Value::as_str).unwrap_or("");
@@ -566,14 +622,18 @@ async fn handle_session_event(asid: &AgentSessionId, event: &Value, ctx: &Deepse
             // The committed message replaces the rows its attempt streamed.
             ctx.finish_attempt(asid).await;
             ctx.upsert_items(asid, mapper::map_record(event)).await;
-            if let Some(tokens) = data.get("usage").and_then(mapper::map_usage) {
-                if let Some((seq, info)) = ctx.mirror.update_usage(asid, None, Some(tokens)).await {
-                    ctx.emit(AgentDomainEvent::SessionUpdated {
-                        asid: asid.clone(),
-                        info: Box::new(info),
-                        seq,
-                    });
-                }
+            if let Some(sample) = data.get("usage").and_then(mapper::map_usage) {
+                add_call_usage(asid, &data, sample, ctx).await;
+            }
+        }
+        "llm/retry-started" => {
+            // A retried call is spent again: its next sample adds.
+            let mut steps = ctx.step_usage.lock().await;
+            if steps
+                .get(&asid.0)
+                .is_some_and(|(step, _)| Some(*step) == turn_step(&data))
+            {
+                steps.remove(&asid.0);
             }
         }
         "tool/call" => {
@@ -907,19 +967,9 @@ async fn apply_stream_chunk(asid: &AgentSessionId, chunk: &Value, ctx: &Deepseek
                 _ => None,
             }
         }
-        Some("usage") => {
-            if let Some(tokens) = chunk.get("usage").and_then(mapper::map_usage) {
-                if let Some((seq, info)) = ctx.mirror.update_usage(asid, None, Some(tokens)).await {
-                    ctx.emit(AgentDomainEvent::SessionUpdated {
-                        asid: asid.clone(),
-                        info: Box::new(info),
-                        seq,
-                    });
-                }
-            }
-            None
-        }
-        // `block-start` and `finish` create no row.
+        // A streamed `usage` is one call's, not the session's; the call's
+        // committed message adds it (`add_call_usage`). `block-start` and
+        // `finish` create no row.
         _ => None,
     };
     if let Some(row_id) = row_id {
@@ -953,6 +1003,41 @@ mod tests {
             serde_json::to_value(rx.recv().await.unwrap()).unwrap(),
             json!({"type":"agent.resync","asid":"session","reason":"agent_catalog_changed"})
         );
+    }
+
+    /// Each model call reports its own usage; the session total adds every
+    /// call once (a second sample of a call replaces the first) instead of
+    /// becoming the last call's figure.
+    #[tokio::test]
+    async fn the_session_total_adds_each_model_call_once() {
+        let (ctx, _rx) = ctx();
+        let asid = AgentSessionId("ses_1".into());
+        let mut info = mapper::map_session(&json!({"sessionId": "ses_1"})).unwrap();
+        info.tokens = Some(TokensUsage {
+            input: 1000,
+            output: 100,
+            ..TokensUsage::default()
+        });
+        ctx.mirror.update_session(info).await;
+        let call = |step: u64, output: u64| {
+            event(
+                "assistant/message",
+                10 + step,
+                json!({"turn": 3, "step": step, "message": {"id": format!("m{step}"), "role": "assistant", "content": []},
+                       "stream": [], "usage": {"inputTokens": 10, "outputTokens": output}}),
+            )
+        };
+        for frame in [call(1, 5), call(1, 5), call(2, 7)] {
+            follow(&ctx, "ses_1", frame).await;
+        }
+        let tokens = ctx
+            .mirror
+            .session_info(&asid)
+            .await
+            .unwrap()
+            .tokens
+            .unwrap();
+        assert_eq!((tokens.input, tokens.output), (1020, 112));
     }
 
     #[tokio::test]

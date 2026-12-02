@@ -16,6 +16,18 @@ const SERVICE_LOGS: &str =
 #[cfg(not(target_os = "macos"))]
 const SERVICE_LOGS: &str = "the service journal (`journalctl --user -u dev.osuki.muqun-gateway`)";
 
+/// The gateway is up: its process holds the state lock and serves HTTP on the
+/// loopback address that same process published. No credential is involved.
+pub(crate) fn gateway_ready(expected_pid: Option<u32>) -> anyhow::Result<bool> {
+    let Some(pid) = running_pid()? else {
+        return Ok(false);
+    };
+    if expected_pid.is_some_and(|expected| expected != pid) {
+        return Ok(false);
+    }
+    Ok(super::local_client::is_serving(&state_dir()?, pid))
+}
+
 pub(crate) fn running_pid() -> anyhow::Result<Option<u32>> {
     let state = state_dir()?;
     settled_owner(
@@ -114,6 +126,29 @@ pub(crate) fn control(action: Action, verbose: bool) -> anyhow::Result<()> {
         println!("config: {}", config_dir()?.join(CONFIG_FILE).display());
     }
     Ok(())
+}
+
+/// Verify that restarting the gateway via a detached `restart` CLI subprocess
+/// is supported and safe right now, without stopping or starting anything.
+#[cfg(unix)]
+pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
+    let controller = Controller::acquire(Action::Restart)?;
+    anyhow::ensure!(
+        controller.was_running,
+        "gateway is not running with an active lifecycle lock; restart it manually"
+    );
+    let exe = controller.exe().to_path_buf();
+    anyhow::ensure!(
+        exe.is_file(),
+        "gateway executable {} does not exist",
+        exe.display()
+    );
+    Ok(exe)
+}
+
+#[cfg(not(unix))]
+pub(crate) fn preflight_restart() -> anyhow::Result<std::path::PathBuf> {
+    anyhow::bail!("gateway lifecycle restart is supported on macOS and Linux only")
 }
 
 enum Owner {
@@ -245,10 +280,7 @@ impl Controller {
             })
             .context("gateway did not stop; no replacement was started")?;
         } else {
-            wait_for(Duration::from_secs(15), || {
-                Ok(running_pid()?.is_some() && crate::fetch_pending_pairing().is_ok())
-            })
-            .with_context(|| {
+            wait_for(Duration::from_secs(15), || gateway_ready(None)).with_context(|| {
                 let cause = startup_failure_cause()
                     .map(|cause| format!(": {cause}"))
                     .unwrap_or_default();
@@ -397,5 +429,11 @@ mod tests {
         assert_eq!(probes, 1);
         drop(held);
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn preflight_restart_rejects_unconfigured_test_environment() {
+        let err = preflight_restart().unwrap_err();
+        assert!(!err.to_string().is_empty());
     }
 }

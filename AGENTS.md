@@ -6,12 +6,18 @@ pull request. Run `cargo fmt --all -- --check`, `cargo clippy --all-targets
 -- -D warnings`, and `cargo test --locked`; report the actual results.
 Do not open a ready PR with failed or missing checks.
 
-Agent startup and prompt-delivery changes also require a real paired App check against
-an isolated Herdr session, not just mocked protocol replies. Verify readiness before
-submission, an actual response, follow-up delivery, and preservation of the original
-terminal focus. On the development Mac, run `proxy_on` in a new terminal before starting
-AI agents. Ask before answering trust/approval prompts; never use the main Herdr session
-for experiments or automatically retry an ambiguous prompt submission.
+Agent startup, prompt-delivery and terminal changes also require a real paired App
+check, not just mocked protocol replies. For agent sessions (ACP and the native
+adapters), use a throwaway session in a scratch directory: verify the agent is ready
+before the first prompt is submitted, an actual response, and delivery of a follow-up.
+For terminals, use kept terminals on a gateway running from an isolated config and state
+directory, so its herdr-core server and socket are its own: verify a terminal opens and
+answers input, survives a reconnect (and a gateway restart where the change touches
+it), and that typing never moves focus or resizes another viewer's terminal. On the
+development Mac, run `proxy_on` in a new terminal before starting AI agents. Ask before
+answering trust/approval prompts; never experiment on the user's main gateway, its
+herdr-core server or its sessions, and never automatically retry an ambiguous prompt
+submission.
 
 ## Releases
 
@@ -27,7 +33,7 @@ for experiments or automatically retry an ambiguous prompt submission.
   or pushing a tag requires a user request to release; a feature request does
   not authorize publishing a version.
 - Every GitHub Release must have human-written release notes covering changes,
-  fixes, supported Herdr versions, App compatibility, and any required restart
+  fixes, the bundled herdr-core version, App compatibility, and any required restart
   or migration steps. Commit `release-notes/vX.Y.Z.md` before tagging. Binary
   attachments and generated commit lists do not replace release notes.
 - `.github/workflows/release.yml` creates the release once and attaches the
@@ -35,4 +41,4 @@ for experiments or automatically retry an ambiguous prompt submission.
   expected binary are present after publishing.
 - Add new App-facing features behind explicit capability declarations. Older
   Apps must continue to use existing endpoints, and newer Apps must be able to
-  explain when a Gateway or Herdr upgrade is required for an optional feature.
+  explain when a Gateway upgrade is required for an optional feature.

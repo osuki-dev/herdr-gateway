@@ -411,8 +411,10 @@ impl PiChild {
             let shared = shared.clone();
             let alive = alive.clone();
             let kill = kill.clone();
+            let recorded = crate::platform::helpers::Recorded::new(child.id());
             tokio::spawn(async move {
                 let status = wait_owned_child(&mut child, &kill).await;
+                drop(recorded);
                 alive.store(false, Ordering::SeqCst);
                 tracing::debug!(?pid, ?status, "pi exited");
                 let _ = tokio::time::timeout(DRAIN_GRACE, reader).await;

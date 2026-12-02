@@ -1,4 +1,5 @@
 use std::collections::{HashMap, HashSet};
+use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::Duration;
 
@@ -156,6 +157,13 @@ const CATALOG_CACHE_TTL: Duration = Duration::from_secs(30);
 /// One directory's catalog and when it was built.
 type CachedCatalog = (std::time::Instant, AgentCatalog);
 
+#[derive(Clone, Debug)]
+struct ObservedOpencodeRateLimit {
+    observed_at_ms: u64,
+    resets_at_ms: Option<u64>,
+    reason: String,
+}
+
 pub struct OpencodeDriver {
     client: Arc<OpencodeClient>,
     /// Sessions whose ruleset already carries the uploads allowance. The work
@@ -168,6 +176,16 @@ pub struct OpencodeDriver {
     catalog_cache: Mutex<HashMap<String, CachedCatalog>>,
     /// Where `load_earlier_timeline` stands per session.
     earlier: Mutex<HashMap<String, EarlierCursor>>,
+    /// Remembered session directories so `get_vcs_diff` avoids an extra
+    /// `GET /api/session/{id}` roundtrip when the session was already loaded.
+    session_dirs: Mutex<HashMap<String, String>>,
+    /// Latest context usage observed from `get_timeline` messages so opening a
+    /// session populates `info.context_usage` without an extra `/context` read.
+    context_usage: Mutex<HashMap<String, crate::agents::domain::SessionContextUsage>>,
+    rate_limit: Mutex<Option<ObservedOpencodeRateLimit>>,
+    limits_epoch: AtomicU64,
+    #[cfg(test)]
+    limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
 }
 
 /// The newest messages of a session delivered so far. OpenCode's message
@@ -201,7 +219,149 @@ impl OpencodeDriver {
             primed: Mutex::new(HashSet::new()),
             catalog_cache: Mutex::new(HashMap::new()),
             earlier: Mutex::new(HashMap::new()),
+            session_dirs: Mutex::new(HashMap::new()),
+            context_usage: Mutex::new(HashMap::new()),
+            rate_limit: Mutex::new(None),
+            limits_epoch: AtomicU64::new(0),
+            #[cfg(test)]
+            limits_test: Mutex::new(None),
         }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits_test_overrides(
+        &self,
+        overrides: super::account_limits::TestOverrides,
+    ) {
+        *self.limits_test.lock().unwrap_or_else(|p| p.into_inner()) = Some(overrides);
+    }
+
+    pub(crate) fn note_error(&self, error: Option<&crate::agents::domain::AgentErrorInfo>) {
+        self.note_error_at(error, crate::tasks::domain::now_ms());
+    }
+
+    pub(crate) fn note_error_at(
+        &self,
+        error: Option<&crate::agents::domain::AgentErrorInfo>,
+        now_ms: u64,
+    ) {
+        let Some(err) = error else {
+            return;
+        };
+        let is_rate_limit = err.name == "provider.rate_limit"
+            || (err.retry_after_ms.is_some()
+                && crate::orchestration::is_quota_or_capacity_error(&err.message));
+        if !is_rate_limit {
+            return;
+        }
+        let reason = {
+            let trimmed = err.name.trim();
+            if trimmed.is_empty() {
+                "rate_limit".to_owned()
+            } else {
+                trimmed.chars().take(256).collect()
+            }
+        };
+        let resets_at_ms = err.retry_after_ms.and_then(|d| now_ms.checked_add(d));
+        *self.rate_limit.lock().unwrap_or_else(|p| p.into_inner()) =
+            Some(ObservedOpencodeRateLimit {
+                observed_at_ms: now_ms,
+                resets_at_ms,
+                reason,
+            });
+        self.limits_epoch.fetch_add(1, Ordering::AcqRel);
+    }
+
+    pub(crate) fn clear_rate_limit(&self) {
+        let mut guard = self.rate_limit.lock().unwrap_or_else(|p| p.into_inner());
+        if guard.take().is_some() {
+            self.limits_epoch.fetch_add(1, Ordering::AcqRel);
+        }
+    }
+
+    pub(crate) fn has_active_rate_limit(&self) -> bool {
+        self.active_rate_limit_at(crate::tasks::domain::now_ms())
+            .is_some()
+    }
+
+    fn active_rate_limit_at(&self, now_ms: u64) -> Option<ObservedOpencodeRateLimit> {
+        let guard = self.rate_limit.lock().unwrap_or_else(|p| p.into_inner());
+        let entry = guard.as_ref()?;
+        let active = match entry.resets_at_ms {
+            Some(at) => at > now_ms,
+            None => now_ms.saturating_sub(entry.observed_at_ms) < 60_000,
+        };
+        active.then(|| entry.clone())
+    }
+
+    fn account_limits_at(
+        &self,
+        now_ms: u64,
+    ) -> Result<crate::agents::domain::account_limits::AccountLimits, AgentError> {
+        use crate::agents::domain::account_limits::{
+            AccountLimit, AccountLimitWindow, AccountLimits,
+        };
+        let Some(entry) = self.active_rate_limit_at(now_ms) else {
+            return Err(AgentError::Unsupported("OpenCode account limits".into()));
+        };
+        let windows = entry
+            .resets_at_ms
+            .into_iter()
+            .map(|at| AccountLimitWindow {
+                id: "cooldown".into(),
+                label: None,
+                unit: "percent".into(),
+                used: Some(100.0),
+                limit: Some(100.0),
+                remaining: Some(0.0),
+                window_duration_minutes: None,
+                resets_at_ms: Some(at),
+            })
+            .collect();
+        Ok(AccountLimits {
+            status: "available",
+            reason: None,
+            observed_at_ms: entry.observed_at_ms,
+            ordinary_usage_allowed: Some(false),
+            reset_credits: None,
+            limits: vec![AccountLimit {
+                id: "opencode-rate-limit".into(),
+                name: None,
+                plan_type: None,
+                model_id: None,
+                credits: None,
+                individual_limit: None,
+                spend_control_reached: None,
+                limit_reached_reason: Some(entry.reason),
+                windows,
+            }],
+        })
+    }
+
+    fn remember_context_usage(
+        &self,
+        session_id: &str,
+        usage: Option<crate::agents::domain::SessionContextUsage>,
+    ) {
+        let Some(usage) = usage else {
+            return;
+        };
+        let mut map = self.context_usage.lock().unwrap_or_else(|p| p.into_inner());
+        if map.len() >= 256 && !map.contains_key(session_id) {
+            map.clear();
+        }
+        map.insert(session_id.to_string(), usage);
+    }
+
+    fn remember_session_dir(&self, session_id: &str, directory: Option<&str>) {
+        let Some(dir) = directory.filter(|d| !d.is_empty()) else {
+            return;
+        };
+        let mut dirs = self.session_dirs.lock().unwrap_or_else(|p| p.into_inner());
+        if dirs.len() > 2048 && !dirs.contains_key(session_id) {
+            dirs.clear();
+        }
+        dirs.insert(session_id.to_owned(), dir.to_owned());
     }
 
     /// Remember the newest `messages` as delivered for `session_id`. A
@@ -385,12 +545,14 @@ impl OpencodeDriver {
         F: Fn(Option<&'a str>) -> Fut,
         Fut: std::future::Future<Output = Vec<Value>>,
     {
-        let floor = self.once_present(&fetch, None).await;
         if directory.is_none() {
-            return floor;
+            return self.once_present(&fetch, None).await;
         }
 
-        let mut scoped = self.once_present(&fetch, directory).await;
+        let (floor, mut scoped) = tokio::join!(
+            self.once_present(&fetch, None),
+            self.once_present(&fetch, directory),
+        );
         for wait in AGENT_SETTLE_BACKOFF {
             if missing_ids(&scoped, &floor).is_empty() {
                 return scoped;
@@ -512,11 +674,46 @@ impl AgentPort for OpencodeDriver {
         "opencode"
     }
 
-    fn probe(&self) -> AgentFuture<'_, bool> {
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        let now_ms = crate::tasks::domain::now_ms();
+        let cooldown = self.account_limits_at(now_ms).ok();
+        #[cfg(test)]
+        let overrides = self
+            .limits_test
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .clone();
+        #[cfg(not(test))]
+        let overrides: Option<super::account_limits::TestOverrides> = None;
+
         Box::pin(async move {
-            let req_client = reqwest::Client::new();
-            Ok(self.client.endpoint.probe_healthy(&req_client).await)
+            let remote = super::account_limits::read_account_limits(overrides.as_ref()).await;
+            match (cooldown, remote) {
+                (Some(mut cd), Some(mut rem)) if rem.status == "available" => {
+                    cd.limits.append(&mut rem.limits);
+                    rem.limits = cd.limits;
+                    rem.ordinary_usage_allowed = Some(false);
+                    Ok(rem)
+                }
+                (Some(cd), _) => Ok(cd),
+                (None, Some(rem)) => Ok(rem),
+                (None, None) => Err(AgentError::Unsupported("OpenCode account limits".into())),
+            }
         })
+    }
+
+    fn account_limits_cache_key(&self) -> Option<u64> {
+        Some(self.limits_epoch.load(Ordering::Acquire))
+    }
+
+    fn has_active_account_limits(&self) -> bool {
+        self.has_active_rate_limit()
+    }
+
+    fn probe(&self) -> AgentFuture<'_, bool> {
+        Box::pin(async move { Ok(self.client.endpoint.probe_healthy(self.client.http()).await) })
     }
 
     fn list_projects(&self) -> AgentFuture<'_, Vec<AgentProject>> {
@@ -546,6 +743,13 @@ impl AgentPort for OpencodeDriver {
         query: &'a SessionQuery,
     ) -> AgentFuture<'a, Vec<AgentSessionInfo>> {
         Box::pin(async move {
+            // OpenCode v2 validates `parentID` as an OpenCode session id (`ses_...`)
+            // and answers HTTP 400 for foreign agent ids (UUIDs from Codex/Claude/etc.).
+            if let Some(parent) = query.parent_id.as_deref() {
+                if parent != "null" && !parent.starts_with("ses_") {
+                    return Ok(Vec::new());
+                }
+            }
             let filter = SessionListFilter {
                 parent_id: query.parent_id.as_deref(),
                 limit: query.limit,
@@ -557,12 +761,28 @@ impl AgentPort for OpencodeDriver {
                 .client
                 .list_sessions(query.directory.as_deref(), &filter)
                 .await?;
-            map_session_list(&raw_sessions)
+            let mut sessions = map_session_list(&raw_sessions)?;
+            super::child_usage::roll_up(&mut sessions).await;
+            for info in &sessions {
+                self.remember_session_dir(&info.asid.0, info.directory.as_deref());
+            }
+            Ok(sessions)
         })
     }
 
     fn list_sessions_page<'a>(&'a self, query: &'a SessionQuery) -> AgentFuture<'a, SessionPage> {
         Box::pin(async move {
+            if let Some(parent) = query.parent_id.as_deref() {
+                if parent != "null" && !parent.starts_with("ses_") {
+                    return Ok(SessionPage {
+                        data: Vec::new(),
+                        cursor: crate::agents::domain::SessionCursor {
+                            next: None,
+                            previous: None,
+                        },
+                    });
+                }
+            }
             let filter = SessionListFilter {
                 parent_id: query.parent_id.as_deref(),
                 limit: query.limit,
@@ -574,8 +794,10 @@ impl AgentPort for OpencodeDriver {
                 .client
                 .list_sessions_page(query.directory.as_deref(), &filter)
                 .await?;
+            let mut data = map_session_list(&page.data)?;
+            super::child_usage::roll_up(&mut data).await;
             Ok(SessionPage {
-                data: map_session_list(&page.data)?,
+                data,
                 cursor: page.cursor,
             })
         })
@@ -589,9 +811,20 @@ impl AgentPort for OpencodeDriver {
     ) -> AgentFuture<'a, AgentSessionInfo> {
         Box::pin(async move {
             let raw = self.client.create_session(directory, model, mode).await?;
-            let info = mapper::map_session(&raw).ok_or_else(|| {
+            let mut info = mapper::map_session(&raw).ok_or_else(|| {
                 AgentError::Protocol("Failed to parse created session".to_string())
             })?;
+            // Ensure an explicitly requested model/provider/variant is pinned even
+            // if OpenCode ignored `model` on creation or applied an agent/default
+            // model (e.g. a paid OpenRouter default or agent-configured model).
+            if let Some(requested_model) = model {
+                if info.model.as_ref() != Some(requested_model) {
+                    self.client
+                        .switch_model(&info.asid.0, requested_model)
+                        .await?;
+                    info.model = Some(requested_model.clone());
+                }
+            }
             // Done at birth so the first prompt with an attachment is not also
             // the first one to pay for two extra round trips.
             self.prime_uploads_permission(&info.asid.0).await;
@@ -604,6 +837,7 @@ impl AgentPort for OpencodeDriver {
             let raw = self.client.get_session(session_id).await?;
             let mut info = mapper::map_session(&raw)
                 .ok_or_else(|| AgentError::SessionNotFound(session_id.to_string()))?;
+            super::child_usage::roll_up(std::slice::from_mut(&mut info)).await;
             // A failed session's reason is on its failed message only.
             if info.status == crate::agents::domain::AgentSessionStatus::Failed
                 && info.error.is_none()
@@ -612,6 +846,15 @@ impl AgentPort for OpencodeDriver {
                     info.error = mapper::last_failure(&messages);
                 }
             }
+            if info.context_usage.is_none() {
+                if let Some(mut observed) = self.observed_context_usage(&info.asid.0) {
+                    if observed.limit.is_none() {
+                        observed.limit = info.limit.clone();
+                    }
+                    info.context_usage = Some(observed);
+                }
+            }
+            self.remember_session_dir(&info.asid.0, info.directory.as_deref());
             Ok(info)
         })
     }
@@ -624,16 +867,42 @@ impl AgentPort for OpencodeDriver {
         delivery: Option<&'a str>,
     ) -> AgentFuture<'a, ()> {
         Box::pin(async move {
+            self.send_prompt_with_receipt(session_id, text, text, attachments, delivery)
+                .await
+                .map(|_| ())
+        })
+    }
+
+    fn send_prompt_with_receipt<'a>(
+        &'a self,
+        session_id: &'a str,
+        text: &'a str,
+        _display_text: &'a str,
+        attachments: &'a [String],
+        delivery: Option<&'a str>,
+    ) -> AgentFuture<'a, Option<String>> {
+        Box::pin(async move {
             // An attachment is a path into the gateway's upload directory,
             // which sits outside the session's own -- so the allowance goes on
             // before the prompt that will make the agent open it, never after.
             if !attachments.is_empty() {
                 self.prime_uploads_permission(session_id).await;
             }
-            self.client
+            let response = self
+                .client
                 .send_prompt(session_id, text, attachments, delivery)
                 .await?;
-            Ok(())
+            // OpenCode 2 responds with Session.Inbox.User. Older versions
+            // may acknowledge with no body. Both are successful submissions.
+            Ok(response
+                .get("data")
+                .filter(|receipt| {
+                    receipt.get("sessionID").and_then(Value::as_str) == Some(session_id)
+                        && receipt.get("type").and_then(Value::as_str) == Some("user")
+                })
+                .and_then(|receipt| receipt.get("id")?.as_str())
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned))
         })
     }
 
@@ -886,12 +1155,25 @@ impl AgentPort for OpencodeDriver {
         Box::pin(async move {
             // The diff is scoped to the session's own directory; a global diff
             // is not what the caller asked for.
-            let directory = match self.client.get_session(session_id).await {
-                Ok(raw) => mapper::map_session(&raw).and_then(|s| s.directory),
-                Err(err) => {
-                    tracing::debug!(session_id, %err, "vcs diff: session lookup failed, using server cwd");
-                    None
-                }
+            let cached_dir = self
+                .session_dirs
+                .lock()
+                .unwrap_or_else(|p| p.into_inner())
+                .get(session_id)
+                .cloned();
+            let directory = match cached_dir {
+                Some(dir) => Some(dir),
+                None => match self.client.get_session(session_id).await {
+                    Ok(raw) => {
+                        let dir = mapper::map_session(&raw).and_then(|s| s.directory);
+                        self.remember_session_dir(session_id, dir.as_deref());
+                        dir
+                    }
+                    Err(err) => {
+                        tracing::debug!(session_id, %err, "vcs diff: session lookup failed, using server cwd");
+                        None
+                    }
+                },
             };
             let raw_diff = self
                 .client
@@ -959,6 +1241,17 @@ impl AgentPort for OpencodeDriver {
         })
     }
 
+    fn observed_context_usage(
+        &self,
+        session_id: &str,
+    ) -> Option<crate::agents::domain::SessionContextUsage> {
+        self.context_usage
+            .lock()
+            .unwrap_or_else(|p| p.into_inner())
+            .get(session_id)
+            .cloned()
+    }
+
     fn get_timeline<'a>(
         &'a self,
         session_id: &'a str,
@@ -966,6 +1259,7 @@ impl AgentPort for OpencodeDriver {
     ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
         Box::pin(async move {
             let messages = self.client.get_messages(session_id, limit).await?;
+            self.remember_context_usage(session_id, mapper::map_context_usage(&messages, None));
             self.hold_newest(session_id, &messages, limit);
             let asid = crate::agents::domain::AgentSessionId(session_id.to_string());
             Ok(mapper::map_messages_to_timeline(&messages, &asid))
@@ -1843,5 +2137,196 @@ mod tests {
             "effect": "allow",
         })];
         assert!(merge_uploads_rule(&existing, UPLOADS).is_some());
+    }
+
+    #[tokio::test]
+    async fn rate_limit_tracks_cooldown_expires_and_stays_unsupported_when_healthy() {
+        use crate::agents::domain::AgentErrorInfo;
+
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: "http://127.0.0.1:1".into(),
+            password: None,
+            version: Some("2.0.27".into()),
+            pid: None,
+        });
+        driver.set_limits_test_overrides(super::super::account_limits::TestOverrides {
+            store_only: true,
+            ..Default::default()
+        });
+        assert!(!driver.has_active_account_limits());
+        assert!(matches!(
+            driver.account_limits().await,
+            Err(AgentError::Unsupported(_))
+        ));
+
+        driver.note_error_at(
+            Some(&AgentErrorInfo {
+                name: "provider.rate_limit".into(),
+                message: "Slow down".into(),
+                status: Some(429),
+                retry_after_ms: Some(15_000),
+            }),
+            1_000_000,
+        );
+        assert_eq!(driver.account_limits_cache_key(), Some(1));
+        assert!(driver.active_rate_limit_at(1_005_000).is_some());
+
+        let active = driver.account_limits_at(1_005_000).unwrap();
+        assert_eq!(active.status, "available");
+        assert_eq!(active.ordinary_usage_allowed, Some(false));
+        assert_eq!(
+            active.limits[0].limit_reached_reason.as_deref(),
+            Some("provider.rate_limit")
+        );
+        assert_eq!(active.limits[0].windows[0].resets_at_ms, Some(1_015_000));
+        assert!(crate::orchestration::is_account_limits_exhausted(&active, None).is_some());
+
+        // Expiry clears active limits cleanly.
+        assert!(driver.active_rate_limit_at(1_015_000).is_none());
+        assert!(matches!(
+            driver.account_limits_at(1_015_000),
+            Err(AgentError::Unsupported(_))
+        ));
+
+        // Explicit recovery clears immediately even before cooldown deadline.
+        driver.note_error_at(
+            Some(&AgentErrorInfo {
+                name: "APIError".into(),
+                message: "HTTP 429 rate limit exceeded".into(),
+                status: Some(429),
+                retry_after_ms: Some(30_000),
+            }),
+            2_000_000,
+        );
+        assert!(driver.active_rate_limit_at(2_001_000).is_some());
+        driver.clear_rate_limit();
+        assert_eq!(driver.account_limits_cache_key(), Some(3));
+        assert!(!driver.has_active_account_limits());
+    }
+
+    #[tokio::test]
+    async fn create_session_switches_model_when_upstream_ignores_or_overrides_requested_model() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let switched: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let switched_rec = switched.clone();
+        let app = Router::new()
+            .route(
+                "/api/session",
+                post(|| async {
+                    // Simulate OpenCode returning a session whose model was left
+                    // null or overridden by an agent default (e.g. paid openrouter).
+                    Json(serde_json::json!({
+                        "data": {
+                            "id": "ses_override_check",
+                            "title": "Worker",
+                            "agent": "explore",
+                            "model": {
+                                "providerID": "openrouter",
+                                "id": "~moonshotai/kimi-pro-latest"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/{id}/model",
+                post(move |Json(body): Json<Value>| {
+                    let switched_rec = switched_rec.clone();
+                    async move {
+                        switched_rec.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.4.3".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wanted = ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("max".into()),
+        };
+        let created = driver
+            .create_session(Some("/tmp"), Some(&wanted), Some("explore"))
+            .await
+            .unwrap();
+        assert_eq!(created.model.as_ref(), Some(&wanted));
+        let calls = switched.lock().unwrap();
+        assert_eq!(calls.len(), 1);
+        assert_eq!(
+            calls[0]["model"],
+            serde_json::json!({
+                "providerID": "opencode-go",
+                "id": "deepseek-v4.1-flash",
+                "variant": "max"
+            })
+        );
+        server.abort();
+    }
+
+    #[tokio::test]
+    async fn create_session_skips_switch_model_when_upstream_already_pinned_requested_model() {
+        use axum::{routing::post, Json, Router};
+        use std::sync::{Arc, Mutex};
+
+        let switched: Arc<Mutex<Vec<Value>>> = Arc::default();
+        let switched_rec = switched.clone();
+        let app = Router::new()
+            .route(
+                "/api/session",
+                post(|| async {
+                    Json(serde_json::json!({
+                        "data": {
+                            "id": "ses_pinned_ok",
+                            "title": "Worker",
+                            "agent": "build",
+                            "model": {
+                                "providerID": "opencode-go",
+                                "id": "deepseek-v4.1-flash",
+                                "variant": "max"
+                            }
+                        }
+                    }))
+                }),
+            )
+            .route(
+                "/api/session/{id}/model",
+                post(move |Json(body): Json<Value>| {
+                    let switched_rec = switched_rec.clone();
+                    async move {
+                        switched_rec.lock().unwrap().push(body);
+                        Json(serde_json::json!({ "success": true }))
+                    }
+                }),
+            );
+        let listener = tokio::net::TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let driver = OpencodeDriver::new(OpencodeEndpoint {
+            url: format!("http://{}", listener.local_addr().unwrap()),
+            password: None,
+            version: Some("2.4.3".into()),
+            pid: None,
+        });
+        let server = tokio::spawn(async move { axum::serve(listener, app).await.unwrap() });
+
+        let wanted = ModelRef {
+            provider_id: "opencode-go".into(),
+            model_id: "deepseek-v4.1-flash".into(),
+            variant: Some("max".into()),
+        };
+        let created = driver
+            .create_session(Some("/tmp"), Some(&wanted), Some("build"))
+            .await
+            .unwrap();
+        assert_eq!(created.model.as_ref(), Some(&wanted));
+        assert!(switched.lock().unwrap().is_empty());
+        server.abort();
     }
 }

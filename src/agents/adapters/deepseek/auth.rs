@@ -82,9 +82,138 @@ pub fn load_local_secret() -> Option<String> {
     None
 }
 
+/// Extract `DEEPSEEK_API_KEY` from a DeepSeek Harness `.credentials.yaml` file.
+/// Supports both the v1 nested `refs:` layout and the pre-release flat layout.
+pub fn parse_deepseek_api_key_from_yaml(content: &str) -> Option<String> {
+    let mut in_refs = false;
+    let mut flat_hit: Option<String> = None;
+
+    for line in content.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        let indented = line.starts_with(' ') || line.starts_with('\t');
+        if !indented {
+            in_refs = trimmed == "refs:" || trimmed.starts_with("refs: ");
+            if !in_refs {
+                if let Some(val) = extract_yaml_kv(trimmed, "DEEPSEEK_API_KEY") {
+                    flat_hit = Some(val);
+                }
+            }
+            continue;
+        }
+        if in_refs {
+            if let Some(val) = extract_yaml_kv(trimmed, "DEEPSEEK_API_KEY") {
+                return Some(val);
+            }
+        }
+    }
+
+    flat_hit
+}
+
+fn extract_yaml_kv(trimmed_line: &str, key: &str) -> Option<String> {
+    let rest = trimmed_line.strip_prefix(key)?.trim_start();
+    let raw = rest.strip_prefix(':')?.trim();
+    let val = if raw.len() >= 2
+        && ((raw.starts_with('"') && raw.ends_with('"'))
+            || (raw.starts_with('\'') && raw.ends_with('\'')))
+    {
+        &raw[1..raw.len() - 1]
+    } else {
+        raw.split(" #").next().unwrap_or(raw).trim()
+    };
+    let val = val.trim();
+    if val.is_empty() || val.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return None;
+    }
+    Some(val.to_owned())
+}
+
+/// Resolve the DeepSeek API key using `@deepseek-ai/dsh-credentials-local` precedence:
+/// `$DSH_HOME/.credentials.yaml` (else `$HOME/.dsh/.credentials.yaml`) > `DEEPSEEK_API_KEY` env var.
+pub fn load_deepseek_api_key() -> Option<String> {
+    if let Ok(home) =
+        std::env::var("DSH_HOME").or_else(|_| std::env::var("HOME").map(|h| format!("{h}/.dsh")))
+    {
+        let path = std::path::Path::new(&home).join(".credentials.yaml");
+        if let Ok(content) = std::fs::read_to_string(path) {
+            if let Some(key) = parse_deepseek_api_key_from_yaml(&content) {
+                return Some(key);
+            }
+        }
+    }
+    std::env::var("DEEPSEEK_API_KEY")
+        .ok()
+        .map(|s| s.trim().to_owned())
+        .filter(|s| !s.is_empty() && !s.chars().any(|c| c.is_whitespace() || c.is_control()))
+}
+
+pub(crate) fn resolve_balance_url(base_url: Option<&str>) -> Option<String> {
+    const OFFICIAL: &str = "https://api.deepseek.com/user/balance";
+    let Some(raw) = base_url.map(str::trim).filter(|s| !s.is_empty()) else {
+        return Some(OFFICIAL.to_owned());
+    };
+    let parsed = reqwest::Url::parse(raw).ok()?;
+    (parsed.scheme() == "https" && parsed.host_str() == Some("api.deepseek.com"))
+        .then(|| OFFICIAL.to_owned())
+}
+
+/// Return the official DeepSeek public balance endpoint unless `DEEPSEEK_BASE_URL`
+/// redirects traffic to a non-official host.
+pub fn official_balance_url() -> Option<String> {
+    let base = std::env::var("DEEPSEEK_BASE_URL").ok();
+    resolve_balance_url(base.as_deref())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn parses_v1_refs_and_flat_deepseek_api_key_with_quote_stripping() {
+        let v1 = "version: 1\nrefs:\n  # comment\n  OTHER: 123\n  DEEPSEEK_API_KEY: \"sk-v1-secret\"\nrecords:\n  client-connection/browser-session:\n    secret: abc\n";
+        assert_eq!(
+            parse_deepseek_api_key_from_yaml(v1).as_deref(),
+            Some("sk-v1-secret")
+        );
+
+        let flat = "DEEPSEEK_API_KEY: 'sk-flat-key'\n";
+        assert_eq!(
+            parse_deepseek_api_key_from_yaml(flat).as_deref(),
+            Some("sk-flat-key")
+        );
+
+        let refs_wins = "DEEPSEEK_API_KEY: sk-flat\nrefs:\n  DEEPSEEK_API_KEY: sk-refs # inline\n";
+        assert_eq!(
+            parse_deepseek_api_key_from_yaml(refs_wins).as_deref(),
+            Some("sk-refs")
+        );
+
+        let unrelated_section = "version: 1\nrecords:\n  DEEPSEEK_API_KEY: not-in-refs\n";
+        assert_eq!(parse_deepseek_api_key_from_yaml(unrelated_section), None);
+    }
+
+    #[test]
+    fn custom_base_url_blocks_sending_keys_to_official_endpoint() {
+        assert_eq!(
+            resolve_balance_url(None).as_deref(),
+            Some("https://api.deepseek.com/user/balance")
+        );
+        assert_eq!(
+            resolve_balance_url(Some("https://api.deepseek.com/anthropic")).as_deref(),
+            Some("https://api.deepseek.com/user/balance")
+        );
+        assert_eq!(
+            resolve_balance_url(Some("https://proxy.example.com/v1")),
+            None
+        );
+        assert_eq!(
+            resolve_balance_url(Some("http://api.deepseek.com/anthropic")),
+            None
+        );
+    }
 
     #[test]
     fn generates_valid_cookie_structure() {

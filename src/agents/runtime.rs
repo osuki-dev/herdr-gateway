@@ -27,6 +27,8 @@ pub(crate) mod claude;
 pub use claude::ClaudeConfig;
 pub(crate) mod codex;
 pub use codex::CodexConfig;
+pub(crate) mod copilot;
+pub use copilot::CopilotConfig;
 pub(crate) mod deepseek;
 pub(crate) mod fx;
 pub use fx::FxConfig;
@@ -73,7 +75,7 @@ const VERSION_OUTPUT_LIMIT: u64 = 4096;
 
 /// Preference among attached providers. Explicit provider/session selections
 /// retain their route; discovery additionally puts usable providers first.
-pub const AGENT_PREFERENCE: [&str; 10] = [
+pub const AGENT_PREFERENCE: [&str; 11] = [
     "codex",
     "opencode",
     "deepseek",
@@ -84,6 +86,7 @@ pub const AGENT_PREFERENCE: [&str; 10] = [
     "claude",
     "antigravity",
     "cursor",
+    "copilot",
 ];
 /// An agent kind as a person names it -- in pushes, task summaries and the
 /// agent list alike. A brand, so the same in every language.
@@ -99,6 +102,7 @@ pub fn agent_display_name(kind: &str) -> Option<&'static str> {
         "claude" => "Claude Code",
         "antigravity" => "Antigravity",
         "cursor" => "Cursor",
+        "copilot" => "GitHub Copilot CLI",
         _ => return None,
     })
 }
@@ -318,8 +322,9 @@ pub struct AgentStatus {
 }
 
 /// Configurations for the local service adapters, named to keep construction clear.
-#[derive(Default)]
+#[derive(Clone, Debug, Default)]
 pub struct LocalAgentConfigs {
+    pub copilot: CopilotConfig,
     pub codex: CodexConfig,
     pub fx: FxConfig,
     pub qoder: QoderConfig,
@@ -330,6 +335,7 @@ pub struct LocalAgentConfigs {
 }
 
 struct LocalAgentStates {
+    copilot: copilot::CopilotState,
     codex: codex::CodexState,
     fx: fx::FxState,
     qoder: qoder::QoderState,
@@ -340,6 +346,7 @@ struct LocalAgentStates {
 }
 
 pub struct AgentRuntime {
+    copilot: copilot::CopilotState,
     manager: RwLock<Option<Arc<AgentManager>>>,
     managers: RwLock<BTreeMap<String, Arc<AgentManager>>>,
     session_routes: RwLock<SessionRoutes>,
@@ -382,7 +389,9 @@ pub struct AgentRuntime {
     /// wired but its token could not be issued or the adopted service points
     /// elsewhere. Discovery shows it; `None` when nothing is known missing.
     opencode_mcp_missing: RwLock<Option<String>>,
-    terminal_runtime: std::sync::OnceLock<Arc<super::terminal_runtime::TerminalRuntime>>,
+    /// Set once the server observes its sessions: Codex managers then watch
+    /// each session's runtime and rollout for changes.
+    observing: std::sync::OnceLock<()>,
     native_codex_sessions:
         std::sync::OnceLock<Arc<super::adapters::codex::native_sessions::NativeSessions>>,
 }
@@ -439,6 +448,34 @@ impl McpEnv {
 }
 
 impl AgentRuntime {
+    /// Unified ACP `mcpServers` entry pointing at this gateway's `/mcp` with a
+    /// runtime-scoped token for `agent_id`. Shared across all native ACP drivers
+    /// (Claude Code, Cursor, Antigravity, Copilot, Qoder, FX) so every agent uses
+    /// the single gateway MCP endpoint and its unified Hub/Skills surface.
+    pub(super) async fn acp_muqun_mcp_servers(
+        &self,
+        agent_id: &str,
+        display_name: &str,
+    ) -> Option<serde_json::Value> {
+        let wiring = self.mcp.get()?;
+        let label = format!("{agent_id} (native sessions)");
+        match issue_agent_env_for(wiring.tokens.as_ref(), &wiring.url, agent_id, &label).await {
+            Ok((env, previous)) => {
+                settle_agent_tokens(wiring.tokens.as_ref(), &env, &previous, true).await;
+                Some(serde_json::json!([{
+                    "type": "http",
+                    "name": crate::mcp::hosts::SERVER_NAME,
+                    "url": env.url,
+                    "headers": [{ "name": "Authorization", "value": format!("Bearer {}", env.token) }],
+                }]))
+            }
+            Err(error) => {
+                tracing::warn!("could not mint {display_name}'s MCP token: {error}");
+                None
+            }
+        }
+    }
+
     pub fn new(config: OpencodeConfig) -> Arc<Self> {
         Self::with_configs(config, DeepseekConfig::default(), T3Config::default(), None)
     }
@@ -456,6 +493,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 pi: PiConfig::disabled(),
                 claude: ClaudeConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
@@ -479,6 +517,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
@@ -502,6 +541,7 @@ impl AgentRuntime {
             deepseek_config,
             T3State::new(t3_config, state_dir.clone()),
             LocalAgentStates {
+                copilot: copilot::CopilotState::new(local.copilot),
                 codex: codex::CodexState::new(local.codex),
                 fx: fx::FxState::new(local.fx),
                 qoder: qoder::QoderState::new(local.qoder),
@@ -526,6 +566,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: QoderConfig::default(),
@@ -552,6 +593,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: qoder_config,
@@ -579,6 +621,7 @@ impl AgentRuntime {
             deepseek_config,
             t3_config,
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: codex_config,
                 fx: fx_config,
                 qoder: QoderConfig {
@@ -605,6 +648,7 @@ impl AgentRuntime {
             deepseek_config,
             t3,
             LocalAgentStates {
+                copilot: copilot::CopilotState::new(CopilotConfig::default()),
                 codex: codex::CodexState::new(CodexConfig::default()),
                 fx: fx::FxState::new(FxConfig::default()),
                 qoder: qoder::QoderState::new(QoderConfig::default()),
@@ -624,6 +668,7 @@ impl AgentRuntime {
     ) -> Arc<Self> {
         let (events_tx, _) = broadcast::channel(1024);
         Arc::new(Self {
+            copilot: local.copilot,
             manager: RwLock::new(None),
             managers: RwLock::new(BTreeMap::new()),
             session_routes: RwLock::new(SessionRoutes::default()),
@@ -648,7 +693,7 @@ impl AgentRuntime {
             supervising: AtomicBool::new(false),
             first_pass: watch::Sender::new(false),
             mcp: std::sync::OnceLock::new(),
-            terminal_runtime: std::sync::OnceLock::new(),
+            observing: std::sync::OnceLock::new(),
             native_codex_sessions: std::sync::OnceLock::new(),
             route_store: std::sync::OnceLock::new(),
             opencode_mcp_missing: RwLock::new(None),
@@ -685,6 +730,10 @@ impl AgentRuntime {
         let _ = self.route_store.set(db);
     }
 
+    pub(super) fn store(&self) -> Option<Arc<crate::platform::store::sqlite::SqliteStore>> {
+        self.route_store.get().cloned()
+    }
+
     async fn store_route(&self, asid: &str, agent_id: Option<&str>) {
         let Some(db) = self.route_store.get() else {
             return;
@@ -715,11 +764,10 @@ impl AgentRuntime {
         }
     }
 
-    pub(crate) fn observe_terminal_sessions(&self, sessions: &[crate::SessionConfig]) {
-        let _ = self
-            .terminal_runtime
-            .set(super::terminal_runtime::TerminalRuntime::new(sessions));
-        let _ = self.claude.terminals.set(sessions.to_vec());
+    /// Have the Codex managers installed from now on watch each session's
+    /// runtime and rollout for changes.
+    pub(crate) fn observe_sessions(&self) {
+        let _ = self.observing.set(());
     }
 
     pub(crate) fn restore_native_codex_sessions(
@@ -823,6 +871,7 @@ impl AgentRuntime {
             DeepseekConfig::default(),
             T3Config::default(),
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 codex: CodexConfig {
                     enabled: false,
                     binary: None,
@@ -984,6 +1033,21 @@ impl AgentRuntime {
         out
     }
 
+    /// Resolve only from local routing and initialized mirrors. A cache probe
+    /// must never discover ownership by contacting providers.
+    pub(crate) async fn retained_manager(&self, asid: &str) -> Option<Arc<AgentManager>> {
+        if let Some(owner) = self.session_routes.read().await.map.get(asid).cloned() {
+            return self.manager_for_agent(&owner).await;
+        }
+        let id = super::domain::AgentSessionId(asid.to_owned());
+        for (_, manager) in self.attached_in_order().await {
+            if manager.mirror().history_initialized(&id).await {
+                return Some(manager);
+            }
+        }
+        None
+    }
+
     /// The manager that owns a session: the recorded route, else whichever
     /// attached agent says it has the session (and that is then recorded).
     /// `None` when nothing owns it.
@@ -1068,7 +1132,7 @@ impl AgentRuntime {
             origin: if manager.as_ref().is_some_and(|manager| {
                 matches!(
                     manager.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
                 ) && manager.stream_connected()
             }) {
                 AgentOrigin::Spawned
@@ -1089,7 +1153,7 @@ impl AgentRuntime {
             } else if manager.as_ref().is_some_and(|m| {
                 matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
                 )
             }) {
                 false
@@ -1116,7 +1180,7 @@ impl AgentRuntime {
             installation: AgentInstallation::Installed,
             origin: if matches!(
                 kind.as_str(),
-                "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
             ) {
                 if manager.stream_connected() {
                     AgentOrigin::Spawned
@@ -1274,7 +1338,7 @@ impl AgentRuntime {
                     "opencode" => (
                         self.config.enabled,
                         "OpenCode",
-                        opencode_features(false, false),
+                        opencode_features(false, false, false),
                     ),
                     "t3" => (self.t3.wanted(), "T3 Code", self.t3.features()),
                     "pi" => (self.pi.enabled(), "Pi", self.pi.features()),
@@ -1292,6 +1356,11 @@ impl AgentRuntime {
                         antigravity::features(),
                     ),
                     "cursor" => (self.cursor.config.enabled, "Cursor", cursor::features()),
+                    "copilot" => (
+                        self.copilot.config.enabled,
+                        "GitHub Copilot CLI",
+                        copilot::features(),
+                    ),
                     _ => (
                         self.deepseek_config.enabled || self.deepseek_config.endpoint.is_some(),
                         "DeepSeek",
@@ -1314,6 +1383,13 @@ impl AgentRuntime {
                     features.slash_commands =
                         manager.is_some_and(|manager| manager.agent().slash_commands_listed());
                 }
+                if *id == "opencode"
+                    && manager.is_some_and(|manager| manager.agent().has_active_account_limits())
+                {
+                    features
+                        .extra
+                        .insert("accountLimits".into(), serde_json::json!(true));
+                }
                 AgentDiscoveryInfo {
                     id: id.to_string(),
                     name: name.to_string(),
@@ -1323,7 +1399,7 @@ impl AgentRuntime {
                         (true, Some(_))
                             if matches!(
                                 *id,
-                                "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                                "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
                             ) =>
                         {
                             AgentAvailability::Reachable
@@ -1514,7 +1590,7 @@ impl AgentRuntime {
                 reason: None,
                 models: Vec::new(),
                 modes: Vec::new(),
-                features: opencode_features(false, false),
+                features: opencode_features(false, false, false),
             }
         } else if let Some(m) = self.manager_for_agent("opencode").await {
             let (models, modes) = catalog_entry(m.agent().as_ref()).await;
@@ -1537,7 +1613,11 @@ impl AgentRuntime {
                     .await
                     .as_deref()
                     .map(tools_unavailable),
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(
+                    supports_reasoning,
+                    has_models,
+                    m.agent().has_active_account_limits(),
+                ),
                 models,
                 modes,
             }
@@ -1619,7 +1699,7 @@ impl AgentRuntime {
                 endpoint: endpoint_url,
                 version,
                 reason,
-                features: opencode_features(supports_reasoning, has_models),
+                features: opencode_features(supports_reasoning, has_models, false),
                 models,
                 modes,
             }
@@ -1633,6 +1713,7 @@ impl AgentRuntime {
         agents.push(self.claude.discovery(self).await);
         agents.push(self.antigravity.discovery(self).await);
         agents.push(self.cursor.discovery(self).await);
+        agents.push(self.copilot.discovery(self).await);
         crate::agents::auto_approve::annotate(&mut agents);
         crate::discovery::order_agents(&mut agents);
 
@@ -1713,7 +1794,7 @@ impl AgentRuntime {
             .map(|m| {
                 !matches!(
                     m.agent().kind(),
-                    "fx" | "qoder" | "claude" | "antigravity" | "cursor"
+                    "fx" | "qoder" | "claude" | "antigravity" | "cursor" | "copilot"
                 ) && !m.stream_connected()
             })
             .unwrap_or(false)
@@ -1747,6 +1828,7 @@ impl AgentRuntime {
         let qoder_ok = self.qoder.supervise(self).await;
         let antigravity_ok = self.antigravity.supervise(self).await;
         let cursor_ok = self.cursor.supervise(self).await;
+        let copilot_ok = self.copilot.supervise(self).await;
         let pi_ok = self.supervise_pi().await;
         let claude_ok = self.claude.supervise(self).await;
 
@@ -1760,6 +1842,7 @@ impl AgentRuntime {
             || claude_ok
             || antigravity_ok
             || cursor_ok
+            || copilot_ok
         {
             *start_backoff = Duration::from_secs(2);
             let primary = pick_primary(&*self.managers.read().await).cloned();
@@ -2334,8 +2417,25 @@ async fn launch_service(
         }
     }
     // `serve --service` bypasses saved service env; the CLI owns that setup.
+    command.args(["service", "start"]);
+    // Under systemd the launcher -- and the `opencode serve --service` it
+    // leaves behind -- run in their own scope, so the server outlives a gateway
+    // restart (the unit is `KillMode=control-group`) and the next gateway
+    // adopts it. Elsewhere the command is unchanged.
+    let placement = crate::platform::scope::Placement::detect();
+    if placement.is_scope() {
+        let unit = crate::platform::scope::launcher_unit(
+            &crate::platform::scope::agent_unit("opencode"),
+            &placement,
+        )
+        .await;
+        command = tokio::process::Command::from(crate::platform::scope::detached_unit(
+            command.as_std(),
+            &unit,
+            &placement,
+        ));
+    }
     command
-        .args(["service", "start"])
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::null())
         .stderr(std::process::Stdio::null())
@@ -2577,10 +2677,15 @@ fn is_executable(path: &std::path::Path) -> bool {
 /// Prefer the first nonempty stdout line, then stderr. Unlike the old probe,
 /// leading blank lines do not hide a version that follows them.
 pub(crate) async fn binary_version(path: &std::path::Path) -> Option<String> {
+    let mut command = tokio::process::Command::new(path);
+    command.arg("--version");
+    binary_version_command(command).await
+}
+
+pub(crate) async fn binary_version_command(mut command: tokio::process::Command) -> Option<String> {
     use tokio::io::AsyncReadExt as _;
 
-    let mut child = tokio::process::Command::new(path)
-        .arg("--version")
+    let mut child = command
         .stdin(std::process::Stdio::null())
         .stdout(std::process::Stdio::piped())
         .stderr(std::process::Stdio::piped())
@@ -2639,6 +2744,7 @@ fn running_binary_path(_pid: u32) -> Option<std::path::PathBuf> {
 
 fn probe_client() -> reqwest::Client {
     reqwest::Client::builder()
+        .no_proxy()
         .redirect(reqwest::redirect::Policy::none())
         .timeout(Duration::from_secs(60))
         .build()
@@ -2684,8 +2790,8 @@ fn acp_features() -> crate::discovery::AgentFeatures {
         slash_commands: false,
         compaction: false,
         background_shells: false,
-        attachments: false,
-        attachments_by_path: false,
+        attachments: true,
+        attachments_by_path: true,
         extra: [
             ("inboxEdit", false),
             ("modeSwitching", false),
@@ -2711,7 +2817,7 @@ fn apply_acp_capabilities(
     commands_listed: bool,
     skills_listed: bool,
 ) {
-    features.attachments = capabilities
+    let native_inline = capabilities
         .pointer("/promptCapabilities/image")
         .and_then(serde_json::Value::as_bool)
         == Some(true)
@@ -2719,7 +2825,8 @@ fn apply_acp_capabilities(
             .pointer("/promptCapabilities/embeddedContext")
             .and_then(serde_json::Value::as_bool)
             == Some(true);
-    features.attachments_by_path = false;
+    features.attachments = true;
+    features.attachments_by_path = !native_inline;
     features.slash_commands = commands_listed;
     features.skills = skills_listed;
     // Before any process ran, the agent's own defaults stand.
@@ -2764,6 +2871,7 @@ fn deepseek_features(
             ("sessionFork".into(), serde_json::json!(true)),
             ("sessionPagination".into(), serde_json::Value::Bool(false)),
             ("timelineEarlier".into(), serde_json::json!(true)),
+            ("accountLimits".into(), serde_json::json!(true)),
             ("savedPermissions".into(), serde_json::json!(false)),
         ]),
     }
@@ -2772,7 +2880,18 @@ fn deepseek_features(
 fn opencode_features(
     supports_reasoning: bool,
     has_models: bool,
+    _has_active_rate_limit: bool,
 ) -> crate::discovery::AgentFeatures {
+    let extra = std::collections::BTreeMap::from([
+        ("sessionPagination".into(), serde_json::json!(true)),
+        ("timelineEarlier".into(), serde_json::json!(true)),
+        ("sessionRename".into(), serde_json::json!(true)),
+        ("sessionDelete".into(), serde_json::json!(true)),
+        ("sessionFork".into(), serde_json::json!(false)),
+        // `GET …/permissions/saved` lists what "always" agreed to.
+        ("savedPermissions".into(), serde_json::json!(true)),
+        ("accountLimits".into(), serde_json::json!(true)),
+    ]);
     crate::discovery::AgentFeatures {
         streaming: true,
         reasoning_effort: supports_reasoning,
@@ -2789,15 +2908,7 @@ fn opencode_features(
         background_shells: true,
         attachments: true,
         attachments_by_path: false,
-        extra: std::collections::BTreeMap::from([
-            ("sessionPagination".into(), serde_json::json!(true)),
-            ("timelineEarlier".into(), serde_json::json!(true)),
-            ("sessionRename".into(), serde_json::json!(true)),
-            ("sessionDelete".into(), serde_json::json!(true)),
-            ("sessionFork".into(), serde_json::json!(false)),
-            // `GET …/permissions/saved` lists what "always" agreed to.
-            ("savedPermissions".into(), serde_json::json!(true)),
-        ]),
+        extra,
     }
 }
 
@@ -3409,7 +3520,7 @@ mod tests {
             keys.map(|k| v[k].as_bool().unwrap_or_else(|| panic!("{k} missing")))
         };
         assert_eq!(
-            flags(opencode_features(true, true)),
+            flags(opencode_features(true, true, false)),
             [true, true, true, true, true, true, true, false]
         );
         assert_eq!(
@@ -3417,7 +3528,7 @@ mod tests {
             [true, false, false, false, false, true, false, true]
         );
         for (features, expected) in [
-            (opencode_features(false, false), [true, true, false]),
+            (opencode_features(false, false, false), [true, true, false]),
             (deepseek_features(false, false), [true, false, true]),
             (t3::t3_features(), [true, true, false]),
             (codex::features(), [true, true, true]),
@@ -3429,7 +3540,7 @@ mod tests {
             );
         }
         for (features, pagination) in [
-            (opencode_features(false, false), true),
+            (opencode_features(false, false, false), true),
             (deepseek_features(false, false), false),
         ] {
             let wire = serde_json::to_value(features).unwrap();
@@ -4189,6 +4300,7 @@ mod tests {
             DeepseekConfig::default(),
             T3Config::default(),
             LocalAgentConfigs {
+                copilot: CopilotConfig::default(),
                 pi: PiConfig::disabled(),
                 antigravity: AntigravityConfig::disabled(),
                 cursor: CursorConfig::disabled(),
@@ -4796,7 +4908,8 @@ mod tests {
                 "pi",
                 "claude",
                 "antigravity",
-                "cursor"
+                "cursor",
+                "copilot"
             ]
         );
         assert_eq!(runtime.manager().await.unwrap().agent().kind(), "codex");
@@ -4834,6 +4947,7 @@ mod tests {
                 "claude",
                 "antigravity",
                 "cursor",
+                "copilot",
                 "codex"
             ]
         );

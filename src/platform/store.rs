@@ -43,9 +43,32 @@ pub(crate) fn load_config(config_path: Option<String>) -> anyhow::Result<Config>
 /// with a stripped environment.
 static CONFIG_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
 
+/// A state directory a host process named explicitly, outranking the
+/// environment. See [`set_directories`].
+static STATE_DIR_OVERRIDE: std::sync::OnceLock<PathBuf> = std::sync::OnceLock::new();
+
 /// Make [`config_dir`] answer `dir` for the rest of this process.
 pub(crate) fn override_config_dir(dir: PathBuf) {
     let _ = CONFIG_DIR_OVERRIDE.set(dir);
+}
+
+/// Pin the config and state directories for the rest of this process, ahead
+/// of the environment variables and platform defaults.
+///
+/// For a host that embeds the agents plane and owns where its files live. It
+/// can be called once, before anything resolves either directory; a second
+/// call, or one after the config directory was already overridden, is an
+/// error and changes nothing.
+pub fn set_directories(config_dir: PathBuf, state_dir: PathBuf) -> anyhow::Result<()> {
+    if CONFIG_DIR_OVERRIDE.get().is_some() || STATE_DIR_OVERRIDE.get().is_some() {
+        anyhow::bail!("the config and state directories are already set");
+    }
+    CONFIG_DIR_OVERRIDE
+        .set(config_dir)
+        .map_err(|_| anyhow::anyhow!("the config directory is already set"))?;
+    STATE_DIR_OVERRIDE
+        .set(state_dir)
+        .map_err(|_| anyhow::anyhow!("the state directory is already set"))
 }
 
 /// The test binary's config directory, beside its state directory: the
@@ -66,6 +89,11 @@ pub(crate) fn config_dir() -> anyhow::Result<std::path::PathBuf> {
     if let Some(path) = CONFIG_DIR_OVERRIDE.get() {
         return Ok(path.clone());
     }
+    service_config_dir()
+}
+
+/// Locate the service independently of an embedding Desktop process.
+pub(crate) fn service_config_dir() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("MUQUN_GATEWAY_CONFIG_DIR") {
         return Ok(path.into());
     }
@@ -107,23 +135,15 @@ pub(crate) fn state_dir() -> anyhow::Result<std::path::PathBuf> {
     Ok(test_state_dir())
 }
 
-/// A unique socket path short enough to bind.
-///
-/// `sockaddr_un.sun_path` is 104 bytes on macOS and 108 on Linux, and the
-/// limit is on the whole path. `std::env::temp_dir()` on macOS is a per-user
-/// `/var/folders/<...>/T/` directory 49 characters long, so a name with a UUID
-/// in it landed at about 112 -- and every integration test that binds a tmux
-/// or herdr socket failed with "File name too long" on the maintainer's own
-/// platform. Those are the tests that exist to prove the adapters work against
-/// a real server, so they are exactly the ones that must be runnable there.
-#[cfg(test)]
-pub(crate) fn short_test_socket(prefix: &str) -> std::path::PathBuf {
-    let unique = uuid::Uuid::new_v4().simple().to_string();
-    std::path::PathBuf::from("/tmp").join(format!("{prefix}-{}.sock", &unique[..12]))
-}
-
 #[cfg(not(test))]
 pub(crate) fn state_dir() -> anyhow::Result<std::path::PathBuf> {
+    if let Some(path) = STATE_DIR_OVERRIDE.get() {
+        return Ok(path.clone());
+    }
+    service_state_dir()
+}
+
+pub(crate) fn service_state_dir() -> anyhow::Result<PathBuf> {
     if let Some(path) = std::env::var_os("MUQUN_GATEWAY_STATE_DIR") {
         return Ok(path.into());
     }
@@ -723,6 +743,34 @@ pub(crate) fn lock_down_secret_file(_path: &std::path::Path) -> anyhow::Result<(
     Ok(())
 }
 
+/// Open or create an append-only owner-only (`0600`) log file under a `0700`
+/// directory, refusing symlinks on Unix.
+pub(crate) fn open_private_append_log(path: &std::path::Path) -> anyhow::Result<std::fs::File> {
+    if let Some(dir) = path.parent() {
+        ensure_secret_dir(dir)?;
+    }
+    #[cfg(unix)]
+    let file = {
+        use std::os::unix::fs::OpenOptionsExt as _;
+        let file = std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .mode(0o600)
+            .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+            .open(path)
+            .with_context(|| format!("failed to open log file {}", path.display()))?;
+        lock_down_secret_file(path)?;
+        file
+    };
+    #[cfg(not(unix))]
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(path)
+        .with_context(|| format!("failed to open log file {}", path.display()))?;
+    Ok(file)
+}
+
 /// Replace a secret file's contents in one step, never leaving it short.
 ///
 /// Truncating the real file and writing into it is what loses pairings. It
@@ -880,18 +928,104 @@ pub(crate) fn hostname_label() -> String {
     "Server".into()
 }
 
+/// Shared intra-process lock serializing `config.json` read-modify-write sequences.
+pub(crate) static CONFIG_WRITE_LOCK: std::sync::Mutex<()> = std::sync::Mutex::new(());
+
+const CONFIG_LOCK_FILE: &str = ".config.lock";
+const CONFIG_LOCK_ATTEMPTS: u32 = 200;
+const CONFIG_LOCK_DELAY: std::time::Duration = std::time::Duration::from_millis(10);
+
+/// Exclusive intra-process + cross-process (`flock` on Unix) guard protecting
+/// `config.json` read-modify-write sequences against concurrent edits across
+/// the running Gateway daemon, Desktop `gateway_control`, and CLI commands.
+pub(crate) struct ConfigWriteGuard {
+    _mutex: std::sync::MutexGuard<'static, ()>,
+    #[cfg(unix)]
+    _flock: Option<std::fs::File>,
+}
+
+#[cfg(unix)]
+fn open_config_lock_file(lock_path: &std::path::Path) -> anyhow::Result<Option<std::fs::File>> {
+    use std::os::fd::AsRawFd as _;
+    use std::os::unix::fs::OpenOptionsExt as _;
+
+    let parent = lock_path
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or_else(|| std::path::Path::new("."));
+    ensure_secret_dir(parent)?;
+    let file = std::fs::OpenOptions::new()
+        .create(true)
+        .read(true)
+        .write(true)
+        .mode(0o600)
+        .custom_flags(libc::O_NOFOLLOW | libc::O_CLOEXEC)
+        .open(lock_path)
+        .with_context(|| format!("failed to open config lock {}", lock_path.display()))?;
+    for attempt in 0..CONFIG_LOCK_ATTEMPTS {
+        // SAFETY: `file` owns the open descriptor; closing the descriptor on drop releases `flock`.
+        let rc = unsafe { libc::flock(file.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) };
+        if rc == 0 {
+            return Ok(Some(file));
+        }
+        let err = std::io::Error::last_os_error();
+        if err.kind() == std::io::ErrorKind::Unsupported
+            || err.raw_os_error() == Some(libc::ENOTSUP)
+            || err.raw_os_error() == Some(libc::EOPNOTSUPP)
+        {
+            tracing::warn!(
+                path = %lock_path.display(),
+                "filesystem does not support flock; falling back to intra-process config lock"
+            );
+            return Ok(None);
+        }
+        if err.kind() != std::io::ErrorKind::WouldBlock {
+            return Err(err)
+                .with_context(|| format!("failed to acquire config lock {}", lock_path.display()));
+        }
+        if attempt + 1 < CONFIG_LOCK_ATTEMPTS {
+            std::thread::sleep(CONFIG_LOCK_DELAY);
+        }
+    }
+    anyhow::bail!(
+        "timed out waiting for config lock {}; another muqun process may be writing config.json",
+        lock_path.display()
+    )
+}
+
+/// Acquire both the process-local mutex and a cross-process sibling `.config.lock`
+/// around a `config.json` read-modify-write transaction.
+pub(crate) fn acquire_config_lock(
+    config_path: &std::path::Path,
+) -> anyhow::Result<ConfigWriteGuard> {
+    let mutex = CONFIG_WRITE_LOCK
+        .lock()
+        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    #[cfg(unix)]
+    let flock = {
+        let dir = config_path
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .unwrap_or_else(|| std::path::Path::new("."));
+        open_config_lock_file(&dir.join(CONFIG_LOCK_FILE))?
+    };
+    Ok(ConfigWriteGuard {
+        _mutex: mutex,
+        #[cfg(unix)]
+        _flock: flock,
+    })
+}
+
 /// Read the config file at `path`, change it, and write it back, one writer
-/// at a time: a running gateway changes its label (`PATCH /api/meta`) and its
-/// accept switch (`PUT /api/fleet/settings`) this way, and neither may lose
-/// the other's write. Written through `Config`, so the file keeps its order.
+/// at a time: a running gateway changes its label (`PATCH /api/meta`), its
+/// accept switch (`PUT /api/fleet/settings`), and manager settings this way,
+/// and none may lose another's write. Written through `Config`, so the file
+/// keeps its order.
 pub(crate) fn edit_config(
     path: &std::path::Path,
     edit: impl FnOnce(&mut Config),
 ) -> anyhow::Result<()> {
-    static WRITER: std::sync::Mutex<()> = std::sync::Mutex::new(());
-    let _writer = WRITER
-        .lock()
-        .unwrap_or_else(std::sync::PoisonError::into_inner);
+    let _writer = acquire_config_lock(path)?;
     let bytes =
         std::fs::read(path).with_context(|| format!("failed to read config {}", path.display()))?;
     let mut config: Config = serde_json::from_slice(&bytes)?;
@@ -1538,5 +1672,49 @@ mod tests {
         assert!(revoke_device_at(&dir, "tablet").unwrap());
         assert!(read_devices_at(&dir.join(DEVICES_FILE)).unwrap().is_empty());
         std::fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn private_append_log_enforces_0600_under_0700_dir_and_refuses_symlinks() {
+        use std::io::Write as _;
+        use std::os::unix::fs::{symlink, PermissionsExt as _};
+
+        let root = test_state_dir().join(format!("private-log-{}", uuid::Uuid::new_v4()));
+        let dir = root.join("logs");
+        let log_path = dir.join("gateway.log");
+        let mut f1 = open_private_append_log(&log_path).unwrap();
+        writeln!(f1, "first").unwrap();
+        drop(f1);
+
+        assert_eq!(
+            std::fs::metadata(&dir).unwrap().permissions().mode() & 0o777,
+            0o700
+        );
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+
+        // Pre-existing permissive mode is tightened back to 0600 on reopen and appends.
+        std::fs::set_permissions(&log_path, std::fs::Permissions::from_mode(0o644)).unwrap();
+        let mut f2 = open_private_append_log(&log_path).unwrap();
+        writeln!(f2, "second").unwrap();
+        drop(f2);
+        assert_eq!(
+            std::fs::metadata(&log_path).unwrap().permissions().mode() & 0o777,
+            0o600
+        );
+        assert_eq!(
+            std::fs::read_to_string(&log_path).unwrap(),
+            "first\nsecond\n"
+        );
+
+        // Symlink destination is refused via O_NOFOLLOW.
+        let link_path = dir.join("link.log");
+        symlink(&log_path, &link_path).unwrap();
+        assert!(open_private_append_log(&link_path).is_err());
+
+        std::fs::remove_dir_all(&root).ok();
     }
 }

@@ -1,4 +1,4 @@
-use super::super::backend::{AgentStatus, Pane, PaneId, TabId, WorkspaceId};
+use super::super::backend::{Pane, PaneId, TabId, WorkspaceId};
 use super::super::history::read_page;
 use super::super::history::read_segment_page;
 use super::*;
@@ -485,7 +485,6 @@ fn pane(identity: Option<&str>) -> Pane {
         revision: None,
         foreground_command: Some("claude".into()),
         agent: None,
-        agent_status: AgentStatus::Unknown,
         max_offset_from_bottom: Some(0),
         viewport_rows: Some(4),
         alternate_on: Some(true),

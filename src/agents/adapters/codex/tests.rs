@@ -1377,51 +1377,6 @@ async fn codex_stale_approval_handle_cannot_answer_a_reused_rpc_id_after_restart
 }
 
 #[tokio::test]
-async fn codex_terminal_runtime_blocks_controls_before_any_native_rpc() {
-    use crate::agents::terminal_runtime::TerminalRuntime;
-    let herdr = crate::test_support::FakeHerdr::start(vec![], None);
-    let id = "00000000-0000-4000-8000-000000000001";
-    herdr.set_agents(json!([{"pane_id":"w1:p1","terminal_id":"fixture-terminal","agent":"codex","agent_status":"blocked","shell_pid":42,"agent_session":{"kind":"id","agent":"codex","value":id}}]));
-    let mut fixture = Fixture::new(|_| panic!("native RPC must not follow external binding")).await;
-    fixture.ready().await;
-    let mut driver = CodexDriver::new(fixture.client.clone());
-    driver.observe_terminals(Some(TerminalRuntime::new(&[herdr.session()])));
-    let runtime = driver.session_runtime(id).await.unwrap().unwrap();
-    assert_eq!(runtime.source, RuntimeSource::Terminal);
-    assert_eq!(runtime.status, Some(TerminalRuntimeStatus::Blocked));
-    let model = ModelRef {
-        provider_id: "openai".into(),
-        model_id: "synthetic".into(),
-        variant: None,
-    };
-    for result in [
-        driver.send_prompt(id, "fixture", &[], None).await,
-        driver.interrupt(id).await,
-        driver.switch_model(id, &model).await,
-        driver.delete_session(id).await,
-    ] {
-        assert!(matches!(result, Err(AgentError::TerminalInteraction(_))));
-    }
-    assert!(fixture.requests.try_recv().is_err());
-    assert!(herdr
-        .calls
-        .lock()
-        .unwrap()
-        .iter()
-        .all(|call| call["method"] == "agent.list"));
-    // A fresh mutation check must not rely on the preceding cached view.
-    herdr.set_agents(json!([]));
-    assert_eq!(
-        driver.runtime(id, true).await.unwrap().interaction,
-        RuntimeInteraction::Native
-    );
-    assert_eq!(
-        driver.runtime(id, false).await.unwrap().source,
-        RuntimeSource::Unobserved
-    );
-}
-
-#[tokio::test]
 async fn codex_explicit_refresh_rereads_provider_without_resuming_or_replacing_cached_reads() {
     use crate::agents::adapters::memory_mirror::MemoryMirror;
     use crate::agents::use_cases::SessionService;
@@ -1439,9 +1394,7 @@ async fn codex_explicit_refresh_rereads_provider_without_resuming_or_replacing_c
     .await;
     fixture.ready().await;
     let mut driver = CodexDriver::new(fixture.client.clone());
-    driver.observe_terminals(Some(crate::agents::terminal_runtime::TerminalRuntime::new(
-        &[],
-    )));
+    driver.observe_runtime();
     let service =
         SessionService::with_memory_mirror(Arc::new(driver), Arc::new(MemoryMirror::new()));
     let id = AgentSessionId(golden()["thread"]["id"].as_str().unwrap().into());
@@ -1516,6 +1469,23 @@ fn thread_metadata_preserves_git_snapshot_and_child_identity_without_usage_fabri
     assert!(info.tokens.is_none());
     assert!(info.context_usage.is_none());
     assert!(info.cost.is_none());
+}
+
+#[test]
+fn explicit_subagent_source_survives_when_parent_and_display_metadata_are_missing() {
+    let mut wire = golden()["thread"].clone();
+    for source in [
+        json!("subAgentThreadSpawn"),
+        json!({"subAgent":{"other":"review"}}),
+    ] {
+        wire["source"] = source;
+        let child = mapper::session(&wire).unwrap();
+        assert_eq!(child.mode.as_deref(), Some("subagent"));
+        assert!(child.parent_id.is_none());
+    }
+    wire["source"] = json!("appServer");
+    wire["name"] = json!("Subagent");
+    assert!(mapper::session(&wire).unwrap().mode.is_none());
 }
 
 #[tokio::test]

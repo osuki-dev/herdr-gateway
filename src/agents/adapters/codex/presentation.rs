@@ -8,15 +8,16 @@ use serde_json::Value;
 pub(super) const MAX_RECORDS: usize = 4096;
 pub(super) const MAX_BYTES: usize = 16 * 1024 * 1024;
 
-#[derive(Debug, Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(super) struct Presentation {
     pub wire: String,
     pub display: String,
 }
 
-#[derive(Debug, Clone, Default)]
+#[derive(Debug, Clone, Default, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PromptInput {
     pub(super) native: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(super) presentation: Option<Presentation>,
 }
 

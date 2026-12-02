@@ -118,10 +118,15 @@ impl QoderState {
             Some(version),
             runtime.events_tx.clone(),
         );
-        driver.observe_terminals(runtime.terminal_runtime.get().cloned());
         driver.set_idle_timeout(std::time::Duration::from_secs(
             self.config.idle_timeout_secs.max(1),
         ));
+        if let Some(servers) = runtime.acp_muqun_mcp_servers("qoder", "Qoder CLI").await {
+            driver.set_mcp_servers(servers);
+        }
+        if let Some(db) = runtime.store() {
+            driver.attach_store(db).await;
+        }
         let _ = self.driver.set(driver);
         runtime.install("qoder", manager, AgentOrigin::None).await;
         true
@@ -259,8 +264,6 @@ mod tests {
             "slashCommands",
             "compaction",
             "backgroundShells",
-            "attachments",
-            "attachmentsByPath",
             "inboxEdit",
             "modeSwitching",
             "sessionRename",
@@ -272,6 +275,8 @@ mod tests {
         ] {
             assert_eq!(value[key], false, "{key}");
         }
+        assert_eq!(value["attachments"], true);
+        assert_eq!(value["attachmentsByPath"], true);
         assert_eq!(value["timelineEarlier"], true);
         assert_eq!(value["inbox"], true);
     }

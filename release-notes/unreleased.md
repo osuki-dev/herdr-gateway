@@ -1,942 +1,109 @@
-# Unreleased
+# Gateway preview
+
+## Installation and updates
 
-## Changes and fixes
+Gateway now resolves the stable and preview channels on muqun.dev. Each version has a manifest for all four Linux and macOS binaries. The installer and self-updater verify the download against its SHA-256 before running it and display the verified digest. Use `muqun-gateway update --channel preview --check` to check for a preview, and omit `--check` to install it. Installation retains the existing protection against downgrades.
 
-- **The agent catalog lists Claude Code's, Cursor's, Qoder's and Pi's
-  skills, so the App's and the desktop's `$` picker offers them.**
-  `GET /api/agent-catalog` answered `skills: []` for every agent but Codex,
-  OpenCode and T3: Claude Code (through `claude-agent-acp`), Cursor and
-  Qoder list their skills among the slash commands with nothing to tell
-  them apart, and Pi lists them as `skill:<name>` commands. A listed
-  command whose name a `SKILL.md` declares in the agent's skill directories
-  (`~/.claude/skills`, a checkout's `.claude/skills` and `.agents/skills`,
-  `$CLAUDE_CONFIG_DIR`, installed plugins as `<plugin>:<name>`; Cursor's and
-  Qoder's own directories) is now also a `skills` entry with that name as
-  its id, and Pi's `"skill"`-sourced commands are entries by their bare
-  name. The command stays in `commands`, so `/name args` keeps running the
-  skill with its arguments; `POST …/skill {skill}` runs it as `/name`
-  (Pi: `/skill:name`). Discovery's `features.skills` turns on for these
-  agents once a catalog has listed one. A skill the CLI bundles without a
-  file on disk (`claude-api`, `dataviz`, …) stays a command only, and
-  Antigravity, FX, DeepSeek and T3 are unchanged: the first two list no
-  skills; the others already did.
+On a fresh computer with Muqun Desktop, Gateway can pair before Desktop opens. The installer no longer looks for tmux or any other terminal program and asks nothing about terminal backends.
 
-- **Large videos can be uploaded in chunks, up to 1 GiB, without the Gateway
-  buffering the file.** `POST /api/uploads` reads its whole body into memory
-  (and a sealed body cannot be streamed), which is why it stops at 64 MiB.
-  The new `POST /api/uploads/chunked` opens an upload, `PUT
-  /api/uploads/chunked/{uploadId}/{index}` sends it in 8 MiB chunks that are
-  appended to a partial file on disk, and `POST …/complete` sniffs the finished
-  file with the same rules and answers with the same `{path, url, name, size,
-  mime}`; `DELETE …/{uploadId}` aborts. Memory per request is one chunk.
-  Uploads belong to the device that opened them, a device may have two open,
-  and abandoned partials are removed after 30 minutes. Discovery adds
-  `uploads.chunked` (`chunkBytes`, `maxBytes`, `maxVideoBytes`,
-  `maxConcurrentPerDevice`); the existing `uploads` fields and
-  `POST /api/uploads` are unchanged, so older Apps behave as before.
+## Built-in terminal
 
-- **The App's "Auto-approve supported requests" switch now answers an ACP
-  agent's file, search and fetch permissions, and T3's file changes.** The
-  App auto-approves only requests whose `action` is one of the OpenCode
-  permission names it knows; every non-shell ACP permission (Antigravity,
-  Claude Code, Cursor, Qoder, FX) carried the agent's own tool name
-  instead (`write_to_file`, `Read`, …) and no `resources`, and T3's
-  carried `file-change`, so with the switch on those prompts still waited
-  for a tap. A non-shell ACP permission is now classified by its ACP
-  `kind` (`read`, `edit`, `delete`, `move`, `search`, `fetch` → `webfetch`),
-  with the files it names in `locations` as its resources; for agy, which
-  names the tool in `title` and states no kind the App has a word for, the
-  tool names its binary schemas declare (`view_file`, `write_to_file`,
-  `replace_file_content`, …) map the same way. T3's `file-change` is
-  `edit`. Shells are unchanged: the command must be readable. Pairs with
-  the App change that stops requiring a resource on non-shell operations.
+Gateway now carries its own built-in terminal, on Linux and macOS for x86-64 and ARM64, and uses it for every terminal. You do not install anything: it ships, updates and upgrades with Gateway, which writes it under its state directory and runs only that copy. There is no backend to choose any more: `setup --backend`, `setup --desktop-terminal`, the `backend` command and manage's backend actions are gone.
 
-- **Discovery says which agents can list "Always allow" rules.**
-  `features.savedPermissions` is `true` for OpenCode, whose
-  `GET …/permissions/saved` lists them, and `false` for every other agent,
-  which keeps such rules itself (Claude Code's settings, agy's own store);
-  the App hides its list instead of showing "Nothing yet" after an "Always
-  allow" that did land, in the agent.
+## Earlier terminal backends removed
 
-- **The App's auto-approve switch is the agent's own bypass mode.** `GET`/
-  `POST /api/agent-sessions/{asid}/auto-approve` puts the session into the
-  agent's native "approve everything" control and takes it back out: Claude
-  Code `session/set_mode bypassPermissions`, Qoder `session/set_mode yolo`,
-  Codex a `turn/start` `approvalPolicy: never` override carried by the next
-  prompt together with `sandboxPolicy: dangerFullAccess` (no asking and no
-  sandbox), OpenCode a session
-  permission rule allowing every action, T3 `thread.runtime-mode.set
-  full-access`. Off restores what the session ran in before. Discovery states
-  `features.autoApprove = {scope, native}` per agent; Antigravity, Cursor
-  and FX take their bypass only at launch (`--dangerously-skip-permissions`,
-  `--force`, `FX_PERMISSION_MODE=full-access`), so the switch relaunches that
-  session's agent process with or without it and loads the same session
-  again (an agent that is working refuses: switch when it is idle; the
-  setting lasts until the Gateway restarts). Pi's `MUQUN_PI_APPROVALS=never`
-  is launch-only and the switch answers 501; DeepSeek has per-request
-  approvals only. A bypass mode is still never remembered as a new session's
-  default. Switching on from a device is allowed by default; an owner who
-  wants to keep phones from doing it sets `allow_remote_auto_approve: false`
-  in `config.json`, which also refuses selecting such a mode through
-  `POST …/mode` or a new session's `mode`; switching off never is.
+The tmux backend, the external Herdr terminal backend and the Muqun Desktop terminal-daemon backend are removed, together with everything that drove agents inside terminal panes:
 
-- **FX and Qoder no longer start a process every minute to re-read an
-  unchanged session store.** The task follower reads each open task's session
-  once a minute and the Home view refreshes as often; for a saved FX or Qoder
-  session the Gateway did not hold, every such read past the 30-second
-  metadata cache started a cold `fx acp` / `qodercli --acp` child to list
-  sessions again, although nothing had changed (one child per minute for as
-  long as a task stayed open), and under load those listings ran into their
-  30-second budget ("ACP session listing timed out"), dropping the agent from
-  the session list. Saved-session reads now honor the store fingerprint that
-  listings already used (ten minutes while the store is unchanged, which also
-  settles that an unlisted session is not saved), and FX gets a fingerprint
-  over `~/.fx/sessions` as Qoder has over `~/.qoder/projects`.
+- Starting an agent in a pane, prompting, focusing or listing it, and running its skills (`POST /api/sessions/{id}/spawn`, `.../agents/spawn`, `.../tasks`, `.../agents/{target}`, `/focus`, `/send`, `/skill`) now answer `501 feature_unsupported`. `GET /api/agents/catalog` answers an empty list and `GET .../agents` an empty one, so pickers offer nothing that cannot start.
+- Delegating a task to a terminal-only agent (one with no agent-session adapter, such as amp, gemini or a custom `agent_commands` entry), or with `delivery: "pane"`, is refused at once with `feature_unsupported`; nothing is recorded. Claude Code, Codex and the other native agents take tasks as agent sessions, as before. A task an older Gateway started in a pane is marked failed with that reason on the first pass after the upgrade.
+- A linked computer can hand an agent task to this one again, now as an agent session instead of a pane. The session gets an MCP credential of its own, bound to that one task: it can read and complete its own task (and reach the MCP Hub servers a task from another computer may reach), and nothing else -- no `tasks.delegate`, `exec.run` or `fleet.*`, here or on another computer. The credential dies when the task ends, is cancelled or deleted, or its session is deleted, and a Gateway restart ends such a task as `failed` ("the gateway restarted while this task from another computer ran") and revokes its credential. Only agents that can give one session its own MCP servers take such work: Claude Code, Cursor, Antigravity, Copilot CLI, Qoder CLI and FX. OpenCode, DeepSeek, Codex, Pi and T3 Code share one credential across their sessions and still refuse it with `delegation_scope_unsupported`; a goal that names no agent goes to the first attached agent that can take it. Nothing changes on the wire between Gateways: an older linked Gateway runs such a goal as it did before or refuses it with the same typed error. Commands on another computer (`exec.run` with `machine`) work as before.
+- A session that ran another computer's work no longer keeps the agent's other sessions from getting the Muqun tools after a restart, when it was started with its own credential; the driver never hands such a session (or a fork of it) the shared credential, and gives it no tools when the store cannot say.
+- A Claude Code conversation open in a terminal is still shown, but prompts and Stop are no longer typed into that terminal.
+- Images in a Codex terminal transcript are no longer attached to pane parts (`codex_transcript_images_v1` is gone).
+- The capabilities `agent_spawn`, `tasks`, `task_ledger_pane`, `pane_skills`, `terminal_pending_user_input`, `codex_shared_task_start_v1`, `codex_transcript_images_v1`, `multiple_terminal_backends` and `agent_collaboration` are no longer announced.
 
-- **A finished agent turn is pushed, and the push opens the conversation.**
-  Every "Agent done" push used to come from a terminal pane and opened the
-  terminal; a native session's turn end pushed nothing. Now a native session
-  whose turn ends (idle for 30 s, at most one push per 2 minutes) pushes
-  `agent.completed` with `asid` and `agent_id`, so tapping it opens the
-  session; child sessions and sub-tasks stay quiet. Native approval pushes
-  read like terminal ones -- localized, with the server's label and the
-  agent's name, never the agent's prompt -- and carry `agent_id`; neither they
-  nor question pushes put the session id in `session_id` any more. All ten
-  native agents (Antigravity, Claude Code, Codex, Cursor, DeepSeek, FX,
-  OpenCode, Pi, Qoder CLI, T3 Code) push both and are named, never "Agent";
-  a failed task's summary now names Pi, Antigravity and Cursor too. Announced as the `native_agent_push` capability.
+You can still run any agent CLI by hand in a terminal.
 
-- **One event, one push.** A Codex delegation's terminal no longer pushes
-  beside its native session (one approval raised up to three pushes, two of
-  them opening the terminal), and a terminal approval menu no longer adds an
-  "Agent blocked" push to its "Approval needed". Approval pushes now carry
-  their category where Expo reads it, so approve and deny can show on the
-  lock screen.
+**What older Apps lose:** agent collaboration in terminal panes (assigning work to an agent in a pane), starting a task or an agent in a terminal pane, and the terminal agent list. Terminals, kept terminals, agent sessions and command tasks keep working.
 
-- **`update --channel preview` works again.** The preview check failed with
-  "update response exceeds size limit" because one 100-release GitHub page
-  (release notes and asset lists included) had grown past its 1 MiB cap. It now
-  reads 20 releases per page with a 4 MiB cap per page, still bounded to 1000
-  releases, still exhausting the listing and failing closed.
+**Existing configurations:** a `config.json` naming tmux, Herdr or the Desktop terminal daemon loads as one built-in terminal session that keeps the first session's id, so a paired App opens it as before. A session still labelled "Herdr Core" is shown as "Terminal"; a label you chose is kept. On its first successful start Gateway logs once which sessions it no longer manages and writes the config back without them (a start that fails leaves the file untouched); `autostart_backends`, `agent_launch_args`, `agent_env` and `agent_trust_folders` are dropped the same way. Running tmux and Herdr sessions are never stopped, moved or adopted: they keep running outside Gateway and you can attach to them from a terminal as usual.
 
-- **Ended tasks can be deleted from the App.** `DELETE /api/tasks/{id}`
-  removes a done, failed, cancelled or idle (unconfirmed) task with its
-  history, as the 30-day retention would; the agent session it ran in is kept,
-  and a session restricted for work from another computer stays restricted. A
-  running task must be cancelled first (`409 task_active`). Subscribers get
-  `task.deleted`; announced as the `task_ledger_delete` capability, so older
-  Gateways simply do not offer it.
+**Builds without the built-in terminal** (targets it has no release for) have no terminals: terminal routes answer `501 terminals_unavailable`. Pairing and agent sessions are unaffected.
 
-- **Refreshing a Claude Code session no longer starts and kills processes.**
-  Tapping "Status unknown, tap to refresh" while the session was being opened
-  made the open fail ("ACP session changed while loading") and shut down the
-  process it had just started; each retry and tap started another. A session
-  now loads once at a time, a refresh or an abandoned open no longer discards
-  the load, and opening a live session starts nothing. A long turn is no
-  longer killed after 10 minutes. (Claude Code, Antigravity, Cursor, FX,
-  Qoder.)
+Terminals opened through the remote PTY can now be kept: a client that sends `persistent: true` gets a terminal that survives disconnects and can be reattached by the same device with `terminal_id`. A client that does not ask still gets the ephemeral terminal it always had. A device keeps at most 16 terminals, sees only its own, and the terminals of a revoked device are ended. `/api/pty/terminals` lists, creates, ends, types into and reads a device's kept terminals, and a creator can tag them with an `origin` (such as `desktop`) to find its own again. The capabilities `herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` and `pty_terminals_v2` are advertised only while the built-in terminal is actually running.
 
-- **Idle ACP sessions release their processes after 5 minutes, only on
-  evidence.** A Claude Code session that had run any tool kept its adapter and
-  `claude` until the Gateway stopped. The default `idle_timeout_secs` is now
-  300 (was 3600) for Claude Code, Cursor, FX and Qoder (Antigravity and Pi
-  keep an hour, see below), and the timer alone never decides: the session must have no
-  turn or question waiting, its process tree no process started after its
-  first prompt (a script or background command), its transcript or store no
-  write during the window, and -- for Claude Code -- its own registry entry
-  must say idle (a background subagent keeps it busy). Any sign of work starts
-  the window again; a signal that cannot be read keeps the process. A released
-  session reopens on the next visit. Antigravity and Cursor sessions that ran
-  tools are now released on the same evidence.
+When a Gateway upgrade carries a newer built-in terminal, the running one is upgraded in place on the next check: running terminals and their programs keep going. Rolling Gateway back leaves the newer one running. Restarting or stopping Gateway never closes terminals.
 
-- **Opening an Antigravity conversation again within the hour is instant.**
-  Each `agy acp` child answers `authenticate` only after two Google API calls
-  (2.0–2.7 s measured), so a conversation whose child had been released cost
-  ~2.5–3 s to open again while the App showed its spinner; released after five
-  idle minutes, most reopens were cold. Antigravity's default
-  `idle_timeout_secs` is now 3600; the idle evidence (no turn or question
-  waiting, no process it started, no store write in the window) is unchanged,
-  and an explicit `antigravity.idle_timeout_secs` is kept. An idle child costs
-  about 350 MB of memory for that hour.
+**macOS privacy prompts.** The first time something in a terminal opens your Documents, Desktop or Downloads folder or an external disk, macOS asks whether to allow "Muqun Terminal" to access it. Allow it, or a command touching those places waits about 20 seconds and then fails with "Operation not permitted"; you can change the answer later in System Settings → Privacy & Security → Files and Folders. The terminal also shows as "Muqun Terminal" in Activity Monitor. To answer for every place at once instead of when a command first needs it, open Muqun Desktop → Settings → Computers → Terminal access to your folders and choose Allow now…; the card shows each place's answer. An answer you gave is kept across Gateway updates. Builds whose terminal is signed by Muqun itself rather than its upstream ask once more, a single time, after that update. (Technical: the terminal is the bundled herdr-core executable, written as `<state dir>/herdr-core/<version>/Muqun Terminal`; a terminal already running keeps its earlier name until it is next restarted.)
 
-- **Claude Code sessions report their token usage.** The context sheet showed
-  session tokens, input, output, thinking and cache counts as unavailable for
-  Claude Code. They are now summed from the session's transcript (each
-  message once) when it is opened, after each turn and for a session open in a
-  terminal. Claude Code records no per-turn cost, so cost stays unreported.
+## Restarts clean up after agents
 
-- **Cursor and Antigravity tasks report when they finish.** Neither agent
-  takes a per-session instruction, so a delegated task never called
-  `tasks.complete`. The task's first prompt now ends with the task sentence;
-  the conversation shown in the App never contains it. Cursor's call was
-  still refused as "not a Muqun task" (it reports every MCP call as `other`
-  with the tool and its arguments nested), so its tasks stayed "Idle,
-  unconfirmed"; the Gateway now reads that shape and the task reaches Done.
+On Linux with the user service, a Gateway restart, stop, update or crash now ends every process Gateway and its agents left behind, after Gateway has shut its own agent sessions down. **Programs an agent started in the background with its own shell tool -- a dev server, a watcher, a daemon -- no longer survive a Gateway restart.** To keep something running, start it in a terminal: open one in the App or Desktop, or have the agent use `exec.run`, which runs the command in a Gateway terminal. Terminals and the programs in them keep running across restarts as before.
 
-- **Bypass permissions and Auto are never restored on their own.** Before a
-  session starts, Bypass permissions is offered only where Claude Code accepts
-  it (not when a user or managed settings file disables it, and as root only
-  with `IS_SANDBOX=1`). A remembered Bypass or Auto is no longer a new
-  session's default, and a new session asked for one gets it only if its own
-  mode list offers it; otherwise it keeps the adapter's default.
+DeepSeek Harness, the OpenCode service and the Codex shared daemon, when Gateway starts them, now run on their own (as `muqun-agent-*` scopes under your user's systemd), so they keep running across a Gateway restart and the next Gateway uses them again. In-app restart and update run on their own too, so they can confirm the new Gateway is up and roll back if not.
 
-- **Any Claude Code session listed on Home can be deleted**, not only those
-  created from Muqun, using Claude Code's own delete; one open in a terminal
-  still cannot. Refusals explain why.
+The service now stops with `KillMode=mixed` and a 30-second stop timeout. Existing installs switch over by themselves: `muqun-gateway service install` writes the new unit, and after a self-update the running Gateway updates its own unit file (effective from the next restart). A unit you edited yourself (extra settings, drop-ins, a read-only file) is left alone and Gateway logs why; run `muqun-gateway service install` to replace it. **Rolling back** to an earlier Gateway requires restoring the unit file as well (`KillMode=process`, without `TimeoutStopSec`), then `systemctl --user daemon-reload`; otherwise the older Gateway runs but refuses `restart`, `stop`, `update` and `service` commands.
 
-- **Claude Code's permission modes are offered before a session starts**
-  (Manual, Accept edits, Plan, Auto, Bypass permissions), instead of no modes
-  or another agent's. A session open in a terminal offers none.
+On macOS and on Linux without systemd, the LaunchAgent and the processes that survive a restart are unchanged. New: agent helper processes a crashed Gateway left behind are now stopped when Gateway starts again.
 
-- **Home names the model an ACP agent actually starts with.** Before a
-  session is open, the model list kept from an earlier session has no current
-  model, so the App showed the first one listed: "Fable 5" for Claude Code,
-  whose new sessions run the adapter's default (Opus 5.5 here). The catalog
-  `defaults` now name the adapter's own default -- Claude Code's "Default
-  (recommended)", Cursor's "Auto" -- or the only model offered (Antigravity),
-  unless a choice is remembered for the folder or computer.
+## Agents, messages and history
 
-- **Antigravity, Claude Code and Cursor offer model and thinking choices on
-  Home right after a Gateway restart.** These agents start on first use, and
-  discovery only filled in the models their last session showed once the
-  agent had started, so after a restart it reported no model selection and
-  Home greyed out the model pill (Antigravity's thinking levels could only be
-  picked inside a session). Discovery now uses the version it reads from the
-  binary to find that list.
+- **Shepherd dual-tier orchestration, cross-peer MCP tools (`files.transfer`, `git.sync`, remote named `exec.run`), and session reliability**:
+  - **Dual-tier Shepherd & Worker pools, 1-click code audit, and live steering (`tasks.send`)**: Supports separate Shepherd (lead/planner) and Worker agent/model pools across local and linked computers with quota-aware failover, on-demand repository code audits, `tasks.send` mid-turn steering or warm follow-ups, and persistent parent–child session lineage.
+  - **Cross-peer `files.transfer`, `git.sync`, and resident named `exec.run`**: Added E2EE resumable `files.transfer` and incremental `git.sync` MCP tools between linked computers, plus resident `name` and `ready` support for `exec.run` on linked computers (`machine`) so remote dev servers and watchers can be started, monitored, and cancelled by name.
+  - **Persistent queued inboxes, visible-block timeline paging, universal uploads, and ACP/Codex/quota fixes**: Persists queued session inbox items across Gateway restarts; sizes history windows by visible blocks with bounded slice bytes; recycles ACP sessions cleanly when a provider returns poisoned placeholder model catalogs; stages Codex model switches safely even while a thread is active; pins OpenCode pool providers; merges Antigravity `daily-cloudcode-pa` weekly quota windows and adds read-only account limits for Cursor and OpenCode Go; resolves managed runtime releases dynamically with SHA-256 verification; and accepts file/image uploads across all agent sessions without upfront capability gating.
+- **Multi-agent account limits, balances & reset dates**:
+  - Extended `account_limits` (`AccountLimits` / `Credits.currency`) across `fx` (ChatGPT, Vercel AI Gateway `fx credits --json` + monthly budget, and Grok), `claude` (real-time `GET /api/oauth/usage` plan badge, 5h/7d/Opus/Sonnet windows, `resets_at`, and extra-usage spend/credits plus live ACP `_claude/rateLimit` fallback), `deepseek` (public `GET /user/balance` with explicit currency), `antigravity` (read-only `aicode`/`cloudcode-pa` 5h & weekly model-group quota windows, reset dates, plan tier, Google One AI credits, and banked resets plus live ACP fallback), `opencode` (live `provider.rate_limit` cooldowns), `copilot` (read-only host credential lookup to `copilot_internal/user` with quota reset dates), and `pi` (concurrent read-only multi-provider quota/balance buckets across OpenAI Codex/ChatGPT, GitHub Copilot, DeepSeek, and OpenRouter without OAuth refresh or `!`-command execution), with matching Context popover currency & plan-badge rendering in Muqun Desktop and provider/group-scoped orchestration failover checks.
+- **Remote Gateway self-update, restart & fleet administration (`remote_gateway_update_v1`)**:
+  - Added preflighted remote update and restart routes on Gateway (`GET /api/system/update`, `POST /api/system/update`, `POST /api/system/restart`, detached `setsid()` execution with owner-only `0600` logs and in-flight operation serialization), `GET /api/fleet/settings`, live `PATCH /api/meta` label reflection, `PtyRegistry::active_count()`, intra- and cross-process `.config.lock` (`flock`) serialization across `config.json` writers, capability declaration `remote_gateway_update_v1`, and OpenAPI documentation.
+  - Added remote Gateway management to Muqun Desktop (`Settings → Computers` expandable remote panel and `Settings → About` integration) with 10-minute release-version caching, active task/terminal busy confirmation gates, graceful upgrade-required prompts for older Gateways, remote rename, `accept_delegations` toggle, and remote paired-device revocation & pairing code minting.
+- **Desktop user-editable JSONC configuration & 3-file split**:
+  - Split Desktop persistence into `<config_dir>/config.json` (human-editable JSONC with comments and trailing commas), `<state_dir>/ui-state.json` (window/sidebar/drafts/model history), and `0600` `<state_dir>/computers.json` (remote credentials), with lossless one-time migration from monolithic `config.json`.
+  - Added targeted dirty tracking (`ConfigEdit::save_targets()`), SHA-256 self-write digest tracking, syntax-error protection (never overwriting broken `config.json` while preserving UI/credential saves), `1500 ms` live hot-reload watcher, and `Open config.json` / `Reload Config` actions in `Settings → General` and the Command Palette.
+- **Gateway security hardening (admin loopback gate, MCP Hub ACL/SSRF/secret protection, PTY/upload/file-preview hardening)**:
+  - Restricted the plaintext `pairing.json` admin token to direct loopback connections without reverse-proxy headers (`admin_loopback_gate`), added cross-origin WebSocket `Origin` checks on `/api/pty/ws` and `/api/ws`, failed closed on empty/malformed `Host` headers in `known_host`, and unified constant-time token/request-id comparisons.
+  - Hardened MCP Hub: filtered `resolve_caller_scope` strictly to open task states and enforced `LocalTask` vs `RemoteOrRestricted` vs `LocalOwner` boundaries; required unchanged stdio `command + args` and HTTP `origin + path` before restoring masked secrets; scrubbed inline secrets from stdio args, env values, and probed tool `inputSchema`; installed a custom DNS resolver blocking link-local/cloud-metadata IPs (including IPv4-mapped IPv6) and blocked all loopback aliases targeting Gateway's own listening ports.
+  - Hardened filesystem, upload, and PTY boundaries: enforced `is_scannable_root` on the `@` file search fallback, excluded Gateway's own `config_dir`/`state_dir` from explicit file preview/download endpoints, enforced hidden-path/symlink/25 MiB rules on `files.present`, bounded inline `data:` originals and workspace read-hydration line skips, fixed chunked-upload slot TOCTOU/cancellation leaks, served `.xml` uploads as `text/plain` with `Content-Security-Policy: sandbox` on file/upload/image responses, enforced an absolute 15 s handshake deadline and pre-spawn revocation recheck on `/api/pty/ws`, and rejected peer-originated `mentions` on `POST /api/tasks`.
+- **Remote `@` file search fallback & local Gateway Control API**:
+  - `GET /api/agent-sessions/{asid}/files` now falls back to Gateway's workspace file walker (`composer::search_files`) whenever an agent adapter reports `AgentError::Unsupported` (ACP/Claude/Antigravity/T3/Pi), fixing remote `@` file autocompletion across computers.
+  - Added the `gateway_control` library module (`src/platform/gateway_control.rs`) so Desktop can read and validate local Gateway `config.json` settings, service autostart status, and terminal backends cleanly.
+- **Unified tool normalization, media/file cards, and workspace read hydration across all 11 agents**:
+  - Canonicalized provider-specific tool names (`read_file` → `read`, `edit_file` → `edit`, `write_file` → `write`, `run_command` → `bash`, search tools), PascalCase inputs (`Path` → `path`, `CommandLine` → `command`), unified `metadata.files` diffs, shell `metadata.exit` status, and bare empty `{}`/`[]` outputs across ACP (Antigravity, Claude, Cursor, Copilot, Qoder, Fx), Pi, Codex, OpenCode, DeepSeek, and T3.
+  - Unified image/file tool media normalization with explicit image-view byte sniffing (`AccountImageView`), rich document cards (PDF/Office/media), and bounded workspace-fenced line-numbered text excerpt hydration (`StartLine`/`EndLine`/`offset`/`limit`, capped at 200 lines / 16 KiB) for completed `read` calls whose adapters omit file bodies, while keeping source-code reads compact and never showing raw `/api/.../original` URLs as filenames.
+- **Memory & runtime footprint reduction (`malloc_arena`, Tokio workers, SQLite cache, and remote wire size)**:
+  - Bounded Linux glibc allocator arenas (`MALLOC_ARENA_MAX=2`), Tokio worker/blocking thread pools (`2–4` workers), and SQLite `cache_size` / `mmap_size`, with periodic `malloc_trim(0)` and `PRAGMA shrink_memory` maintenance cutting idle Gateway RSS by ~65% (~463 MiB → ~162 MiB).
+  - Deduplicated redundant pure-text `ToolCall.content` copies on wire responses, routed >128 KiB WebSocket snapshot/window replies to gzip-compressed sealed HTTP via 413 fallback, parallelized cross-agent descendant lookups, skipped OpenCode queries for non-`ses_` parent IDs, and reused `context_usage` from OpenCode timeline fetches.
+- **Unified account limits caching, Antigravity MCP compatibility, and cross-agent `@computer` support**:
+  - Added single-flight 30 s manager-level `account_limits` caching with `?refresh=1` force refresh (shared by orchestration candidate selection).
+  - Exposed underscore MCP tool names (`exec_run`, `fleet_list`, …) for Antigravity while accepting both dotted and underscore names on `tools/call`, and enabled `adds_mcp_servers` / `mcp_server_connected` across ACP and Pi drivers so `@computer` mentions (`computerTools` / `computer_ids`) work reliably across all agents.
+- **OpenCode & Tailscale latency optimization and MCP Hub live tool testing**:
+  - **OpenCode cold-open & session-load speedups**: Eliminated redundant message cloning in `OpencodeClient::message_list`, bypassed ambient HTTP proxies (`no_proxy`) on loopback OpenCode connections, parallelized `settled_list` catalog fetches, and cached session directories for `get_vcs_diff` so opening OpenCode sessions locally and over Tailscale is dramatically faster.
+  - **MCP Hub tool schema inspection & live call endpoint**: `GET /api/mcp/upstreams` tool previews now include full `input_schema` definitions, and `POST /api/mcp/upstreams/{id}/call` allows authorized Desktop clients to invoke and test upstream MCP tools directly with bounded responses and secret redaction.
+- **Unified MCP Hub (`mcp_hub_v1`), SEP-2640 Skills over MCP, SEP-2663 MCP Tasks, and Barrier Wakeup**:
+  - **Unified MCP Hub (`mcp_hub_v1`)**: Configure external Streamable HTTP (including `https://` and local/Tailscale/LAN `http://`) and stdio MCP servers once in Gateway (`mcp.upstreams` or `GET/PUT/DELETE /api/mcp/upstreams*` and `POST /api/mcp/upstreams/{id}/probe`). `GET /api/mcp/upstreams` also exposes Muqun's own built-in `/mcp` server status, endpoint URL, auto-injection state, active assistant token count, built-in tools, and available skills. Every connected agent discovers upstream tools on demand via `hub.search_tools` (compact summary or full `inputSchema`) and invokes them via `hub.call_tool` with per-upstream access scopes (`local_only` default failing closed for delegated/remote peer tasks, `tasks`, `all`), tool-level `allowed_tools` / `denied_tools` wildcard ACLs (deny always wins), `shared` or `per_session` isolation, bounded timeouts, secret redaction on tool/skill outputs, and secret masking/preservation bound to unchanged HTTP origin or stdio command.
+  - **MCP Hub & PTY security hardening**: Disables automatic HTTP redirects on upstream calls, enforces 4 MiB body/SSE/stdio line limits, blocks cloud metadata IPs (`169.254.169.254`, `169.254.170.2`, `fd00:ec2::254`, `metadata.google.internal`), embedded URL credentials, self-loop `/mcp` URLs, and smuggling/reserved headers; guards user skill directory walks against symlink cycles and excessive depth; sanitizes task cancellation errors; and adds a 2-second `SIGKILL` escalation fallback when tearing down remote PTY child shells.
+  - **Native SEP-2640 Skills over MCP, user skills & upstream skill passthrough**: Serves built-in Muqun orchestration playbooks, user-installed `<config_dir>/skills/<name>/SKILL.md` directories, and upstream MCP server skills (live `resources/read` passthrough via `skills.read` and native `resources/read`) with official `skills/list`, `skills/get`, `resources/list`, `resources/directory/read`, and SEP-2549 cache hints.
+  - **Native SEP-2663 MCP Tasks & Parallel Barrier Wakeup**: Implements `tasks/get` and `tasks/cancel` over Muqun's task store; adds `tasks.delegate(barrier_group)` so parallel sub-task fan-out coalesces into a single consolidated parent wakeup while immediately surfacing `waiting` children.
+  - **MCP performance, redaction, ACP injection & effort ordering**: Caches the static MCP `ToolRouter` schema once, expands secret redaction to PEM private keys, credentialed URLs, and parent wakeup messages, unifies Muqun MCP injection across all 6 ACP agent drivers (Claude, Cursor, Antigravity, Copilot, Qoder, and Fx), and orders the `"none"` reasoning effort level before `"minimal"` in catalog effort sorting.
+- **Interactive remote PTY WebSocket (`remote_pty_v1`)**: Added `GET /api/pty/ws` on Unix hosts, spawning the host owner's login shell in a real pseudo-terminal (`openpty`) over paired-device auth and E2EE v2 per-frame sealing (`FrameCodec`) with per-device/global slot limits, dynamic resize, revocation checks, and clean SIGHUP teardown so paired Desktop clients can run interactive remote terminals and `nvim`.
+- **Model-led Multi-Agent Orchestration (MAO) and enhanced MCP tools**: Orchestration now defaults to Lead-Model orchestration (`auto_review: false`, advertised via `agent_orchestration_model_led_v1`, alongside `agent_orchestration_pool_v1` and `agent_orchestration_router_v1`) so Gateway does not force a cold Reviewer pass after every turn while still offering optional automatic code review, on-demand Ask Advisor, dynamic agent/model pools, and automatic quota failover. MCP adds batch `tasks.wait` (`task_ids`, up to 16 tasks, `all`/`any`), warm child session reuse (`tasks.delegate(reuse_task_id)`), rich `fleet.describe` with available models/modes and live 400 ms quota health, and automatic output reduction and secret redaction.
+- **Instant cold-open session previews across all 11 agents**: Native tail readers for Claude Code, Antigravity, Cursor, Qoder, and GitHub Copilot CLI plus a universal encrypted SQLite `session_preview_cache` serve recent conversation history immediately on cold open after restarts or idle eviction. ACP recovery snapshots run asynchronously off the foreground open path, and Claude Code reuses cached `claude-agent-acp` binaries directly.
+- **Orchestration task titles and attachments**: Orchestration tasks preserve real session titles across Desktop and mobile App Home views (dropping the legacy `"Orchestration"` placeholder from both `TaskView.label` and `TaskView.title`). Markdown inline `[label](file://...)` references are no longer promoted as broken `message_assets`, while bare absolute workspace file paths in prose and plain path-list fenced blocks (e.g. `/path/to/repo/docs/*.md`) are now resolved into fenced, authenticated `image_assets` so Mobile App and Desktop render them as clickable file cards. Remote WebSocket sync recovers stalled connections via ping/pong timeouts, and active ACP terminal followers extend their deadline cleanly.
+- GitHub Copilot CLI is available as an opt-in local ACP agent. It uses the CLI's existing sign-in and exposes the session modes, models, permissions and usage supported by that CLI. Selecting Autopilot requires the owner's consent.
+- Opening a large session can start with a bounded window of retained messages. Earlier items remain available through pagination. Claude usage is recovered from large transcripts, Pi reads its active branch using indexed native records, and Qoder can index large recovery journals on disk.
+- Agent timeline delivery preserves attachments and the origin of a prompt. A queued message appears in conversation history when the provider delivers it. OpenCode receipts reconcile with the provider's own user message, including intentional repeated sends.
+- Paired clients can recover pending approvals and questions on reconnect. Uploads support legacy Word, Excel and PowerPoint attachments identified by their file formats.
 
-- **Claude Code sessions can finish a Home task.** A task delegated to a
-  native ACP session (Claude Code, and likewise Cursor and Antigravity) was
-  answered
-  `task_not_found` when the agent called `tasks.complete`, so it ended
-  "idle, unconfirmed" instead of done. The Gateway matches the call to the
-  session making it by its running tool call, but these adapters report a
-  quick MCP call as `pending` until its result, and the request can reach the
-  Gateway a few milliseconds before that report. Such a call now counts as
-  running, and a call that matches no session yet is looked for again for up
-  to half a second.
+## Compatibility and upgrade
 
-- **Claude Code and Antigravity sessions start from Home right after a
-  Gateway restart.** Until one of their sessions had run, they listed no
-  models, so the model the App remembered was refused with `unknown_model` and
-  a new session could not be created from Home. The model list their last
-  session showed is now kept across restarts (with the effort / thinking
-  tiers every earlier session showed, not only the selected model's), and
-  when an agent lists no models at all the requested model is passed to the
-  agent to judge instead of being refused.
+Linux and macOS packages are available for x86-64 and ARM64, each with the built-in terminal. tmux and Herdr are no longer supported (see above). Older Apps keep using the existing endpoints and get ephemeral remote terminals; kept terminals need an App or Desktop that checks `persistent_pty_v1`. Gateway only uses a terminal service it started from its own copy. An install set up during this preview's development whose terminal service was started some other way reports it as unavailable and leaves it running: stop it once as it was started (`herdr-core server stop` with the same `HC_SESSION`, `HC_SOCKET` and `XDG_STATE_HOME`; this ends the programs in its terminals) and Gateway starts its own. Existing Apps can continue using their current endpoints, except the removed pane-agent ones. Optional capabilities such as retained history windows and pending-request recovery require client support.
 
-- **New sessions remember each folder's model, mode and effort on every
-  device.** The Gateway now records the model (with its effort) and mode the
-  App picks when it creates a session or switches one, per agent and folder
-  and for the computer as a whole, and fills `defaults` (now also `effort`) of
-  `GET /api/agent-catalog?agent_id=&directory=` with this folder's last choice,
-  then the computer's, then the agent's own (capability
-  `agent_session_defaults`). Phone and tablet now start from the same choice.
-  Only ids are stored. ACP agents (Claude Code, Qoder CLI, FX, ...) also list
-  the models and efforts their last session showed before a new one opens, so
-  they can be chosen up front; the list is dropped when the agent updates.
+Technical: the built-in terminal is herdr-core 0.1.22 (protocol generation 1, Apache-2.0; see `THIRD-PARTY.md`).
 
-- **An ACP agent that is not signed in stays marked until it is.** FX, Qoder
-  CLI and the other ACP agents only learn about sign-in when a session is
-  opened, so after a refusal discovery kept reporting them ready and the App
-  hit the same "authentication required" on every new session. The Gateway now
-  remembers that refusal: discovery reports the agent as needs setup
-  (`unconfigured`, with `signInFailedAtMs`) until a later open succeeds or the
-  App asks to check again (`POST /api/agents/{kind}/signin-check`, capability
-  `agent_signin_state`). No process is started to re-check; a restart forgets
-  it.
+**Updating from an earlier preview on a LAN or tailnet address.** If Gateway listens on a specific non-loopback address, the updater in earlier builds reports the update as failed and puts the old binary back, although the new Gateway had started. Install this version once with the installer (`curl -fsSL https://muqun.dev/gateway.sh | sh -s -- --channel preview`) or by replacing the binary from the release; later updates work normally.
 
-- **Hide an agent from the App's new-session list.** `agent_visibility` in
-  config.json (`"hidden"`, otherwise automatic) keeps an installed agent out of
-  the App's default new-session list on every device; it keeps working and its
-  sessions stay listed. Set it from the App (capability `agent_visibility`,
-  `PUT /api/agents/{kind}/visibility`), with `muqun-gateway agent hide|show
-  <agent>`, or in `manage`'s new **2 Agents** view, which lists every agent's
-  state, App visibility and version, toggles an agent's adapter with `e`, and
-  shows the next step. Discovery adds `visibility` and a gateway-computed
-  `picker` (`default`/`more`) per agent; older Apps ignore them. Changes apply
-  without a restart. `manage` views are renumbered: Terminals is now 3, Devices
-  4, Settings 5, and the header counts agents by state.
+Back up the Gateway store before upgrading, particularly from an older stable release. Finish any active agent turns and restart Gateway to load the new binary; that first start rewrites a tmux/Herdr config as described above and keeps the file as it was beside it as `config.json.before-herdr-core`. Released Gateways before this one do not know the `herdr-core` backend and cannot load the rewritten file: to roll back, restore that copy. Startup applies pending store migrations. If rollback crosses a schema change, restore the database backup that matches the earlier binary. Existing transport-encrypted pairings carry over. Older unencrypted devices must pair again on a Gateway configured to require encrypted transport.
 
-- **Native Claude Code sessions do what the other native agents do.**
-  Permission modes (Manual, Accept edits, Plan, Auto, Bypass permissions) are
-  the session's own and can be picked from the App; a prompt sent while a turn
-  runs is steered into it; Claude Code's questions (AskUserQuestion) appear as
-  the App's question form; sessions can be renamed (through Claude Code's own
-  `/rename`, no model turn); and a task's session is told how to report its
-  end through an appended system prompt. Sessions this Gateway created stay
-  deletable after a Gateway restart (their ids are kept in
-  `claude-owned-sessions.json` in the state directory); deleting removes the
-  transcript the way Claude Code's SDK does. Queueing a prompt behind a running
-  Claude Code turn is not offered; sessions held by a terminal still answer
-  `409`.
-
-- **Cursor is a native agent.** When the Cursor CLI (`agent`) is on PATH and
-  signed in (`agent login`), Cursor conversations can be started and continued
-  in the App: pick a model, interrupt, approve tool use, run its slash commands,
-  and use muqun tools and delegated tasks from inside them. Gateway starts a
-  private `agent acp` only when a conversation is used, releases it after an
-  hour idle, and lists conversations from Cursor's own folder without starting
-  anything. If Cursor is not signed in, opening a conversation says so; the
-  Gateway never opens a sign-in page. Chats started in Cursor's terminal UI are
-  stored separately and are not shown. No setup is needed; `cursor.enabled:
-  false` turns it off. Restart the Gateway after updating.
-
-- **ACP agents that list a slash command twice work.** A command and a skill
-  with the same name made the whole session's history fail to load
-  ("ACP command names are ambiguous"); the name is now offered once.
-
-- **OpenCode gets its Muqun tools back once delegated sessions are gone, and
-  says why while they are not.** A Gateway refuses OpenCode's shared Muqun
-  token while an OpenCode session that ran work from another computer (or an
-  unattributed assistant) may still be resumed. That record never cleared: the
-  task purge re-wrote an agent-wide restriction on every pass and nothing
-  removed it, so OpenCode silently lost its tools for good, and the journal
-  only said `could not mint OpenCode's MCP token: runtime_scope_conflict:
-  retained delegated sessions require isolated credentials`. The restriction is
-  now kept per session and clears when that session is deleted (in the App, or
-  in OpenCode, checked when the Gateway attaches). The journal names the
-  sessions and what clears them; `muqun-gateway agent` and discovery show
-  "Muqun tools unavailable" with the reason. An agent-wide record left by an
-  earlier Gateway names no session; `muqun-gateway mcp forget-delegated
-  opencode` removes it once those sessions are gone. Starting OpenCode without
-  a token now also unsets stale `MUQUN_MCP_URL`/`MUQUN_MCP_TOKEN` in its saved
-  service env (they could point at another, dead gateway), and adopting a
-  running service whose `MUQUN_MCP_URL` is not this Gateway's is reported, not
-  restarted.
-
-- **`muqun-gateway agent` agrees with the App.** It now reads the running
-  Gateway's agent list instead of probing again from the shell, so a connected
-  T3 Code shows ready instead of `unconfigured`, and Codex no longer reads
-  `unconfigured` merely because a shell cannot check its sign-in (it shows
-  `unknown` when the Gateway is stopped and the probe is local). States read as
-  ready / needs setup / not running / not installed / needs update / off, columns
-  fit the longest agent name, agents that are not installed fold into one line
-  (`--all` lists them), and the "environment repaired" note only prints for
-  `run` and `status`. `agent --json` keeps the wire statuses. Versions show once
-  the running Gateway is this version too.
-
-- **Antigravity is a native agent.** When Google Antigravity's `agy` is on PATH
-  and signed in (run `agy` once in a terminal), its conversations appear in the
-  App: open, continue, interrupt, approve tool use, pick the thinking level, and
-  use muqun tools and delegated tasks from inside them. Gateway starts a private
-  `agy acp` only when a conversation is used, releases it after an hour idle,
-  and lists conversations from Antigravity's own index without starting
-  anything. If `agy` is not signed in, opening a conversation says so. No setup
-  is needed; `antigravity.enabled: false` turns it off. Restart the Gateway after
-  updating.
-
-- **Claude Code is a native agent.** Besides terminal panes, Claude Code now runs
-  as a native session agent with readable, replayable history, through its
-  official ACP adapter (`claude-agent-acp` on PATH, else
-  `npx -y @agentclientprotocol/claude-agent-acp`). It is on when `claude` and
-  Node.js 22+ are found and needs no configuration; `muqun-gateway agent` says
-  which prerequisite is missing. The adapter starts only when a session is
-  opened, created or prompted, runs your own `claude` with its login, and is
-  released when verified idle; session lists read Claude Code's transcripts
-  without starting it. Model and effort follow the adapter's options, the muqun
-  MCP server is passed per session, and a missing login is reported as "not
-  signed in". A conversation open in a terminal stays one process: the App
-  shows it with the terminal's status and transcript, and what you send from
-  the phone is typed into that terminal. Goals delegated to `claude` still
-  start in a pane unless the
-  session delivery is chosen. Restart the Gateway after updating; Apps that do
-  not know the `claude` kind keep working without it.
-
-- **A Qoder or FX conversation that is not signed in says so.** An ACP agent's
-  `auth_required` refusal (code -32000) used to reach the App and task list as
-  only `ACP request rejected (code -32000)`. It now adds "authentication
-  required; sign in to <agent> on this computer". The agent's own error text is
-  still never relayed, and other codes are unchanged. Restart the Gateway after
-  updating.
-
-- **Qoder no longer launches a metadata process every minute.** While the App
-  was open, Home refreshes started a `qodercli --acp` child about once a minute
-  to list saved sessions and discovery ran `qodercli --list-models` about every
-  two minutes; each launch left a log session in Qoder's own data directory.
-  Session listings are now reused while Qoder's saved-session store is
-  unchanged (re-listed at least every 10 minutes), and a successful model list
-  is reused for 10 minutes. New or changed Qoder sessions still appear on the
-  next Home refresh, and a failed model list is retried after 5 seconds.
-  Restart the Gateway after updating.
-
-- **FX, Qoder and Pi conversations reopen right after a Gateway restart.** The
-  Gateway starts answering before its agents finish attaching, and an App that
-  was open reconnects within that moment. Its one foreground session
-  preparation was answered "Agent 'qoder' is not available", so the
-  conversation showed "Could not resume the session" with Retry and its history
-  stayed refused until Retry was tapped. Agent-scoped requests in that window
-  now wait (at most 10 s) for the first attach pass instead.
-
-- **Codex provider mismatches are explained.** Codex 0.164 and newer refuse to
-  resume or prompt a thread whose saved model provider no longer matches the
-  current Codex configuration, and say so in structured error data. The Gateway
-  now relays that in plain words (which provider the thread uses, which one Codex
-  is set to, what to do) instead of "Codex rejected the request". Only provider
-  ids are relayed; upstream message text still never is.
-
-- **Re-running `muqun-gateway agent setup t3` takes effect.** The command writes
-  the new bearer to a file while the running Gateway keeps its credential in the
-  encrypted store; when the two differed the Gateway refused both, so a refreshed
-  bearer or a new T3 URL never applied until the stored row was removed by hand.
-  A file saved after the stored credential now replaces it on the next read (and
-  is removed as before). A file that is not newer is still refused unchanged.
-
-- **Fresh preview installs work again on Debian and Ubuntu.** The installer's
-  download size backstop assumed bash's 1024-byte `ulimit -f` unit; dash, their
-  `/bin/sh`, counts 512-byte blocks, so the 1 MiB release-metadata cap was really
-  512 KiB and failed at "Resolve preview release" once the release list grew past
-  it. The backstop is now sized for 512-byte units on every shell; the exact cap
-  is unchanged. Installer-only; no Gateway restart or App change.
-
-- **A fresh install ends on the pairing QR.** The installer opens
-  `muqun-gateway manage` once a first install's Gateway is confirmed running in
-  a terminal, and `manage` opens on the pairing view whenever no device is
-  paired yet. Updates, piped installs and an unreadable device file keep the
-  previous behavior and only print the `manage` command.
-
-- **Opening saved FX and Qoder conversations tolerates concurrent read markers.**
-  Foreground restoration preserves the latest viewed time while history reads
-  and unchanged session metadata arrive. New messages, status changes and pending
-  approvals still prevent an older native snapshot from replacing current data.
-  No prompt is retried or replayed. Restart the Gateway after updating.
-
-- **Verified idle FX and Qoder conversations release their private processes.**
-  Both default to a one-hour idle timeout, configurable with the provider's
-  `idle_timeout_secs`. Running work, in-flight requests and approvals remain
-  protected. Observed tool or native-command activity protects that process
-  generation, including background work after a completed reply. Silent custom
-  hooks without observable activity cannot be inventoried. Native latest-turn recovery is checked before and after graceful
-  shutdown; failed or uncertain checks never claim a saved idle state. A
-  foreground App open explicitly restores the original native conversation;
-  background history reads do not wake it, and no earlier prompt is replayed.
-  Live projections are released while bounded history caching remains. FX
-  0.0.16 cannot persist/recreate an unsaved empty native ID, so those blank
-  children remain protected. Unverified Qoder journal formats also remain live.
-  The foreground-open behavior requires an App that supports
-  `agent_session_resume_v1`; updating does not change CLI authentication or
-  permission modes.
-
-- **Repeated FX and Qoder session lists reuse recent metadata.** Complete lists
-  share one native startup per directory and remain cached for up to 30 seconds.
-  Gateway-created sessions, forks, deletions and model changes invalidate these
-  snapshots; live session state stays current. First reads and expired snapshots
-  still start the installed CLI. Queueing, startup and pagination share a
-  30-second timeout; failures remain explicit. No background metadata process is
-  retained.
-
-- **Large Herdr workspaces no longer open a socket for every pane at once.**
-  Pane enrichment has bounded concurrency, and all one-shot Herdr RPCs share
-  a connection budget across concurrent Gateway requests. Pane ordering,
-  optional-metadata fallback and request deadlines are preserved. This avoids
-  descriptor exhaustion during pane discovery without changing host limits.
-  Restart the Gateway after updating; no App update or re-pairing is required.
-
-- **FX and Qoder CLI conversations use their native ACP interfaces.** The
-  Gateway discovers installed CLIs and supports private session creation,
-  saved-session loading, streamed replies, tool activity and explicit approval
-  choices through the existing App contract. Shared transport and session
-  handling retain each provider's native differences. Existing CLI login is
-  reused; Gateway does not install agents, change permission modes or replay
-  ambiguous prompts. Restart the Gateway after updating; no App update or
-  re-pairing is required. See the provider protocol documents for capability
-  and history limits.
-
-- **Pi joins the native agent conversations.** A locally installed Pi (pi.dev, 1.4.0
-  verified) appears in the App as `Pi` with its sessions, models and thinking
-  levels. The gateway drives it through `pi --mode rpc`, one child per session
-  in use. Eligible idle generations close after one hour by default; running
-  work, approvals and observed tool or extension execution remain protected.
-  Explicit existing `pi.idle_timeout_secs` values remain unchanged. `bash`,
-  `edit` and `write` wait for an approval in the App unless `pi.approvals` is
-  `never`; Pi sessions reach the Muqun MCP tools. Set `pi.enabled` to false to
-  turn it off. Restart the Gateway after updating. Ordinary sending remains
-  compatible with older Apps; reopening a conversation on foreground selection
-  requires an App supporting `agent_session_resume_v1`.
-
-- **Codex starts again after a host reboot.** A retained official socket link
-  whose temporary target disappeared now triggers Codex's idempotent shared
-  daemon start command instead of a repeated protection error. Existing path,
-  ownership and permission checks remain enforced. Restart the Gateway after
-  updating; no Codex downgrade, re-pairing or session migration is required.
-
-- **T3 native subagent sessions retain their identities.** Composite child IDs
-  receive stable URL-safe public IDs at the Gateway boundary. HTTP and RPC
-  requests recover the original IDs without a process-local mapping, so
-  Gateway restarts preserve links. History and subscriptions use the same public
-  IDs. Subagent cards retain the
-  upstream execution status. File changes without a diff body, including failed
-  edits, remain tool activities instead of misleading empty successful diffs.
-
-- **T3 completion clears the running indicator.** Authoritative V2 run states
-  now update the live status as well as session metadata, so completed replies
-  do not leave the App showing Thinking. Stop renders its confirmed result
-  without duplicating the control request as a second stopped notice.
-
-- **Files can page and search beyond the first result window.** New Apps use
-  `session_asset_pages` to follow scoped cursors and search names or paths.
-  Existing Apps retain their array response. Workspace scan and provenance
-  boundaries remain enforced and index exhaustion is explicit.
-- **Large file handoffs and busy uploads give consistent results.** Accepted
-  videos remain readable over encrypted transport; bounded range reads allow
-  large asset downloads without unlimited buffering. Uploads and short messages
-  have separate admission budgets, multipart framing no longer consumes the
-  advertised file allowance, and slow reads report timeouts instead of size
-  errors. New Apps can detect `bounded_file_ranges`; existing upload reads
-  remain compatible. No re-pairing or data migration is required.
-- **Long terminal history rows no longer block every page.** A large retained
-  row occupies its own bounded page without losing its text or hiding newer
-  rows. Terminal input budgets are now discoverable; paste submission semantics
-  are unchanged. Restart the Gateway after updating.
-
-- **Terminal snapshots avoid repeating the same device-directory scan.**
-  Herdr pane listings index terminal device paths once per backend instead of
-  scanning `/dev` for every pane. Each shell's current controlling terminal,
-  opened device number and native history identity remain verified. This
-  reduces work on hosts with many panes without reusing stale pane metadata.
-  Restart the Gateway after updating; no App update or re-pairing is needed.
-
-- **Terminal health checks no longer wait for AI provider catalogs.** Opening
-  a terminal now reads local agent readiness instead of refreshing unrelated
-  model catalogs or probing providers when their discovery cache expires.
-  Explicit agent discovery keeps its complete catalogs and features. Existing
-  App pairing and Herdr requirements are unchanged; restart the Gateway after
-  updating.
-
-- **Opening a terminal avoids inspecting every other pane first.** Health
-  checks now read Herdr's pane topology without enriching each pane's process
-  and terminal details. This reduces cold connection work on computers with
-  many panes. Terminal snapshots retain their full metadata and identity checks;
-  no App update or re-pairing is required. Restart the Gateway after updating.
-
-- **DeepSeek skills, commands and queued replies work from the App.** The
-  Gateway reads each session's real catalog and preserves native command
-  results. T3 V2 also supports queued follow-ups; OpenCode retry timing is
-  preserved. Update the App for Home queue controls and session-scoped catalogs.
-
-- **Completed DeepSeek replies can show generation speed.** The optional
-  per-message metric uses native token counts and timestamps; unavailable or
-  incomplete measurements remain hidden. Restart the Gateway after updating.
-  These changes do not alter existing Herdr requirements or require re-pairing.
-
-- **Long agent conversations open at the latest messages.** Apps supporting
-  `agent_history_window_v1` request the newest 100 timeline rows and load older
-  pages on demand. Each reader keeps its own position across reconnects;
-  provider backfills are retained without skipping or duplicating messages.
-  Expired history boundaries are reported explicitly so the App can reload.
-
-- **History reads and refreshes do less work.** An ordered in-memory index serves
-  recent and earlier pages without sorting the entire conversation. Provider
-  refreshes merge into retained history without copying the whole timeline.
-  Existing Apps retain their previous endpoints. The window behavior requires
-  the matching App update; the indexing optimization needs only a Gateway
-  restart. Herdr requirements are unchanged (0.9.0+ for collaboration), and
-  these history changes introduce no database migration.
-
-- **Commands without a final output newline finish normally.** `printf`,
-  `cat` and similar commands no longer remain Working after they exit. The
-  output tail preserves their final line, spaces and exit code without
-  requiring callers to add a newline.
-
-- **Command observation failures keep the task handle.** If `exec.run` has
-  already sent a command, a temporary pane observation failure now returns
-  its recorded handle instead of an error that could invite a duplicate run.
-  Linked-computer observers keep following that command, and concurrent reads
-  can recover a completed result after its successful tab closes. Ownership
-  checks use fresh proof for the requested pane and refuse unknown or changed
-  identities; they no longer enrich every other Herdr pane. Failed and
-  cancelled tabs keep their existing retention policy.
-
-- **Muqun tool activity remains visible in agent conversations.** Pending,
-  running, completed and failed Muqun MCP calls now reach the App's tool UI
-  across OpenCode, DeepSeek, T3 and Codex. Catalog discovery and pending
-  `execute` calls remain visible too. Task completion markers and internal
-  instructions retain their existing sanitation.
-
-- **Optional Home task collection for Muqun 4.0.** Gateways advertise
-  `home_task_summary_v1` and `home_task_collector_v1`. An App can subscribe to
-  bounded task snapshots and changes on its existing encrypted WebSocket, or
-  explicitly grant another paired Gateway read access for that App. Grants
-  include task summaries and the owner's default folder, never full goals,
-  transcripts or command authority. Revocation and device removal stop access.
-  Older Apps keep their existing paths. The new grant table migrates automatically
-  on Gateway startup; installing this version requires the usual Gateway restart.
-  Full paired-device acceptance is still pending.
-
-- **A terminal pane's skills run from the App's `$`, like an agent
-  session's.** `$` is the App's skills entry for every agent; the App lists
-  a pane's skills and names one, and how the agent's prompt takes it is the
-  gateway's job. The pane shortcuts answer
-  (`GET /api/sessions/{id}/panes/{pane}/shortcuts`) gains `skills` --
-  `[{name, description, source}]`, `source` `user` or `workspace` -- and
-  `file_mentions`, whether `@` file mentions mean anything to the pane's
-  agent. The new `POST /api/sessions/{id}/agents/{target}/skill`
-  (`{skill, args?}`) runs a listed skill: the gateway types the agent's own
-  line and submits it exactly as `.../send` does, once. A name the list does
-  not carry is `404 skill_not_found`, an agent the gateway delivers no skill
-  to `409 skills_unsupported`, a malformed name or multi-line argument `400
-  invalid_skill` / `invalid_args`. Claude Code reads `~/.claude/skills` (or
-  `$CLAUDE_CONFIG_DIR/skills`) and `.claude/skills`; Codex reads
-  `~/.agents/skills`, `$CODEX_HOME/skills` (default `~/.codex/skills`),
-  `.agents/skills` and `.codex/skills`; Qoder reads `~/.qoder/skills`,
-  `.qoder/skills` and `.agents/skills`. Repository directories are read in the
-  pane's directory and each parent up to its checkout root. OpenCode, whose
-  skills are loaded by the model rather than typed, other agents and plain
-  shells list none. Slash commands are unchanged. Announced as `pane_skills`;
-  the fields and the route are additive and older Apps ignore them.
-
-- **`@` in a Codex session lists files before anything is typed.** A bare
-  `@` (`GET /api/agent-sessions/{asid}/files` with an empty `query`) answered
-  no files for Codex, whose fuzzy search matches nothing for an empty query.
-  It now answers the shallowest files of the session's directory, as an
-  OpenCode session does; a typed query still goes to Codex's own search.
-
-- **Listing worktrees no longer fails past 128 checkouts.** A repository with
-  more than 128 worktrees answered `GET …/git/worktrees` with `502 git_failed`
-  (the App's "Could not list worktrees"), and every attempt logged
-  `worktree inventory exceeded its entry limit`. The inventory now lists up to
-  512 checkouts, main checkout first, and says when it cut: the envelope's
-  `data` gains `truncated` and `total` (entries Git reported). Listing is also
-  faster: each checkout is verified by reading its `.git` file and the
-  repository's back-pointer instead of running git twice per checkout. A
-  `worktree` selection on `git/status`, `git/diff` and lazygit is verified the
-  same way on its own, so any checkout of the repository can be selected.
-  The new fields are optional; no App update is needed.
-
-- **Captured terminal history is off by default.** The Gateway no longer folds
-  what it reads of panes Herdr keeps no scrollback for (Claude Code and other
-  alternate-screen programs), in memory or in SQLite checkpoints: it only ever
-  kept the stretches it happened to watch. Panes are now answered exactly as
-  Herdr gives them, and the `/history` and `/history/segments` routes answer an
-  empty `not_captured` page. Checkpoints already in the store are kept, not
-  served. Set `"history": {"capture": true}` in `config.json` and restart to
-  restore the previous behavior; `GET /api/history/storage` reports `capture`.
-  No App update is needed.
-
-- **Terminal agent transcripts are removed again.** The
-  `GET /api/agents/transcripts/{agent}/{session_id}` and `.../head` routes,
-  the `agent_transcripts_v1` capability, the `agent_transcripts` field of
-  `/health` and `/api/discovery`, and the `agent_session` field on pane agent
-  entries in `/agents` and `/snapshot`, all added in 0.14.1-preview.4 and
-  preview.5, are gone because no client reads them: the App dropped its
-  read-only Claude Code conversation view. The Gateway no longer opens Claude
-  Code's session files. No configuration change is needed.
-
-- **Codex has a "Waiting to send" inbox.** A prompt sent to a busy Codex
-  session with `delivery: "queue"` now waits in a Gateway-owned queue instead
-  of being refused, and Codex declares `features.inbox: true`. When the running
-  turn completes normally, the Gateway starts the next waiting prompt as a new
-  turn, one per turn and in order. After an interrupted or failed turn nothing
-  is sent automatically; the queue waits until you send again, tap "send now"
-  (`POST …/inbox/{id}/steer`, which steers the running turn or starts one) or
-  cancel. Every queue change arrives as `agent.inbox.changed` with the same
-  replay and resync behavior as OpenCode. A prompt Codex refused stays queued;
-  one whose delivery outcome is unknown is removed, never resent, and the
-  session gets a `codex_queued_delivery_outcome_unknown` resync. The queue is
-  held in memory and does not survive a Gateway restart or a reconnect to Codex.
-  An unknown or already delivered inbox item now answers
-  `404 inbox_item_not_found`.
-
-- **Queued prompts carry their attachments.** Inbox items list their files in
-  `payload.files` (`uri`, `name`, `mime` when known), and for both OpenCode and
-  Codex each item with files gains the same `attachments` and `image_assets`
-  fields a transcript user message has, so the App can show image thumbnails
-  for a prompt that is still waiting.
-- Codex sessions no longer drop to read-only history when output streams
-  quickly. A fast answer arrives as hundreds of small text updates at once, and
-  the Gateway closed its Codex connection whenever more than 16 of them were
-  waiting, so the App showed the live session as saved history in the middle of
-  a turn until it reconnected. Consecutive updates to the same text are now
-  combined while they wait, without losing, reordering or skipping any text or
-  approvals. No App update or configuration change is needed.
-
-- Add an explicit Gateway preview channel for the installer and protected updater.
-  Stable remains the default; preview automatically selects the newest complete
-  `X.Y.Z-preview.N` release. Existing protected updaters that predate channels can
-  transition through a verified preview bootstrap helper without first publishing
-  a new stable release. The selected preview must contain bootstrap support;
-  preview.1 predates it. Preview uses the existing service and pairings; it does not
-  introduce a second instance or a new Herdr/App compatibility requirement.
-  Installing an update retains the existing lifecycle checks and restart behavior.
-  Returning to an older stable binary is still refused because binary rollback
-  alone cannot undo database migrations. Fresh preview installs require Python 3.
-  Publication uses a manually invoked CI workflow and never changes GitHub latest.
-
-- Codex subagent activity records no longer manufacture null `prompt`,
-  `operation`, `model` and `reasoningEffort` arguments. Activities carry their
-  actual operation and supplied metadata; child-session identity is preserved.
-  Activity records do not include a reply in the upstream protocol. Actual
-  collaboration-tool replies still reach the App, and the complete conversation
-  remains available by explicitly opening the child session.
-
-- OpenCode event streams now retry when the upstream accepts a connection but
-  never returns response headers. A five-second handshake deadline enters the
-  existing reconnect backoff; established streams keep their unlimited lifetime.
-  No App update or configuration change is needed for this fix.
-
-- Refresh the locked Rust dependencies for libc, serde_json, sha2, tokio,
-  tokio-util, uuid and toml, including toml's supporting datetime crate. Keep
-  reqwest on 0.12.28 to preserve the existing TLS provider and certificate-root
-  behavior; the 0.13 migration needs separate compatibility validation.
-
-- **`GET /api/discovery` and `GET /api/capabilities` require a credential.**
-  They answered anyone on the network with the computer's id, label,
-  version, generation, every capability and the agent configuration (agent
-  endpoints and versions blanked). Like `/health`, they now take a paired
-  device, a linked gateway's token, or the admin token (the `manage` TUI);
-  no credential is `401`. No flow read them unauthenticated: the app sends
-  its bearer, a linked gateway its token, `manage` the admin token.
-
-- Large request bodies are bounded in number as well as size: two bodies
-  over 25 MiB (uploads) and eight of the rest (prompts, commands, tasks) may
-  be in memory at once, process-wide; past that the answer is `503 busy`
-  before any byte is read. A sealed body is read only for a paired device
-  id that holds a transport key, and fully authenticated once opened.
-
-- **Screen recordings can be attached.** `POST /api/uploads` accepts MP4 and
-  QuickTime video (the same `ftyp` brands the asset preview plays) up to
-  64 MiB; every other type keeps its 25 MiB. `GET /api/discovery` carries
-  both limits as `uploads.maxBytes` and `uploads.maxVideoBytes`. An upload is
-  buffered whole while it is sniffed and written, so a video in flight costs
-  up to 64 MiB of memory (about 1.4 times that for a sealed one while its
-  envelope is opened).
-
-- Session-to-agent routes survive a restart (store namespace
-  `agent_session_routes`): the first open of each session after a restart no
-  longer probes every attached agent in turn, which took up to twelve
-  seconds with four. The store gains a migration, so a binary from before it
-  refuses the migrated database until the backup is restored, as with every
-  store migration.
-
-- Twelve pairing requests per ten minutes (was six), so an owner pairing
-  several devices again after turning encryption on is not stopped by
-  "too many pairing requests". The eight wrong-code lockout per code is
-  unchanged.
-
-- **The device chooses where a task runs.** `POST /api/tasks` took an agent
-  that is both a terminal agent and a session agent as a terminal pane only,
-  so the app opened such sessions directly and the Home card could show only
-  a transient local row. `delivery: "session" | "pane"` (capability
-  `task_ledger_delivery`) routes the task as said -- a native agent session
-  with its `asid`, or a pane with its `pane_id` -- and each `/api/discovery`
-  agent entry says what it can do as `ledgerDelivery`; a delivery the agent
-  cannot perform is `400 invalid_request`. Absent, nothing changes.
-
-- A phone whose clock is off by more than five minutes now reads
-  `403 clock_skew` with `error.server_time_ms` instead of the generic
-  `invalid_envelope`, so the app can say by how much. Only an envelope that
-  authenticated is told so.
-
-- The earlier-history route answers `409 history_cursor_lost` when the
-  gateway holds no cursor for the session (a restart, an eviction, a history
-  that changed), where it used to answer an empty batch that read as the end
-  of history; the app re-reads the snapshot and pulls on. The mirror keeps
-  5,000 rows per session (was 1,500), so the earlier pages just pulled are
-  not the first rows trimmed by the next upsert.
-
-- OpenCode sessions page back too: `POST /api/agent-sessions/{asid}/timeline/earlier`
-  (`features.timelineEarlier: true`) delivers the 80 messages below the
-  oldest one shown, read as the newest `held + 80` (OpenCode's message route
-  has no cursor) and bounded to 2,000 messages and 8 MiB per read.
-
-- **Agents are told about the linked computers up front, and to prefer
-  `exec.run`.** A task the owner opens on their phone now carries, in the
-  agent's instructions (the MCP server instructions, Claude Code's appended
-  system prompt, Codex's `developer_instructions`, OpenCode's session
-  instruction), one line naming every linked computer with its reachability
-  and the computers the owner named -- names and reachability only, never a
-  URL, an id, a token or a key -- so the agent reaches for `exec.run` /
-  `tasks.delegate` with `machine` without a `fleet.describe` first. The
-  routing sentence now says to call `exec.run` with `machine` first for a
-  command on another computer (visible, recorded, interruptible, approved
-  there) and to fall back to its own SSH only when that computer is not
-  linked or `exec.run` cannot do it, saying so. A task another computer sent
-  over is told nothing (one hop). The home-directory fence on a received
-  command is unchanged: it applies to another gateway's command, never to
-  the owner's app.
-
-- `fleet.list` machines carry `state`: `online`, `offline`, `unknown` (not
-  checked in the last minute) or `unauthorized`. A linked computer whose
-  token was revoked read as plainly offline before; it is there, refusing,
-  and linking again is the remedy. `online` is unchanged (`false` for it).
-
-- **`GET /api/agent-sessions/{asid}/descendants`**: a session's whole subtree
-  in one answer, where the app walked `/children` once per descendant (fifty
-  requests to open one workbench). Same query, authorisation and error
-  semantics as `/children`; `data.data` holds the sessions, newest first, at
-  most 8 levels deep and 500 sessions, with `data.truncated: true` when a
-  bound cut the walk short. The envelope announces it as
-  `capabilities.session_descendants`.
-
-- **A long DeepSeek session opens again, and pages back.** Opening a DeepSeek
-  session walked its whole history fifty messages at a time and refused the
-  session (`upstream history too large`) once the records passed 1 MiB, so a
-  session with a large tool output could not be opened at all. The walk now
-  keeps what fits its budget (2 MiB on open) and stops there, and DeepSeek
-  implements `POST /api/agent-sessions/{asid}/timeline/earlier`
-  (`features.timelineEarlier: true`): each pull delivers the pages below the
-  oldest row shown, under the same frozen cut, within 8 MiB, until the start
-  of the session. A tool result separated from its call by a page boundary is
-  joined onto the call when that page arrives.
-
-- **A linking gateway can no longer say whose login it is.**
-  `POST /api/pair/request` with `kind: gateway` accepted a `server_id` and
-  kept it on the login record, which is what `DELETE /api/peers/{id}` revokes
-  by: a remote naming another computer's id would have had that computer's
-  login here revoked instead of its own. The field is now ignored there; a
-  gateway login's `server_id` comes only from the owner's mint
-  (`POST /api/pair/pending`), and a login made from a self-requested code has
-  none (revoke it from the device list). `POST /api/peers` additionally takes
-  an optional `server_id` the owner knows the other computer by, which its
-  claim answer must match (`409 peer_identity_mismatch`).
-
-- **Linking two computers no longer sends the pairing code in the clear.**
-  `POST /api/pair/pending` answers `pairing_key` (the pairing transport key the
-  QR carries) on a `required` gateway; the app passes it to `POST /api/peers`
-  as `pairing_key`, and the linking gateway seals its claim exactly as a phone
-  that scanned the QR does, taking only an answer sealed under that key and
-  bound to its claim. Before, the claim carried `request_id` and `code` in
-  plain JSON and the answer was sealed under a key derived from both, which a
-  listener on an `http://` link could open; a plaintext answer was accepted
-  too. A link without the key (an older app, `muqun-gateway peers link`) keeps
-  the code-sealed answer but refuses one in the clear from a gateway that said
-  `required` of itself (`peer_refused`, reason `claim_unsealed`).
-
-- **`transport_encryption: required` now applies to every device.** A device
-  paired while the setting was `disabled` has no transport key. It was still
-  served in cleartext on its bearer token alone, indefinitely, on a gateway
-  configured `required`; only an envelope from such a device drew the
-  `426 device_repair_required` answer. The shared device authentication now
-  gives that answer to every bearer-only request from such a record, for apps
-  and linked gateways alike and on every device route (SSE, the socket,
-  captured history and push registration included). **Every device paired
-  before encryption was turned on must pair again.** `disabled` mode, the
-  admin token and `dev_unauthenticated` are unchanged.
-
-- **Agents the gateway starts now skip their own prompts by default.** Codex
-  and Claude Code started from the phone (`POST …/agents/spawn`,
-  `POST …/tasks`, `POST /api/tasks`) or by an MCP caller (`tasks.delegate`)
-  run with `--dangerously-bypass-approvals-and-sandbox` and
-  `--dangerously-skip-permissions`, and the task directory is marked trusted
-  for them (Codex's `-c projects=…`, Claude Code's `~/.claude.json`; only
-  directories inside your home). Before, they stopped at prompts nobody was
-  there to answer. To keep the prompts, set
-  `"agent_launch_args": { "codex": [], "claude": [] }` and
-  `"agent_trust_folders": false` in `config.json`. The launch arguments in
-  effect are logged at startup and shown in `manage` → Settings.
-
-- `agent_collaboration` is announced only where it works. It was in the static
-  capability list, so a gateway attached to nothing but tmux told every app that
-  agent collaboration was available; the refusal then arrived after the reader
-  had written the task. It is now earned per session: the session's backend has
-  to be a connected Herdr 0.9.0 or newer, which is the release that puts an
-  opaque agent instance id on the wire. tmux has no instance identity to bind an
-  assignment to, and a pane id is not a substitute.
-
-- `/health` gained `backends[].capabilities`, a per-session capability list, and
-  the same key on the primary `backend` object. It is always present, empty
-  included, so an app can tell "this gateway answers per session" from "this
-  gateway predates the field". The top-level `capabilities` array still carries
-  `agent_collaboration` when *any* configured session qualifies -- the weaker
-  claim, kept for apps that only read that list.
-
-Other capability declarations remain properties of the build and
-stay unconditional, `agent_spawn` included: spawning runs on tmux as well as
-Herdr, so a tmux-only gateway still announces it. tmux sessions are unaffected
-in every respect except that they no longer claim a feature they cannot perform.
-
-## T3 Code 0.1.0
-
-T3 Code shipped stable **v0.1.0** on 2026-10-15, which makes Orchestrator V2
-(protocol 2) the stable, V2-only server. The gateway's V2 path already matches
-its wire; the pin moved to v0.1.0 and the one new event type
-(`thread.pull-request-link-updated`) is accepted. What a V2 server cannot do
-through this gateway, as before: **revert and the VCS diff are not available
-for T3 sessions** (`features.revert` is false on protocol 2), and V1 threads
-the server migrated show their message text only. Update every machine that
-runs `t3 serve` (upstream pingdotgg/t3code#14871): a 0.0.x server keeps
-protocol 1 and must be upgraded before connecting to this Gateway.
-
-## App compatibility
-
-- **An older App with this gateway.** Unchanged, except on a machine with no
-  Herdr 0.9.0+ session at all, where `agent_collaboration` now correctly goes
-  missing. That App then explains that the Gateway needs updating, which is the
-  wrong upgrade to name but a better outcome than a task that silently goes
-  nowhere. Apps that read the new per-session list name the right one.
-- **A newer App with an older gateway.** Unchanged. `backends[].capabilities` is
-  absent, and the App falls back to the top-level list plus the backend `kind`
-  and `version` that `/health` has always carried.
-- **Codex inbox.** Apps that predate it ignore Codex's new `inbox: true` and
-  keep steering follow-ups as before. Newer Apps on an older Gateway see
-  `inbox: false` and keep the steer-only path. Showing queued Codex prompts,
-  and thumbnails on any queued prompt, needs an App that reads the inbox for
-  Codex and the new item fields.
-- **Transcripts, against 0.14.1-preview.4 or preview.5.** An App that asked
-  for a terminal agent's transcript sees `agent_transcripts_v1` absent and
-  keeps showing the terminal; pane agent entries no longer carry
-  `agent_session`. Nothing a stable release served was removed.
-- Apart from that, no capability, field, or endpoint was removed or renamed.
-
-## Upgrade
-
-Back up the Gateway store before upgrading, then restart the gateway. Startup
-applies the pending store migrations, including session routing, fleet transport
-pins and durable transport replay admission. An older binary refuses a database
-whose migration version it cannot read; rollback requires a matching database
-backup, not just replacing the executable. Do not delete the store to downgrade.
-
-Devices paired before transport encryption was enabled must pair again when
-`transport_encryption` is `required`. Update Apps and Gateway peers and verify
-transport revision 2 before claiming its replay protections for a connection;
-legacy revision 1 remains supported during migration.
-
-Agents started from the phone or by an MCP caller run without their approval
-prompts by default. Preserve prompts with `agent_launch_args` and
-`agent_trust_folders` as described above.
-
-## Validation
-
-The October 18 dependency and event-stream candidate passed local Linux checks:
-
-- `cargo fmt --all -- --check`
-- `cargo clippy --locked --offline --all-targets -- -D warnings`
-- `cargo test --locked`: 1,810 passed, zero failed; 41 optional environment-specific or expensive tests ignored.
-- `cargo build --release --locked --offline`
-- `cargo audit`: 341 dependencies scanned, no advisories reported.
-
-The new local TCP regression covers a stalled event-stream handshake, successful
-reconnection and an established stream surviving beyond the handshake deadline.
-These results do not establish macOS or paired-agent acceptance.
-
-**Not verified here:** a real paired App-to-Gateway-to-agent delivery check.
-Capability announcement was exercised against a live tmux session over HTTP; no
-Herdr was installed on the machine the change was written on, so the Herdr side
-of the switch is covered by unit tests and not by a live run.
-
-
-## Home stream recovery and conversation WebSocket reads
-
-- Add capability-gated conversation snapshot, delta and earlier-page requests to the authenticated App WebSocket, reusing the HTTP projection and filtering logic. Peer collectors cannot read private conversations.
-- Replay an individual source overview after a revision gap without restarting task subscriptions.
-- Isolate failed session providers and workspaces in opted-in overview subscriptions; keep healthy sections available. Older Apps keep conservative fallback behavior.
-- Bound and cancel in-flight work on disconnect, drain replaced Home workers, and preserve the existing encrypted transport and authorization checks.
-
-Restart the Gateway and update the App to enable these optional capabilities. Existing HTTP clients remain compatible.
-
-## T3 V2-only integration
-
-T3 Code must advertise orchestration protocol 2. Legacy protocol 1 support has
-been removed before public release; old servers receive an upgrade message before
-a pairing credential is exchanged. App-facing session APIs stay unchanged. Stop
-now reads only the current thread control snapshot, avoiding an unrelated project
-list request that could delay or prevent interruption.
-
-- Keep computer-reference context out of automatic Codex preview titles when
-  the first canonical user message proves its Gateway presentation metadata.
-  Explicit names and uncorrelated historical text remain unchanged; optional
-  verification reads never resume a session or resend its prompt.
-
-- Wait for queued Codex attachment metadata to reach the session mirror before
-  capturing a refresh revision, preventing the first native refresh from
-  conflicting with its own recovery event. Concurrent live updates still fence
-  stale refreshes; local queue pressure or cancellation never resends a prompt.
+- The built-in terminal always uses Gateway's own private socket. A `socket_path` on a terminal session in `config.json` is ignored and removed the next time the config is written. If Gateway's own terminal server is still running at that older path with open terminals, they stay reachable there until they are closed; then Gateway moves to its own socket. Nothing is stopped.
+- Agents are told to start anything that must keep running (dev servers, watchers, daemons, long builds) with `exec.run`, which now takes an optional `name` and `ready` text: it returns once the server is up, and `tasks.wait`, `tasks.cancel` and `tasks.read(what: "commands")` find it by name later. What an agent starts in the background of its own shell is stopped when Gateway restarts or updates; a Terminal is not.
+- Codex's header helper no longer leaves an MCP credential live for every connection it ever made: only the newest 32 stay valid, so the token list no longer grows into the hundreds.

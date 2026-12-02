@@ -49,6 +49,7 @@ impl AcpProvider for RecoverableFixture {
             Ok(NativeSnapshot {
                 session_id: id.into(),
                 entries,
+                streamed: None,
                 last_user,
                 last_assistant,
             })
@@ -1098,9 +1099,10 @@ fn launches(fixture: &Fixture) -> Vec<String> {
         .collect()
 }
 
-// The switch relaunches the session's own child with the flag (and its
-// environment) added or removed and loads the same session; a running turn
-// is refused, not killed, and its pending approval is left to the owner.
+// An empty session (no turns yet) cannot be session/load'd on Cursor/FX —
+// the switch session/new's under the flag and keeps the App-facing asid.
+// After a turn exists, the switch session/load's again. A running turn is
+// refused, not killed, and its pending approval is left to the owner.
 #[tokio::test]
 async fn launch_scoped_auto_approve_relaunches_the_session_and_refuses_a_busy_one() {
     let fixture = Fixture::new().await;
@@ -1121,6 +1123,22 @@ async fn launch_scoped_auto_approve_relaunches_the_session_and_refuses_a_busy_on
     assert_eq!(launches(&fixture), ["acp|-"]);
     assert_eq!(driver.auto_approve(id).await.unwrap(), Some(false));
 
+    let loads = |fixture: &Fixture| {
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "session/load")
+            .count()
+    };
+    let news = |fixture: &Fixture| {
+        fixture
+            .methods()
+            .iter()
+            .filter(|method| *method == "session/new")
+            .count()
+    };
+    // Empty: session/new under the flag, same asid, never session/load.
+    assert_eq!(news(&fixture), 1);
     for (enabled, launched) in [(true, "--force acp --after|full-access"), (false, "acp|-")] {
         driver.set_auto_approve(id, enabled).await.unwrap();
         assert_eq!(driver.auto_approve(id).await.unwrap(), Some(enabled));
@@ -1130,16 +1148,25 @@ async fn launch_scoped_auto_approve_relaunches_the_session_and_refuses_a_busy_on
             .unwrap()
             .connected
             .load(Ordering::Acquire));
+        assert_eq!(
+            driver.retained(id).unwrap().state.lock().await.info.asid.0,
+            id
+        );
     }
     assert_eq!(launches(&fixture).len(), 3);
-    let loads = |fixture: &Fixture| {
-        fixture
-            .methods()
-            .iter()
-            .filter(|method| *method == "session/load")
-            .count()
-    };
-    assert_eq!(loads(&fixture), 2);
+    assert_eq!(loads(&fixture), 0);
+    assert_eq!(news(&fixture), 3);
+
+    // First turn makes the conversation non-empty; further switches load.
+    driver.send_prompt(id, "hello", &[], None).await.unwrap();
+    idle(&driver, id).await.unwrap();
+    driver.set_auto_approve(id, true).await.unwrap();
+    assert_eq!(driver.auto_approve(id).await.unwrap(), Some(true));
+    assert_eq!(
+        launches(&fixture).last().unwrap(),
+        "--force acp --after|full-access"
+    );
+    assert_eq!(loads(&fixture), 1);
 
     // A turn waits on an approval: refused, same process, nothing resolved.
     driver.send_prompt(id, "approval", &[], None).await.unwrap();
@@ -1158,13 +1185,12 @@ async fn launch_scoped_auto_approve_relaunches_the_session_and_refuses_a_busy_on
     })
     .await
     .unwrap();
-    let refusal = driver.set_auto_approve(id, true).await.unwrap_err();
+    let refusal = driver.set_auto_approve(id, false).await.unwrap_err();
     assert!(refusal
         .to_string()
         .contains("Bypass fixture is working; switch YOLO when it is idle"));
-    assert_eq!(driver.auto_approve(id).await.unwrap(), Some(false));
-    assert_eq!(launches(&fixture).len(), 3);
-    assert_eq!(loads(&fixture), 2);
+    assert_eq!(driver.auto_approve(id).await.unwrap(), Some(true));
+    assert_eq!(loads(&fixture), 1);
     assert!(!driver
         .retained(id)
         .unwrap()
@@ -1173,5 +1199,153 @@ async fn launch_scoped_auto_approve_relaunches_the_session_and_refuses_a_busy_on
         .await
         .permissions
         .is_empty());
+    driver.shutdown().await;
+}
+
+#[tokio::test]
+async fn launch_bypass_auto_approve_persists_across_driver_restart() {
+    let fixture = Fixture::new().await;
+    let binary = fixture.directory.join("mock-fx");
+    let script = std::fs::read_to_string(&binary).unwrap().replace(
+        "    if method=='initialize':\n",
+        "    if method=='initialize':\n        open('launches.log','a').write(' '.join(sys.argv[1:])+'|'+os.environ.get('FX_PERMISSION_MODE','-')+'\\n')\n",
+    );
+    std::fs::write(&binary, script).unwrap();
+    let db_path = fixture.directory.join("bypass-state.sqlite3");
+    let db = crate::platform::store::sqlite::SqliteStore::open(
+        &db_path,
+        None,
+        &[LAUNCH_BYPASS_MIGRATION],
+    )
+    .unwrap();
+
+    let make_driver = |db: Arc<crate::platform::store::sqlite::SqliteStore>| {
+        let drv = AcpDriver::<LaunchBypassFixture>::new(
+            fixture.driver.binary.clone(),
+            fixture.driver.default_directory.clone(),
+            Arc::new(MemoryMirror::for_agent("cursor")),
+            broadcast::channel(256).0,
+        );
+        drv.set_idle_timeout(Duration::from_secs(10));
+        async move {
+            drv.attach_store(db).await;
+            drv
+        }
+    };
+
+    // 1. Create empty session, enable auto-approve (triggers empty rebind to native_id),
+    //    then send a turn so the native session is saved under its rebound native_id.
+    let drv1 = make_driver(db.clone()).await;
+    let info = drv1.create_session(None, None, None).await.unwrap();
+    let app_id = info.asid.0.clone();
+    drv1.set_auto_approve(&app_id, true).await.unwrap();
+    assert_eq!(drv1.auto_approve(&app_id).await.unwrap(), Some(true));
+    let rebound_native_id = drv1
+        .native_ids
+        .lock()
+        .unwrap()
+        .get(&app_id)
+        .cloned()
+        .unwrap_or_else(|| app_id.clone());
+    drv1.send_prompt(&app_id, "hello", &[], None).await.unwrap();
+    idle(&drv1, &app_id).await.unwrap();
+    drv1.shutdown().await;
+
+    // 2. Simulate Gateway restart: brand-new driver attached to the same SQLite DB.
+    //    Persisted flag must restore under `rebound_native_id` and relaunch with LAUNCH_BYPASS!
+    let drv2 = make_driver(db.clone()).await;
+    assert_eq!(
+        drv2.auto_approve(&rebound_native_id).await.unwrap(),
+        Some(true),
+        "auto_approve must survive restart for launch-bypass ACP sessions"
+    );
+    drv2.load_once(&rebound_native_id).await.unwrap();
+    assert_eq!(
+        launches(&fixture).last().unwrap(),
+        "--force acp --after|full-access"
+    );
+
+    // 3. Disabling auto_approve clears persistence across a subsequent restart.
+    drv2.set_auto_approve(&rebound_native_id, false)
+        .await
+        .unwrap();
+    assert_eq!(
+        drv2.auto_approve(&rebound_native_id).await.unwrap(),
+        Some(false)
+    );
+    drv2.shutdown().await;
+
+    let drv3 = make_driver(db).await;
+    assert_eq!(
+        drv3.auto_approve(&rebound_native_id).await.unwrap(),
+        Some(false),
+        "disabling auto_approve must clear the persisted flag"
+    );
+    drv3.shutdown().await;
+}
+
+/// The account the fake stored login names now (`signed_in_account`).
+static SIGNED_IN: AtomicU64 = AtomicU64::new(1);
+
+struct AccountFixture;
+impl AcpProvider for AccountFixture {
+    const KIND: &'static str = "fx";
+    const LABEL: &'static str = "Account fixture";
+    const ARGS: &'static [&'static str] = &["acp"];
+    const REQUIRE_MESSAGE_ID: bool = true;
+    const MODEL_SELECTION: bool = true;
+    const IDLE_RETIREMENT: bool = true;
+    fn recovery_snapshot<'a>(
+        binary: &'a str,
+        directory: &'a str,
+        id: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, NativeSnapshot> {
+        RecoverableFixture::recovery_snapshot(binary, directory, id, stop)
+    }
+    fn signed_in_account<'a>(_: &'a CancellationToken) -> AgentFuture<'a, Option<u64>> {
+        Box::pin(async { Ok(Some(SIGNED_IN.load(Ordering::Acquire))) })
+    }
+}
+
+/// A child started before the user signed in as someone else is let go as
+/// soon as it is idle, well inside its warm window, so it cannot write the
+/// old login back; the session's next child starts as the new account.
+#[tokio::test]
+async fn an_idle_child_of_a_replaced_login_is_retired() {
+    let fixture = Fixture::new().await;
+    SIGNED_IN.store(1, Ordering::Release);
+    let driver = AcpDriver::<AccountFixture>::new(
+        fixture.driver.binary.clone(),
+        fixture.driver.default_directory.clone(),
+        Arc::new(MemoryMirror::for_agent("fx")),
+        broadcast::channel(256).0,
+    );
+    driver.set_idle_timeout(Duration::from_secs(3600));
+    let id = driver
+        .create_session(None, None, None)
+        .await
+        .unwrap()
+        .asid
+        .0;
+    driver.send_prompt(&id, "hello", &[], None).await.unwrap();
+    idle(&driver, &id).await.unwrap();
+    let sweep = || async {
+        tokio::time::pause();
+        tokio::time::advance(Duration::from_secs(31)).await;
+        tokio::time::resume();
+        tokio::time::sleep(Duration::from_millis(100)).await;
+    };
+    // The limits read sees the same login: the child stays warm.
+    driver.limits_store.record_account(1);
+    sweep().await;
+    assert!(driver.retained(&id).is_some());
+    // The user signed in as another account.
+    SIGNED_IN.store(2, Ordering::Release);
+    driver.limits_store.record_account(2);
+    sweep().await;
+    dormant(&driver, &id).await;
+    driver.prepare_selected_session(&id).await.unwrap();
+    assert_eq!(driver.retained(&id).unwrap().account, Some(2));
     driver.shutdown().await;
 }

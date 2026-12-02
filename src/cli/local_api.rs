@@ -118,7 +118,7 @@ pub(crate) fn admin_request_with_timeouts(
         .listen
         .parse()
         .with_context(|| format!("invalid listen address {}", config.listen))?;
-    let address = local_management_addr(listen);
+    let address = local_management_addr(listen)?;
     let mut stream = match TcpStream::connect_timeout(&address, connect) {
         Ok(stream) => stream,
         Err(error)

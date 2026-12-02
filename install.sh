@@ -3,19 +3,14 @@
 #
 #   curl -fsSL https://muqun.dev/gateway.sh | sh
 #
-# tmux is the primary backend and needs nothing beyond tmux itself. Herdr is
-# also supported. The two are not an either/or choice -- the gateway happily
-# drives both backends from one config at once (see `manage`'s "Terminal
-# backends" list) -- so this installer configures whichever of them is
-# actually present, independently:
-#
-# Every detected backend is configured in one standalone gateway, so optional
-# backend startup does not depend on Herdr already running. tmux is the default
-# on a fresh install when present; existing defaults and pairings are retained.
+# The gateway carries its own terminal server (herdr-core) on macOS and Linux
+# and uses it for every terminal, so nothing else needs to be installed. tmux
+# and Herdr are not used; an older install's tmux/Herdr sessions keep running
+# outside the gateway. Existing pairings are retained.
 #
 # On a first install it also configures, starts, and opens the pairing QR for
 # you. Re-running delegates to the installed protected updater, preserving
-# running state, server identity, devices, and backend defaults. Older installs
+# running state, server identity and devices. Older installs
 # without that updater require a manual migration; they are never overwritten.
 # macOS and Linux only.
 set -eu
@@ -23,14 +18,16 @@ set -eu
 REPO="osuki-dev/muqun-gateway"
 channel=stable
 bootstrap=0
-case "$#" in
-  0) ;;
-  2) [ "$1" = --channel ] || { echo 'Usage: install.sh [--channel stable|preview]' >&2; exit 1; }
-     channel="$2" ;;
-  *) echo 'Usage: install.sh [--channel stable|preview]' >&2; exit 1 ;;
-esac
+while [ "$#" -gt 0 ]; do
+  case "$1" in
+    --channel) [ "$#" -ge 2 ] || { echo 'Missing channel.' >&2; exit 1; }; channel="$2"; shift 2 ;;
+    # Accepted for older callers (install-desktop.sh); Desktop's terminals
+    # are the gateway's own herdr-core terminals now.
+    --desktop-terminal) shift ;;
+    *) echo 'Usage: install.sh [--channel stable|preview]' >&2; exit 1 ;;
+  esac
+done
 case "$channel" in stable|preview) ;; *) echo 'Channel must be stable or preview.' >&2; exit 1 ;; esac
-MIN_HERDR_VERSION="0.7.5"
 # Where the standalone (non-Herdr) binary lands. Overridable for anyone who
 # does not want it on their PATH by default.
 INSTALL_DIR="${MUQUN_GATEWAY_INSTALL_DIR:-$HOME/.local/bin}"
@@ -79,63 +76,15 @@ stop_probe() {
 trap 'finish $?' 0
 trap 'exit 1' HUP INT TERM
 
-version_at_least() {
-  awk -v current="$1" -v required="$2" '
-    BEGIN {
-      sub(/^v/, "", current)
-      sub(/^v/, "", required)
-      split(current, current_parts, ".")
-      split(required, required_parts, ".")
-
-      for (i = 1; i <= 3; i++) {
-        current_number = current_parts[i] + 0
-        required_number = required_parts[i] + 0
-        if (current_number > required_number) exit 0
-        if (current_number < required_number) exit 1
-      }
-
-      # A prerelease of the required stable version does not satisfy it.
-      if (current ~ /-/ && required !~ /-/) exit 1
-      exit 0
-    }
-  '
-}
-
 # 1. Operating system -- Windows is not supported yet.
-stage "Check platform and backends"
+stage "Check platform"
 case "$(uname -s)" in
   Darwin) info "Detected macOS" ;;
   Linux)  info "Detected Linux" ;;
   *)      die "Unsupported OS '$(uname -s)'. macOS and Linux only for now." ;;
 esac
 
-# 2. Detect each backend independently -- this used to be a single if/else
-#    gate on Herdr alone, which meant Herdr won whenever it was installed,
-#    regardless of whether tmux was there too or which one the reader
-#    actually wanted. The two are not mutually exclusive, so neither is this
-#    check.
-have_herdr=0
-command -v herdr >/dev/null 2>&1 && have_herdr=1
-have_tmux=0
-command -v tmux >/dev/null 2>&1 && have_tmux=1
-
-if [ "$have_herdr" = 0 ] && [ "$have_tmux" = 0 ]; then
-  die "Neither Herdr (https://herdr.dev) nor tmux was found. Install one of them, then retry."
-fi
-
-# All detected backends use one standalone gateway, including Herdr-only hosts.
-# A plugin-owned gateway cannot start Herdr after reboot: it depends on Herdr
-# already running. Existing plugin pairings are imported below.
-if [ "$have_tmux" = 1 ]; then
-  setup_backend=tmux
-else
-  setup_backend=herdr
-  herdr_version="$(herdr --version 2>/dev/null | awk 'NR == 1 && $1 == "herdr" { print $2 }')"
-  if [ -z "$herdr_version" ] || ! version_at_least "$herdr_version" "$MIN_HERDR_VERSION"; then
-    die "Herdr $MIN_HERDR_VERSION or newer is required. Update Herdr, then retry."
-  fi
-fi
-info "Installing standalone with every detected terminal backend."
+info "Installing standalone with the built-in terminal server."
 
 os="$(uname -s)"
 arch="$(uname -m)"
@@ -197,7 +146,7 @@ if [ -z "$target" ]; then
   git clone https://github.com/$REPO.git
   cd $(basename "$REPO")
   cargo build --release
-  ./target/release/muqun-gateway setup --backend $setup_backend
+  ./target/release/muqun-gateway setup
   ./target/release/muqun-gateway start
   ./target/release/muqun-gateway manage"
 fi
@@ -221,6 +170,35 @@ fi
 umask 077
 staging="$(mktemp -d "$INSTALL_DIR/.muqun-gateway-install.XXXXXX")" || die "Cannot create private staging directory."
 
+# GUI bootstrap reads these fixed records from stderr; stage labels and
+# diagnostics on the normal CLI remain independent of the machine protocol.
+gui_progress() {
+  if [ "${MUQUN_INSTALL_PROGRESS:-}" = 1 ]; then
+    printf 'MUQUN_PROGRESS %s\n' "$1" >&2
+  fi
+}
+
+download_sample() {
+  received=0
+  if [ -f "$output" ]; then received=$(wc -c < "$output"); fi
+  # curl may follow redirects. Only the final successful response can name
+  # the download size. Missing/chunked lengths are reported as zero.
+  total=$(LC_ALL=C awk -v cap="$max_bytes" '
+    /^HTTP\// {ok=($2 == 200); size=0; chunked=0}
+    ok && tolower($1) == "content-length:" {
+      sub(/\r$/, "", $2)
+      if ($2 ~ /^[0-9]+$/ && $2+0 <= cap) size=$2+0
+    }
+    ok && tolower($1) == "transfer-encoding:" && tolower($0) ~ /chunked/ {chunked=1}
+    END {printf "%.0f", chunked ? 0 : size+0}
+  ' "$headers")
+  sample="download $((received + 0)) $total"
+  if [ "$sample" != "$last_sample" ]; then
+    gui_progress "$sample"
+    last_sample=$sample
+  fi
+}
+
 download() (
   # curl versions before 8.4 only enforce --max-filesize for known lengths.
   # The file-size limit also bounds chunked writes. Its unit is the shell's:
@@ -230,89 +208,62 @@ download() (
   ulimit -c 0 || exit 1
   ulimit -f "$((($3 + 511) / 512))" || exit 1
   url="$1" output="$2" max_bytes="$3"
+  report=${4:-}
   set -- -fsSL
   if [ "$color" = 1 ] && [ -t 2 ]; then
     # curl reports measured bytes/known Content-Length, never a simulated %.
     # Let curl size its own progress display to the terminal.
     set -- -fSL --progress-bar
   fi
-  curl "$@" --proto '=https' --proto-redir '=https' --connect-timeout 10 \
-    --max-time 120 --max-filesize "$max_bytes" "$url" -o "$output" || exit 1
+  set -- "$@" --proto '=https' --proto-redir '=https' --connect-timeout 10 \
+    --max-time 120 --max-filesize "$max_bytes" "$url" -o "$output"
+  if [ "$report" = binary ] && [ "${MUQUN_INSTALL_PROGRESS:-}" = 1 ]; then
+    headers="$staging/download-headers"
+    : > "$headers"
+    last_sample=
+    download_sample
+    curl --dump-header "$headers" "$@" &
+    transfer=$!
+    trap 'kill "$transfer" 2>/dev/null || :; wait "$transfer" 2>/dev/null || :; exit 1' HUP INT TERM
+    while kill -0 "$transfer" 2>/dev/null; do
+      download_sample
+      sleep 0.25
+    done
+    wait "$transfer" || exit 1
+    trap - HUP INT TERM
+    download_sample
+  else
+    curl "$@" || exit 1
+  fi
   [ "$(wc -c < "$output")" -le "$max_bytes" ]
 )
 
-# Preview JSON parsing is an explicit prerequisite only for a fresh preview install.
-if [ "$channel" = preview ]; then
-  command -v python3 >/dev/null 2>&1 || die "Python 3 is required to resolve preview releases safely; nothing installed."
-  page=1
-  while :; do
-    download "https://api.github.com/repos/$REPO/releases?per_page=100&page=$page" "$staging/releases-$page.json" 1048576 || die "Cannot fetch preview metadata; nothing installed."
-    count="$(python3 -I -c 'import json,sys; a=json.load(open(sys.argv[1])); sys.exit("Invalid preview page") if not isinstance(a,list) or len(a)>100 else print(len(a))' "$staging/releases-$page.json")" || die "Invalid preview metadata."
-    [ "$count" -eq 100 ] || break
-    [ "$page" -lt 10 ] || die "Preview listing exceeds the 1000-release search bound; nothing installed."
-    page=$((page + 1))
-  done
-  tag="$(python3 -I - "$staging" "$REPO" <<'PY'
-import glob, json, re, sys
-targets = ['aarch64-apple-darwin', 'x86_64-apple-darwin',
-           'x86_64-unknown-linux-musl', 'aarch64-unknown-linux-musl']
-pattern = re.compile(r'v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)-preview\.(0|[1-9][0-9]*)', re.ASCII)
-candidates = []
-for path in glob.glob(sys.argv[1] + '/releases-*.json'):
-    for release in json.load(open(path)):
-        if not isinstance(release, dict):
-            sys.exit('Invalid release metadata')
-        tag = release.get('tag_name', '')
-        match = pattern.fullmatch(tag) if isinstance(tag, str) else None
-        if not match or release.get('draft') is not False or release.get('prerelease') is not True:
-            continue
-        version = tuple(map(int, match.groups()))
-        if any(n > 18446744073709551615 for n in version):
-            continue
-        assets = release.get('assets', [])
-        if not isinstance(assets, list) or not all(isinstance(a, dict) for a in assets):
-            continue
-        valid = True
-        for target in targets:
-            name = 'muqun-gateway-' + target
-            for asset_name, limit in [(name, 268435456), (name + '.sha256', 1024)]:
-                found = [a for a in assets if a.get('name') == asset_name]
-                if len(found) != 1:
-                    valid = False
-                    continue
-                asset = found[0]
-                size = asset.get('size')
-                expected = 'https://github.com/' + sys.argv[2] + '/releases/download/' + tag + '/' + asset_name
-                if (type(size) is not int or not 0 < size <= limit or
-                    asset.get('state') != 'uploaded' or asset.get('browser_download_url') != expected):
-                    valid = False
-        if valid:
-            candidates.append((version, tag))
-if not candidates:
-    sys.exit('No complete official preview release found')
-print(max(candidates)[1])
-PY
-  )" || die "Cannot resolve a complete preview release; nothing installed."
-else
-# Resolve latest once by its HTTPS redirect, then pin both assets to that tag.
-# HEAD avoids downloading the release page or needing a JSON parser dependency.
-release_url="$(curl -fsSLI --proto '=https' --proto-redir '=https' \
-  --connect-timeout 10 --max-time 30 --max-filesize 1048576 \
-  -o /dev/null -w '%{url_effective}' "https://github.com/$REPO/releases/latest")" || die "Cannot resolve the latest stable release."
-tag="${release_url#https://github.com/$REPO/releases/tag/}"
-case "$tag" in
-  *[!v0-9.]*) die "Latest release did not resolve to a stable vX.Y.Z tag." ;;
-esac
-if [ "$tag" = "$release_url" ] ||
-   ! printf '%s\n' "$tag" | grep -Eq '^v(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)$'; then
-  die "Latest release did not resolve to a stable vX.Y.Z tag."
-fi
-fi
+# Resolve once, then fetch both objects from this immutable version. The
+# text endpoint exposes the same channel pointer as the JSON update API.
+api="https://muqun.dev/api/releases/gateway"
+download "$api/$channel/version" "$staging/channel-version" 256 || die "Cannot resolve the $channel Gateway release; nothing installed."
+version="$(LC_ALL=C awk -v channel="$channel" '
+  NR == 1 {
+    version = $0
+    number = "(0|[1-9][0-9]*)"
+    pattern = "^" number "[.]" number "[.]" number
+    if (channel == "preview") pattern = pattern "-preview[.][1-9][0-9]*"
+    if ($0 !~ (pattern "$")) exit 1
+    count = split($0, parts, /[.]|-preview[.]/)
+    for (i = 1; i <= count; i++) {
+      if (length(parts[i]) > 20 ||
+          (length(parts[i]) == 20 && ("v" parts[i]) > "v18446744073709551615")) exit 1
+    }
+  }
+  END { if (NR != 1) exit 1; print version }
+' "$staging/channel-version")" || die "Invalid $channel Gateway version; nothing installed."
+tag="v$version"
 stage_ok
 stage "Download binary and checksum"
 asset="muqun-gateway-$target"
-download_url="https://github.com/$REPO/releases/download/$tag/$asset"
-download "$download_url" "$staging/$asset" 268435456 || die "Binary download failed; nothing installed."
+download_url="$api/$tag/$asset"
+download "$download_url" "$staging/$asset" 268435456 binary || die "Binary download failed; nothing installed."
+gui_progress verify
 download "$download_url.sha256" "$staging/checksum" 1024 || die "Checksum download failed; nothing installed."
 stage_ok
 stage "Verify release identity"
@@ -330,7 +281,8 @@ else
   actual_hash="$(shasum -a 256 "$staging/$asset")" || die "Cannot hash downloaded binary."
 fi
 actual_hash="${actual_hash%% *}"
-[ "$actual_hash" = "$expected_hash" ] || die "SHA256 mismatch; nothing installed."
+[ "$actual_hash" = "$expected_hash" ] || die "$tag $asset SHA-256 mismatch (expected $expected_hash, got $actual_hash); nothing installed."
+info "$tag  $asset  SHA-256 verified: $actual_hash"
 # Mirror platform/update.rs: only native 64-bit little-endian ELF/Mach-O with
 # the expected CPU may reach --version. Read exactly the bounded header, not
 # file(1)'s descriptive output or an executable shell script.
@@ -353,9 +305,10 @@ chmod 755 "$staging/$asset"
 # Only this staged native image is probed, with no input, bounded output and
 # a five-second wall deadline. Reap both the probe and its watchdog on every
 # exit; never print untrusted version output or fall back to publication.
+probe_blocks=1
 probe_staged() {
 (
-  ulimit -c 0 && ulimit -f 1 || exit 1
+  ulimit -c 0 && ulimit -f "$probe_blocks" || exit 1
   exec "$staging/$asset" "$@"
 ) </dev/null > "$staging/version" 2>/dev/null &
 probe_pid=$!
@@ -395,6 +348,7 @@ if [ "$bootstrap" = 1 ]; then
   exit 0
 fi
 stage "Publish verified binary"
+gui_progress install
 # A concurrent installer must not clobber an image published since our check.
 # Hard-link publication refuses existing files; also refuse directory/symlink
 # destinations rather than letting ln interpret them as a target directory.
@@ -417,13 +371,10 @@ case ":$PATH:" in
   *) warn "$INSTALL_DIR is not on your PATH. Add it, or call $binary directly." ;;
 esac
 
-# MUQUN_GATEWAY_PORT and MUQUN_GATEWAY_TMUX_SOCKET are not needed for a
-# normal install -- setup's own defaults (the default port, and the tmux
-# backend pointed at the ambient default tmux server) are the whole point --
-# but let this script be exercised end to end (alongside
-# XDG_CONFIG_HOME/XDG_DATA_HOME/INSTALL_DIR) without touching a gateway
-# already bound to the default port, or a tmux backend that would otherwise
-# poll whatever the ambient default tmux server happens to be.
+# MUQUN_GATEWAY_PORT is not needed for a normal install -- setup's default
+# port is the whole point -- but lets this script be exercised end to end
+# (alongside XDG_CONFIG_HOME/XDG_DATA_HOME/INSTALL_DIR) without touching a
+# gateway already bound to the default port.
 
 # Remember who owns an existing gateway before changing its configuration.
 # A supervised process must be reloaded through the same supervisor: calling
@@ -437,40 +388,29 @@ case "$service_state" in
   *) already_installed=0 ;;
 esac
 
-if [ "$have_herdr" = 1 ]; then
-  # A machine that went through step 3 on an earlier run (Herdr-only, back
-  # then) may have real paired devices sitting in that Herdr-plugin config.
-  # Adopt it into the standalone install below instead of leaving it behind.
-  # A no-op, not an error, when there is nothing to adopt -- a fresh machine,
-  # or one already adopted on an earlier run of this script -- and a notice,
-  # not an import, when the standalone install already has devices paired to
-  # its own identity: adopting a leftover plugin pairing would re-point them.
-  "$binary" import-herdr-plugin --if-present
-fi
+# A machine that once ran the gateway as a Herdr plugin may have real paired
+# devices sitting in that plugin's config. Adopt it into the standalone
+# install below instead of leaving it behind. A no-op, not an error, when
+# there is nothing to adopt -- a fresh machine, or one already adopted on an
+# earlier run -- and a notice, not an import, when the standalone install
+# already has devices paired to its own identity.
+"$binary" import-herdr-plugin --if-present
 
-# Snapshot what this install already has -- before adding anything -- so an
-# already-chosen default is restored below rather than silently flipped by
-# adding a new backend, and so "fresh install" vs. "update" is judged on the
-# state that actually existed when this run started.
+# Whether this run updates an existing install (judged before setup runs).
 config_existed=0
-previous_default=""
-if previous_backends="$("$binary" backend list 2>/dev/null)" && [ -n "$previous_backends" ]; then
+if "$binary" status >/dev/null 2>&1; then
   config_existed=1
-  previous_default="$(printf '%s\n' "$previous_backends" | head -n 1 | cut -f2)"
 fi
 
 # setup is idempotent -- it keeps an existing server id, token, and URL, so
 # running it on every install/update is safe and also repairs an install
 # whose earlier setup never completed.
-info "Configuring the $setup_backend backend..."
+info "Configuring the gateway..."
 # POSIX positional parameters preserve exact argument boundaries. Never build a
-# shell command string: socket paths may contain spaces, quotes or glob syntax.
-set -- setup --backend "$setup_backend"
+# shell command string.
+set -- setup
 if [ -n "${MUQUN_GATEWAY_PORT:-}" ]; then
   set -- "$@" --port "$MUQUN_GATEWAY_PORT"
-fi
-if [ "$have_tmux" = 1 ] && [ -n "${MUQUN_GATEWAY_TMUX_SOCKET:-}" ]; then
-  set -- "$@" --socket-path "$MUQUN_GATEWAY_TMUX_SOCKET"
 fi
 "$binary" "$@"
 
@@ -480,56 +420,9 @@ if ! "$binary" commands update --if-missing; then
   warn "Command catalog unavailable. Retry later with: $binary commands update"
 fi
 
-if [ "$have_herdr" = 1 ] && [ "$have_tmux" = 1 ]; then
-  info "Configuring the Herdr backend..."
-  "$binary" backend add herdr >/dev/null
-fi
-
-# tmux is the default whenever it is configured -- the one remaining role of
-# "which backend is primary" -- except an update must never flip a default an
-# earlier install already chose. A fresh install (nothing configured before
-# this run) always gets tmux as the default; an update keeps whatever was
-# already the default.
-if [ "$config_existed" = 1 ]; then
-  if [ -n "$previous_default" ] && [ "$previous_default" != "tmux" ]; then
-    restore_id="$("$binary" backend list | awk -F'\t' -v want="$previous_default" '$2 == want { print $1; exit }')"
-    [ -n "$restore_id" ] && "$binary" backend default "$restore_id" >/dev/null
-  fi
-elif [ "$have_tmux" = 1 ]; then
-  tmux_id="$("$binary" backend list | awk -F'\t' '$2 == "tmux" { print $1; exit }')"
-  [ -n "$tmux_id" ] && "$binary" backend default "$tmux_id" >/dev/null
-fi
-
-# Backend startup is separate from registering the gateway with the OS. An
-# empty answer or a noninteractive install preserves the existing preference.
-echo
-echo "Start configured terminal backends when the gateway starts?"
-echo "  Existing tmux/Herdr sessions are reused, never replaced."
-echo "  If stopped, tmux opens a detached shell and Herdr starts headless."
-echo "  Herdr may restore its saved workspace; no agent prompts or trust"
-echo "  approvals are submitted by the gateway."
-echo "  Default: keep your current settings (new installs: off)."
-if (exec 3< /dev/tty) 2>/dev/null; then
-  printf "Enable backend startup? [y/N] "
-  backend_answer=n
-  if read -r backend_answer < /dev/tty 2>/dev/null; then :; else backend_answer=n; fi
-  case "$backend_answer" in
-    y|Y|yes|YES|Yes)
-      "$binary" backend list | cut -f1 | while IFS= read -r backend_id; do
-        if ! "$binary" backend autostart "$backend_id" on; then
-          warn "Could not enable startup for $backend_id; it will need manual startup."
-        fi
-      done
-      ;;
-    *) info "Backend startup settings unchanged." ;;
-  esac
-else
-  info "No terminal to ask on; backend startup settings unchanged."
-fi
-echo "  Change later: $binary backend autostart <backend-id> on|off"
-
 stage_ok
 stage "Start Gateway and ask autostart"
+gui_progress start
 if [ "$already_installed" = 1 ]; then
   # Refresh the unit as well as the binary, including child-process lifetime
   # rules that keep persistent terminals alive across gateway restarts.
@@ -654,9 +547,7 @@ if [ "$gateway_state" = running ]; then
 else
   echo "Gateway readiness: unconfirmed; check service status."
 fi
-echo "Backends configured:"
-"$binary" backend list | awk -F'\t' '{ printf "  %s %s (%s)\n", (NR == 1 ? "*" : " "), $1, $2 }'
-echo "(* default)"
+echo "Terminals: built-in."
 echo
 echo "Open the pairing QR any time with:"
 echo "  $binary manage"

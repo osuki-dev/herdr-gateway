@@ -134,6 +134,16 @@ the steps between. A turn counts as stored when the checkpoint taken before the
 prompt is extended by exactly one entry whose user text and last reply text
 match what the live stream showed. Anything else keeps the child running.
 
+`agy` keeps one login in one keyring slot (`service=gemini`,
+`username=antigravity`); every `agy` process refreshes the account it started
+with and writes it back there, last writer wins. Each child therefore records
+which account the slot named when it started (an in-memory hash of
+`id_token_email`, never the address), and when a limits read finds the slot
+naming another account, that child is retired at its next idle check (within
+30 seconds of being idle; a running turn is never cut short) instead of after
+the hour, so it stops writing the old login back and the conversation's next
+child starts as the current one. The Gateway never writes the slot.
+
 Antigravity has no session registry, so a child, also one whose session ran tools, is
 released only when, after the idle window (checked every 30 seconds), there is
 no turn in flight and nothing waiting for an answer, the child's process tree
@@ -165,8 +175,8 @@ cannot be seen.
 | File-change listing | No | Not supported |
 | Compaction | `/compact` slash command | Available as a slash command; no dedicated compaction control |
 | Slash commands | `available_commands_update` | Implemented |
-| Token usage | `usage` in the prompt answer | Implemented (per turn) |
+| Token usage | `usage` in the prompt answer + cumulative step counters in `brain/<id>/.system_generated/logs/transcript.jsonl` | Implemented (per turn and recovered across restarts) |
 | Session listing without a process | Native index | Implemented |
 | History | `session/load` replay | Implemented |
 | Idle retirement | Native conversation store | Implemented |
-| Account limits | Tier name only (`_meta`) | Not supported |
+| Account limits | Official `aicode.googleapis.com/v1alpha:fetchQuotaStatus` + `cloudcode-pa.googleapis.com/v1internal:loadCodeAssist` (`retrieveUserQuotaSummary` fallback), merged with live ACP `_meta.antigravity.tier` and quota-reset countdowns | Implemented (5h & weekly model-group quota windows, reset dates, plan tier, Google One AI credits, banked resets, and offline ACP fallback) |

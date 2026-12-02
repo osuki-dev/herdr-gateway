@@ -20,7 +20,6 @@ pub(super) const ZH_CN: &[(&str, &str)] = &[
     // -- push notifications --------------------------------------------------
     ("Agent", "代理"),
     ("Approval needed", "需要批准"),
-    ("Needs your input", "需要你的输入"),
     ("Agent blocked", "代理等待中"),
     ("Agent done", "代理已完成"),
     ("{name} is waiting for your approval.", "{name} 正在等待你的批准。"),
@@ -29,8 +28,6 @@ pub(super) const ZH_CN: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "牧群推送通知已连接。"),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Expo 推送服务请求失败"),
-    ("Herdr did not return the created pane id", "Herdr 没有返回所创建面板的 id"),
-    ("Herdr is unavailable", "无法连接到 Herdr"),
     ("No terminal pane belongs to the calling process", "没有属于调用进程的终端面板"),
     ("Task not found", "未找到任务"),
     ("Token expired", "token 已过期"),

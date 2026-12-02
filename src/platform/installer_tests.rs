@@ -95,10 +95,12 @@ fn run_installer(
 
 #[derive(Default)]
 struct DownloadCase {
+    gui_progress: bool,
+    desktop_terminal: bool,
     preview: bool,
     existing: Option<&'static str>,
     fault: Option<&'static str>,
-    tag: Option<&'static str>,
+    version: Option<&'static str>,
     shasum: bool,
     term: Option<&'static str>,
     no_color: bool,
@@ -141,7 +143,7 @@ fn run_installer_case(
     // A closed PATH makes backend detection independent of the test host.
     for name in [
         "awk", "cut", "head", "chmod", "mkdir", "basename", "id", "uname", "cp", "sleep", "grep",
-        "mktemp", "rm", "wc", "ln", "cat", "ls", "stty", "od", "perl", "stat", "python3",
+        "mktemp", "rm", "wc", "ln", "cat", "ls", "stty", "od", "perl", "stat",
     ] {
         let program = [format!("/usr/bin/{name}"), format!("/bin/{name}")]
             .into_iter()
@@ -158,7 +160,10 @@ fn run_installer_case(
         // Only the emulated Darwin branch uses a synthetic Mach-O header;
         // ordinary cases inspect/execute the real host-native fixture bytes.
         fs::remove_file(bin.join("od")).unwrap();
-        executable(&bin.join("od"), "#!/bin/sh\nprintf '%s\\n' 'cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00 00 00 00 00'\n");
+        executable(
+            &bin.join("od"),
+            "#!/bin/sh\nprintf '%s\\n' 'cf fa ed fe 07 00 00 01 03 00 00 00 02 00 00 00 00 00 00 00'\n",
+        );
     }
     if case.fault == Some("missing-perl") {
         fs::remove_file(bin.join("perl")).unwrap();
@@ -221,17 +226,16 @@ exec '{}' "$@"
         &bin.join("curl"),
         r#"#!/bin/sh
 call="$*"
-output= url= limit= proto= redir= connect= time= head=0
+output= url= limit= proto= redir= connect= time=
 while [ $# -gt 0 ]; do
   case "$1" in
+    --dump-header) headers="$2"; shift;;
     -o) output="$2"; shift;;
     --max-filesize) limit="$2"; shift;;
     --proto) proto="$2"; shift;;
     --proto-redir) redir="$2"; shift;;
     --connect-timeout) connect="$2"; shift;;
     --max-time) time="$2"; shift;;
-    -w) [ "$2" = '%{url_effective}' ] || exit 91; shift;;
-    -fsSLI) head=1;;
     -fsSL|-fSL|--progress-bar) :;;
     https://*) url="$1";;
     *) exit 91;;
@@ -243,13 +247,6 @@ done
 printf 'curl %s\n' "$call" > "$MOCK_DOWNLOAD_LOG.${output##*/}"
 [ "$proto" = '=https' ] && [ "$redir" = '=https' ] &&
   [ "$connect" = 10 ] && [ -n "$time" ] && [ -n "$limit" ] || exit 91
-if [ "$head" = 1 ]; then
-  [ "$output" = /dev/null ] &&
-    [ "$url" = https://github.com/osuki-dev/muqun-gateway/releases/latest ] || exit 91
-  [ "$MOCK_FAULT" != resolve ] || exit 22
-  printf 'https://github.com/osuki-dev/muqun-gateway/releases/tag/%s' "$MOCK_TAG"
-  exit
-fi
 case "$output" in
   "$MOCK_INSTALL_DIR"/.muqun-gateway-install.??????/*) :;;
   *) exit 91;;
@@ -265,10 +262,11 @@ else
 fi
 [ "$permissions" = 700 ] || exit 91
 case "$url" in
-  "https://api.github.com/repos/osuki-dev/muqun-gateway/releases?per_page=100&page=1")
-    [ "$limit" = 1048576 ] || exit 91
-    cp "$MOCK_RELEASES" "$output";;
-  "https://github.com/osuki-dev/muqun-gateway/releases/download/$MOCK_TAG/muqun-gateway-"*.sha256)
+  "https://muqun.dev/api/releases/gateway/$MOCK_CHANNEL/version")
+    [ "$limit" = 256 ] || exit 91
+    case "$MOCK_FAULT" in resolve|preview-empty) exit 22;; esac
+    printf '%s\n' "$MOCK_POINTER" > "$output";;
+  "https://muqun.dev/api/releases/gateway/v$MOCK_POINTER/muqun-gateway-"*.sha256)
     [ "$limit" = 1024 ] || exit 91
     [ "$MOCK_FAULT" != missing ] || exit 22
     if [ -x "${0%/*}/sha256sum" ]; then
@@ -291,8 +289,18 @@ case "$url" in
     [ "$MOCK_FAULT" != empty ] || : > "$output"
     [ "$MOCK_FAULT" != oversized ] || printf '%02048d' 0 > "$output"
     ;;
-  "https://github.com/osuki-dev/muqun-gateway/releases/download/$MOCK_TAG/muqun-gateway-"*)
+  "https://muqun.dev/api/releases/gateway/v$MOCK_POINTER/muqun-gateway-"*)
     [ "$limit" = 268435456 ] || exit 91
+    if [ -n "${headers:-}" ]; then
+      printf 'HTTP/1.1 302 Found\r\nContent-Length: 3\r\n\r\nHTTP/2 200\r\n' >> "$headers"
+      if [ "$MOCK_FAULT" = chunked ]; then
+        printf 'Transfer-Encoding: chunked\r\n\r\n' >> "$headers"
+      else
+        printf 'Content-Length: %d\r\n\r\n' "$(wc -c < "$MOCK_BINARY")" >> "$headers"
+      fi
+      head -c 32768 "$MOCK_BINARY" >> "$output"
+      sleep 0.8
+    fi
     cat "$MOCK_BINARY" > "$output"
     [ "$MOCK_FAULT" != download ] || exit 22
     if [ "$MOCK_FAULT" = concurrent ]; then
@@ -313,7 +321,7 @@ esac
         &script,
         r#"#!/bin/sh
 printf '%s\n' "$*" >> "$MOCK_LOG"
-if [ "${1:-}" = setup ]; then
+if [ "${1:-}" = setup ] && [ "${2:-}" != --help ]; then
   printf '%s\000' "$@" > "$MOCK_SETUP_LOG"
   [ "$MOCK_FAULT" != setup ] || exit 1
 fi
@@ -344,10 +352,10 @@ case "$*" in
   printf '%s\n' 'Usage: muqun-gateway bootstrap-preview';;
 'bootstrap-preview') [ "$MOCK_FAULT" != bootstrap-failed ] || exit 1;;
 'service status') echo "service: $MOCK_SERVICE"; echo "gateway: $MOCK_GATEWAY";;
-'backend list')
-  # A fresh machine has no backends until this run's setup wrote them; an
-  # existing installation already lists its own.
-  if [ -e "$MOCK_SETUP_LOG" ] || [ "$MOCK_SERVICE" = installed ]; then printf '%b' "$MOCK_BACKENDS"; fi;;
+'status')
+  # A fresh machine has no config until this run's setup wrote one; an
+  # existing installation already has its own.
+  [ -e "$MOCK_SETUP_LOG" ] || [ "$MOCK_SERVICE" = installed ] || exit 1;;
 esac
 "#,
     );
@@ -392,36 +400,6 @@ esac
     let setup_log = root.join("setup.args");
     let socket = socket_name.map(|name| root.join(name));
     let installer = Path::new(env!("CARGO_MANIFEST_DIR")).join("install.sh");
-    // Preview parsing must not import modules supplied by the installer's cwd.
-    fs::write(
-        root.join("json.py"),
-        "raise RuntimeError('untrusted cwd module imported')\n",
-    )
-    .unwrap();
-    let preview_release = |tag: &str| {
-        let assets: Vec<_> = ["aarch64-apple-darwin", "x86_64-apple-darwin", "x86_64-unknown-linux-musl", "aarch64-unknown-linux-musl"].into_iter().flat_map(|target| {
-            [format!("muqun-gateway-{target}"), format!("muqun-gateway-{target}.sha256")].into_iter().map(move |name| serde_json::json!({
-                "browser_download_url": format!("https://github.com/osuki-dev/muqun-gateway/releases/download/{tag}/{name}"),
-                "name": name, "size": 100, "state": "uploaded"
-            }))
-        }).collect();
-        serde_json::json!({"tag_name": tag, "draft": false, "prerelease": true, "assets": assets})
-    };
-    let mut incomplete = preview_release("v0.13.0-preview.11");
-    incomplete["assets"].as_array_mut().unwrap().pop();
-    let mut metadata = vec![
-        preview_release("v0.13.0-preview.10"),
-        preview_release("v0.13.0-preview.9"),
-        incomplete,
-    ];
-    if case.fault == Some("preview-empty") {
-        metadata.clear();
-    }
-    fs::write(
-        root.join("releases.json"),
-        serde_json::to_vec(&metadata).unwrap(),
-    )
-    .unwrap();
     let mut cmd = if answer.is_some() {
         let mut cmd = Command::new("/usr/bin/script");
         #[cfg(target_os = "macos")]
@@ -435,6 +413,9 @@ esac
     } else {
         let mut cmd = Command::new("/bin/sh");
         cmd.arg(&installer);
+        if case.desktop_terminal {
+            cmd.arg("--desktop-terminal");
+        }
         if case.preview {
             cmd.args(["--channel", "preview"]);
         }
@@ -450,19 +431,6 @@ esac
         }
         cmd
     };
-    let backends = format!(
-        "{}{}",
-        if tmux {
-            "tmux\\ttmux\\tShell\\tdefault\\n"
-        } else {
-            ""
-        },
-        if herdr {
-            "herdr\\therdr\\tHerdr\\tdefault\\n"
-        } else {
-            ""
-        }
-    );
     // No ambient installer override, shell startup file, backend context,
     // proxy, or service-manager address may enter this subprocess.
     cmd.env_clear()
@@ -478,10 +446,17 @@ esac
         .env("LC_ALL", "C")
         .env("TERM", case.term.unwrap_or("dumb"))
         .env("COLUMNS", "32")
+        .env(
+            "MUQUN_INSTALL_PROGRESS",
+            if case.gui_progress { "1" } else { "" },
+        )
         .env("MUQUN_GATEWAY_INSTALL_DIR", &install)
         .env("MOCK_INSTALL_DIR", &install)
         .env("MOCK_BINARY", &fake)
-        .env("MOCK_RELEASES", root.join("releases.json"))
+        .env(
+            "MOCK_CHANNEL",
+            if case.preview { "preview" } else { "stable" },
+        )
         .env(
             "MOCK_VERSION",
             if case.preview {
@@ -496,9 +471,8 @@ esac
         .env("MOCK_DOWNLOAD_LOG", &download_log)
         .env("MOCK_EXISTING", case.existing.unwrap_or(""))
         .env("MOCK_FAULT", case.fault.unwrap_or(""))
-        .env("MOCK_TAG", case.tag.unwrap_or("v0.13.0"))
+        .env("MOCK_POINTER", case.version.unwrap_or("0.13.0"))
         .env("MOCK_SETUP_LOG", &setup_log)
-        .env("MOCK_BACKENDS", backends)
         .env("MOCK_GATEWAY", gateway)
         .env(
             "MOCK_SERVICE",
@@ -538,7 +512,6 @@ esac
         }
     });
     let mut transcript = String::new();
-    let mut backend_answered = false;
     let mut service_answered = false;
     // A gateway that never comes up is waited on for 20 s before the installer
     // gives up, so that case needs the longer budget.
@@ -548,15 +521,9 @@ esac
         for text in rx.try_iter() {
             transcript.push_str(&text);
         }
-        if let Some(answer) = answer {
-            if !backend_answered && transcript.contains("Enable backend startup? [y/N]") {
-                input.write_all(format!("{answer}\n").as_bytes()).unwrap();
-                backend_answered = true;
-            }
-            if !service_answered && transcript.contains("Set it up now? [Y/n]") {
-                input.write_all(b"n\n").unwrap();
-                service_answered = true;
-            }
+        if answer.is_some() && !service_answered && transcript.contains("Set it up now? [Y/n]") {
+            input.write_all(b"n\n").unwrap();
+            service_answered = true;
         }
         if let Some(status) = child.try_wait().unwrap() {
             break status;
@@ -598,11 +565,13 @@ esac
         fs::read(&fake).unwrap(),
         fs::read(install.join("muqun-gateway.new")).unwrap()
     );
-    assert!(fs::read_dir(&install).unwrap().all(|entry| !entry
-        .unwrap()
-        .file_name()
-        .to_string_lossy()
-        .starts_with(".muqun-gateway-install.")));
+    assert!(fs::read_dir(&install).unwrap().all(|entry| {
+        !entry
+            .unwrap()
+            .file_name()
+            .to_string_lossy()
+            .starts_with(".muqun-gateway-install.")
+    }));
     if let Some(existing) = case.existing {
         if !(case.preview && existing.starts_with("modern")) {
             assert!(
@@ -633,10 +602,10 @@ esac
         );
     } else if case.fault == Some("publish-symlink") {
         assert_eq!(fs::read_link(&destination).unwrap(), fake);
-    } else if !status.success() && !calls.contains("setup --backend") {
+    } else if !status.success() && !ran_setup(&calls) {
         assert!(!destination.exists(), "unverified binary was installed");
         assert!(
-            calls.is_empty() || calls == "--version\n",
+            calls.is_empty() || calls == "--version\n" || calls == "--version\nsetup --help\n",
             "unverified binary was executed: {calls}"
         );
     }
@@ -670,14 +639,11 @@ esac
     // Unlike the human-readable call log, NUL boundaries prove argv remains
     // intact when a path contains whitespace or shell metacharacters.
     let arguments = fs::read(&setup_log).unwrap();
-    let mut expected = vec!["setup", "--backend", if tmux { "tmux" } else { "herdr" }];
+    // setup configures the built-in herdr-core itself; tmux and Herdr on
+    // PATH change nothing.
+    let mut expected = vec!["setup"];
     if let Some(port) = port {
         expected.extend(["--port", port]);
-    }
-    if let Some(socket) = &socket {
-        if tmux {
-            expected.extend(["--socket-path", socket.to_str().unwrap()]);
-        }
     }
     let expected: Vec<u8> = expected
         .iter()
@@ -690,6 +656,44 @@ esac
         "installer changed setup argument boundaries"
     );
     Ok(if case.transcript { transcript } else { calls })
+}
+
+/// Whether the installer ran `setup` itself (not just `setup --help`).
+fn ran_setup(calls: &str) -> bool {
+    calls
+        .lines()
+        .any(|line| (line == "setup" || line.starts_with("setup ")) && line != "setup --help")
+}
+
+#[test]
+fn desktop_install_without_external_terminals_starts_the_gateway() {
+    for darwin in [false, true] {
+        let calls = run_installer_case(
+            false,
+            false,
+            None,
+            false,
+            None,
+            None,
+            "running",
+            DownloadCase {
+                desktop_terminal: true,
+                darwin,
+                ..Default::default()
+            },
+        )
+        .unwrap();
+        // `--desktop-terminal` is accepted and changes nothing.
+        assert!(calls.lines().any(|line| line == "setup"), "{calls}");
+        assert!(calls.contains("\nstart\n"));
+        assert!(!calls.contains("autostart "));
+    }
+    // Nothing but the gateway itself: it carries its own terminal server.
+    let standalone = run_installer(false, false, None, false, None, None, "running").unwrap();
+    assert!(
+        standalone.lines().any(|line| line == "setup"),
+        "{standalone}"
+    );
 }
 
 #[test]
@@ -743,22 +747,11 @@ fn installer_preserves_custom_socket_and_port_argument_boundaries() {
 }
 
 #[test]
-fn installer_requires_explicit_consent_and_supports_each_backend_combination() {
-    for (herdr, tmux) in [(false, true), (true, false), (true, true)] {
-        let calls = install_case(herdr, tmux, Some("y"), false);
-        assert_eq!(
-            calls.contains("backend autostart herdr on"),
-            herdr,
-            "{calls}"
-        );
-        assert_eq!(calls.contains("backend autostart tmux on"), tmux, "{calls}");
-        assert!(!calls.contains("service install"));
-        // A fresh install on a terminal ends on the pairing QR.
-        assert!(calls.lines().any(|line| line == "manage"), "{calls}");
-    }
-    for answer in [None, Some(""), Some("n"), Some("invalid")] {
+fn installer_never_configures_tmux_or_herdr_and_pairs_on_a_terminal() {
+    for answer in [Some("y"), None, Some("n")] {
+        // tmux and Herdr on PATH: nothing configures them.
         let calls = install_case(true, true, answer, false);
-        assert!(!calls.contains("backend autostart"));
+        assert!(!calls.contains("backend "), "{calls}");
         assert!(!calls.contains("service install"));
         // Only a terminal gets the QR; a piped install prints the command.
         assert_eq!(
@@ -774,13 +767,53 @@ fn installer_refreshes_an_existing_service_without_stopping_it_by_pid() {
     let calls = install_case(true, true, Some("n"), true);
     assert!(calls.contains("service install"));
     assert!(!calls.lines().any(|line| line == "stop" || line == "start"));
-    assert!(!calls.contains("backend autostart"));
     // An update keeps its pairings; it never takes over the terminal.
     assert!(!calls.lines().any(|line| line == "manage"), "{calls}");
 }
 
 fn security_case(case: DownloadCase) -> Result<String, String> {
     run_installer_case(false, true, None, false, None, None, "running", case)
+}
+
+#[test]
+fn gui_reports_measured_bytes_and_only_stages_that_begin() {
+    for fault in [None, Some("chunked"), Some("corrupt")] {
+        let result = security_case(DownloadCase {
+            gui_progress: true,
+            transcript: true,
+            fault,
+            ..Default::default()
+        });
+        let corrupt = fault == Some("corrupt");
+        let transcript = if corrupt {
+            result.unwrap_err()
+        } else {
+            result.unwrap()
+        };
+        let frames: Vec<_> = transcript
+            .lines()
+            .filter_map(|line| line.strip_prefix("MUQUN_PROGRESS "))
+            .collect();
+        let size = native_fixture().len();
+        let total = if fault == Some("chunked") { 0 } else { size };
+        let mid = format!("download 32768 {total}");
+        let end = format!("download {size} {total}");
+        let midpoint = frames
+            .iter()
+            .position(|&frame| frame == mid)
+            .expect("observable partial transfer");
+        let complete = frames
+            .iter()
+            .position(|&frame| frame == end)
+            .expect("final byte count");
+        assert!(midpoint < complete);
+        let stages = &frames[complete + 1..];
+        if corrupt {
+            assert_eq!(stages, ["verify"]);
+        } else {
+            assert_eq!(stages, ["verify", "install", "start"]);
+        }
+    }
 }
 
 #[test]
@@ -807,39 +840,50 @@ fn installer_verifies_tag_pinned_downloads_before_installing_or_executing() {
         assert!(failure.contains("Error:"), "{fault}: {failure}");
         assert!(!failure.contains("configured and running"), "{failure}");
         if fault != "resolve" {
-            assert!(failure.contains("/releases/download/v0.13.0/"), "{failure}");
+            assert!(
+                failure.contains("/api/releases/gateway/v0.13.0/"),
+                "{failure}"
+            );
         }
         assert!(!failure.contains("latest/download"), "{failure}");
     }
     // No final newline is also accepted by the protected updater's checksum
     // parser. Exercise the standard macOS hash tool as well as sha256sum.
-    security_case(DownloadCase {
+    let transcript = security_case(DownloadCase {
         fault: Some("no-newline"),
         shasum: true,
+        transcript: true,
         ..Default::default()
     })
     .unwrap();
+    let digest = <sha2::Sha256 as sha2::Digest>::digest(native_fixture());
+    assert!(transcript.contains(&format!("SHA-256 verified: {}", hex::encode(digest))));
 }
 
 #[test]
-fn installer_rejects_noncanonical_stable_tags_before_asset_download() {
-    for tag in [
-        "v0.13.0-rc.1",
-        "v0.13.0/other",
-        "v0.13.0?download=1",
-        "v01.13.0",
-        "0.13.0",
-        "v0.13.0\nv0.14.0",
-        "v0.13.0\nmalicious",
-        "",
+fn installer_rejects_invalid_channel_pointer_before_asset_download() {
+    for (preview, version) in [
+        (false, "0.13.0-rc.1"),
+        (false, "0.13.0/other"),
+        (false, "0.13.0?download=1"),
+        (false, "01.13.0"),
+        (false, "v0.13.0"),
+        (false, "0.13.0\n0.14.0"),
+        (false, "0.13.0\nmalicious"),
+        (false, "0.13.0-preview.1"),
+        (false, "18446744073709551616.0.0"),
+        (false, ""),
+        (true, "0.13.0"),
+        (true, "0.13.0-preview.01"),
     ] {
         let failure = security_case(DownloadCase {
-            tag: Some(tag),
+            preview,
+            version: Some(version),
             ..Default::default()
         })
-        .expect_err(tag);
-        assert!(failure.contains("stable vX.Y.Z tag"), "{failure}");
-        assert!(!failure.contains("/releases/download/"), "{failure}");
+        .expect_err(version);
+        assert!(failure.contains("Gateway version"), "{failure}");
+        assert!(!failure.contains("/api/releases/gateway/v"), "{failure}");
     }
 }
 
@@ -859,15 +903,15 @@ fn installer_delegates_modern_updates_without_shell_restart_or_replacement() {
     assert!(failure.starts_with("update --help\nupdate\n"), "{failure}");
     assert!(failure.contains("Protected update failed"), "{failure}");
     assert!(!failure.contains("service install"), "{failure}");
-    assert!(!failure.contains("setup --backend"), "{failure}");
+    assert!(!ran_setup(&failure), "{failure}");
 }
 
 #[test]
-fn preview_installer_selects_latest_complete_and_requires_capable_updater() {
+fn preview_installer_pins_channel_version_and_requires_capable_updater() {
     let calls = security_case(DownloadCase {
         preview: true,
         existing: Some("modern"),
-        tag: Some("v0.13.0-preview.10"),
+        version: Some("0.13.0-preview.10"),
         ..Default::default()
     })
     .unwrap();
@@ -885,12 +929,12 @@ fn preview_installer_selects_latest_complete_and_requires_capable_updater() {
         let failure = security_case(DownloadCase {
             preview: true,
             existing: Some("modern"),
-            tag: Some("v0.13.0-preview.10"),
+            version: Some("0.13.0-preview.10"),
             fault: Some(fault),
             ..Default::default()
         })
         .unwrap_err();
-        assert!(!failure.contains("setup --backend"), "{fault}: {failure}");
+        assert!(!ran_setup(&failure), "{fault}: {failure}");
         assert!(!failure.contains("\nstart\n"), "{fault}: {failure}");
         assert!(!failure.contains("\nstop\n"), "{fault}: {failure}");
         if fault != "bootstrap-failed" {
@@ -909,7 +953,7 @@ fn preview_installer_selects_latest_complete_and_requires_capable_updater() {
     assert_eq!(calls, "update --help\nupdate --channel preview\n");
     let calls = security_case(DownloadCase {
         preview: true,
-        tag: Some("v0.13.0-preview.10"),
+        version: Some("0.13.0-preview.10"),
         ..Default::default()
     })
     .unwrap();
@@ -921,7 +965,7 @@ fn preview_installer_selects_latest_complete_and_requires_capable_updater() {
     })
     .unwrap_err();
     assert!(
-        failure.contains("Cannot resolve a complete preview release"),
+        failure.contains("Cannot resolve the preview Gateway release"),
         "{failure}"
     );
     assert!(!failure.contains("--version"));
@@ -957,7 +1001,7 @@ fn installer_retains_older_images_and_refuses_unsafe_destinations() {
                     existing != "nonexecutable"
                 );
             }
-            assert!(!failure.contains("setup --backend"), "{failure}");
+            assert!(!ran_setup(&failure), "{failure}");
         }
     }
 }
@@ -987,7 +1031,7 @@ fn installer_progress_is_plain_and_ordered_in_nonterminal_or_no_color_modes() {
         .unwrap();
         assert!(!transcript.contains('\u{1b}'), "{transcript}");
         let stages = [
-            "Check platform and backends",
+            "Check platform",
             "Check install destination",
             "Resolve stable release",
             "Download binary and checksum",
@@ -1008,7 +1052,6 @@ fn installer_progress_is_plain_and_ordered_in_nonterminal_or_no_color_modes() {
         }
         assert!(transcript.find("Summary:").unwrap() > last, "{transcript}");
         assert!(transcript.contains("Gateway readiness: running."));
-        assert!(transcript.contains("Enable backend startup?") || answer.is_none());
     }
 }
 
@@ -1081,7 +1124,6 @@ fn installer_uses_restrained_terminal_color_and_real_curl_progress_option() {
     )
     .unwrap();
     assert!(transcript.contains("\u{1b}[1;36mMuqun Gateway\u{1b}[0m"));
-    assert!(transcript.contains("Enable backend startup?"));
     assert!(transcript.contains("Set it up now?"));
 }
 
@@ -1130,7 +1172,7 @@ fn installer_requires_bounded_successful_exact_tag_version_before_publication() 
         assert!(!failure.contains("Installed verified"), "{failure}");
     }
     let failure = security_case(DownloadCase {
-        tag: Some("v0.14.0"),
+        version: Some("0.14.0"),
         ..Default::default()
     })
     .unwrap_err();
@@ -1151,7 +1193,7 @@ fn installer_publication_refuses_destinations_created_at_the_atomic_boundary() {
             assert!(failure.contains("Cannot publish binary"), "{failure}");
             assert!(failure.contains("[6] FAILED"), "{failure}");
             assert!(!failure.contains("Installed verified"), "{failure}");
-            assert!(!failure.contains("setup --backend"), "{failure}");
+            assert!(!ran_setup(&failure), "{failure}");
         }
     }
     // Also prove the direct Perl link() succeeds when the destination remains
@@ -1168,6 +1210,6 @@ fn installer_publication_refuses_destinations_created_at_the_atomic_boundary() {
     })
     .unwrap_err();
     assert!(failure.contains("System Perl is required"), "{failure}");
-    assert!(!failure.contains("/releases/download/"), "{failure}");
+    assert!(!failure.contains("/api/releases/gateway/v"), "{failure}");
     assert!(!failure.contains("--version\n"), "{failure}");
 }

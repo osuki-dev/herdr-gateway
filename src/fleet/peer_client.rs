@@ -117,9 +117,10 @@ fn require_protected_transport(base: &str, sealed: bool) -> Result<(), PeerError
     }
 }
 
-/// The most a peer's answer may weigh. A sealed page of 200 task views is
-/// well under it; anything larger is not a gateway answering.
-const MAX_ANSWER_BYTES: usize = 4 << 20;
+/// The most a peer's answer may weigh. A sealed 2 MiB `files.transfer` pull
+/// chunk expands to ~4.74 MiB after JSON + encrypted envelope framing; 8 MiB
+/// gives headroom while still rejecting runaway responses.
+const MAX_ANSWER_BYTES: usize = 8 << 20;
 /// The longest error code kept from a peer's refusal.
 const MAX_CODE_LEN: usize = 64;
 
@@ -602,15 +603,41 @@ impl PeerClient {
 
     /// `GET /api/tasks/{id}`.
     pub(crate) async fn read_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
+        self.read_task_detail(id).await.map(|(task, _)| task)
+    }
+
+    /// `GET /api/tasks/{id}`, returning the task view and any live `stdout_tail`
+    /// the peer attached (e.g. a running resident command).
+    pub(crate) async fn read_task_detail(
+        &self,
+        id: &str,
+    ) -> Result<(RemoteTask, Option<String>), PeerError> {
         let path = format!("/api/tasks/{}", path_segment(id)?);
         let answer = self.json(Method::GET, &path, None).await?;
-        remote(answer["task"].clone())
+        let task = remote(answer["task"].clone())?;
+        let stdout_tail = answer["stdout_tail"].as_str().map(str::to_owned);
+        Ok((task, stdout_tail))
     }
 
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.
     pub(crate) async fn cancel_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
         let path = format!("/api/tasks/{}/cancel", path_segment(id)?);
         remote(self.json(Method::POST, &path, Some(&json!({}))).await?)
+    }
+
+    /// `POST /api/tasks/{id}/send`: steer or resume a delegated peer session.
+    pub(crate) async fn send_task(
+        &self,
+        id: &str,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<RemoteTask, PeerError> {
+        let path = format!("/api/tasks/{}/send", path_segment(id)?);
+        let mut body = json!({ "message": message });
+        if let Some(d) = delivery {
+            body["delivery"] = json!(d);
+        }
+        remote(self.json(Method::POST, &path, Some(&body)).await?)
     }
 
     /// `GET /api/ws`, then `{"t":"subscribe_tasks"}`: answers once B has
@@ -1433,7 +1460,7 @@ mod tests {
     async fn a_peer_reads_cancels_and_follows_its_tasks_in_either_transport() {
         for version in [Some(1), Some(2), None] {
             let sealed = version.is_some();
-            let herdr = FakeHerdr::start(vec!["$ "], None);
+            let herdr = FakeHerdr::start(vec!["$ "]);
             let mut mini = named(output_state(&herdr), "srv-mini", "mini");
             let mut device = test_peer_device("coding-1", "peer-token");
             if sealed {
@@ -1665,7 +1692,7 @@ mod tests {
         use std::sync::atomic::{AtomicBool, Ordering};
         use std::sync::{Arc, Mutex};
 
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let coding = named(output_state(&herdr), "srv-coding", "coding");
         let mini = named(output_state(&herdr), "srv-mini", "mini");
         let mut device = test_peer_device("coding-1", "peer-token");
@@ -1795,7 +1822,7 @@ mod tests {
             .capabilities()
             .await
             .is_err());
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer.clone()).await.unwrap();
@@ -1862,7 +1889,7 @@ mod tests {
             manifest: None,
             unauthorized: false,
         };
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state.peers.store_for_test(peer.clone()).await;
         let checked = state.peers.checked(&state, peer).await.unwrap();

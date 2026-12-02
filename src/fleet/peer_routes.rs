@@ -7,7 +7,7 @@ use axum::extract::rejection::JsonRejection;
 use axum::extract::{Path, State};
 use axum::http::{HeaderMap, StatusCode};
 use axum::response::{IntoResponse as _, Response};
-use axum::routing::{get, patch, put};
+use axum::routing::{get, patch};
 use axum::{Json, Router};
 use serde::Deserialize;
 use serde_json::{json, Value};
@@ -26,7 +26,7 @@ pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
     super::home_grants::mount(router)
         .route("/api/peers", get(list).post(link))
         .route("/api/peers/{peer_id}", patch(rename).delete(unlink))
-        .route("/api/fleet/settings", put(settings))
+        .route("/api/fleet/settings", get(get_settings).put(settings))
 }
 
 /// The owner (their phone, or the CLI on this computer with the admin token).
@@ -327,6 +327,14 @@ struct SettingsBody {
     accept_delegations: bool,
 }
 
+/// `GET /api/fleet/settings`: read the current accept switch (`accept_delegations`).
+async fn get_settings(State(state): State<AppState>, headers: HeaderMap) -> ApiResult<Json<Value>> {
+    owner(&state, &headers)?;
+    Ok(Json(
+        json!({ "accept_delegations": state.peers.accepts_delegations() }),
+    ))
+}
+
 /// `PUT /api/fleet/settings`: the phone's "Accept work from other
 /// computers" switch, written to `config.json`.
 async fn settings(
@@ -355,7 +363,8 @@ mod tests {
     use crate::connectivity::authority::{DeviceKind, DeviceRecord};
     use crate::fleet::peers::Peer;
     use crate::test_support::{
-        named, output_state, peer_router, serve, test_peer_device, FakeHerdr,
+        named, output_state, peer_router, serve, test_device, test_peer_device, test_state,
+        FakeHerdr,
     };
     use crate::AppState;
 
@@ -399,7 +408,7 @@ mod tests {
     /// unlinks it, which revokes coding's token on mini.
     #[tokio::test]
     async fn a_gateway_links_to_another_through_a_pairing_code_and_unlinks() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         crate::test_support::test_pairing_transport_key();
         let mut mini = named(output_state(&herdr), "srv-mini", "mini");
         // The introducer is the admin token here: mini's phone device holds no
@@ -938,7 +947,7 @@ mod tests {
     /// tasks and its own revocation, nothing an owner's phone does.
     #[tokio::test]
     async fn another_computer_s_token_reaches_only_the_peer_routes() {
-        let herdr = FakeHerdr::start(vec!["$ "], None);
+        let herdr = FakeHerdr::start(vec!["$ "]);
         let state = output_state(&herdr);
         state
             .devices
@@ -964,6 +973,7 @@ mod tests {
             ("POST", "/api/pair/pending", StatusCode::FORBIDDEN),
             ("DELETE", "/api/pair/pending/mint-1", StatusCode::FORBIDDEN),
             ("GET", "/api/peers", StatusCode::FORBIDDEN),
+            ("GET", "/api/fleet/settings", StatusCode::FORBIDDEN),
             ("PUT", "/api/fleet/settings", StatusCode::FORBIDDEN),
             (
                 "POST",
@@ -980,6 +990,41 @@ mod tests {
             if got == StatusCode::FORBIDDEN {
                 assert_eq!(answer["error"]["code"], "peer_forbidden", "{method} {path}");
             }
+        }
+    }
+
+    #[tokio::test]
+    async fn fleet_settings_get_matches_put_and_enforces_owner_auth() {
+        let state = test_state("admin", vec![test_device("app-1", "app-token")]);
+        state
+            .devices
+            .lock()
+            .unwrap()
+            .push(test_peer_device("peer-1", "peer-token"));
+
+        let (status, _) = call(&state, "GET", "/api/fleet/settings", "wrong-token", None).await;
+        assert_eq!(status, StatusCode::FORBIDDEN);
+
+        let (status, initial) = call(&state, "GET", "/api/fleet/settings", "app-token", None).await;
+        assert_eq!(status, StatusCode::OK);
+        assert_eq!(initial, json!({ "accept_delegations": true }));
+
+        for accept in [false, true] {
+            let (status, put_res) = call(
+                &state,
+                "PUT",
+                "/api/fleet/settings",
+                "app-token",
+                Some(json!({ "accept_delegations": accept })),
+            )
+            .await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(put_res, json!({ "accept_delegations": accept }));
+
+            let (status, get_res) =
+                call(&state, "GET", "/api/fleet/settings", "app-token", None).await;
+            assert_eq!(status, StatusCode::OK);
+            assert_eq!(get_res, put_res);
         }
     }
 }

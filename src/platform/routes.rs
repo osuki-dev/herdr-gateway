@@ -176,6 +176,10 @@ pub async fn api_set_label(
     require_device(&state, &headers)?;
     let label = update_server_label(&body.label)
         .map_err(|err| api_error(StatusCode::BAD_REQUEST, "invalid_label", &err.to_string()))?;
+    *state
+        .live_label
+        .write()
+        .unwrap_or_else(std::sync::PoisonError::into_inner) = label.clone();
     Ok(Json(json!({ "label": label })))
 }
 
@@ -191,6 +195,14 @@ pub fn mount(router: Router<AppState>) -> Router<AppState> {
         .route(
             "/api/agents/{agent_id}/visibility",
             axum::routing::put(api_set_agent_visibility),
+        )
+        .route(
+            "/api/agents/config",
+            get(crate::agents::config_routes::get_config),
+        )
+        .route(
+            "/api/agents/{agent_id}/config",
+            axum::routing::patch(crate::agents::config_routes::patch_config),
         )
         .route(
             "/api/agents/{agent_id}/signin-check",
@@ -227,7 +239,6 @@ mod tests {
         assert!(spec["paths"]["/api/meta"].is_object());
         assert!(spec["paths"]["/api/devices/push-token"]["delete"].is_object());
         assert!(spec["paths"]["/api/sessions/{sessionId}/workspaces/{workspaceId}"].is_object());
-        assert!(spec["paths"]["/api/sessions/{sessionId}/agents/{target}/send"].is_object());
         // The cursor and the geometry have to be in the spec, and so does
         // which backend leaves which of them null: a client that assumes
         // `width` is always there measures a herdr pane wrong.
@@ -363,16 +374,6 @@ mod tests {
             "format"
         );
 
-        // Task dispatch, including the partial answer, which a client that only
-        // handles 200 and "error" would silently mishandle.
-        let tasks = &spec["paths"]["/api/sessions/{sessionId}/tasks"]["post"];
-        assert!(tasks.is_object());
-        assert!(tasks["responses"]["207"].is_object());
-        assert!(tasks["responses"]["403"].is_object());
-        assert_eq!(
-            tasks["requestBody"]["content"]["application/json"]["schema"]["required"],
-            json!(["repo_path", "agent"])
-        );
         assert!(spec["paths"]["/api/agents/catalog"]["get"].is_object());
         let cap = &spec["paths"]["/api/capabilities"]["get"];
         assert!(cap.is_object());
@@ -386,24 +387,6 @@ mod tests {
         assert!(spec["paths"]["/api/agent-sessions"]["post"].is_object());
         assert!(spec["paths"]["/api/agent-sessions/{asid}/prompt"]["post"].is_object());
         assert!(spec["paths"]["/api/agent-sessions/{asid}/events"]["get"].is_object());
-    }
-
-    #[test]
-    fn the_api_version_and_capabilities_announce_task_dispatch() {
-        // A minor bump: the routes are additive, so an older client keeps
-        // working, and a newer one can gate on the capability rather than on
-        // probing for a 404.
-        assert!(GATEWAY_API_VERSION.starts_with("1.9."));
-        assert!(API_CAPABILITIES.contains(&"ws_events"));
-        assert_eq!(GATEWAY_API_MAJOR, 1);
-        assert!(API_CAPABILITIES.contains(&"tasks"));
-        assert!(API_CAPABILITIES.contains(&"agent_catalog"));
-        assert!(API_CAPABILITIES.contains(&"terminal_backends"));
-        assert!(API_CAPABILITIES.contains(&"multiple_terminal_backends"));
-        assert!(API_CAPABILITIES.contains(&"capabilities_discovery"));
-        assert!(API_CAPABILITIES.contains(&"agent_discovery"));
-        assert!(API_CAPABILITIES.contains(&"multi_agent"));
-        assert!(API_CAPABILITIES.contains(&"agent_visibility"));
     }
 
     #[tokio::test]
@@ -607,10 +590,10 @@ mod tests {
     fn the_session_snapshot_is_announced_as_a_capability() {
         assert!(API_CAPABILITIES.contains(&"session_snapshot"));
         assert!(
-            gateway_capabilities(false, true, false).contains(&"session_snapshot"),
+            gateway_capabilities(true, false, false).contains(&"session_snapshot"),
             "it is a property of this build, not of a session's backend"
         );
-        assert!(gateway_capabilities(true, true, false).contains(&"session_snapshot"));
+        assert!(gateway_capabilities(true, false, false).contains(&"session_snapshot"));
     }
 
     #[test]
@@ -666,46 +649,6 @@ mod tests {
             );
         }
         assert!(CONTENT_SCHEMA_VERSION.starts_with("1.5."));
-    }
-
-    #[test]
-    fn the_digest_endpoint_is_documented_and_announced() {
-        let spec = openapi_spec();
-        let events = &spec["paths"]["/api/sessions/{sessionId}/agent-events"]["get"];
-        assert!(events.is_object());
-        let names: Vec<&str> = events["parameters"]
-            .as_array()
-            .unwrap()
-            .iter()
-            .map(|parameter| parameter["name"].as_str().unwrap())
-            .collect();
-        assert_eq!(names, vec!["sessionId", "since"]);
-        // A client must be able to tell a gateway that keeps this from one old
-        // enough to answer 404, without probing for the 404.
-        assert!(API_CAPABILITIES.contains(&"agent_events"));
-    }
-
-    #[test]
-    fn dispatch_and_stop_are_documented_and_announced() {
-        let spec = openapi_spec();
-        let spawn = &spec["paths"]["/api/sessions/{sessionId}/spawn"]["post"];
-        assert!(spawn.is_object());
-        assert_eq!(
-            spawn["requestBody"]["content"]["application/json"]["schema"]["required"],
-            json!(["agent"])
-        );
-        assert!(spawn["responses"]["207"].is_object());
-        assert!(spec["paths"]["/api/sessions/{sessionId}/recent-cwds"]["get"].is_object());
-        assert!(
-            spec["paths"]["/api/sessions/{sessionId}/panes/{paneId}/interrupt"]["post"].is_object()
-        );
-
-        for capability in ["agent_spawn", "recent_cwds", "pane_interrupt"] {
-            assert!(
-                API_CAPABILITIES.contains(&capability),
-                "{capability} is not announced"
-            );
-        }
     }
 
     #[test]

@@ -112,6 +112,7 @@ fn a_task_session_is_indexed_without_its_plumbing() {
         attachments: None,
         image_assets: None,
         generation: None,
+        origin: None,
     };
     let goal = format!("Rename the module. {}", crate::mcp::inject::TASK_SENTENCE);
     let mut items = vec![
@@ -131,10 +132,7 @@ fn a_task_session_is_indexed_without_its_plumbing() {
             "a",
             TimelineRole::Assistant,
             AgentPart::Text {
-                text: format!(
-                    "Renamed it.\n{} renamed",
-                    crate::tasks::pane_agent::DONE_MARKER
-                ),
+                text: format!("Renamed it.\n{} renamed", crate::tasks::marker::DONE_MARKER),
             },
         ),
     ];
@@ -382,7 +380,7 @@ async fn the_route_needs_a_device_and_answers_in_its_envelope() {
     use axum::http::{Request, StatusCode};
     use tower::ServiceExt as _;
 
-    let herdr = crate::test_support::FakeHerdr::start(vec!["x"], None);
+    let herdr = crate::test_support::FakeHerdr::start(vec!["x"]);
     let mut state = crate::test_support::output_state(&herdr);
     let get = |state: &crate::AppState, bearer: Option<&str>| {
         let mut request = Request::builder().uri("/api/search?q=billing");

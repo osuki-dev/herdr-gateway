@@ -25,11 +25,12 @@ pub(crate) struct PromptCapabilities {
     pub embedded_context: bool,
 }
 
-#[derive(Clone)]
+#[derive(Debug, Clone, serde::Serialize, serde::Deserialize)]
 pub(crate) struct PreparedPrompt {
     pub content: Vec<Value>,
     pub transcript: String,
     /// The uploads as an inbox item lists them.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub files: Vec<Value>,
 }
 
@@ -62,6 +63,8 @@ pub(crate) async fn prompt_parts(
         .map_err(|_| AgentError::NotAvailable("ACP attachment preparation failed".into()))?
 }
 
+const HEAD_SNIFF_BYTES: usize = 64 * 1024;
+
 pub(crate) fn upload_parts(
     text: &str,
     attachments: &[String],
@@ -75,7 +78,6 @@ pub(crate) fn upload_parts(
     let transcript = append_attachment_paths(text, &paths);
     let mut content = vec![json!({"type":"text","text":transcript})];
     let mut files = Vec::with_capacity(paths.len());
-    let mut total = transcript.len();
     for path in &paths {
         let mut options = std::fs::OpenOptions::new();
         options.read(true);
@@ -90,67 +92,115 @@ pub(crate) fn upload_parts(
         let metadata = file
             .metadata()
             .map_err(|_| invalid("upload is unreadable"))?;
-        if !metadata.is_file() || metadata.len() == 0 || metadata.len() > MAX_PROMPT_BYTES as u64 {
+        if !metadata.is_file()
+            || metadata.len() == 0
+            || metadata.len() > crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64
+        {
             return Err(invalid(
                 "ACP uploads must be bounded nonempty regular files",
             ));
         }
         let length = metadata.len() as usize;
-        // Bound cumulative reads before allocating, including unsupported inputs.
-        total = total.saturating_add(length);
-        if total > MAX_PROMPT_BYTES {
-            return Err(invalid("ACP attachments exceed the prompt byte budget"));
-        }
-        let mut bytes = Vec::with_capacity(length);
+        // Read a bounded head first so large videos / binary files never allocate 64 MiB.
+        let head_cap = length.min(HEAD_SNIFF_BYTES);
+        let mut head = Vec::with_capacity(head_cap);
         (&mut file)
-            .take((length + 1) as u64)
-            .read_to_end(&mut bytes)
+            .take(HEAD_SNIFF_BYTES as u64)
+            .read_to_end(&mut head)
             .map_err(|_| invalid("upload is unreadable"))?;
-        if bytes.len() != length {
-            return Err(invalid("upload changed while preparing the prompt"));
-        }
-        if let Some(kind) = crate::platform::uploads::sniff_upload_kind(&bytes) {
-            if !capabilities.images {
-                return Err(AgentError::Unsupported(
-                    "this ACP agent did not advertise image prompts".into(),
-                ));
-            }
-            if !matches!(
-                kind.mime,
-                "image/png" | "image/jpeg" | "image/gif" | "image/webp"
-            ) {
-                return Err(invalid(
-                    "ACP image format is unsupported; upload PNG, JPEG, GIF or WebP",
-                ));
-            }
-            if bytes.len() > MAX_IMAGE_BYTES {
-                return Err(invalid(
-                    "ACP image exceeds the native 5 MiB encoded image limit",
-                ));
-            }
-            content.push(json!({"type":"image","mimeType":kind.mime,"data":base64::engine::general_purpose::STANDARD.encode(&bytes)}));
+
+        // Local ACP processes already receive every checked host path in `transcript`.
+        if let Some(kind) = crate::platform::uploads::sniff_video_upload_kind(&head) {
             files.push(crate::agents::adapters::inbox::file_entry(
                 path,
                 Some(kind.mime),
             ));
-        } else {
-            if !capabilities.embedded_context {
-                return Err(AgentError::Unsupported(
-                    "this ACP agent did not advertise embedded file content".into(),
-                ));
-            }
-            if bytes.starts_with(b"%PDF-") || !crate::looks_textual(&bytes) {
-                return Err(invalid(
-                    "this ACP agent accepts images and UTF-8 text uploads, not binary documents",
-                ));
-            }
-            let text = std::str::from_utf8(&bytes)
-                .map_err(|_| invalid("ACP text uploads must be valid UTF-8"))?;
-            let uri = reqwest::Url::from_file_path(path)
-                .map_err(|_| invalid("upload has no file URI"))?;
-            content.push(json!({"type":"resource","resource":{"uri":uri.as_str(),"mimeType":"text/plain","text":text}}));
-            files.push(crate::agents::adapters::inbox::file_entry(path, None));
+            continue;
         }
+        if let Some(kind) = crate::platform::uploads::sniff_upload_kind(&head) {
+            files.push(crate::agents::adapters::inbox::file_entry(
+                path,
+                Some(kind.mime),
+            ));
+            if capabilities.images
+                && matches!(
+                    kind.mime,
+                    "image/png" | "image/jpeg" | "image/gif" | "image/webp"
+                )
+                && length <= MAX_IMAGE_BYTES
+            {
+                let mut bytes = head;
+                let remaining = length.saturating_sub(bytes.len());
+                (&mut file)
+                    .take((remaining + 1) as u64)
+                    .read_to_end(&mut bytes)
+                    .map_err(|_| invalid("upload is unreadable"))?;
+                if bytes.len() != length {
+                    return Err(invalid("upload changed while preparing the prompt"));
+                }
+                let img_block = json!({
+                    "type": "image",
+                    "mimeType": kind.mime,
+                    "data": base64::engine::general_purpose::STANDARD.encode(&bytes),
+                });
+                content.push(img_block);
+                if prompt_budget(&content).is_err() {
+                    content.pop();
+                }
+            }
+            continue;
+        }
+        if length <= crate::platform::uploads::MAX_UPLOAD_BYTES {
+            let mut bytes = head;
+            let remaining = length.saturating_sub(bytes.len());
+            (&mut file)
+                .take((remaining + 1) as u64)
+                .read_to_end(&mut bytes)
+                .map_err(|_| invalid("upload is unreadable"))?;
+            if bytes.len() != length {
+                return Err(invalid("upload changed while preparing the prompt"));
+            }
+            let document =
+                crate::platform::uploads::sniff_office_upload_kind(&bytes).or_else(|| {
+                    crate::platform::uploads::sniff_document_upload_kind(&bytes, path)
+                        .filter(|kind| matches!(kind.mime, "application/pdf" | "application/rtf"))
+                });
+            if let Some(kind) = document {
+                files.push(crate::agents::adapters::inbox::file_entry(
+                    path,
+                    Some(kind.mime),
+                ));
+                continue;
+            }
+            if capabilities.embedded_context
+                && length <= MAX_PROMPT_BYTES / 2
+                && crate::looks_textual(&bytes)
+            {
+                if let (Ok(text), Ok(uri)) = (
+                    std::str::from_utf8(&bytes),
+                    reqwest::Url::from_file_path(path),
+                ) {
+                    let res_block = json!({
+                        "type": "resource",
+                        "resource": {
+                            "uri": uri.as_str(),
+                            "mimeType": "text/plain",
+                            "text": text,
+                        }
+                    });
+                    content.push(res_block);
+                    if prompt_budget(&content).is_err() {
+                        content.pop();
+                    }
+                }
+            }
+            files.push(crate::agents::adapters::inbox::file_entry(path, None));
+            continue;
+        }
+        let doc_mime = crate::platform::uploads::sniff_document_upload_kind(&head, path)
+            .filter(|kind| matches!(kind.mime, "application/pdf" | "application/rtf"))
+            .map(|kind| kind.mime);
+        files.push(crate::agents::adapters::inbox::file_entry(path, doc_mime));
     }
     prompt_budget(&content)?;
     Ok(PreparedPrompt {
@@ -365,37 +415,136 @@ mod tests {
     #[test]
     fn missing_image_capability_and_binary_resources_are_refused() {
         let root = scratch();
+        // Checked uploads succeed via host-path fallback even without advertised
+        // image/embeddedContext capabilities, for videos, HEIC, and binary files.
         let image = root.0.join("image.png");
         std::fs::write(&image, png()).unwrap();
-        assert!(upload_parts(
-            "",
-            &[image.to_string_lossy().into_owned()],
+        let image_path = image.to_string_lossy().into_owned();
+        let prompt = upload_parts(
+            "check",
+            std::slice::from_ref(&image_path),
             &root.0,
-            PromptCapabilities::default()
+            PromptCapabilities::default(),
         )
-        .is_err());
-        for (name, bytes) in [
-            ("data.pdf", b"%PDF-1.7\nexample".as_slice()),
-            ("data.bin", b"binary\0body".as_slice()),
+        .unwrap();
+        assert_eq!(prompt.content.len(), 1);
+        assert!(prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&image_path));
+        assert_eq!(prompt.files[0]["mime"], "image/png");
+
+        let heic = root.0.join("photo.heic");
+        std::fs::write(&heic, b"\x00\x00\x00\x18ftypheic\x00\x00\x00\x00").unwrap();
+        let heic_path = heic.to_string_lossy().into_owned();
+        let heic_prompt =
+            upload_parts("check", std::slice::from_ref(&heic_path), &root.0, caps()).unwrap();
+        assert_eq!(heic_prompt.content.len(), 1);
+        assert!(heic_prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&heic_path));
+        assert_eq!(heic_prompt.files[0]["mime"], "image/heic");
+
+        let mp4 = root.0.join("clip.mp4");
+        std::fs::write(&mp4, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00mp42isom").unwrap();
+        let mp4_path = mp4.to_string_lossy().into_owned();
+        let mp4_prompt = upload_parts(
+            "watch",
+            std::slice::from_ref(&mp4_path),
+            &root.0,
+            PromptCapabilities::default(),
+        )
+        .unwrap();
+        assert_eq!(mp4_prompt.content.len(), 1);
+        assert!(mp4_prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&mp4_path));
+        assert_eq!(mp4_prompt.files[0]["mime"], "video/mp4");
+
+        let binary = root.0.join("fake.bin");
+        std::fs::write(&binary, b"binary\0body").unwrap();
+        let binary_path = binary.to_string_lossy().into_owned();
+        let bin_prompt =
+            upload_parts("check", std::slice::from_ref(&binary_path), &root.0, caps()).unwrap();
+        assert_eq!(bin_prompt.content.len(), 1);
+        assert!(bin_prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&binary_path));
+        assert_eq!(bin_prompt.files.len(), 1);
+    }
+
+    #[test]
+    fn office_and_pdf_uploads_reach_local_acp_as_checked_paths() {
+        let root = scratch();
+        for (name, bytes, mime) in [
+            (
+                "report.doc",
+                crate::platform::uploads::legacy_office_fixture("doc"),
+                "application/msword",
+            ),
+            ("report.pdf", b"%PDF-1.7".to_vec(), "application/pdf"),
         ] {
             let path = root.0.join(name);
             std::fs::write(&path, bytes).unwrap();
-            assert!(
-                upload_parts("", &[path.to_string_lossy().into_owned()], &root.0, caps()).is_err()
-            );
+            let path = path.to_string_lossy().into_owned();
+            let prompt = upload_parts(
+                "read it",
+                std::slice::from_ref(&path),
+                &root.0,
+                PromptCapabilities::default(),
+            )
+            .unwrap();
+            assert_eq!(prompt.content.len(), 1);
+            assert!(prompt.content[0]["text"].as_str().unwrap().contains(&path));
+            assert_eq!(prompt.files[0]["mime"], mime);
         }
     }
     #[test]
     fn encoded_image_and_whole_prompt_limits_are_enforced_before_submission() {
         let root = scratch();
+        // Oversized image (> MAX_IMAGE_BYTES) falls back to host path without exceeding MAX_PROMPT_BYTES.
         let path = root.0.join("large.png");
         let mut bytes = png();
         bytes.resize(MAX_IMAGE_BYTES + 1, 0);
         std::fs::write(&path, bytes).unwrap();
-        assert!(upload_parts("", &[path.to_string_lossy().into_owned()], &root.0, caps()).is_err());
+        let large_path = path.to_string_lossy().into_owned();
+        let large_prompt =
+            upload_parts("check", std::slice::from_ref(&large_path), &root.0, caps()).unwrap();
+        assert_eq!(large_prompt.content.len(), 1);
+        assert!(large_prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&large_path));
+        assert_eq!(large_prompt.files[0]["mime"], "image/png");
+        assert!(prompt_budget(&large_prompt.content).is_ok());
+
+        // Oversized text (or JSON-escaped text exceeding MAX_PROMPT_BYTES) falls back to host path cleanly.
         let note = root.0.join("escaped.txt");
         std::fs::write(&note, "\"".repeat(MAX_PROMPT_BYTES / 2 + 1)).unwrap();
-        assert!(upload_parts("", &[note.to_string_lossy().into_owned()], &root.0, caps()).is_err());
+        let note_path = note.to_string_lossy().into_owned();
+        let note_prompt =
+            upload_parts("check", std::slice::from_ref(&note_path), &root.0, caps()).unwrap();
+        assert_eq!(note_prompt.content.len(), 1);
+        assert!(note_prompt.content[0]["text"]
+            .as_str()
+            .unwrap()
+            .contains(&note_path));
+        assert_eq!(note_prompt.files.len(), 1);
+        assert!(prompt_budget(&note_prompt.content).is_ok());
+
+        // Files above MAX_VIDEO_UPLOAD_BYTES (64 MiB) and non-upload outside paths stay strictly rejected.
+        let huge = root.0.join("too-big.mp4");
+        std::fs::write(&huge, b"\x00\x00\x00\x18ftypmp42\x00\x00\x00\x00").unwrap();
+        std::fs::OpenOptions::new()
+            .write(true)
+            .open(&huge)
+            .unwrap()
+            .set_len(crate::platform::uploads::MAX_VIDEO_UPLOAD_BYTES as u64 + 1)
+            .unwrap();
+        assert!(upload_parts("", &[huge.to_string_lossy().into_owned()], &root.0, caps()).is_err());
     }
     #[test]
     fn discovered_commands_are_exact_and_repeated_names_listed_once() {

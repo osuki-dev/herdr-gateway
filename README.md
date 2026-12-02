@@ -1,8 +1,8 @@
 # Muqun Gateway
 
 The program that lets [Muqun](https://muqun.dev) reach a terminal on your
-own computer. It runs on your machine, talks to tmux or to Herdr, and answers
-your phone directly — there is no account and no server of ours in between.
+own computer. It runs on your machine, carries its own terminal server
+(herdr-core) and drives your coding agents, and answers your phone directly — there is no account and no server of ours in between.
 
 **Get the app: [muqun.dev](https://muqun.dev)**
 
@@ -13,8 +13,8 @@ macOS and Linux. Windows is not supported yet.
 Two planes are implemented in this binary:
 
 - **Terminal control plane** — sessions, workspaces, tabs, panes, output,
-  scrollback and SSE, behind the `TerminalBackend` port; Herdr and tmux
-  adapters implement it.
+  scrollback and SSE, behind the `TerminalBackend` port; the built-in
+  herdr-core implements it.
 - **Agents plane** — agent sessions, models, prompts, tasks,
   permissions, approvals and event history, behind the `AgentPort`
   port; the OpenCode, DeepSeek, T3 Code, Codex, FX, Qoder CLI, Claude Code, Pi,
@@ -51,7 +51,7 @@ the far side. The gateway implements no SSH client or server itself.
 │   │ port: TerminalBackend      │  │ port: AgentPort                │     │
 │   └─────────────┬──────────────┘  └───────────────┬────────────────┘     │
 │                 │                                 │                      │
-│        Herdr adapter · tmux adapter   OpenCode · DeepSeek · T3 · Codex   │
+│        herdr-core adapter             OpenCode · DeepSeek · T3 · Codex   │
 │                       FX · Qoder CLI · Claude Code · Pi adapters         │
 │                                                                          │
 │  routes: platform (health, discovery, openapi) · connectivity (pairing,  │
@@ -63,7 +63,7 @@ the far side. The gateway implements no SSH client or server itself.
 └──────────────────────────────────────────────────────────────────────────┘
         │
         ▼
- Herdr unix socket · tmux argv · OpenCode / DeepSeek HTTP · T3 WebSocket
+ herdr-core unix socket · OpenCode / DeepSeek HTTP · T3 WebSocket
  Codex private app-server stdio · FX/Qoder/Claude Code ACP · Pi RPC
 ```
 
@@ -86,9 +86,9 @@ curl -fsSL https://muqun.dev/gateway.sh | sh
 It downloads a prebuilt, statically linked binary for your platform, so no Rust
 toolchain is needed.
 
-tmux is enough as a terminal backend — Herdr is optional. The installer configures
-whichever backends are actually present: tmux, Herdr, or both. Herdr-only installs also use
-the standalone gateway so it can start independently at login/boot.
+Nothing else needs to be installed: terminals run in the herdr-core built into
+the gateway. tmux and Herdr are no longer used; see [Upgrading from tmux or
+Herdr](#upgrading-from-tmux-or-herdr).
 For an existing install, the script identifies and delegates to its protected
 updater; it does not overwrite the binary or issue a second restart. An older
 install without that updater is retained and refused with manual migration
@@ -97,7 +97,7 @@ existing service owner, and keep the old image for recovery. Do not delete the
 installed binary to bypass the check.
 
 Fresh installs resolve one stable `vX.Y.Z` tag, download its binary and matching
-checksum over HTTPS into private staging, and verify SHA256 before publication
+checksum over HTTPS into private staging, and display the verified SHA-256 before installation
 (integrity, not publisher signing). Native ELF/Mach-O headers and architecture
 are checked before staged execution; a time/output-bounded `--version` probe
 must match the pinned tag before publication. Fresh installation requires `curl`
@@ -122,7 +122,17 @@ If the catalog site is unavailable during installation, command suggestions
 remain empty until the command above succeeds. OpenCode's live command API
 remains the source for native OpenCode sessions.
 
-With Herdr, version 0.7.5 or newer is required.
+### Upgrading from tmux or Herdr
+
+Earlier releases drove tmux or Herdr sessions. This release uses the built-in
+herdr-core for every terminal. A config that names tmux, Herdr or Muqun
+Desktop's terminal daemon loads as one built-in herdr-core session (keeping the
+first session's id, so the App opens it as before); the gateway says once which
+sessions it no longer manages and writes the config back without them. Running
+tmux and Herdr sessions are not stopped, moved or adopted: they keep running
+outside the gateway and can still be attached from a terminal. Agents in panes
+(spawning an agent or delegating a task to one) were removed with them; agents
+run as agent sessions, and any agent CLI can still be run by hand in a terminal.
 
 ## Pair your phone
 
@@ -153,7 +163,7 @@ link from recovering the credentials. Use the QR key, a verified protected
 tunnel, or HTTPS where available.
 
 Every view starts with a one-line header: Gateway version, whether it is
-running and where it listens, whether Herdr answers, the agents in use counted
+running and where it listens, whether its terminals answer, the agents in use counted
 by state (`Agents 6 ready · 1 needs setup`), and how many devices are paired.
 The Agents view lists each agent's state, whether the App lists it (`auto` or
 `hidden`) and its version, folds the not installed ones into one line, and
@@ -178,7 +188,7 @@ that are not a row:
 | --- | --- | --- |
 | Overview (`1`) | — | `s` start, `t` stop, `r` restart the gateway |
 | Agents (`2`) | show/hide the agent in the App's new-session list (every device, no restart) | `e` turn the agent's adapter off/on (restart to apply); `a` list not installed agents too; `r` restart |
-| Terminals (`3`) | a backend's actions: make default, start with Gateway on/off, remove | `h` / `m` add Herdr / tmux |
+| Terminals (`3`) | the built-in herdr-core session (nothing to change) | — |
 | Devices (`4`) | the device's kind, pairing and last-seen times (last seen is saved every few minutes, so it can lag); `x` there revokes it | `p` pair a device; `x` revoke the selected one |
 | Settings (`5`) | change the selected setting (Detect address offers the address; Enter applies it) | `PgUp`/`PgDn` page; `r` restart the gateway |
 
@@ -232,8 +242,7 @@ It registers the gateway with **your own user account** — a LaunchAgent in
 `~/Library/LaunchAgents` on macOS, a systemd user unit in
 `~/.config/systemd/user` on Linux. There is no administrator password, nothing
 is written outside your home directory, and nothing runs as root. That is not
-caution for its own sake: the gateway's job is to drive *your* tmux server, and
-a root daemon cannot see that socket at all.
+caution for its own sake: the gateway runs *your* terminals and agents, as you.
 
 On Linux it also runs `loginctl enable-linger`, without which the service is
 torn down when you log out and the phone can only reach the machine while
@@ -274,18 +283,17 @@ muqun-gateway --version        # side-effect-free installed binary version
 
 Settings (`4`) in `manage` has the same update/check use case: Enter on
 Updates checks, and asks for confirmation before downloading or downtime. Nothing
-checks or installs updates in the background. Stable `vX.Y.Z` versions only;
-development/prerelease builds and downgrades are not supported.
+checks or installs updates in the background. The default channel is stable.
+Use `--channel preview` to check or install a preview explicitly. Both channels
+require a forward version change for installation.
 
-The updater locks one concrete release from **osuki-dev/muqun-gateway on
-GitHub**, and requires all four macOS/Linux binary assets and their individual
-`.sha256` assets to be fully uploaded. It refuses old releases without checksums
-and partially uploaded releases: wait for a newer checksum-equipped, complete
-release. It does not retrofit checksums to old releases or fall back to an
-unverified download. HTTPS, restricted redirects, bounded time/size, SHA256,
-native platform headers and the downloaded binary's `--version` are checked
-before stopping anything. **SHA256 is integrity checking, not publisher signing**:
-the official GitHub release account and HTTPS trust remain the authority.
+The updater resolves its channel at `https://muqun.dev/api/releases/gateway/`
+and pins the version before downloading. The release manifest lists all four
+macOS/Linux binaries and their checksum files. Publication verifies the release
+assets before advancing the channel. The updater checks the download size,
+SHA-256, native platform headers and the binary's reported version before
+stopping the service. The integrity checks depend on the official release
+publisher and the HTTPS distribution endpoint.
 
 Self-update supports the owned, writable, regular standalone executable at
 `~/.local/bin/muqun-gateway`. For a custom installer directory, supply the same
@@ -321,8 +329,8 @@ is part of this update command.
 
 Gateway is distributed only as the standalone binary/installer. The old
 `herdr.gateway` plugin manifest and plugin build/fetch script are no longer
-shipped. **Herdr remains a supported terminal backend** (0.7.5+); legacy App
-metadata and pairing formats are unchanged.
+shipped, and Herdr is no longer a terminal backend; legacy App metadata and
+pairing formats are unchanged.
 
 For a prior plugin install, stop the legacy Gateway process and disable/remove
 the Gateway plugin in Herdr, not Herdr itself. Then run:
@@ -639,33 +647,12 @@ address and asks you to update `listen` in the gateway's `config.json`, then
 restart. It never switches addresses automatically. If the pairing URL contains
 the old IP too, update that URL through `muqun-gateway manage`.
 
-### Optional terminal startup
+### Terminals
 
-The installer separately asks whether configured terminal backends should start
-with the gateway. Only an explicit **yes** enables this; Enter, no terminal, and
-existing configurations retain their settings (off for a new install).
-
-```sh
-muqun-gateway backend list
-muqun-gateway backend autostart tmux on
-muqun-gateway backend autostart herdr on
-muqun-gateway backend autostart herdr off
-```
-
-Use the IDs from `backend list`. On each gateway start, opted-in backends get
-one background startup attempt. Running servers are reused. A stopped tmux
-backend gets a detached `muqun` shell session; Herdr starts headless using its
-configured default or named session. Custom Herdr socket paths whose session
-store cannot be identified must still be started manually. Herdr may restore
-its own persisted workspace state; Muqun does not submit agent prompts or answer
-trust dialogs.
-
-A startup failure is logged once and does not block the gateway or create a
-restart loop. Start the backend manually, or restart the gateway to retry.
-Disabling the option affects future starts, not existing terminal processes.
-Reinstall the service after upgrading to apply the child-process lifetime rules:
-gateway restarts must not kill persistent terminal servers. On macOS this is
-login startup; on Linux boot startup requires the user service and lingering.
+The built-in herdr-core starts with the gateway and keeps its terminals running
+across gateway restarts and upgrades. Reinstall the service after upgrading to
+apply the child-process lifetime rules. On macOS this is login startup; on Linux
+boot startup requires the user service and lingering.
 
 ### Lazygit
 
@@ -688,31 +675,6 @@ profile and full-screen output handling; it receives no Vim-specific commands.
 If startup cannot be confirmed, open the already-created terminal to inspect it
 instead of retrying automatically. Gateways without this capability retain their
 existing terminal and Changes behavior.
-
-### Modifier chords on tmux
-
-Keys such as `shift+enter` (newline without sending), `ctrl+enter`, `ctrl+up`
-or `alt+x` reach a tmux pane only when tmux 3.2+ has extended keys on. The
-gateway reads this setting and never changes it; add it to `~/.tmux.conf`:
-
-```sh
-set -s extended-keys on
-```
-
-Even then, tmux encodes a chord only for a program that asked for it
-(modifyOtherKeys; tmux does not act on the kitty keyboard request). Where the
-program has not, and the chord would arrive as a different key -- `ctrl+enter`
-as a plain Enter, which submits -- `send-keys` answers `400 key_unsupported`
-instead of sending it. Discovery reports what each backend can deliver as
-`planes.terminal.backends[].keyboard`, and a pane's shortcuts response
-carries `keyboard.extended` -- whether chords reach that pane right now -- so
-the app can dim a chord before it is pressed rather than after. The agents'
-newline keys avoid the problem altogether: Claude Code gets backslash-Enter,
-Codex `ctrl+j`, and opencode, which asks for extended keys, `shift+enter`.
-
-Herdr delivers the chords natively. Its key names stop short of Home, End,
-PageUp, PageDown, Insert and Delete, so the gateway types those as the bytes a
-keyboard sends (`ESC [1~`, `ESC [1;5H` for `ctrl+home`, ...).
 
 ### Recording pane reads
 
@@ -748,13 +710,11 @@ muqun-gateway update --channel preview --check
 muqun-gateway update --channel preview
 ```
 
-The preview command selects the highest numeric `X.Y.Z-preview.N` release with
-all four platform binaries and their checksums. Drafts and incomplete releases
-are excluded. It pins the selected tag before downloading; it never falls back
-to stable when no preview exists. Metadata searches are bounded to ten pages
-of 100 releases, at 1 MiB per page; an incomplete search fails without installing.
-Fresh preview installation and bootstrap from a pre-channel updater require
-Python 3 for JSON parsing. Stable has no new prerequisite.
+The preview command reads the Gateway preview channel and downloads from its
+versioned release directory. Publication advances this channel only after the
+complete platform matrix and checksums are available. If the preview channel
+is empty or unavailable, installation stops. Desktop previews have a separate
+channel under `/api/releases/desktop/preview`.
 
 An existing channel-capable installation uses its protected updater. If its
 protected updater predates channels, the installer verifies the selected preview

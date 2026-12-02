@@ -16,12 +16,12 @@ use tokio::sync::broadcast::{self, error::RecvError};
 use tokio::time::Instant;
 
 use super::domain::{
-    clip, now_ms, one_line, ChildCounts, NoticeTarget, PrincipalKind, Requested, Task, TaskBinding,
-    TaskChange, TaskEvent, TaskFilter, TaskId, TaskKind, TaskOrigin, TaskPrincipal, TaskState,
-    REPORTED_STATES,
+    clip, now_ms, one_line, ChildCounts, NoticeTarget, PendingNotice, PrincipalKind, Requested,
+    Task, TaskBinding, TaskChange, TaskEvent, TaskFilter, TaskId, TaskKind, TaskOrigin,
+    TaskPrincipal, TaskState, REPORTED_STATES,
 };
 use super::events::TaskDomainEvent;
-use super::pane_agent;
+use super::marker;
 use super::ports::{TaskFuture, TaskStore, TaskStoreError};
 use super::run_command::{self, RunHandle, RunRequest};
 use crate::agents::domain::{
@@ -32,7 +32,7 @@ use crate::agents::manager::AgentManager;
 use crate::agents::ports::agent::AgentError;
 use crate::agents::ports::mirror::SessionMirrorPort;
 use crate::agents::runtime::AGENT_PREFERENCE;
-use crate::backend::{PaneId, TabId};
+
 use crate::fleet::manifest::is_self;
 use crate::fleet::peers::PeerPresence;
 use crate::AppState;
@@ -134,7 +134,7 @@ pub(crate) struct TaskService {
     presence: Arc<PeerPresence>,
     /// When this gateway started ([`TaskService::holds`]).
     started_ms: u64,
-    /// Pane delegations a follower is running for (see [`pane_agent::follow`]).
+    /// Pane delegations a follower is running for (see pane followers).
     following: Mutex<HashSet<TaskId>>,
     /// What each open task is doing now (see [`TaskService::note_progress`]).
     /// Kept in memory: it is live state, gone with the task's end or a restart.
@@ -190,6 +190,7 @@ struct LiveLine {
 /// How long a session found bound to no open task is not asked again.
 const UNBOUND_RECHECK: Duration = Duration::from_secs(30);
 
+#[derive(Default)]
 pub(crate) struct DelegateRequest {
     pub computer_ids: Vec<String>,
     pub goal: String,
@@ -259,7 +260,7 @@ pub(crate) struct TaskView {
     pub origin: TaskOrigin,
     pub label: Option<String>,
     /// What to call the task: its label, else its agent session's own name,
-    /// else its goal's first sentence (see [`pane_agent::title`]). Made when
+    /// else its goal's first sentence (see [`marker::title`]). Made when
     /// the view is, so it follows the session's name.
     pub title: String,
     /// The device that opened the task (`origin: device`); otherwise null.
@@ -366,12 +367,18 @@ pub(crate) enum TaskError {
     LineageUnresolved,
     /// A shared provider cannot isolate credentials for restricted work.
     DelegationScopeUnsupported,
+    /// The linked computer's Gateway lacks the required capability.
+    FeatureUnsupported(String),
     /// The linked computer refused the task with its own error code.
     PeerRefused {
         machine: String,
         code: String,
     },
     AgentUnavailable(String),
+    /// `agent_id` is an agent that runs only in a terminal (no session
+    /// adapter serves it), or the delivery asked for a terminal pane: this
+    /// gateway no longer starts agents in panes.
+    PaneAgentsUnsupported(String),
     /// `model` names nothing in the agent's catalog for that directory.
     UnknownModel(String),
     /// `variant` is not one the resolved model lists: the variant asked
@@ -402,6 +409,8 @@ pub(crate) enum TaskError {
     /// A completion summary that is empty (where one is required) or larger
     /// than [`MAX_SUMMARY_BYTES`].
     InvalidSummary,
+    /// Invalid arguments for `tasks.send` or HTTP task operations.
+    InvalidRequest(String),
     Store(anyhow::Error),
     Agent(AgentError),
     Backend(String),
@@ -426,9 +435,18 @@ impl std::fmt::Display for TaskError {
                 f,
                 "caller lineage could not be resolved; nothing was forwarded"
             ),
-            Self::DelegationScopeUnsupported => write!(f, "This agent cannot isolate computer credentials for delegated work; use a scoped terminal delivery"),
+            Self::DelegationScopeUnsupported => write!(
+                f,
+                "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer"
+            ),
+            Self::FeatureUnsupported(why) => write!(f, "{why}"),
             Self::PeerRefused { machine, code } => write!(f, "{machine} refused the task ({code})"),
             Self::AgentUnavailable(agent) => write!(f, "agent '{agent}' is not available"),
+            Self::PaneAgentsUnsupported(agent) => write!(
+                f,
+                "agent '{agent}' cannot take tasks here: this gateway no longer starts agents \
+                 in terminal panes, and no agent session adapter serves '{agent}'"
+            ),
             Self::UnknownModel(model) => write!(f, "unknown model '{model}'"),
             Self::UnknownVariant { wanted, offered } => {
                 write!(
@@ -444,6 +462,7 @@ impl std::fmt::Display for TaskError {
             Self::InvalidAttachment(why) => write!(f, "{why}"),
             Self::NoTimeline => write!(f, "only a delegated task has a timeline"),
             Self::InvalidSummary => write!(f, "summary must be non-empty and at most 32 KiB"),
+            Self::InvalidRequest(why) => write!(f, "{why}"),
             Self::NotConfirmable => write!(
                 f,
                 "only a paused or waiting task the device opened can be confirmed"
@@ -739,17 +758,6 @@ impl TaskService {
             .filter(|state| state.is_terminal())
     }
 
-    pub(crate) async fn reopen_note(&self, id: &TaskId) -> Option<String> {
-        self.store
-            .events(id)
-            .await
-            .ok()?
-            .into_iter()
-            .rev()
-            .find(|event| event.source == "new_user_turn")?
-            .note
-    }
-
     /// Whether session `asid` has run a turn after `since_ms`: running one
     /// now (as the agent or this gateway's events say), or idle since a
     /// time after it. A user row's own time is no evidence: an ACP agent
@@ -794,6 +802,9 @@ impl TaskService {
         let TaskBinding::AgentSession { agent_id, asid } = &task.binding else {
             return false;
         };
+        if self.latest_task_id_for_session(asid).await.as_ref() != Some(&task.id) {
+            return false;
+        }
         let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await else {
             return false;
         };
@@ -1011,7 +1022,20 @@ impl TaskService {
 
     /// Tell `target` how task `id` ends (`tasks::notices`).
     pub(crate) async fn notify(&self, id: &TaskId, target: &NoticeTarget) {
-        if let Err(error) = self.store.set_notice(id, target).await {
+        self.notify_with_barrier(id, target, None).await;
+    }
+
+    pub(crate) async fn notify_with_barrier(
+        &self,
+        id: &TaskId,
+        target: &NoticeTarget,
+        barrier_group: Option<&str>,
+    ) {
+        if let Err(error) = self
+            .store
+            .set_notice_with_barrier(id, target, barrier_group)
+            .await
+        {
             tracing::warn!(task = %id.0, %error, "the parent will not be told how this task ends");
         }
     }
@@ -1022,12 +1046,36 @@ impl TaskService {
     }
 
     /// Untold reported states of tasks with a notice target (`tasks::notices`).
+    #[cfg_attr(not(test), allow(dead_code))]
     pub(crate) async fn pending_notices(
         &self,
         since_ms: u64,
         limit: usize,
     ) -> anyhow::Result<Vec<(Task, NoticeTarget)>> {
         self.store.pending_notices(since_ms, limit).await
+    }
+
+    /// Like [`Self::pending_notices`], including optional `barrier_group`.
+    pub(crate) async fn pending_notices_with_barrier(
+        &self,
+        since_ms: u64,
+        limit: usize,
+    ) -> anyhow::Result<Vec<PendingNotice>> {
+        self.store
+            .pending_notices_with_barrier(since_ms, limit)
+            .await
+    }
+
+    /// All tasks registered under `(target, barrier_group)` updated since `since_ms`.
+    pub(crate) async fn barrier_group_tasks(
+        &self,
+        target: &NoticeTarget,
+        barrier_group: &str,
+        since_ms: u64,
+    ) -> anyhow::Result<Vec<Task>> {
+        self.store
+            .barrier_group_tasks(target, barrier_group, since_ms)
+            .await
     }
 
     /// Task `id`'s `state` has reached its parent: delivered, or answered by
@@ -1068,37 +1116,6 @@ impl TaskService {
                 self.store().publish(&parent).await;
             }
         }
-    }
-
-    /// Delegation `parent`, when it is bound to pane `pane_id`: whether its
-    /// follower saw its agent stop (idle, or it reported done), and the job
-    /// its launch recorded there. Never another delegation that pane id
-    /// holds now (a restarted tmux reuses ids). `None`: `parent` is no
-    /// delegation bound to that pane.
-    pub(crate) async fn pane_task(
-        &self,
-        parent: &TaskId,
-        session_id: &str,
-        pane_id: &str,
-    ) -> Option<(TaskState, Option<pane_agent::PaneJob>)> {
-        let task = self.store.get(parent).await.ok()??;
-        let TaskBinding::Pane {
-            session_id: bound_session,
-            pane_id: bound_pane,
-            shell_pid,
-            agent_job,
-            ..
-        } = &task.binding
-        else {
-            return None;
-        };
-        if bound_session != session_id || bound_pane != pane_id {
-            return None;
-        }
-        let job = shell_pid
-            .zip(agent_job.clone())
-            .map(|(shell_pid, job)| pane_agent::PaneJob { shell_pid, job });
-        (task.kind == TaskKind::Delegation).then_some((task.state, job))
     }
 
     /// The agent sessions running a turn now, as the follower last saw them.
@@ -1190,34 +1207,6 @@ impl TaskService {
             }
         }
         false
-    }
-
-    /// The native agent session pane `pane_id` of terminal session
-    /// `session_id` mirrors, as `(agent_id, asid)`: the newest task bound to
-    /// that pane started its agent on that session, and that agent is still
-    /// the pane's -- the launched job is in front, or, when none was
-    /// recorded, the task has not ended. A pane reused for anything else is
-    /// no mirror.
-    pub(crate) async fn pane_mirror(&self, session_id: &str, pane_id: &str) -> Option<String> {
-        let filter = TaskFilter {
-            pane: Some((session_id.to_owned(), pane_id.to_owned())),
-            limit: 1,
-            ..Default::default()
-        };
-        let task = self.store.list(filter).await.ok()?.into_iter().next()?;
-        let TaskBinding::Pane {
-            agent_session_id: Some(asid),
-            agent_job,
-            ..
-        } = &task.binding
-        else {
-            return None;
-        };
-        let live = match agent_job {
-            Some(_) => pane_agent::same_live_job(&task).await,
-            None => !task.state.ended(),
-        };
-        live.then(|| asid.clone())
     }
 
     /// A session's timeline changed: the open task bound to it is doing
@@ -1332,11 +1321,27 @@ impl TaskService {
     /// The task is recorded before the session exists, so a store that
     /// refuses the task leaves no session behind; once the session exists,
     /// any later failure interrupts it (best effort) and fails the task.
+    #[cfg(test)]
     pub(crate) async fn delegate(
         &self,
         state: &AppState,
         by: Requested,
         request: DelegateRequest,
+    ) -> Result<TaskView, TaskError> {
+        self.delegate_in_session(state, by, request, None, None, false, None)
+            .await
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub(crate) async fn delegate_in_session(
+        &self,
+        state: &AppState,
+        by: Requested,
+        request: DelegateRequest,
+        existing: Option<&str>,
+        display_goal: Option<&str>,
+        auto_approve: bool,
+        extra_instruction: Option<&str>,
     ) -> Result<TaskView, TaskError> {
         if !is_self(
             request.machine.as_deref(),
@@ -1353,7 +1358,14 @@ impl TaskService {
                 return Err(TaskError::UnknownMachine { wanted, known });
             };
             self.allow_forwarding(&by, &peer.name).await?;
-            return crate::fleet::mirror::delegate(state, by, peer, request).await;
+            return crate::fleet::mirror::delegate_with_auto_approve(
+                state,
+                by,
+                peer,
+                request,
+                auto_approve.then_some(true),
+            )
+            .await;
         }
         if let Some(id) = request.session_id.as_deref() {
             if !state.config.sessions.iter().any(|session| session.id == id) {
@@ -1361,52 +1373,58 @@ impl TaskService {
             }
         }
         if let Some(kind) = request.agent_id.as_deref() {
-            let in_pane = match request.delivery {
-                Some(Delivery::Pane) => true,
-                Some(Delivery::Session) => false,
-                // Restricted work cannot use a session adapter (no credential
-                // bound to the task); Codex and Claude Code can still take it
-                // in a pane, where a bound helper is installed.
-                None => {
-                    runs_in_pane(state, kind).await
-                        || (matches!(kind, "codex" | "claude")
-                            && crate::mcp::inject::enabled(&state.config)
-                            && pane_agent::is_terminal_agent(state, kind)
-                            && self
-                                .allow_forwarding(&by, "shared agent runtime")
-                                .await
-                                .is_err())
-                }
-            };
-            if in_pane {
-                // Restricted work must not inherit a shared owner's runtime
-                // credential. Only these launchers install a bound helper.
-                if self
-                    .allow_forwarding(&by, "linked computers")
-                    .await
-                    .is_err()
-                    && (!matches!(kind, "codex" | "claude")
-                        || !crate::mcp::inject::enabled(&state.config))
-                {
-                    return Err(TaskError::DelegationScopeUnsupported);
-                }
-                if !request.attachments.is_empty() {
-                    return Err(TaskError::AttachmentsUnsupported);
-                }
-                return self.delegate_to_pane(state, by, request).await;
+            // Agents are no longer started in terminal panes: a pane delivery,
+            // or a terminal agent no session adapter serves, is refused
+            // before anything is recorded.
+            if request.delivery == Some(Delivery::Pane)
+                || (state.agent_runtime.manager_for_agent(kind).await.is_none()
+                    && !AGENT_PREFERENCE.contains(&kind)
+                    && crate::agents::tasks::is_known_agent_kind(
+                        kind,
+                        &state.config.agent_commands,
+                    ))
+            {
+                return Err(TaskError::PaneAgentsUnsupported(kind.to_owned()));
             }
         }
-        let manager = agent_for(state, request.agent_id.as_deref()).await?;
-        let agent_id = manager.agent().kind();
-        // No supported session adapter currently supplies a credential bound
-        // to this new task. Refuse before registration, task or session creation.
-        if self
-            .allow_forwarding(&by, "shared agent runtime")
-            .await
-            .is_err()
+        // Work another computer handed here may not hold this computer's
+        // shared agent credential: its session gets a token of its own,
+        // bound to this task (`mcp::session_tokens`), on an agent that can
+        // give one session its own MCP servers. Any other refusal of
+        // forwarding (an unresolved lineage) stays a refusal.
+        let scoped = match self.allow_forwarding(&by, "shared agent runtime").await {
+            Ok(()) => false,
+            Err(TaskError::DelegationLoop(_)) => true,
+            Err(_) => return Err(TaskError::DelegationScopeUnsupported),
+        };
+        if scoped
+            && (existing.is_some()
+                || !request.computer_ids.is_empty()
+                || !crate::mcp::inject::enabled(&state.config))
         {
             return Err(TaskError::DelegationScopeUnsupported);
         }
+        let manager = if scoped && request.agent_id.is_none() {
+            scoped_agent(state).await?
+        } else {
+            agent_for(state, request.agent_id.as_deref()).await?
+        };
+        if scoped && !manager.agent().scoped_session_credentials() {
+            return Err(TaskError::DelegationScopeUnsupported);
+        }
+        let agent_id = manager.agent().kind();
+        let existing_session = if let Some(asid) = existing {
+            let info = manager.sessions().get_session(asid).await?;
+            if info.status != AgentSessionStatus::Idle {
+                return Err(AgentError::InvalidRequest(
+                    "Wait for this session to become idle before enabling orchestration".into(),
+                )
+                .into());
+            }
+            Some(info)
+        } else {
+            None
+        };
         if !request.computer_ids.is_empty()
             && (!manager.agent().adds_mcp_servers() || !crate::mcp::inject::enabled(&state.config))
         {
@@ -1427,8 +1445,17 @@ impl TaskService {
             )
             .map_err(|error| TaskError::InvalidAttachment(error.to_string()))?;
         }
-        let variant = request.variant.as_deref();
-        let model = match request.model.as_deref() {
+        let variant = request
+            .variant
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty());
+        let model = match request
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
             Some(id) => {
                 let mut catalog = manager
                     .sessions()
@@ -1487,7 +1514,10 @@ impl TaskService {
             .await?;
         // Configure the shared provider before starting a native thread so its
         // initial tool catalog includes Muqun. No extra MCP process is started.
-        if manager.agent().adds_mcp_servers() && crate::mcp::inject::enabled(&state.config) {
+        if !scoped
+            && manager.agent().adds_mcp_servers()
+            && crate::mcp::inject::enabled(&state.config)
+        {
             if let Err(error) = crate::mcp::inject::prepare_session_agent(
                 &state.config,
                 state.mcp_tokens.as_ref(),
@@ -1505,50 +1535,163 @@ impl TaskService {
                 tracing::debug!("Codex computer tools unavailable; continuing ordinary task");
             }
         }
-        let created = manager
-            .sessions()
-            .create_session(
-                request.cwd.as_deref(),
-                model.as_ref(),
-                request.mode.as_deref(),
+        let existing_model = existing_session.as_ref().and_then(|s| s.model.clone());
+        let effective_mode = request.mode.as_deref().filter(|_| {
+            !matches!(
+                agent_id,
+                "codex" | "pi" | "deepseek" | "antigravity" | "cursor" | "fx" | "qoder"
             )
-            .await;
-        let asid = match created {
-            Ok(session) => session.asid,
+        });
+        let created = if let Some(session) = existing_session {
+            Ok(session)
+        } else if scoped {
+            match crate::mcp::session_tokens::mint(state, &task.id, agent_id).await {
+                Ok((_, servers)) => {
+                    manager
+                        .sessions()
+                        .create_scoped_session(
+                            request.cwd.as_deref(),
+                            model.as_ref(),
+                            effective_mode,
+                            auto_approve,
+                            &servers,
+                        )
+                        .await
+                }
+                Err(error) => {
+                    tracing::warn!(%error, "could not mint a task session's MCP token");
+                    Err(AgentError::Protocol(
+                        "Could not prepare the task's tool credential".into(),
+                    ))
+                }
+            }
+        } else {
+            manager
+                .sessions()
+                .create_session_with_auto_approve(
+                    request.cwd.as_deref(),
+                    model.as_ref(),
+                    effective_mode,
+                    auto_approve,
+                )
+                .await
+        };
+        let (asid, initial_title) = match created {
+            Ok(session) => (session.asid, session.title),
             Err(error) => {
                 let error = TaskError::from(error);
                 self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
                     .await;
+                if scoped {
+                    crate::mcp::session_tokens::revoke_for_task(
+                        state.mcp_tokens.as_ref(),
+                        &task.id.0,
+                    )
+                    .await;
+                }
                 return Err(error);
             }
+        };
+        // Recorded before the goal is sent: after a restart the session is
+        // known to be isolated even if its task is gone.
+        if scoped {
+            if let Err(error) =
+                crate::mcp::session_tokens::record(state, agent_id, &asid.0, &task.id).await
+            {
+                tracing::warn!(%error, "could not record a task session");
+                let _ = manager.agent().delete_session(&asid.0).await;
+                crate::mcp::session_tokens::revoke_for_task(state.mcp_tokens.as_ref(), &task.id.0)
+                    .await;
+                let error = TaskError::from(AgentError::Protocol(
+                    "Could not record the task's session".into(),
+                ));
+                self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
+                    .await;
+                return Err(error);
+            }
+        }
+        let initial_session_title = {
+            let trimmed = initial_title.trim();
+            (!trimmed.is_empty() && !untitled_placeholder(&asid.0, trimmed))
+                .then(|| trimmed.to_owned())
         };
         state
             .agent_runtime
             .record_session_route(&asid.0, agent_id)
             .await;
-        crate::agents::session_defaults::after_create(
-            &state.db,
-            &manager,
-            &asid.0,
-            request.cwd.as_deref(),
-            model.as_ref(),
-            request.mode.as_deref(),
-        )
-        .await;
+        if existing.is_none() {
+            crate::agents::session_defaults::after_create(
+                &state.db,
+                &manager,
+                &asid.0,
+                request.cwd.as_deref(),
+                model.as_ref(),
+                effective_mode,
+            )
+            .await;
+        }
+        if auto_approve && existing.is_some() {
+            if let Err(error) = manager.agent().set_auto_approve(&asid.0, true).await {
+                tracing::debug!(
+                    %error,
+                    agent_id,
+                    asid = %asid.0,
+                    "auto-approve not applied for orchestration session"
+                );
+            }
+        }
+        if existing.is_some() {
+            if let Some(ref target_model) = model {
+                if existing_model.as_ref() != Some(target_model) {
+                    if let Err(error) = manager.sessions().switch_model(&asid, target_model).await {
+                        tracing::debug!(
+                            %error,
+                            agent_id,
+                            asid = %asid.0,
+                            "model switch not applied for existing task session"
+                        );
+                    } else {
+                        crate::agents::session_defaults::record(
+                            &state.db,
+                            agent_id,
+                            request.cwd.as_deref(),
+                            Some(target_model),
+                            effective_mode,
+                        )
+                        .await;
+                    }
+                }
+            }
+        }
         let binding = TaskBinding::AgentSession {
             agent_id: agent_id.to_owned(),
             asid: asid.0.clone(),
         };
+        let extra_clean = extra_instruction.map(str::trim).filter(|s| !s.is_empty());
         // The task's sentence for this session only, outside its
         // conversation, where the agent takes one; removed when the task
         // ends (`driver::spawn_instruction_cleanup`).
         let mut unannounced = None;
         // An agent without that channel reads it at the end of the goal.
         let mut prompt_sentence = None;
+        let reuse_briefed_session = existing.is_some() && self.is_task_session(&asid.0).await;
         if crate::mcp::inject::enabled(&state.config) && manager.agent().task_sentence_in_prompt() {
             self.mark_task_session(&asid.0);
-            let fleet = fleet_line(state, &task).await;
-            prompt_sentence = Some(crate::mcp::inject::task_sentence(fleet.as_deref()));
+            if reuse_briefed_session {
+                // Warm session already carries the Muqun task & fleet briefing
+                // from turn 1; avoid repeating the boilerplate on follow-up replies.
+                if let Some(extra) = extra_clean {
+                    prompt_sentence = Some(extra.to_string());
+                }
+            } else {
+                let fleet = fleet_line(state, &task).await;
+                let mut sentence = crate::mcp::inject::task_sentence(fleet.as_deref());
+                if let Some(extra) = extra_clean {
+                    sentence.push_str("\n\n");
+                    sentence.push_str(extra);
+                }
+                prompt_sentence = Some(sentence);
+            }
         } else if crate::mcp::inject::enabled(&state.config)
             && manager.agent().takes_session_instructions()
         {
@@ -1556,17 +1699,25 @@ impl TaskService {
             // instruction may leave at once is stripped like the rest.
             self.mark_task_session(&asid.0);
             let fleet = fleet_line(state, &task).await;
+            let mut instruction = crate::mcp::inject::task_sentence(fleet.as_deref());
+            if let Some(extra) = extra_clean {
+                instruction.push_str("\n\n");
+                instruction.push_str(extra);
+            }
             match manager
                 .agent()
                 .set_session_instruction(
                     &asid.0,
                     crate::mcp::inject::SESSION_INSTRUCTION_KEY,
-                    &crate::mcp::inject::task_sentence(fleet.as_deref()),
+                    &instruction,
                 )
                 .await
             {
                 Ok(true) => {}
                 Ok(false) => {
+                    if let Some(extra) = extra_clean {
+                        prompt_sentence = Some(extra.to_string());
+                    }
                     unannounced = Some(
                         "the agent took no per-session instruction for this session; it is \
                          not told to report the task's end"
@@ -1575,20 +1726,32 @@ impl TaskService {
                 }
                 Err(error) => {
                     tracing::warn!(%error, "the task's session instruction was not set");
+                    if let Some(extra) = extra_clean {
+                        prompt_sentence = Some(extra.to_string());
+                    }
                     unannounced = Some(
                         "the task's session instruction was not set; it may end paused".to_owned(),
                     )
                 }
             }
+        } else if let Some(extra) = extra_clean {
+            prompt_sentence = Some(extra.to_string());
         }
         let dispatched = async {
             let dispatching = TaskChange {
                 binding: Some(binding.clone()),
                 note: unannounced.clone(),
+                session_title: initial_session_title.clone(),
                 ..change(TaskState::Dispatching)
             };
             self.store().transition(&task.id, dispatching).await?;
+            if existing.is_some() {
+                self.supersede_older_session_tasks(&asid.0, &task.id).await;
+            }
             self.bind_session(&asid.0, &task.id);
+            if let Some(title) = initial_session_title.as_deref() {
+                self.session_named(&asid.0, title).await;
+            }
             // The goal alone: how to say it ended is the MCP server's, which
             // the agent's service is given now if it does not have it.
             let context = crate::agents::computer_context::context(state, &request.computer_ids)
@@ -1612,7 +1775,13 @@ impl TaskService {
             };
             manager
                 .prompts()
-                .send_prompt_with_display(&asid, &goal, &request.goal, &request.attachments, None)
+                .send_prompt_with_display(
+                    &asid,
+                    &goal,
+                    display_goal.unwrap_or(&request.goal),
+                    &request.attachments,
+                    None,
+                )
                 .await?;
             let task = self
                 .store()
@@ -1636,11 +1805,13 @@ impl TaskService {
                 Err(error)
             }
             Err(error) => {
-                if let Err(interrupt) = manager.prompts().interrupt(&asid).await {
-                    tracing::warn!(
-                        "task {}: could not stop the session: {interrupt}",
-                        task.id.0
-                    );
+                if existing.is_none() {
+                    if let Err(interrupt) = manager.prompts().interrupt(&asid).await {
+                        tracing::warn!(
+                            "task {}: could not stop the session: {interrupt}",
+                            task.id.0
+                        );
+                    }
                 }
                 let failed = TaskChange {
                     binding: Some(binding),
@@ -1651,217 +1822,8 @@ impl TaskService {
             }
         }
     }
-
-    /// Hand `request.goal` to a terminal agent (`request.agent_id`, a kind
-    /// the agent catalog lists): a new pane in the first reachable terminal
-    /// session, the agent started in it and the goal typed as its first
-    /// prompt (asking for the completion marker, see [`pane_agent`]), the
-    /// way the spawn route does it. `mode`, `model` and `variant` do not
-    /// apply and are ignored.
-    ///
-    /// Nothing is recorded when the agent is not on `PATH` or no terminal
-    /// answers. The answer comes as soon as the pane exists: the task is
-    /// `dispatching`, bound to the pane, and moves to `working` once the agent
-    /// is up and has the goal -- or to `failed`, naming the step -- in the
-    /// background, since starting an agent can take half a minute.
-    async fn delegate_to_pane(
-        &self,
-        state: &AppState,
-        by: Requested,
-        request: DelegateRequest,
-    ) -> Result<TaskView, TaskError> {
-        let computer_context =
-            crate::agents::computer_context::context(state, &request.computer_ids)
-                .await
-                .map_err(crate::agents::ports::agent::AgentError::from)?;
-        let kind = request.agent_id.clone().unwrap_or_default();
-        if !pane_agent::is_available(state, &kind) {
-            return Err(TaskError::AgentUnavailable(kind));
-        }
-        let session = match request.session_id.as_deref() {
-            Some(id) => {
-                let session = state
-                    .config
-                    .sessions
-                    .iter()
-                    .find(|session| session.id == id)
-                    .cloned()
-                    .ok_or_else(|| TaskError::TerminalUnknown(id.to_owned()))?;
-                if !matches!(
-                    crate::terminal_backend(&session).probe_reachable().await,
-                    Ok(true)
-                ) {
-                    return Err(TaskError::NoTerminal);
-                }
-                session
-            }
-            None => {
-                run_command::reachable_session(state)
-                    .await
-                    .ok_or(TaskError::NoTerminal)?
-                    .0
-            }
-        };
-        let (model_args, model, variant) = pane_agent::launch_model(
-            state,
-            &kind,
-            request.model.as_deref(),
-            request.variant.as_deref(),
-        )
-        .await?;
-        let now = now_ms();
-        let task = self
-            .store()
-            .insert(&Task {
-                id: TaskId::new(),
-                kind: TaskKind::Delegation,
-                goal: request.goal.clone(),
-                cwd: request.cwd.clone(),
-                binding: TaskBinding::None,
-                state: TaskState::Queued,
-                summary: None,
-                exit_code: None,
-                created_by: by.by,
-                created_ms: now,
-                updated_ms: now,
-                seq: 0,
-                parent: by.parent,
-                origin: by.origin,
-                label: request.label.clone(),
-                requester_name: by.name,
-                session_title: None,
-                mentions: request.mentions.clone(),
-                client_ref: request.client_ref.clone(),
-                requester_server_id: by.server_id.clone(),
-                reopened_ms: None,
-                reopen_count: 0,
-            })
-            .await?;
-        let cwd = request.cwd.as_deref();
-        let placed =
-            match crate::agents::session_routes::place_agent(state, &session, &kind, cwd, None)
-                .await
-            {
-                Ok(placed) if !placed.place.pane_id.is_empty() => placed,
-                outcome => {
-                    let message = match outcome {
-                        Err(error) => error.to_string(),
-                        Ok(_) => "no pane could be made".to_owned(),
-                    };
-                    let error = TaskError::Backend(format!("{kind}: {message}"));
-                    self.record_failure(&task, noted(TaskState::Failed, error.to_string()))
-                        .await;
-                    return Err(error);
-                }
-            };
-        let pane_id = placed.place.pane_id.clone();
-        let backend = crate::terminal_backend(&session);
-        let shell_pid = backend
-            .list_panes()
-            .await
-            .ok()
-            .and_then(|panes| panes.into_iter().find(|p| p.id.as_str() == pane_id))
-            .and_then(|pane| pane.shell_pid);
-        // Named for the task rather than for the directory or the command.
-        let title = pane_agent::title(request.label.as_deref(), None, &request.goal);
-        if let Some(tab_id) = &placed.place.tab_id {
-            if let Err(error) = backend.rename_tab(&TabId::new(tab_id), &title).await {
-                tracing::debug!(%error, "terminal task: the tab keeps its name");
-            }
-        }
-        if let Err(error) = backend.rename_pane(&PaneId::new(&pane_id), &title).await {
-            tracing::debug!(%error, "terminal task: the pane keeps its title");
-        }
-        let binding = TaskBinding::Pane {
-            session_id: session.id.clone(),
-            pane_id: pane_id.clone(),
-            tab_id: placed.place.tab_id.clone(),
-            shell_pid,
-            agent_id: Some(kind.clone()),
-            agent_job: None,
-            model,
-            variant,
-            agent_session_id: None,
-        };
-        let dispatching = TaskChange {
-            binding: Some(binding),
-            ..change(TaskState::Dispatching)
-        };
-        let task = match self.store().transition(&task.id, dispatching).await {
-            Ok(task) => task,
-            Err(error) => {
-                tracing::warn!(task = %task.id.0, pane = %pane_id, "terminal task: pane left unbound");
-                return Err(error.into());
-            }
-        };
-        let view = self.present(&task).await;
-        let state = state.clone();
-        let start = TerminalStart {
-            cwd: request.cwd.clone(),
-            goal: computer_context.map_or_else(
-                || request.goal.clone(),
-                |context| format!("{}\n\n{}", request.goal, context),
-            ),
-            model_args,
-        };
-        tokio::spawn(async move {
-            let start = tokio::spawn(start_terminal_agent(
-                state.clone(),
-                session,
-                kind,
-                placed,
-                start,
-                task.clone(),
-            ));
-            // A start that panicked must not leave the task dispatching.
-            if let Err(error) = start.await {
-                let why = if error.is_panic() {
-                    "the agent start failed: it panicked".to_owned()
-                } else {
-                    "the agent start failed: it was cancelled".to_owned()
-                };
-                state
-                    .tasks
-                    .record_failure(&task, noted(TaskState::Failed, why))
-                    .await;
-            }
-        });
-        Ok(view)
-    }
 }
 
-/// Whether a delegation to agent `kind` starts it in a terminal pane: a
-/// terminal agent from the catalog that no session runtime serves. A
-/// session agent (OpenCode, DeepSeek, T3) never is: unattached, it is
-/// unavailable. Explicit Codex task requests retain their existing terminal
-/// route, independent of the private Codex agent-session adapter's readiness.
-pub(crate) async fn runs_in_pane(state: &AppState, kind: &str) -> bool {
-    // A goal without an explicit delivery goes to the agent's native session
-    // whenever its adapter is attached: structured replies, approvals, turn
-    // ends and queued prompts. Without one, a pane is for a terminal agent:
-    // Codex and Claude Code have a terminal launch, an agent the gateway has
-    // no native integration for runs only there, and any other native agent
-    // stays unavailable rather than typed into a terminal.
-    if state.agent_runtime.manager_for_agent(kind).await.is_some() {
-        return false;
-    }
-    (matches!(kind, "codex" | "claude") || !AGENT_PREFERENCE.contains(&kind))
-        && pane_agent::is_terminal_agent(state, kind)
-}
-
-/// What [`start_terminal_agent`] starts the agent with: where, the goal, and
-/// the launch arguments for the model and effort the request named.
-pub(crate) struct TerminalStart {
-    pub cwd: Option<String>,
-    pub goal: String,
-    pub model_args: Vec<String>,
-}
-
-/// The background half of [`TaskService::delegate_to_pane`]: start the agent
-/// in its placed pane with the goal alone (on its command line where it
-/// takes one, otherwise typed) unless the task ended meanwhile -- a cancel, or a
-/// follower that gave up on it -- then move the task to working and follow
-/// it -- or fail it naming the step.
 /// The computers a task's agent is told about: for a task the owner opened
 /// here, the linked computers and the ones the owner named; a task another
 /// computer sent over is told nothing (one hop, and no further names).
@@ -1870,149 +1832,6 @@ pub(crate) async fn fleet_line(state: &AppState, task: &Task) -> Option<String> 
         return None;
     }
     crate::fleet::manifest::prompt_line(state, &task.mentions).await
-}
-
-pub(crate) async fn start_terminal_agent(
-    state: AppState,
-    session: crate::SessionConfig,
-    kind: String,
-    placed: crate::agents::session_routes::PlacedAgent,
-    start: TerminalStart,
-    task: Task,
-) {
-    let TerminalStart {
-        cwd,
-        goal,
-        model_args,
-    } = start;
-    use crate::agents::session_routes::{start_agent_in_place, type_agent_prompt, TaskLaunch};
-    let tasks = &state.tasks;
-    // A cancel (or a follower that gave up) while the pane was made or the
-    // agent started: nothing more is started or typed.
-    let ended = || async {
-        match tasks.store.get(&task.id).await {
-            Ok(Some(now)) => now.state.is_terminal(),
-            Ok(None) => true,
-            Err(_) => false,
-        }
-    };
-    if ended().await {
-        tracing::debug!(task = %task.id.0, "terminal task ended before its agent started");
-        return;
-    }
-    let pane_id = placed.place.pane_id.clone();
-    let mut goal = goal;
-    let fleet = fleet_line(&state, &task).await;
-    // What ran before the launch command was typed is never its job.
-    let mut before = pane_agent::before_launch().await;
-    let (mut launched, mut to_type) = start_agent_in_place(
-        &state,
-        &session,
-        &kind,
-        cwd.as_deref(),
-        placed.clone(),
-        Some(&goal),
-        Some(TaskLaunch {
-            task_id: &task.id.0,
-            out_of_band: true,
-            model_args: &model_args,
-            fleet: fleet.as_deref(),
-        }),
-    )
-    .await;
-    // Retry an explicit startup failure only when no goal submission was
-    // attempted. An argv goal can already have taken effect before an exit
-    // or error; a shell foreground alone never proves a rejected goal.
-    let out_of_band = kind == "claude"
-        && crate::mcp::inject::enabled(&state.config)
-        && !crate::mcp::inject::terminal_task_args(&state.config, &kind, None)
-            .await
-            .is_empty();
-    if out_of_band
-        && may_retry_typed(&launched)
-        && pane_agent::exited_to_shell(&session, &pane_id, &kind).await
-        && !ended().await
-    {
-        tracing::info!(task = %task.id.0, "terminal task: started again with the sentence typed");
-        goal = format!("{goal}\n\n{}", crate::mcp::inject::TASK_SENTENCE);
-        before = pane_agent::before_launch().await;
-        (launched, to_type) = start_agent_in_place(
-            &state,
-            &session,
-            &kind,
-            cwd.as_deref(),
-            placed,
-            Some(&goal),
-            Some(TaskLaunch {
-                task_id: &task.id.0,
-                out_of_band: false,
-                fleet: None,
-                model_args: &model_args,
-            }),
-        )
-        .await;
-    }
-    let typed = to_type.is_some();
-    if let Some(started) = to_type {
-        if ended().await {
-            tracing::debug!(task = %task.id.0, "terminal task ended while its agent started: goal not typed");
-            return;
-        }
-        type_agent_prompt(&session, &started, Some(&goal), &mut launched).await;
-    }
-    let why = match failed_step(&launched.steps.value()) {
-        Some(why) => Some(why),
-        // Typed is not sent: Claude Code can keep a pasted goal in its box.
-        None if typed && !pane_agent::goal_accepted(&session, &pane_id, &goal).await => {
-            Some(pane_agent::NOT_ACCEPTED.to_owned())
-        }
-        None => None,
-    };
-    if let Some(why) = why {
-        tasks
-            .record_failure(&task, noted(TaskState::Failed, why))
-            .await;
-        return;
-    }
-    let mut to = change(TaskState::Working);
-    // Preserve the shared-start refusal in the existing task event history.
-    // A usable terminal launch must not imply it acquired native RPC control.
-    to.note = shared_session_fallback_note(&launched.steps.value());
-    let mut binding = task.binding.clone();
-    if let TaskBinding::Pane {
-        shell_pid,
-        agent_job,
-        agent_session_id,
-        ..
-    } = &mut binding
-    {
-        // A Codex TUI started on the shared daemon's session: its pushes
-        // come from that session.
-        *agent_session_id = launched.payload["agent_session_id"]
-            .as_str()
-            .map(str::to_owned);
-        // The job the launch started: the only one a told result is ever
-        // typed to (`tasks::notices`). Without one, nothing ever is.
-        *agent_job = match (*shell_pid, &before) {
-            (Some(shell_pid), Some(before)) => pane_agent::launched_job(shell_pid, before).await,
-            _ => None,
-        };
-        if agent_job.is_none() {
-            tracing::warn!(
-                task = %task.id.0,
-                "terminal task: no launched job recorded; its pane will not be typed to"
-            );
-        }
-    }
-    if binding != task.binding {
-        to.binding = Some(binding);
-    }
-    // A follower or a cancel may have moved it meanwhile; follow whatever is
-    // still open.
-    if let Err(error) = tasks.store().transition(&task.id, to).await {
-        tracing::debug!(task = %task.id.0, %error, "terminal task: not moved to working");
-    }
-    pane_agent::follow(&state, &task);
 }
 
 impl TaskService {
@@ -2127,17 +1946,19 @@ impl TaskService {
             // so (`peer_reachable: false`); the agent decides (§10.14).
             TaskBinding::Peer { .. } if self.peer_quiet(&task) => self.present(&task).await,
             // A command on another computer: its tail and exit code come
-            // from there once it has ended.
+            // from there once it has ended, or live for a named resident command.
             TaskBinding::Peer { .. } if task.kind == TaskKind::Command => {
-                let view = self.wait_published(&task.id, deadline).await?;
+                let mut view = self.wait_published(&task.id, deadline).await?;
                 let mut stdout_tail = None;
-                let mut view = view;
-                if view.state.is_terminal() {
+                if view.state.is_terminal() || task.label.is_some() {
                     if let Some(now) = self.task(&task.id).await.ok().flatten() {
                         if let Some((code, tail)) =
                             crate::fleet::mirror::command_result(state, &now).await
                         {
                             stdout_tail = Some(tail);
+                            if let Some(updated) = self.task(&task.id).await.ok().flatten() {
+                                view = self.present(&updated).await;
+                            }
                             view.exit_code = view.exit_code.or(code);
                         }
                     }
@@ -2368,9 +2189,9 @@ impl TaskService {
             return Ok(self.present(&task).await);
         }
         match &task.binding {
-            TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => {
-                pane_agent::interrupt(state, &task).await;
-            }
+            // A pane agent's delegation from an older gateway: nothing is
+            // typed into its pane; it is only marked cancelled.
+            TaskBinding::Pane { .. } if task.kind == TaskKind::Delegation => {}
             TaskBinding::Pane { .. } => run_command::interrupt(state, &task).await,
             TaskBinding::AgentSession { agent_id, asid } => {
                 let interrupted = match session_manager(state, agent_id, asid).await {
@@ -2465,6 +2286,143 @@ impl TaskService {
         }
     }
 
+    /// Deliver an instruction update or review rework message directly into a
+    /// running (`steer` / `queue`) or settled warm Worker session (`tasks.send`).
+    pub(crate) async fn send_to_task(
+        &self,
+        state: &AppState,
+        by: &TaskPrincipal,
+        allow_local_assistant: bool,
+        id: &TaskId,
+        message: &str,
+        delivery: Option<&str>,
+    ) -> Result<TaskView, TaskError> {
+        let clean = message.trim();
+        if clean.is_empty() || clean.len() > 32 * 1024 {
+            return Err(TaskError::InvalidRequest(
+                "message must be non-empty and at most 32 KiB".into(),
+            ));
+        }
+        let delivery_mode = match delivery.map(str::trim).filter(|s| !s.is_empty()) {
+            None | Some("steer") => "steer",
+            Some("queue") => "queue",
+            Some(_) => {
+                return Err(TaskError::InvalidRequest(
+                    "delivery must be 'steer' or 'queue'".into(),
+                ))
+            }
+        };
+        let task = self.store.get(id).await?.ok_or(TaskError::NotFound)?;
+        let authorized = by.kind == PrincipalKind::Device
+            || task.created_by == *by
+            || (allow_local_assistant && task.origin != TaskOrigin::Peer);
+        if !authorized {
+            return Err(TaskError::NotYours);
+        }
+        if task.state == TaskState::Cancelled {
+            return Err(TaskError::InvalidRequest(
+                "cannot send a message to a cancelled task".into(),
+            ));
+        }
+        match &task.binding {
+            TaskBinding::Peer { .. } => {
+                crate::fleet::mirror::forward_send(state, &task, clean, Some(delivery_mode))
+                    .await?;
+                let updated = if matches!(task.state, TaskState::Done | TaskState::Failed) {
+                    self.reopen_with_note(
+                        &task,
+                        Some("message sent to peer session".into()),
+                        Some(now_ms()),
+                    )
+                    .await
+                    .unwrap_or(task)
+                } else if matches!(task.state, TaskState::IdleUnconfirmed | TaskState::Waiting) {
+                    self.store()
+                        .transition(&task.id, change(TaskState::Working))
+                        .await
+                        .unwrap_or(task)
+                } else {
+                    task
+                };
+                self.note_progress(state, &updated.id, "Sent update to remote session")
+                    .await;
+                Ok(self.present(&updated).await)
+            }
+            TaskBinding::AgentSession { agent_id, asid } => {
+                if task.origin == TaskOrigin::Peer && task.state.is_terminal() {
+                    return Err(TaskError::InvalidRequest(
+                        "remote peer task has already finished; delegate a new task for follow-up"
+                            .into(),
+                    ));
+                }
+                let manager = session_manager(state, agent_id, asid).await?;
+                let session_id = AgentSessionId(asid.clone());
+                if matches!(
+                    task.state,
+                    TaskState::Queued
+                        | TaskState::Dispatching
+                        | TaskState::Working
+                        | TaskState::Waiting
+                ) {
+                    manager
+                        .prompts()
+                        .send_prompt_with_display(
+                            &session_id,
+                            clean,
+                            clean,
+                            &[],
+                            Some(delivery_mode),
+                        )
+                        .await
+                        .map_err(TaskError::from)?;
+                    let updated = if task.state == TaskState::Waiting {
+                        self.store()
+                            .transition(&task.id, change(TaskState::Working))
+                            .await
+                            .unwrap_or(task)
+                    } else {
+                        task
+                    };
+                    self.note_progress(
+                        state,
+                        &updated.id,
+                        &format!("Message delivered ({delivery_mode})"),
+                    )
+                    .await;
+                    Ok(self.present(&updated).await)
+                } else {
+                    if state.config.allow_remote_auto_approve && task.origin != TaskOrigin::Peer {
+                        let _ = manager.agent().set_auto_approve(asid, true).await;
+                    }
+                    let reopened = if task.state.is_terminal() {
+                        self.reopen_with_note(
+                            &task,
+                            Some("resumed via tasks.send".into()),
+                            Some(now_ms()),
+                        )
+                        .await?
+                    } else {
+                        self.store()
+                            .transition(&task.id, change(TaskState::Working))
+                            .await?
+                    };
+                    self.bind_session(asid, &reopened.id);
+                    manager
+                        .prompts()
+                        .send_prompt_with_display(&session_id, clean, clean, &[], None)
+                        .await
+                        .map_err(TaskError::from)?;
+                    Ok(self
+                        .present(&self.settle_if_finished(state, reopened).await)
+                        .await)
+                }
+            }
+            _ => Err(TaskError::InvalidRequest(
+                "tasks.send requires an agent session task".into(),
+            )),
+        }
+    }
+
     /// Start a command task (`exec.run`) on this machine and wait up to
     /// `request.timeout` for it to finish.
     pub(crate) async fn run(
@@ -2480,10 +2438,37 @@ impl TaskService {
         Ok(handle)
     }
 
+    /// The commands `by` started with `exec.run` `name`, still running
+    /// first, then newest first; with `name`, only that name's.
+    pub(crate) async fn named_commands(
+        &self,
+        by: &TaskPrincipal,
+        name: Option<&str>,
+    ) -> anyhow::Result<Vec<Task>> {
+        let mut found: Vec<Task> = self
+            .store
+            .list(TaskFilter {
+                created_by: Some(by.clone()),
+                limit: 200,
+                ..Default::default()
+            })
+            .await?
+            .into_iter()
+            .filter(|task| {
+                task.kind == TaskKind::Command
+                    && task.label.is_some()
+                    && name.is_none_or(|name| task.label.as_deref() == Some(name))
+            })
+            .collect();
+        found.sort_by_key(|task| (task.state.is_terminal(), std::cmp::Reverse(task.created_ms)));
+        Ok(found)
+    }
+
     /// Run `command` on the linked computer `machine` (`exec.run` with
     /// `machine`): a command task in that computer's ledger, mirrored here
     /// under the caller's task, waited for up to `timeout` in all. One hop
     /// only, as for a delegation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_on(
         &self,
         state: &AppState,
@@ -2492,6 +2477,8 @@ impl TaskService {
         command: String,
         cwd: Option<String>,
         timeout: Duration,
+        name: Option<String>,
+        ready: Option<String>,
     ) -> Result<crate::fleet::mirror::RemoteRun, TaskError> {
         let Some(peer) = state.peers.resolve(machine).await else {
             let known = state.peers.names();
@@ -2502,9 +2489,17 @@ impl TaskService {
         };
         self.allow_forwarding(&by, &peer.name).await?;
         let owner = by.by.clone();
+        let wait_for_ready = ready.is_some();
         let started = Instant::now();
         let mut run =
-            crate::fleet::mirror::run_command(state, by, peer, command, cwd, timeout).await?;
+            crate::fleet::mirror::run_command(state, by, peer, command, cwd, timeout, name, ready)
+                .await?;
+        if wait_for_ready {
+            if run.task.state.is_terminal() && run.exit_code.is_none() {
+                run.exit_code = run.task.exit_code;
+            }
+            return Ok(run);
+        }
         let left = timeout.saturating_sub(started.elapsed());
         if !run.task.state.is_terminal() && left >= MIN_WAIT {
             let id = TaskId(run.task.task_id.clone());
@@ -2638,6 +2633,7 @@ impl TaskService {
             ),
             _ => (None, None),
         };
+        let label = effective_label(task);
         TaskView {
             task_id: task.id.0.clone(),
             state: task.state,
@@ -2652,8 +2648,8 @@ impl TaskService {
             reopen_count: task.reopen_count,
             parent_task_id: task.parent.as_ref().map(|id| id.0.clone()),
             origin: task.origin,
-            label: task.label.clone(),
-            title: pane_agent::title(task.label.as_deref(), None, &task.goal),
+            label: label.map(str::to_owned),
+            title: marker::title(label, None, &task.goal),
             requested_by,
             children,
             progress: None,
@@ -2677,18 +2673,20 @@ impl TaskService {
             TaskBinding::Peer { .. } => "",
             _ => return None,
         };
-        if task.label.is_some() {
+        if effective_label(task).is_some() {
             return None;
         }
         let name = match task.state.is_terminal() {
             true => task.session_title.clone()?,
-            false => self.live_title(&task.id)?,
+            false => self
+                .live_title(&task.id)
+                .or_else(|| task.session_title.clone())?,
         };
         let name = one_line(&name, usize::MAX);
         let short = name.trim_end_matches(['…', '.']).trim_end();
         let goal = one_line(&task.goal, usize::MAX);
         let says_more = !short.is_empty() && name != asid && !goal.starts_with(short);
-        says_more.then(|| pane_agent::title(None, Some(&name), &task.goal))
+        says_more.then(|| marker::title(None, Some(&name), &task.goal))
     }
 
     fn live_title(&self, id: &TaskId) -> Option<String> {
@@ -2844,19 +2842,83 @@ impl TaskService {
         }
     }
 
-    /// The open task bound to agent session `asid`, if any.
+    /// The newest-created task ever bound to agent session `asid`.
+    pub(crate) async fn latest_task_id_for_session(&self, asid: &str) -> Option<TaskId> {
+        let tasks = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+            .ok()?;
+        tasks
+            .into_iter()
+            .filter(|t| {
+                t.kind == TaskKind::Delegation
+                    && !matches!(t.state, TaskState::Queued | TaskState::Dispatching)
+            })
+            .max_by_key(|t| (t.created_ms, t.id.0.clone()))
+            .map(|t| t.id)
+    }
+
+    /// Close one superseded open task bound to a session that now has a newer turn.
+    pub(crate) async fn supersede_task(&self, task: &Task) -> bool {
+        if task.state.is_terminal() {
+            return false;
+        }
+        let to = match task.state {
+            TaskState::Queued | TaskState::Dispatching => TaskState::Cancelled,
+            _ => TaskState::Done,
+        };
+        let mut mv = change(to);
+        mv.source = "superseded".into();
+        mv.note = Some("superseded by a newer turn in the same session".into());
+        self.settle(task, mv).await.is_ok()
+    }
+
+    /// Settle any older open tasks still bound to `asid` when a newer task takes over.
+    pub(crate) async fn supersede_older_session_tasks(&self, asid: &str, keep: &TaskId) -> usize {
+        let Ok(open) = self
+            .store
+            .list(TaskFilter {
+                asid: Some(asid.to_owned()),
+                states: Some(OPEN_STATES.to_vec()),
+                limit: 50,
+                ..Default::default()
+            })
+            .await
+        else {
+            return 0;
+        };
+        let mut closed = 0;
+        for older in open {
+            if older.id == *keep || older.kind != TaskKind::Delegation {
+                continue;
+            }
+            if self.supersede_task(&older).await {
+                closed += 1;
+            }
+        }
+        closed
+    }
+
+    /// The newest open task bound to agent session `asid`, if any.
     async fn open_task_for(&self, asid: &str) -> Option<Task> {
         let open = self
             .store
             .list(TaskFilter {
                 asid: Some(asid.to_owned()),
                 states: Some(OPEN_STATES.to_vec()),
-                limit: 1,
+                limit: 20,
                 ..Default::default()
             })
             .await;
         match open {
-            Ok(tasks) => tasks.into_iter().next(),
+            Ok(tasks) => tasks
+                .into_iter()
+                .max_by_key(|t| (t.created_ms, t.id.0.clone())),
             Err(error) => {
                 tracing::debug!(%error, "task lookup by session failed");
                 None
@@ -2946,7 +3008,7 @@ impl TaskService {
                     _ => String::from("A sub-task"),
                 };
                 let title = self.title_of(&child).unwrap_or_else(|| {
-                    pane_agent::title(
+                    marker::title(
                         child.label.as_deref(),
                         child.session_title.as_deref(),
                         &child.goal,
@@ -2967,24 +3029,13 @@ impl TaskService {
     pub(crate) async fn blocked_at(&self, id: &TaskId) -> Option<Blocked> {
         let events = self.store.events(id).await.ok()?;
         let last = events.last()?;
-        let by_marker = last.source == pane_agent::MARKER_BLOCKED;
+        let by_marker = last.source == marker::MARKER_BLOCKED;
         let blocked =
             last.to == TaskState::Waiting && (by_marker || last.source == COMPLETE_BLOCKED);
         blocked.then_some(Blocked {
             at_ms: last.at_ms,
             by_marker,
         })
-    }
-
-    /// The reasons of the blocked markers task `id` was moved to `waiting`
-    /// on (each such event's note).
-    pub(crate) async fn marker_reasons(&self, id: &TaskId) -> Vec<String> {
-        let events = self.store.events(id).await.unwrap_or_default();
-        events
-            .into_iter()
-            .filter(|event| event.source == pane_agent::MARKER_BLOCKED)
-            .filter_map(|event| event.note)
-            .collect()
     }
 
     /// Whether a blocked task stays `waiting` instead of moving `to`: a
@@ -2994,7 +3045,7 @@ impl TaskService {
     /// reporting one had ended when it was read; for `tasks.complete`, one
     /// after the follower saw the session go idle since the call, or any
     /// once this gateway started after it. A pane task's follower keeps the
-    /// same rule itself ([`pane_agent::judge`]).
+    /// same rule itself.
     async fn holds(&self, task: &Task, to: TaskState) -> bool {
         if !matches!(to, TaskState::Working | TaskState::IdleUnconfirmed) {
             return false;
@@ -3243,10 +3294,25 @@ const TASK_SESSION_CACHE: usize = 4096;
 /// Whether `title` is what an adapter shows for a session that has not been
 /// named (its id, T3's "New thread", DeepSeek's placeholder): never a
 /// task's title.
-fn untitled_placeholder(asid: &str, title: &str) -> bool {
+pub fn untitled_placeholder(asid: &str, title: &str) -> bool {
     title == asid
         || title == crate::agents::adapters::t3::driver::NEW_THREAD_TITLE
         || title == crate::agents::adapters::deepseek::mapper::UNTITLED
+}
+
+/// Generic `"Orchestration"` labels written by earlier builds on top-level
+/// orchestration tasks should not hide the bound session's real title.
+fn effective_label(task: &Task) -> Option<&str> {
+    let label = task.label.as_deref()?;
+    if label == "Orchestration"
+        && task
+            .client_ref
+            .as_deref()
+            .is_some_and(|client_ref| client_ref.starts_with("orchestration:"))
+    {
+        return None;
+    }
+    Some(label)
 }
 
 /// A parent's progress while a child works: `Waiting for mini · 3 min`.
@@ -3268,22 +3334,22 @@ fn paused(state: TaskState) -> bool {
 
 /// What an ended turn makes of a session delegation. A stop is not an end
 /// -- the agent may be asking something, have stopped early, or go on after
-/// a tool round -- so only the completion marker ([`pane_agent::DONE_MARKER`]
+/// a tool round -- so only the completion marker ([`marker::DONE_MARKER`]
 /// at the start of a line of its last message, the rule a terminal agent's
 /// screen is read by) is `done`, with the marker's summary, and the blocked
 /// marker is `waiting` with its reason. Without one the task is
 /// `idle_unconfirmed`, its summary the last message's line as a hint.
 pub(crate) fn turn_end(items: &[TimelineItem]) -> TaskChange {
     let last = last_assistant_text(items);
-    match last.as_deref().and_then(pane_agent::marker) {
-        Some(pane_agent::Marker::Done(summary)) => TaskChange {
+    match last.as_deref().and_then(marker::marker) {
+        Some(marker::Marker::Done(summary)) => TaskChange {
             summary: Some(summary),
             ..change(TaskState::Done)
         },
-        Some(pane_agent::Marker::Blocked { reason, .. }) => TaskChange {
+        Some(marker::Marker::Blocked { reason, .. }) => TaskChange {
             summary: Some(reason.clone()),
             note: Some(reason),
-            source: pane_agent::MARKER_BLOCKED.into(),
+            source: marker::MARKER_BLOCKED.into(),
             ..change(TaskState::Waiting)
         },
         // The hint is what the reader sees: never a marker's text.
@@ -3328,7 +3394,7 @@ async fn form_waiting(manager: &AgentManager, task: &Task, title: &str) -> TaskC
 /// `dir` named from the home directory: `~` itself, `~/<rest>` below it,
 /// else as it is. Both are canonicalized first, so a home reached through a
 /// symlink still reads `~`.
-fn home_relative(dir: &str, home: Option<&Path>) -> String {
+pub fn home_relative(dir: &str, home: Option<&Path>) -> String {
     let Some(home) = home else {
         return dir.to_owned();
     };
@@ -3378,7 +3444,7 @@ pub(crate) const COMPLETE_BLOCKED: &str = "tasks_complete_blocked";
 /// `to` recorded as from `source`, unless it is a blocked marker's move,
 /// which keeps saying so ([`TaskService::blocked_at`] reads it).
 pub(crate) fn sourced(to: TaskChange, source: &str) -> TaskChange {
-    if to.source == pane_agent::MARKER_BLOCKED {
+    if to.source == marker::MARKER_BLOCKED {
         return to;
     }
     TaskChange {
@@ -3536,67 +3602,6 @@ pub(crate) async fn full_answer(state: &AppState, asid: &str, since_ms: u64) -> 
     // Never the child's marker: a parent quoting it would complete itself.
     last_assistant_text(&summary_timeline(&manager, asid, since_ms).await)
         .map(|text| super::transcript::without_any_marker(&text))
-}
-
-/// Only an explicit exit before readiness, with no attempted goal delivery,
-/// permits the typed-sentence fallback. Missing or ambiguous evidence fails closed.
-fn may_retry_typed(launch: &crate::agents::session_routes::AgentLaunch) -> bool {
-    use crate::agents::session_routes::PromptDelivery;
-    if launch.prompt_delivery != PromptDelivery::NotAttempted
-        || launch.payload.get("agent_started") != Some(&json!(false))
-        || launch.payload.get("prompt_submitted") != Some(&json!(false))
-    {
-        return false;
-    }
-    let steps = launch.steps.value();
-    let Some(steps) = steps.as_array() else {
-        return false;
-    };
-    let mut failed_before_prompt = false;
-    for step in steps {
-        match (
-            step.get("step").and_then(Value::as_str),
-            step.get("status").and_then(Value::as_str),
-        ) {
-            (Some("agent"), Some("failed"))
-                if !failed_before_prompt
-                    && step.pointer("/error/code").and_then(Value::as_str)
-                        == Some("agent_start_failed") =>
-            {
-                failed_before_prompt = true;
-            }
-            (Some("agent" | "prompt"), _) | (_, Some("failed")) | (_, None) => return false,
-            (Some(_), Some("ok" | "skipped")) => {}
-            _ => return false,
-        }
-    }
-    failed_before_prompt
-}
-
-/// `"<step>: <message>"` for the first failed step of a launch.
-fn failed_step(steps: &Value) -> Option<String> {
-    let step = steps
-        .as_array()?
-        .iter()
-        .find(|step| step.get("status").and_then(Value::as_str) == Some("failed"))?;
-    Some(format!(
-        "{}: {}",
-        step.get("step").and_then(Value::as_str).unwrap_or("launch"),
-        step.pointer("/error/message")
-            .and_then(Value::as_str)
-            .unwrap_or("failed")
-    ))
-}
-
-fn shared_session_fallback_note(steps: &Value) -> Option<String> {
-    let step = steps
-        .as_array()?
-        .iter()
-        .find(|step| step["step"] == "shared_session" && step["status"] == "skipped")?;
-    let reason = one_line(step["reason"].as_str()?, 512);
-    Some(format!(
-        "Started in terminal mode: {reason}. Continue in the linked terminal."
-    ))
 }
 
 fn command_error(error: anyhow::Error) -> TaskError {
@@ -3758,6 +3763,28 @@ async fn agent_for(
     }
 }
 
+/// The agent another computer's goal runs on when it names none: the first
+/// attached one, by the usual preference, that can give a session MCP
+/// servers of its own.
+async fn scoped_agent(state: &AppState) -> Result<Arc<AgentManager>, TaskError> {
+    let runtime = &state.agent_runtime;
+    for id in AGENT_PREFERENCE {
+        if let Some(manager) = runtime.manager_for_agent(id).await {
+            if manager.agent().scoped_session_credentials() {
+                return Ok(manager);
+            }
+        }
+    }
+    let managers = runtime.all_managers().await;
+    if managers.is_empty() {
+        return Err(TaskError::AgentUnavailable("any".into()));
+    }
+    managers
+        .into_iter()
+        .find(|manager| manager.agent().scoped_session_credentials())
+        .ok_or(TaskError::DelegationScopeUnsupported)
+}
+
 async fn session_manager(
     state: &AppState,
     agent_id: &str,
@@ -3813,10 +3840,39 @@ pub(crate) fn compact_item(item: &TimelineItem) -> Value {
     json!({ "role": role, "type": kind, "text": clip(&text, 2000) })
 }
 
+/// Provider preference tier for unqualified model lookups.
+///
+/// Subscription / first-party flat-rate providers (`opencode-go`, `opencode`)
+/// rank ahead of direct vendor providers, which in turn rank ahead of paid
+/// multi-vendor aggregators (`openrouter`, etc.) so bare or vendor-prefixed
+/// model ids do not accidentally route to a paid aggregator when a subscription
+/// provider offers the same model.
+fn provider_preference_rank(provider_id: &str) -> u8 {
+    let p = provider_id.trim().to_ascii_lowercase();
+    match p.as_str() {
+        "opencode-go" | "opencode" => 0,
+        "openrouter"
+        | "vercel"
+        | "ai-gateway"
+        | "cloudflare-ai-gateway"
+        | "portkey"
+        | "helicone"
+        | "together"
+        | "togetherai"
+        | "fireworks"
+        | "fireworks-ai"
+        | "deepinfra"
+        | "novita" => 2,
+        _ => 1,
+    }
+}
+
 /// Find `id` in an agent's model catalog: either `<provider_id>/<model_id>`
 /// or a bare `<model_id>`. The qualified spelling wins, so a model id that
-/// two providers share can still be pinned to one of them; a bare id takes
-/// the first provider the catalog lists.
+/// two providers share can still be pinned to one of them; an unqualified id
+/// (or a vendor-prefixed id such as `deepseek/deepseek-v4.1-flash` where the
+/// prefix is not a provider in the catalog) prefers subscription/first-party
+/// providers ahead of paid aggregators like `openrouter`.
 ///
 /// `variant` is kept as is when the model lists no variants (the catalog says
 /// nothing against it) and must be one of them otherwise. The outer `None` is
@@ -3826,26 +3882,60 @@ fn resolve_model(
     id: &str,
     variant: Option<&str>,
 ) -> Option<Result<ModelRef, (String, String)>> {
+    let id = id.trim();
+    if id.is_empty() {
+        return None;
+    }
     let qualified = id.split_once('/').and_then(|(provider, model_id)| {
         models
             .iter()
             .find(|model| model.provider_id == provider && model.id == model_id)
-    });
-    qualified
-        .or_else(|| models.iter().find(|model| model.id == id))
-        .map(|found| {
-            if let (Some(wanted), Some(listed)) = (variant, found.variants.as_deref()) {
-                if !listed.is_empty() && !listed.iter().any(|v| v.id == wanted) {
-                    let offered: Vec<&str> = listed.iter().map(|v| v.id.as_str()).collect();
-                    return Err((wanted.to_owned(), offered.join(", ")));
-                }
-            }
-            Ok(ModelRef {
-                provider_id: found.provider_id.clone(),
-                model_id: found.id.clone(),
-                variant: variant.map(str::to_owned),
+            .or_else(|| {
+                models.iter().find(|model| {
+                    model.provider_id.eq_ignore_ascii_case(provider)
+                        && model.id.eq_ignore_ascii_case(model_id)
+                })
             })
+    });
+    let found = qualified.or_else(|| {
+        let bare = id.rsplit_once('/').map(|(_, b)| b);
+        models
+            .iter()
+            .enumerate()
+            .filter_map(|(idx, model)| {
+                let exact = model.id == id || model.id.eq_ignore_ascii_case(id);
+                let bare_match = !exact
+                    && bare.is_some_and(|b| {
+                        let model_bare = model
+                            .id
+                            .rsplit_once('/')
+                            .map_or(model.id.as_str(), |(_, mb)| mb);
+                        model.id.eq_ignore_ascii_case(b) || model_bare.eq_ignore_ascii_case(b)
+                    });
+                if !exact && !bare_match {
+                    return None;
+                }
+                let rank = provider_preference_rank(&model.provider_id);
+                // Prefer better provider tier first (subscription < direct < paid aggregator),
+                // then exact id match over bare-suffix match, then catalog order.
+                Some(((rank, !exact, idx), model))
+            })
+            .min_by_key(|(key, _)| *key)
+            .map(|(_, model)| model)
+    });
+    found.map(|found| {
+        if let (Some(wanted), Some(listed)) = (variant, found.variants.as_deref()) {
+            if !listed.is_empty() && !listed.iter().any(|v| v.id == wanted) {
+                let offered: Vec<&str> = listed.iter().map(|v| v.id.as_str()).collect();
+                return Err((wanted.to_owned(), offered.join(", ")));
+            }
+        }
+        Ok(ModelRef {
+            provider_id: found.provider_id.clone(),
+            model_id: found.id.clone(),
+            variant: variant.map(str::to_owned),
         })
+    })
 }
 
 #[cfg(test)]
@@ -3856,24 +3946,6 @@ mod tests {
     use crate::test_support::{test_device, test_state, FakeAgent};
 
     const ASID: &str = "opencode_new";
-
-    #[test]
-    fn shared_launch_fallback_is_reported_without_claiming_native_control() {
-        let mut steps = crate::agents::tasks::StepLog::new();
-        steps.skipped("env", "unrelated");
-        assert!(shared_session_fallback_note(&steps.value()).is_none());
-        steps.skipped(
-            "shared_session",
-            "per-invocation folder trust is unavailable",
-        );
-        assert_eq!(
-            shared_session_fallback_note(&steps.value()).as_deref(),
-            Some("Started in terminal mode: per-invocation folder trust is unavailable. Continue in the linked terminal.")
-        );
-        let mut shared = crate::agents::tasks::StepLog::new();
-        shared.ok("shared_session", json!({"transport":"local_shared_daemon"}));
-        assert!(shared_session_fallback_note(&shared.value()).is_none());
-    }
 
     fn assistant(id: &str) -> TaskPrincipal {
         TaskPrincipal {
@@ -3920,6 +3992,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         }
     }
 
@@ -3991,481 +4064,6 @@ mod tests {
                 "{error:?}"
             );
         }
-    }
-
-    #[test]
-    fn typed_fallback_requires_an_explicit_failure_and_no_delivery_attempt() {
-        use crate::agents::session_routes::{AgentLaunch, PromptDelivery};
-        for (step, code, delivery, retry) in [
-            (
-                "agent",
-                "agent_start_failed",
-                PromptDelivery::NotAttempted,
-                true,
-            ),
-            (
-                "agent",
-                "agent_start_failed",
-                PromptDelivery::Attempted,
-                false,
-            ),
-            (
-                "agent",
-                "agent_start_timeout",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-            (
-                "agent",
-                "agent_not_found",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-            (
-                "agent",
-                "herdr_unavailable",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-            (
-                "agent",
-                "invalid_herdr_response",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-            (
-                "pane",
-                "agent_start_failed",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-            (
-                "prompt",
-                "agent_start_failed",
-                PromptDelivery::NotAttempted,
-                false,
-            ),
-        ] {
-            let mut steps = crate::agents::tasks::StepLog::new();
-            steps.failed(step, code, "x");
-            let mut launch = AgentLaunch {
-                payload: json!({ "agent_started": false, "prompt_submitted": false }),
-                steps,
-                prompt_delivery: delivery,
-            };
-            assert_eq!(
-                may_retry_typed(&launch),
-                retry,
-                "{step}: {code}, {delivery:?}"
-            );
-            launch.payload = Value::Null;
-            assert!(!may_retry_typed(&launch), "missing metadata: {code}");
-        }
-        for success in [false, true] {
-            let mut steps = crate::agents::tasks::StepLog::new();
-            if success {
-                steps.ok("agent", json!({}));
-                steps.ok("prompt", json!({ "via": "argv" }));
-            }
-            assert!(!may_retry_typed(&AgentLaunch {
-                payload: json!({ "agent_started": false, "prompt_submitted": false }),
-                steps,
-                prompt_delivery: PromptDelivery::NotAttempted,
-            }));
-        }
-    }
-
-    async fn terminal_task(state: &AppState, pane_id: &str, goal: &str) -> Task {
-        let now = now_ms();
-        let task = Task {
-            id: TaskId::new(),
-            kind: TaskKind::Delegation,
-            goal: goal.into(),
-            cwd: None,
-            binding: TaskBinding::Pane {
-                session_id: state.config.sessions[0].id.clone(),
-                pane_id: pane_id.into(),
-                tab_id: None,
-                shell_pid: None,
-                agent_id: Some("claude".into()),
-                agent_job: None,
-                model: None,
-                variant: None,
-                agent_session_id: None,
-            },
-            state: TaskState::Queued,
-            summary: None,
-            exit_code: None,
-            created_by: assistant("a"),
-            created_ms: now,
-            updated_ms: now,
-            seq: 0,
-            parent: None,
-            origin: TaskOrigin::Mcp,
-            label: None,
-            requester_name: None,
-            session_title: None,
-            mentions: Vec::new(),
-            client_ref: None,
-            requester_server_id: None,
-            reopened_ms: None,
-            reopen_count: 0,
-        };
-        state.tasks.insert_for_test(&task).await;
-        state
-            .tasks
-            .move_to(&task.id, change(TaskState::Dispatching))
-            .await
-            .unwrap()
-    }
-
-    /// A pane is a mirror of the native session its task's agent drives
-    /// while that task holds the pane, and a mirrored session of a sub-task
-    /// is a sub-task's session.
-    #[tokio::test]
-    async fn a_pane_mirrors_the_session_its_task_launched_until_the_task_ends() {
-        let state = test_state("admin", vec![]);
-        let session_id = state.config.sessions[0].id.clone();
-        let with_session = |task: &Task, asid: Option<&str>| {
-            let mut binding = task.binding.clone();
-            if let TaskBinding::Pane {
-                agent_session_id, ..
-            } = &mut binding
-            {
-                *agent_session_id = asid.map(str::to_owned);
-            }
-            binding
-        };
-
-        terminal_task(&state, "%1", "a plain claude").await;
-        assert_eq!(state.tasks.pane_mirror(&session_id, "%1").await, None);
-
-        let codex = terminal_task(&state, "%2", "a codex tui").await;
-        let mut working = change(TaskState::Working);
-        working.binding = Some(with_session(&codex, Some("thr_1")));
-        state.tasks.move_to(&codex.id, working).await.unwrap();
-        assert_eq!(
-            state.tasks.pane_mirror(&session_id, "%2").await.as_deref(),
-            Some("thr_1")
-        );
-        assert!(!state.tasks.is_subtask_session("thr_1").await);
-        state
-            .tasks
-            .move_to(&codex.id, change(TaskState::Cancelled))
-            .await
-            .unwrap();
-        assert_eq!(
-            state.tasks.pane_mirror(&session_id, "%2").await,
-            None,
-            "an ended task with no launched job to check holds the pane no more"
-        );
-
-        let parent = terminal_task(&state, "%3", "the parent").await;
-        let mut child = parent.clone();
-        child.id = TaskId::new();
-        child.parent = Some(parent.id.clone());
-        child.binding = with_session(&parent, Some("thr_child"));
-        state.tasks.insert_for_test(&child).await;
-        assert!(state.tasks.is_subtask_session("thr_child").await);
-    }
-
-    struct TaskStartHerdr {
-        socket: crate::test_support::TestSocket,
-        calls: Arc<std::sync::Mutex<Vec<Value>>>,
-        serving: tokio::task::JoinHandle<()>,
-    }
-
-    impl TaskStartHerdr {
-        fn start(first_error: Option<&'static str>) -> Self {
-            use tokio::io::{AsyncBufReadExt, AsyncWriteExt, BufReader};
-            let socket = crate::test_support::TestSocket::new();
-            let listener = tokio::net::UnixListener::bind(&socket.path).unwrap();
-            let calls = Arc::new(std::sync::Mutex::new(Vec::new()));
-            let recorded = calls.clone();
-            let serving = tokio::spawn(async move {
-                let mut starts = 0;
-                while let Ok((stream, _)) = listener.accept().await {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                        continue;
-                    }
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    recorded.lock().unwrap().push(request.clone());
-                    let method = request["method"].as_str().unwrap();
-                    let error = if method == "agent.start" {
-                        starts += 1;
-                        (starts == 1).then_some(first_error).flatten()
-                    } else {
-                        None
-                    };
-                    // A lost response cannot show whether the launch ran.
-                    if error == Some("disconnect") {
-                        continue;
-                    }
-                    let result = match method {
-                        "tab.create" => {
-                            json!({ "tab": { "tab_id": "w1:t1", "workspace_id": "w1", "active_pane_id": "w1:p1" } })
-                        }
-                        "pane.get" => {
-                            json!({ "pane": { "pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1" } })
-                        }
-                        "pane.list" => {
-                            json!({ "panes": [{ "pane_id": "w1:p1", "workspace_id": "w1", "tab_id": "w1:t1" }] })
-                        }
-                        "pane.process_info" => {
-                            json!({ "process_info": { "shell_pid": 4242, "foreground_processes": [{ "name": "sh", "argv0": "sh" }] } })
-                        }
-                        "pane.read" => json!({ "read": { "text": "$ ", "revision": 1 } }),
-                        "agent.list" => json!({ "agents": [] }),
-                        "ping" => json!({ "version": "0.9.0", "protocol": 17 }),
-                        _ => json!({ "ok": true }),
-                    };
-                    let response = match error {
-                        Some("malformed") => {
-                            json!({ "id": request["id"], "result": { "agent": { "terminal_id": "t" } } })
-                        }
-                        Some(code) => {
-                            json!({ "id": request["id"], "error": { "code": code, "message": "startup refused" } })
-                        }
-                        None => json!({ "id": request["id"], "result": result }),
-                    };
-                    let mut stream = reader.into_inner();
-                    stream
-                        .write_all(response.to_string().as_bytes())
-                        .await
-                        .unwrap();
-                    stream.write_all(b"\n").await.unwrap();
-                }
-            });
-            Self {
-                socket,
-                calls,
-                serving,
-            }
-        }
-    }
-
-    impl Drop for TaskStartHerdr {
-        fn drop(&mut self) {
-            self.serving.abort();
-        }
-    }
-
-    #[tokio::test]
-    async fn terminal_start_retries_only_before_a_typed_goal_can_be_delivered() {
-        for (error, starts, prompts, end) in [
-            (Some("agent_start_failed"), 2, 1, TaskState::Working),
-            (Some("agent_pane_busy"), 2, 1, TaskState::Working),
-            (None, 1, 1, TaskState::Working),
-            (Some("agent_start_timeout"), 1, 0, TaskState::Failed),
-            (Some("agent_not_ready"), 1, 0, TaskState::Failed),
-            (Some("disconnect"), 1, 0, TaskState::Failed),
-            (Some("malformed"), 1, 0, TaskState::Failed),
-        ] {
-            let fake = TaskStartHerdr::start(error);
-            let mut state = test_state("admin", Vec::new());
-            state.config.agent_trust_folders = false;
-            state.config.sessions[0].socket_path = fake.socket.path.to_string_lossy().into_owned();
-            let session = state.config.sessions[0].clone();
-            let placed =
-                crate::agents::session_routes::place_agent(&state, &session, "claude", None, None)
-                    .await
-                    .unwrap();
-            let goal = "apply the non-idempotent change once";
-            let task = terminal_task(&state, &placed.place.pane_id, goal).await;
-            start_terminal_agent(
-                state.clone(),
-                session,
-                "claude".into(),
-                placed,
-                TerminalStart {
-                    cwd: None,
-                    goal: goal.into(),
-                    model_args: Vec::new(),
-                },
-                task.clone(),
-            )
-            .await;
-            assert_eq!(
-                state.tasks.get_for_test(&task.id).await.state,
-                end,
-                "{error:?}"
-            );
-            let calls = fake.calls.lock().unwrap();
-            let launches: Vec<_> = calls
-                .iter()
-                .filter(|call| call["method"] == "agent.start")
-                .collect();
-            let deliveries: Vec<_> = calls
-                .iter()
-                .filter(|call| call["method"] == "agent.prompt")
-                .collect();
-            assert_eq!(launches.len(), starts, "{error:?}: {calls:?}");
-            assert_eq!(deliveries.len(), prompts, "{error:?}: {calls:?}");
-            assert!(launches.iter().all(|call| !call["params"]["args"]
-                .as_array()
-                .unwrap()
-                .iter()
-                .any(|arg| arg.as_str().is_some_and(|arg| arg.contains(goal)))));
-            if prompts > 0 {
-                let typed_fallback = error == Some("agent_start_failed");
-                let expected = if typed_fallback {
-                    format!("{goal}\n\n{}", crate::mcp::inject::TASK_SENTENCE)
-                } else {
-                    goal.to_owned()
-                };
-                assert_eq!(deliveries[0]["params"]["text"], expected, "{error:?}");
-                let args = launches.last().unwrap()["params"]["args"]
-                    .as_array()
-                    .unwrap();
-                assert_eq!(
-                    args.iter().any(|arg| arg
-                        .as_str()
-                        .is_some_and(|arg| arg.starts_with("--append-system-prompt"))),
-                    !typed_fallback
-                );
-            }
-        }
-    }
-
-    struct TaskTmux {
-        dir: std::path::PathBuf,
-        socket: std::path::PathBuf,
-    }
-
-    impl Drop for TaskTmux {
-        fn drop(&mut self) {
-            let _ = std::process::Command::new("tmux")
-                .arg("-S")
-                .arg(&self.socket)
-                .arg("kill-server")
-                .output();
-            let _ = std::fs::remove_dir_all(&self.dir);
-        }
-    }
-
-    #[tokio::test]
-    #[ignore = "requires an isolated tmux server; runs only a fake shell agent"]
-    async fn an_argv_goal_is_not_relaunched_after_success_and_a_rapid_exit() {
-        let dir = crate::test_support::asset_test_dir("task-argv");
-        let fake = TaskTmux {
-            socket: dir.join("tmux.sock"),
-            dir,
-        };
-        let created = std::process::Command::new("tmux")
-            .arg("-S")
-            .arg(&fake.socket)
-            .args([
-                "-f",
-                "/dev/null",
-                "new-session",
-                "-d",
-                "-s",
-                "task-argv",
-                "/bin/sh",
-            ])
-            .output()
-            .unwrap();
-        assert!(created.status.success(), "{created:?}");
-        let mut state = test_state("admin", Vec::new());
-        state.config.agent_trust_folders = false;
-        state.config.sessions[0].backend = crate::backend::BackendKind::Tmux;
-        state.config.sessions[0].socket_path = fake.socket.to_string_lossy().into_owned();
-        state
-            .config
-            .agent_commands
-            .insert("claude".into(), "sh".into());
-        let effects = fake.dir.join("effects");
-        let argv = fake.dir.join("argv");
-        let release = fake.dir.join("release");
-        // A non-idempotent side effect, then an exit. No AI process is run.
-        let script = format!(
-            "printf 'effect\\n' >> {}; printf '%s\\n' \"$@\" >> {}; while [ ! -f {} ]; do :; done",
-            crate::terminal::shell_word::shell_word(&effects.to_string_lossy()),
-            crate::terminal::shell_word::shell_word(&argv.to_string_lossy()),
-            crate::terminal::shell_word::shell_word(&release.to_string_lossy()),
-        );
-        state
-            .config
-            .agent_launch_args
-            .insert("claude".into(), vec!["-c".into(), script]);
-        let session = state.config.sessions[0].clone();
-        let placed =
-            crate::agents::session_routes::place_agent(&state, &session, "claude", None, None)
-                .await
-                .unwrap();
-        let goal = "apply the non-idempotent change once";
-        let task = terminal_task(&state, &placed.place.pane_id, goal).await;
-        let exit = tokio::spawn({
-            let effects = effects.clone();
-            async move {
-                tokio::time::timeout(Duration::from_secs(5), async {
-                    while !effects.exists() {
-                        tokio::time::sleep(Duration::from_millis(10)).await;
-                    }
-                })
-                .await
-                .unwrap();
-                tokio::time::sleep(Duration::from_millis(150)).await;
-                std::fs::write(release, "exit").unwrap();
-            }
-        });
-        start_terminal_agent(
-            state.clone(),
-            session,
-            "claude".into(),
-            placed,
-            TerminalStart {
-                cwd: None,
-                goal: goal.into(),
-                model_args: Vec::new(),
-            },
-            task.clone(),
-        )
-        .await;
-        exit.await.unwrap();
-        tokio::time::sleep(Duration::from_millis(400)).await;
-        assert_eq!(std::fs::read_to_string(effects).unwrap(), "effect\n");
-        let argv = std::fs::read_to_string(argv).unwrap();
-        assert!(argv.contains("--append-system-prompt"), "{argv}");
-        assert_eq!(argv.lines().filter(|arg| *arg == goal).count(), 1, "{argv}");
-        assert_eq!(
-            state.tasks.get_for_test(&task.id).await.state,
-            TaskState::Working
-        );
-        // The argv delivery disposition must survive a backend error too;
-        // absence of a successful prompt step is not proof of non-delivery.
-        state
-            .config
-            .agent_commands
-            .insert("claude".into(), "muqun-nonexistent-task-test-agent".into());
-        let placed = crate::agents::session_routes::place_agent(
-            &state,
-            &state.config.sessions[0],
-            "claude",
-            None,
-            None,
-        )
-        .await
-        .unwrap();
-        let (failed, to_type) = crate::agents::session_routes::start_agent_in_place(
-            &state,
-            &state.config.sessions[0],
-            "claude",
-            None,
-            placed,
-            Some(goal),
-            None,
-        )
-        .await;
-        assert_eq!(
-            failed.prompt_delivery,
-            crate::agents::session_routes::PromptDelivery::Attempted
-        );
-        assert!(failed.steps.has_failure());
-        assert!(to_type.is_none());
-        assert!(!may_retry_typed(&failed));
     }
 
     /// A state with an OpenCode fake whose new session exists (idle, unless
@@ -4623,11 +4221,23 @@ mod tests {
             model("anthropic", "claude-haiku-5-5"),
             model("openrouter", "anthropic/claude-opus"),
         ];
+        // Bare id prefers direct provider over paid aggregator `openrouter`.
         let bare = resolve_model(&models, "claude-haiku-5-5", None)
             .unwrap()
             .unwrap();
         assert_eq!(
             (bare.provider_id.as_str(), bare.model_id.as_str()),
+            ("anthropic", "claude-haiku-5-5")
+        );
+        // Explicitly qualifying `openrouter/` still pins `openrouter`.
+        let pinned_openrouter = resolve_model(&models, "openrouter/claude-haiku-5-5", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(
+            (
+                pinned_openrouter.provider_id.as_str(),
+                pinned_openrouter.model_id.as_str()
+            ),
             ("openrouter", "claude-haiku-5-5")
         );
         let pinned = resolve_model(&models, "anthropic/claude-haiku-5-5", None)
@@ -5692,7 +5302,7 @@ mod tests {
                         let block = TaskChange {
                             summary: Some(reason.into()),
                             note: Some(reason.into()),
-                            source: pane_agent::MARKER_BLOCKED.into(),
+                            source: marker::MARKER_BLOCKED.into(),
                             ..change(Waiting)
                         };
                         state.tasks.move_to(&id, block).await.unwrap();
@@ -5809,6 +5419,121 @@ mod tests {
         assert_eq!(ended.session_title.as_deref(), Some("Fix the CI build"));
         assert_eq!(state.tasks.live_title(&id), None);
         assert_eq!(title().await, "Fix the CI build");
+    }
+
+    #[tokio::test]
+    async fn legacy_orchestration_label_yields_to_session_title() {
+        const ASID: &str = "orch-titled-1";
+        let state = crate::test_state("admin", vec![]);
+        let now = now_ms();
+        let id = TaskId::new();
+        state
+            .tasks
+            .store()
+            .insert(&Task {
+                id: id.clone(),
+                kind: TaskKind::Delegation,
+                goal: "Implement and verify the user goal carefully.".into(),
+                cwd: None,
+                binding: TaskBinding::AgentSession {
+                    agent_id: "antigravity".into(),
+                    asid: ASID.into(),
+                },
+                state: TaskState::Working,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Device,
+                label: Some("Orchestration".into()),
+                requester_name: None,
+                session_title: Some("Casual Greeting".into()),
+                mentions: vec![],
+                client_ref: Some("orchestration:o_legacy".into()),
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await
+            .unwrap();
+
+        let view = state
+            .tasks
+            .present(&state.tasks.get_for_test(&id).await)
+            .await;
+        assert_eq!(view.label, None);
+        assert_eq!(view.title, "Casual Greeting");
+
+        state.tasks.session_named(ASID, "Venue api & mini").await;
+        let view = state
+            .tasks
+            .present(&state.tasks.get_for_test(&id).await)
+            .await;
+        assert_eq!(view.label, None);
+        assert_eq!(view.title, "Venue api & mini");
+
+        state
+            .tasks
+            .move_to(&id, change(TaskState::Done))
+            .await
+            .unwrap();
+        let ended = state
+            .tasks
+            .present(&state.tasks.get_for_test(&id).await)
+            .await;
+        assert_eq!(ended.label, None);
+        assert_eq!(ended.title, "Venue api & mini");
+
+        // Even when a legacy orchestration task ended with no persisted session_title,
+        // `view.title` must fall back to the goal instead of showing "Orchestration".
+        let untitled = TaskId::new();
+        state
+            .tasks
+            .store()
+            .insert(&Task {
+                id: untitled.clone(),
+                kind: TaskKind::Delegation,
+                goal: "Check legacy fallback title".into(),
+                cwd: None,
+                binding: TaskBinding::AgentSession {
+                    agent_id: "claude".into(),
+                    asid: "orch-untitled-1".into(),
+                },
+                state: TaskState::Failed,
+                summary: None,
+                exit_code: None,
+                created_by: TaskPrincipal {
+                    kind: PrincipalKind::Device,
+                    id: "d1".into(),
+                },
+                created_ms: now,
+                updated_ms: now,
+                seq: 0,
+                parent: None,
+                origin: TaskOrigin::Device,
+                label: Some("Orchestration".into()),
+                requester_name: None,
+                session_title: None,
+                mentions: vec![],
+                client_ref: Some("orchestration:o_legacy_untitled".into()),
+                requester_server_id: None,
+                reopened_ms: None,
+                reopen_count: 0,
+            })
+            .await
+            .unwrap();
+        let untitled_view = state
+            .tasks
+            .present(&state.tasks.get_for_test(&untitled).await)
+            .await;
+        assert_eq!(untitled_view.label, None);
+        assert_eq!(untitled_view.title, "Check legacy fallback title");
     }
 
     #[test]
@@ -6186,13 +5911,20 @@ mod tests {
         }
     }
 
+    /// A goal from another computer runs only on an agent that gives its
+    /// session a credential of its own, bound to the task; an agent whose
+    /// sessions share one credential refuses it, typed, before anything is
+    /// made. A local goal runs on either with the agent's own credential.
     #[tokio::test]
-    async fn a_peer_goal_for_claude_or_codex_takes_the_pane_while_a_local_one_runs_natively() {
-        for kind in ["claude", "codex"] {
-            let mut state = test_state("admin", Vec::new());
-            state.config.agent_commands.insert(kind.into(), "sh".into());
+    async fn a_peer_goal_needs_a_per_session_credential_a_local_one_does_not() {
+        for (kind, scoped) in [("codex", false), ("opencode", false), ("claude", true)] {
+            let state = test_state("admin", Vec::new());
             assert!(crate::mcp::inject::enabled(&state.config));
-            let agent = FakeAgent::new(kind).with_sessions(&[("native_new", 1)]);
+            let mut agent = FakeAgent::new(kind).with_sessions(&[("native_new", 1)]);
+            let servers = Arc::new(std::sync::Mutex::new(Vec::new()));
+            if scoped {
+                agent.scoped = Some(servers.clone());
+            }
             let calls = agent.calls.clone();
             state.agent_runtime.attach_for_test(agent.manager()).await;
             let asked = || {
@@ -6201,23 +5933,42 @@ mod tests {
                 asked
             };
 
-            // From another computer: the native session would inherit the
-            // shared runtime credential, so the goal goes to the pane, whose
-            // helper is bound to the task. It is not refused, and the native
-            // adapter is never asked (the test has no terminal to start in).
-            let peer = state
-                .tasks
-                .delegate(&state, from_peer(), asked())
-                .await
-                .unwrap_err();
-            assert!(
-                !matches!(peer, TaskError::DelegationScopeUnsupported),
-                "{kind}: {peer:?}"
-            );
-            assert!(matches!(peer, TaskError::Backend(_)), "{kind}: {peer:?}");
-            assert!(calls.lock().unwrap().is_empty(), "{kind}");
+            let peer = state.tasks.delegate(&state, from_peer(), asked()).await;
+            if scoped {
+                let peer = peer.unwrap();
+                assert!(matches!(peer.binding, TaskBinding::AgentSession { .. }));
+                assert_eq!(*calls.lock().unwrap(), ["create_session", "send_prompt"]);
+                let given = servers.lock().unwrap()[0].clone();
+                let bearer = given[0]["headers"][0]["value"].as_str().unwrap();
+                let session = state
+                    .mcp_tokens
+                    .resolve(bearer.strip_prefix("Bearer ").unwrap())
+                    .await
+                    .unwrap()
+                    .live()
+                    .expect("a live token");
+                assert_eq!(
+                    session.binding,
+                    crate::mcp::tokens::TokenBinding::Task {
+                        task_id: peer.task_id.clone()
+                    }
+                );
+                calls.lock().unwrap().clear();
+            } else {
+                assert!(
+                    matches!(peer, Err(TaskError::DelegationScopeUnsupported)),
+                    "{kind}: {peer:?}"
+                );
+                assert!(calls.lock().unwrap().is_empty(), "{kind}");
+                assert!(state
+                    .tasks
+                    .open_tasks(Default::default())
+                    .await
+                    .unwrap()
+                    .is_empty());
+            }
 
-            // From this computer: the agent's native session.
+            // From this computer: the agent's native session, no own token.
             let local = state
                 .tasks
                 .delegate(&state, Requested::mcp(assistant("a")), asked())
@@ -6229,28 +5980,108 @@ mod tests {
                 local.binding
             );
             assert_eq!(*calls.lock().unwrap(), ["create_session", "send_prompt"]);
+            assert!(servers.lock().unwrap().len() <= 1, "{kind}");
         }
     }
 
+    /// Without an agent named, another computer's goal goes to an attached
+    /// agent that can isolate it, not to the primary one.
     #[tokio::test]
-    async fn a_peer_goal_is_refused_when_no_pane_can_bind_its_credential() {
-        let mut state = test_state("admin", Vec::new());
+    async fn a_peer_goal_without_an_agent_picks_one_that_isolates_it() {
+        let state = test_state("admin", Vec::new());
         state
-            .config
-            .agent_commands
-            .insert("claude".into(), "sh".into());
-        state.config.mcp.inject_into_agents = false;
-        let agent = FakeAgent::new("claude").with_sessions(&[("native_new", 1)]);
-        let calls = agent.calls.clone();
-        state.agent_runtime.attach_for_test(agent.manager()).await;
-        let mut asked = request(None);
-        asked.agent_id = Some("claude".into());
-        let refused = state
+            .agent_runtime
+            .attach_for_test(FakeAgent::new("opencode").manager())
+            .await;
+        let mut claude = FakeAgent::new("claude");
+        claude.scoped = Some(Arc::default());
+        state.agent_runtime.attach_for_test(claude.manager()).await;
+        let peer = state
             .tasks
-            .delegate(&state, from_peer(), asked)
+            .delegate(&state, from_peer(), request(None))
             .await
-            .unwrap_err();
-        assert!(matches!(refused, TaskError::DelegationScopeUnsupported));
-        assert!(calls.lock().unwrap().is_empty());
+            .unwrap();
+        assert!(
+            matches!(&peer.binding, TaskBinding::AgentSession { agent_id, .. } if agent_id == "claude"),
+            "{:?}",
+            peer.binding
+        );
+    }
+
+    #[test]
+    fn resolve_model_prefers_subscription_and_direct_providers_over_paid_aggregators() {
+        let model = |provider_id: &str, id: &str, variants: &[&str]| -> ModelInfo {
+            serde_json::from_value(json!({
+                "id": id,
+                "name": id,
+                "provider_id": provider_id,
+                "variants": variants.iter().map(|v| json!({ "id": v })).collect::<Vec<_>>()
+            }))
+            .unwrap()
+        };
+        // Put paid `openrouter` BEFORE `opencode-go` and `anthropic` to match
+        // live OpenCode catalog order.
+        let catalog = vec![
+            model(
+                "openrouter",
+                "deepseek/deepseek-v4.1-flash",
+                &["none", "low", "high", "max"],
+            ),
+            model("openrouter", "deepseek-v4.1-flash", &["low", "high", "max"]),
+            model(
+                "opencode-go",
+                "deepseek-v4.1-flash",
+                &["low", "high", "max"],
+            ),
+            model("openrouter", "claude-sonnet-4", &[]),
+            model("anthropic", "claude-sonnet-4", &[]),
+            model("openrouter", "deepseek/deepseek-chat", &[]),
+        ];
+
+        // 1. Qualified subscription provider wins.
+        let qualified_go = resolve_model(&catalog, "opencode-go/deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(qualified_go.provider_id, "opencode-go");
+        assert_eq!(qualified_go.model_id, "deepseek-v4.1-flash");
+        assert_eq!(qualified_go.variant.as_deref(), Some("max"));
+
+        // 2. Explicitly qualified openrouter (with slash in model id) is still honored.
+        let qualified_or = resolve_model(
+            &catalog,
+            "openrouter/deepseek/deepseek-v4.1-flash",
+            Some("high"),
+        )
+        .unwrap()
+        .unwrap();
+        assert_eq!(qualified_or.provider_id, "openrouter");
+        assert_eq!(qualified_or.model_id, "deepseek/deepseek-v4.1-flash");
+
+        // 3. Bare model id prefers `opencode-go` over earlier `openrouter`.
+        let bare = resolve_model(&catalog, "deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(bare.provider_id, "opencode-go");
+        assert_eq!(bare.model_id, "deepseek-v4.1-flash");
+
+        // 4. Vendor-prefixed id without explicit `openrouter/` prefers `opencode-go`.
+        let vendor_prefixed = resolve_model(&catalog, "deepseek/deepseek-v4.1-flash", Some("max"))
+            .unwrap()
+            .unwrap();
+        assert_eq!(vendor_prefixed.provider_id, "opencode-go");
+        assert_eq!(vendor_prefixed.model_id, "deepseek-v4.1-flash");
+
+        // 5. Direct provider beats paid aggregator for bare model id.
+        let direct = resolve_model(&catalog, "claude-sonnet-4", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(direct.provider_id, "anthropic");
+
+        // 6. OpenRouter-only model still resolves when no cheaper tier offers it.
+        let or_only = resolve_model(&catalog, "deepseek/deepseek-chat", None)
+            .unwrap()
+            .unwrap();
+        assert_eq!(or_only.provider_id, "openrouter");
+        assert_eq!(or_only.model_id, "deepseek/deepseek-chat");
     }
 }

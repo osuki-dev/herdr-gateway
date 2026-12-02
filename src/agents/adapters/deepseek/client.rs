@@ -73,7 +73,7 @@ impl From<RpcReadError> for AgentError {
     }
 }
 
-pub(super) enum ReadError {
+pub(crate) enum ReadError {
     TooLarge,
     Network,
 }
@@ -88,7 +88,7 @@ impl std::fmt::Display for ReadError {
 }
 
 /// Read a response body, failing rather than buffering more than `cap` bytes.
-pub(super) async fn read_capped(
+pub(crate) async fn read_capped(
     mut resp: reqwest::Response,
     cap: usize,
 ) -> Result<Vec<u8>, ReadError> {

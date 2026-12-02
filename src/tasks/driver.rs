@@ -24,9 +24,10 @@
 //!   session has run one since (running, or idle since): a row's own time
 //!   is no evidence, as a loaded ACP session replays its history stamped now.
 //!
-//! - A terminal agent's delegation (bound to a pane, with `agent_id`) gets
-//!   its pane follower started if none runs (after a restart, say), which
-//!   settles it from the pane -- see `pane_agent`.
+//! - A terminal agent's delegation (bound to a pane, recorded by a gateway
+//!   that drove pane agents) fails with [`PANE_AGENTS_REMOVED`]: nothing
+//!   follows a pane agent any more. Its agent, if still running, is left
+//!   alone in its terminal.
 //!
 //! - A task bound to nothing (the gateway stopped between recording it and
 //!   dispatching it) fails ("never dispatched") once it is
@@ -52,11 +53,11 @@ use std::time::Duration;
 use super::domain::one_line;
 use super::domain::{now_ms, Task, TaskBinding, TaskChange, TaskFilter, TaskKind, TaskState};
 use super::run_command::{self, NEVER_DISPATCHED};
+use super::same_pane;
 use super::service::{
     finished_since, is_running, session_failure, sourced, summary_timeline, turn_end,
     turn_timeline, OPEN_STATES, SUMMARY_CHARS,
 };
-use super::{pane_agent, same_pane};
 use crate::agents::domain::{AgentPart, AgentSessionStatus, TimelineRole, ToolCallStatus};
 use crate::agents::manager::AgentManager;
 use crate::agents::ports::agent::AgentError;
@@ -64,6 +65,10 @@ use crate::backend::Pane;
 use crate::{terminal_backend, AppState};
 
 const INTERVAL: Duration = Duration::from_secs(60);
+/// Why an open delegation to a pane agent fails: this gateway no longer
+/// drives agents in terminal panes.
+pub(crate) const PANE_AGENTS_REMOVED: &str =
+    "this gateway no longer follows agents in terminal panes; the agent, if still running, is left in its terminal";
 /// How long a task may stay bound to nothing before it is given up on;
 /// dispatching takes seconds.
 const NEVER_DISPATCHED_AFTER: Duration = Duration::from_secs(10 * 60);
@@ -228,6 +233,27 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
     {
         tasks.extend(ended);
     }
+    // Track the newest dispatched delegation task bound to each agent session so
+    // older turns are never revived or reopened when a newer turn runs on it.
+    let mut latest_by_asid: HashMap<String, (u64, String)> = HashMap::new();
+    for task in &tasks {
+        if task.kind != TaskKind::Delegation
+            || matches!(task.state, TaskState::Queued | TaskState::Dispatching)
+        {
+            continue;
+        }
+        if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+            let candidate = (task.created_ms, task.id.0.clone());
+            latest_by_asid
+                .entry(asid.clone())
+                .and_modify(|best| {
+                    if candidate > *best {
+                        *best = candidate.clone();
+                    }
+                })
+                .or_insert(candidate);
+        }
+    }
     // Each session's panes, listed once per pass; `None` when unreachable.
     let mut panes: PaneCache = HashMap::new();
     let mut moved = 0;
@@ -238,6 +264,12 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
             }
             match &task.binding {
                 TaskBinding::AgentSession { agent_id, asid } => {
+                    if latest_by_asid
+                        .get(asid)
+                        .is_some_and(|(_, latest_id)| latest_id != &task.id.0)
+                    {
+                        continue;
+                    }
                     // Only a session that ran a turn since is read: reading
                     // one loads it, which for an ACP agent starts its process.
                     if let Some(manager) = state.agent_runtime.manager_for_agent(agent_id).await {
@@ -253,13 +285,24 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
                             usize::from(state.tasks.reopen_session(state, &task, &items).await);
                     }
                 }
-                TaskBinding::Pane { .. } => pane_agent::follow(state, &task),
+                TaskBinding::Pane { .. } => {}
                 TaskBinding::Peer { .. } => {
                     moved += usize::from(crate::fleet::mirror::converge(state, &task).await);
                 }
                 TaskBinding::None => {}
             }
             continue;
+        }
+        if task.kind == TaskKind::Delegation {
+            if let TaskBinding::AgentSession { asid, .. } = &task.binding {
+                if latest_by_asid
+                    .get(asid)
+                    .is_some_and(|(_, latest_id)| latest_id != &task.id.0)
+                {
+                    moved += usize::from(state.tasks.supersede_task(&task).await);
+                    continue;
+                }
+            }
         }
         let outcome = match &task.binding {
             TaskBinding::Pane {
@@ -268,11 +311,8 @@ pub(crate) async fn reconcile(state: &AppState) -> usize {
                 shell_pid,
                 ..
             } => match pane_alive(state, &mut panes, session_id, pane_id, *shell_pid).await {
-                // A terminal agent's delegation: its follower moves it, and
-                // fails it ("the pane closed") when its pane is gone.
                 _ if task.kind == TaskKind::Delegation => {
-                    pane_agent::follow(state, &task);
-                    false
+                    fail(state, &task, PANE_AGENTS_REMOVED).await
                 }
                 Some(false) => fail(state, &task, "pane closed").await,
                 Some(true) => {
@@ -578,6 +618,36 @@ mod tests {
         task(binding, TaskKind::Delegation)
     }
 
+    /// A delegation an older gateway started in a pane (stored with its
+    /// terminal agent) is not followed any more: the next pass fails it with
+    /// the reason, once, and the task list still reads it.
+    #[tokio::test]
+    async fn an_open_pane_agent_delegation_from_an_older_gateway_fails_with_its_reason() {
+        let state = test_state("admin", Vec::new());
+        let binding = TaskBinding::Pane {
+            session_id: "default".into(),
+            pane_id: "%3".into(),
+            tab_id: Some("@1".into()),
+            shell_pid: Some(4242),
+            agent_id: Some("claude".into()),
+            agent_job: None,
+            model: Some("opus".into()),
+            variant: None,
+            agent_session_id: None,
+        };
+        let id = working(&state, task(binding, TaskKind::Delegation)).await;
+
+        assert_eq!(reconcile(&state).await, 1);
+        let failed = state_of(&state, &id).await;
+        assert_eq!(failed.state, TaskState::Failed);
+        assert_eq!(failed.summary.as_deref(), Some(PANE_AGENTS_REMOVED));
+        assert_eq!(reconcile(&state).await, 0, "settled once");
+        let listed = state.tasks.open_tasks(TaskFilter::default()).await.unwrap();
+        assert!(listed
+            .iter()
+            .any(|task| task.id == id && task.state == TaskState::Failed));
+    }
+
     #[tokio::test]
     async fn a_command_whose_pane_closed_fails() {
         let herdr = FakePaneListHerdr::start(json!([
@@ -671,6 +741,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         };
         let mut agent = FakeAgent::new("opencode").with_timeline(vec![reply]);
         agent.sessions = vec![idle, busy, fake_session("ses_quiet", 1)];
@@ -765,6 +836,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         };
         let text = |text: &str| AgentPart::Text { text: text.into() };
         let complete = AgentPart::Tool(crate::agents::adapters::opencode::mapper::map_tool_call(
@@ -912,5 +984,84 @@ mod tests {
         let events = state.tasks.events_for_test(&stale).await;
         let sources: Vec<&str> = events[1..].iter().map(|e| e.source.as_str()).collect();
         assert_eq!(sources, ["task_driver", "task_driver"]);
+    }
+
+    #[tokio::test]
+    async fn newer_session_turn_supersedes_older_open_tasks_and_never_reopens_them() {
+        let state = test_state("admin", Vec::new());
+        let mut busy = fake_session("ses_shared", now_ms() + 10_000);
+        busy.status = crate::agents::domain::AgentSessionStatus::Busy;
+        let mut agent = FakeAgent::new("opencode");
+        agent.sessions = vec![busy];
+        agent.session_timelines.insert(
+            "ses_shared".into(),
+            vec![crate::agents::domain::TimelineItem {
+                id: "u-new".into(),
+                message_id: "m-new".into(),
+                role: crate::agents::domain::TimelineRole::User,
+                part: crate::agents::domain::AgentPart::Text {
+                    text: "follow-up turn".into(),
+                },
+                seq: 1,
+                updated_ms: now_ms() + 5_000,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+        );
+        state.agent_runtime.attach_for_test(agent.manager()).await;
+
+        let now = now_ms();
+        let mut t1 = delegation("ses_shared");
+        t1.created_ms = now - 30_000;
+        let id1 = working(&state, t1).await;
+        state
+            .tasks
+            .move_to(
+                &id1,
+                TaskChange {
+                    to: TaskState::IdleUnconfirmed,
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut t2 = delegation("ses_shared");
+        t2.created_ms = now - 20_000;
+        let id2 = working(&state, t2).await;
+        state
+            .tasks
+            .move_to(
+                &id2,
+                TaskChange {
+                    to: TaskState::Done,
+                    summary: Some("earlier turn done".into()),
+                    source: "test".into(),
+                    ..Default::default()
+                },
+            )
+            .await
+            .unwrap();
+
+        let mut t3 = delegation("ses_shared");
+        t3.created_ms = now - 10_000;
+        let id3 = working(&state, t3).await;
+
+        // First reconcile supersedes the older IdleUnconfirmed task (id1) and NEVER
+        // reopens the older Done task (id2), leaving only id3 Working!
+        assert_eq!(reconcile(&state).await, 1);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
+
+        // Subsequent reconcile stays completely stable (0 moves, no zombie resurrection).
+        assert_eq!(reconcile(&state).await, 0);
+        assert_eq!(state_of(&state, &id1).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id2).await.state, TaskState::Done);
+        assert_eq!(state_of(&state, &id3).await.state, TaskState::Working);
     }
 }

@@ -4,11 +4,30 @@
 //! and [`AcpDriver::set_mcp_servers`].
 use serde_json::Value;
 
-use crate::agents::adapters::acp::session::{AcpDriver, AcpProvider};
+use crate::agents::adapters::acp::session::{AcpDriver, AcpProvider, ObservedLimitsStore};
 use crate::agents::ports::agent::AgentFuture;
 
 pub struct ClaudeProvider;
 impl AcpProvider for ClaudeProvider {
+    const USES_LIVE_LIMITS_EPOCH: bool = true;
+    fn observe_usage_update(store: &ObservedLimitsStore, update: &Value) {
+        super::account_limits::observe_usage_update(store, update);
+    }
+    fn observe_rpc_error(store: &ObservedLimitsStore, error: &Value) {
+        super::account_limits::observe_rpc_error(store, error);
+    }
+    fn account_limits_with_state<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        store: &'a ObservedLimitsStore,
+        signin_failure: Option<u64>,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Box::pin(async move {
+            Ok(super::account_limits::read_account_limits(store, signin_failure, stop, None).await)
+        })
+    }
+    const TRANSCRIPT_USAGE: bool = true;
     const KIND: &'static str = "claude";
     const LABEL: &'static str = "Claude Code";
     // Replaced by the runner's arguments (see `runtime::claude::launch`).
@@ -57,10 +76,20 @@ impl AcpProvider for ClaudeProvider {
     ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
         Box::pin(super::recovery::live_timeline(directory, id, stop))
     }
+    const PREVIEW_TIMELINE: bool = true;
+    const PREVIEW_NEEDS_DIRECTORY: bool = true;
+    fn preview_timeline<'a>(
+        directory: &'a str,
+        id: &'a str,
+        limit: usize,
+        stop: &'a tokio_util::sync::CancellationToken,
+    ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
+        Box::pin(super::recovery::tail_timeline(directory, id, limit, stop))
+    }
     fn transcript_model<'a>(
         directory: &'a str,
         id: &'a str,
-    ) -> AgentFuture<'a, Option<(String, Option<String>)>> {
+    ) -> AgentFuture<'a, Option<crate::agents::adapters::acp::session::TranscriptModel>> {
         Box::pin(super::recovery::transcript_model(directory, id))
     }
     fn transcript_usage<'a>(

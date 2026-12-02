@@ -13,7 +13,7 @@ use axum::Json;
 use serde::Deserialize;
 use serde_json::{json, Value};
 
-use crate::platform::git;
+use crate::platform::{git, git_prs};
 use crate::terminal::routes::git_error;
 use crate::{api_error, content_envelope, ApiResult};
 
@@ -37,6 +37,48 @@ pub struct VcsFileQuery {
 pub struct VcsDiscardBody {
     /// Repo-relative.
     pub path: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VcsStageBody {
+    #[serde(default)]
+    pub paths: Vec<String>,
+    #[serde(default)]
+    pub all: bool,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VcsCheckoutBody {
+    pub branch: Option<String>,
+    pub pr_number: Option<u64>,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VcsCommitBody {
+    pub message: String,
+    #[serde(default)]
+    pub stage_all: bool,
+}
+
+#[derive(Debug, Deserialize)]
+pub struct VcsSyncBody {
+    pub action: String,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VcsCommitsQuery {
+    pub offset: Option<usize>,
+    pub limit: Option<usize>,
+}
+
+#[derive(Debug, Default, Deserialize)]
+pub struct VcsPrsQuery {
+    pub state: Option<String>,
+    pub author: Option<String>,
+    pub page: Option<u32>,
+    pub limit: Option<u32>,
+    #[serde(default)]
+    pub refresh: bool,
 }
 
 /// `mode` for the git routes: `working` when absent.
@@ -164,64 +206,166 @@ pub(crate) async fn discard(
     ))
 }
 
+/// `vcs/overview`: outside a checkout returns `is_repo: false` with empty
+/// collections rather than 404.
+pub(crate) async fn overview(toplevel: Option<&Path>) -> ApiResult<Json<Value>> {
+    let Some(toplevel) = toplevel else {
+        return Ok(Json(content_envelope(
+            git::RepoOverview::not_a_repo().to_json(),
+        )));
+    };
+    let overview = Box::pin(git::overview(toplevel)).await.map_err(git_error)?;
+    Ok(Json(content_envelope(overview.to_json())))
+}
+
+/// `vcs/stage`: stage validated paths or all changes.
+pub(crate) async fn stage(toplevel: Option<&Path>, body: &VcsStageBody) -> ApiResult<Json<Value>> {
+    let toplevel = toplevel.ok_or_else(not_a_repository)?;
+    Box::pin(git::stage(toplevel, &body.paths, body.all))
+        .await
+        .map_err(git_error)?;
+    Ok(Json(content_envelope(json!({
+        "ok": true,
+        "all": body.all,
+        "paths": body.paths,
+    }))))
+}
+
+/// `vcs/unstage`: unstage validated paths or all staged changes.
+pub(crate) async fn unstage(
+    toplevel: Option<&Path>,
+    body: &VcsStageBody,
+) -> ApiResult<Json<Value>> {
+    let toplevel = toplevel.ok_or_else(not_a_repository)?;
+    Box::pin(git::unstage(toplevel, &body.paths, body.all))
+        .await
+        .map_err(git_error)?;
+    Ok(Json(content_envelope(json!({
+        "ok": true,
+        "all": body.all,
+        "paths": body.paths,
+    }))))
+}
+
+/// `vcs/checkout`: switch to an existing branch or check out a PR by number.
+pub(crate) async fn checkout(
+    toplevel: Option<&Path>,
+    body: &VcsCheckoutBody,
+) -> ApiResult<Json<Value>> {
+    let toplevel = toplevel.ok_or_else(not_a_repository)?;
+    let branch = match (body.branch.as_deref(), body.pr_number) {
+        (Some(branch), None) => Box::pin(git::checkout_branch(toplevel, branch))
+            .await
+            .map_err(git_error)?,
+        (None, Some(pr_number)) => Box::pin(git_prs::checkout_pr(toplevel, pr_number))
+            .await
+            .map_err(git_error)?,
+        _ => {
+            return Err(api_error(
+                StatusCode::BAD_REQUEST,
+                "invalid_request",
+                "Provide either 'branch' or 'pr_number'",
+            ));
+        }
+    };
+    Ok(Json(content_envelope(json!({
+        "ok": true,
+        "branch": branch,
+    }))))
+}
+
+/// `vcs/commit`: create a git commit.
+pub(crate) async fn commit(
+    toplevel: Option<&Path>,
+    body: &VcsCommitBody,
+) -> ApiResult<Json<Value>> {
+    let toplevel = toplevel.ok_or_else(not_a_repository)?;
+    let summary = Box::pin(git::commit(toplevel, &body.message, body.stage_all))
+        .await
+        .map_err(git_error)?;
+    Ok(Json(content_envelope(json!({
+        "ok": true,
+        "summary": summary,
+    }))))
+}
+
+/// `vcs/sync`: fetch, pull, or push against the configured remote.
+pub(crate) async fn sync(toplevel: Option<&Path>, body: &VcsSyncBody) -> ApiResult<Json<Value>> {
+    let toplevel = toplevel.ok_or_else(not_a_repository)?;
+    let summary = Box::pin(git::sync(toplevel, &body.action))
+        .await
+        .map_err(git_error)?;
+    Ok(Json(content_envelope(json!({
+        "ok": true,
+        "action": body.action,
+        "summary": summary,
+    }))))
+}
+
+/// `vcs/commits`: paginated recent commits.
+pub(crate) async fn commits(
+    toplevel: Option<&Path>,
+    query: &VcsCommitsQuery,
+) -> ApiResult<Json<Value>> {
+    let offset = query.offset.unwrap_or(0);
+    let limit = query.limit.unwrap_or(10);
+    let Some(toplevel) = toplevel else {
+        return Ok(Json(content_envelope(
+            git::CommitsPage::empty(offset).to_json(),
+        )));
+    };
+    let page = Box::pin(git::recent_commits(toplevel, offset, limit))
+        .await
+        .map_err(git_error)?;
+    Ok(Json(content_envelope(page.to_json())))
+}
+
+/// `vcs/prs`: paginated pull requests for the checkout's origin remote.
+pub(crate) async fn prs(toplevel: Option<&Path>, query: &VcsPrsQuery) -> ApiResult<Json<Value>> {
+    let state = query.state.as_deref().unwrap_or("open");
+    let author = query.author.as_deref().unwrap_or("all");
+    let page = query.page.unwrap_or(1).max(1);
+    let limit = query.limit.unwrap_or(10);
+    let Some(toplevel) = toplevel else {
+        return Ok(Json(content_envelope(
+            git_prs::PullRequestsPage::unsupported("none", "Not a git repository", None, page)
+                .to_json(),
+        )));
+    };
+    let result = Box::pin(git_prs::list_pull_requests(
+        toplevel,
+        state,
+        author,
+        page,
+        limit,
+        query.refresh,
+    ))
+    .await;
+    Ok(Json(content_envelope(result.to_json())))
+}
+
 #[cfg(test)]
 mod tests {
     use crate::*;
     use axum::http::StatusCode;
     use serde_json::Value;
     use std::collections::HashMap;
-    use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
 
     use super::{VcsDiscardBody, VcsFileQuery, VcsFilesQuery};
 
-    /// A Herdr socket whose `pane.get` reports each known pane's cwd and
-    /// answers `pane_not_found`, as Herdr does, for any other id. Every other
-    /// method is unknown, which the backend treats as "no extra detail".
-    fn fake_herdr(panes: HashMap<&str, Option<PathBuf>>) -> PathBuf {
-        let panes: HashMap<String, Option<String>> = panes
-            .into_iter()
-            .map(|(id, cwd)| (id.to_owned(), cwd.map(|cwd| cwd.to_string_lossy().into())))
-            .collect();
-        let socket_path = std::env::temp_dir().join(format!(
-            "herdr-pane-vcs-{}.sock",
-            uuid::Uuid::new_v4().simple()
+    /// A terminal whose panes report each one's cwd; any other id is not
+    /// found. Registered for the life of the test process.
+    fn fake_terminal(panes: HashMap<&str, Option<PathBuf>>) -> String {
+        let fake = FakeHerdr::start(Vec::new());
+        fake.set_panes(Value::Array(
+            panes
+                .into_iter()
+                .map(|(id, cwd)| json!({ "pane_id": id, "cwd": cwd }))
+                .collect(),
         ));
-        let listener = tokio::net::UnixListener::bind(&socket_path).unwrap();
-        tokio::spawn(async move {
-            while let Ok((stream, _)) = listener.accept().await {
-                let mut reader = BufReader::new(stream);
-                let mut line = String::new();
-                if reader.read_line(&mut line).await.unwrap_or(0) == 0 {
-                    continue;
-                }
-                let request: Value = serde_json::from_str(&line).unwrap_or_default();
-                let pane_id = request["params"]["pane_id"].as_str().unwrap_or("");
-                let response = match (request["method"].as_str(), panes.get(pane_id)) {
-                    (Some("pane.get"), Some(cwd)) => json!({
-                        "id": request["id"],
-                        "result": { "pane": {
-                            "pane_id": pane_id,
-                            "workspace_id": "w1",
-                            "tab_id": "w1:t1",
-                            "cwd": cwd,
-                        } },
-                    }),
-                    (Some("pane.get"), None) => json!({
-                        "id": request["id"],
-                        "error": { "code": "pane_not_found", "message": "pane not found" },
-                    }),
-                    _ => json!({
-                        "id": request["id"],
-                        "error": { "code": "method_not_found", "message": "unknown method" },
-                    }),
-                };
-                let mut stream = reader.into_inner();
-                let _ = stream.write_all(response.to_string().as_bytes()).await;
-                let _ = stream.write_all(b"\n").await;
-                let _ = stream.flush().await;
-            }
-        });
-        socket_path
+        let socket = fake.socket_path.to_string_lossy().into_owned();
+        std::mem::forget(fake);
+        socket
     }
 
     /// `w1:p1` sits in a subdirectory of a checkout, `w1:p2` in a plain
@@ -230,14 +374,14 @@ mod tests {
         let (root, repo) = git_test_repo(name);
         let plain = root.join("plain");
         std::fs::create_dir_all(&plain).unwrap();
-        let socket = fake_herdr(HashMap::from([
+        let socket = fake_terminal(HashMap::from([
             ("w1:p1", Some(repo.join("src"))),
             ("w1:p2", Some(plain)),
             ("w1:p3", None),
             ("w1:p4", Some(root.join("gone"))),
         ]));
         let mut state = test_state("admin", vec![test_device("d1", "token")]);
-        state.config.sessions[0].socket_path = socket.to_string_lossy().into_owned();
+        state.config.sessions[0].socket_path = socket;
         (state, root, repo)
     }
 

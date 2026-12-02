@@ -50,6 +50,7 @@ struct State {
     provider: &'static str,
     process_id: Option<u32>,
     safe_error_message: SafeErrorMessage,
+    on_rpc_error: Option<RpcErrorHook>,
     pending: Mutex<HashMap<u64, Reply>>,
     server_requests: Mutex<HashMap<String, usize>>,
     next_id: AtomicU64,
@@ -71,6 +72,7 @@ fn locked<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
 }
 
 pub(crate) type SafeErrorMessage = fn(&Value) -> Option<&'static str>;
+pub(crate) type RpcErrorHook = Arc<dyn Fn(&Value) + Send + Sync>;
 
 fn no_safe_error_message(_: &Value) -> Option<&'static str> {
     None
@@ -226,6 +228,27 @@ impl AcpClient {
         provider: &'static str,
         safe_error_message: SafeErrorMessage,
     ) -> Result<Arc<Self>, String> {
+        Self::spawn_with_env_and_error_hook(
+            binary,
+            args,
+            env,
+            cwd,
+            provider,
+            safe_error_message,
+            None,
+        )
+        .await
+    }
+
+    pub(crate) async fn spawn_with_env_and_error_hook(
+        binary: &str,
+        args: &[&str],
+        env: &[(String, String)],
+        cwd: &str,
+        provider: &'static str,
+        safe_error_message: SafeErrorMessage,
+        on_rpc_error: Option<RpcErrorHook>,
+    ) -> Result<Arc<Self>, String> {
         if !std::path::Path::new(cwd).is_absolute() {
             return Err(format!(
                 "{provider} ACP requires an absolute working directory"
@@ -234,13 +257,22 @@ impl AcpClient {
         let mut command = Command::new(binary);
         command.args(args).current_dir(cwd);
         command.envs(env.iter().map(|(name, value)| (name, value)));
-        Self::spawn_command(command, provider, safe_error_message)
+        Self::spawn_command_with_error_hook(command, provider, safe_error_message, on_rpc_error)
     }
 
     fn spawn_command(
+        command: Command,
+        provider: &'static str,
+        safe_error_message: SafeErrorMessage,
+    ) -> Result<Arc<Self>, String> {
+        Self::spawn_command_with_error_hook(command, provider, safe_error_message, None)
+    }
+
+    fn spawn_command_with_error_hook(
         mut command: Command,
         provider: &'static str,
         safe_error_message: SafeErrorMessage,
+        on_rpc_error: Option<RpcErrorHook>,
     ) -> Result<Arc<Self>, String> {
         use std::process::Stdio;
         command
@@ -255,6 +287,7 @@ impl AcpClient {
             .map_err(|_| format!("Could not start {provider} ACP"))?;
         #[cfg(unix)]
         let process_group = child.id().and_then(|pid| i32::try_from(pid).ok());
+        let recorded = crate::platform::helpers::Recorded::new(child.id());
         let mut stdin = child
             .stdin
             .take()
@@ -272,6 +305,7 @@ impl AcpClient {
             provider,
             process_id: child.id(),
             safe_error_message,
+            on_rpc_error,
             pending: Mutex::new(HashMap::new()),
             server_requests: Mutex::new(HashMap::new()),
             next_id: AtomicU64::new(1),
@@ -383,6 +417,8 @@ impl AcpClient {
 
         let lifecycle = state.clone();
         tokio::spawn(async move {
+            // Recorded until this task has killed and reaped the group.
+            let _recorded = recorded;
             #[cfg(unix)]
             if let Some(group) = process_group {
                 let (still_owned, exit_observed) = tokio::select! {
@@ -861,7 +897,12 @@ async fn dispatch(
                 return Err(state.disconnected());
             };
             // Form questions reach only clients that advertised them.
-            if !matches!(method, "session/request_permission" | "elicitation/create") {
+            // `cursor/update_todos` is Cursor's checklist extension (request or
+            // notification); the session layer answers and projects it.
+            if !matches!(
+                method,
+                "session/request_permission" | "elicitation/create" | "cursor/update_todos"
+            ) {
                 return send_packet(state, outgoing, json!({"jsonrpc":"2.0","id":id,"error":{"code":-32601,"message":"Method not supported by Muqun Gateway"}})).await;
             }
             {
@@ -902,6 +943,9 @@ async fn dispatch(
         let result = match (value.get("result"), value.get("error")) {
             (Some(result), None) => Ok(result.clone()),
             (None, Some(error)) if error.get("code").and_then(Value::as_i64).is_some() => {
+                if let Some(ref hook) = state.on_rpc_error {
+                    hook(error);
+                }
                 Err(rpc_error(state, error))
             }
             _ => {

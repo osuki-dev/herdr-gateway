@@ -29,16 +29,75 @@ use super::uploads::{spawn_upload_gc, MAX_VIDEO_UPLOAD_BYTES, UPLOADS_PATH};
 use crate::platform;
 use crate::platform::i18n::Locale;
 use crate::terminal;
-use crate::terminal::routes::{
-    spawn_agent_notification_watchers, spawn_agent_permission_watchers, spawn_approval_watchers,
-};
+use crate::terminal::routes::{spawn_agent_permission_watchers, spawn_pane_listing_watchers};
 use crate::{
-    agent_events, agents, api_error, backend_startup, clock_skew, connectivity,
-    device_repair_required, gateway_listener, hash_token, i18n, load_config, lock_devices,
-    now_unix_ms, require_device_or_peer, scrollback, state_dir, state_lock, transport,
-    unreachable_listen_warning, warn_about_missing_backend_programs, ApiResult, AppState, Config,
-    APPROVAL_EVENT_CAPACITY, MAX_REQUEST_BODY_BYTES,
+    agents, api_error, clock_skew, connectivity, device_repair_required, gateway_listener,
+    hash_token, i18n, load_config, lock_devices, now_unix_ms, require_device_or_peer, scrollback,
+    state_dir, state_lock, transport, unreachable_listen_warning, ApiResult, AppState, Config,
+    MAX_REQUEST_BODY_BYTES,
 };
+
+/// Say once that the sessions of the removed tmux, Herdr and Desktop-terminal
+/// backends a config still named are no longer managed, and write the config
+/// back without them (and without the settings that applied only to them), so
+/// the next start and every single-key writer see the clean file. The file as
+/// it was is kept beside it (`config.json.before-herdr-core`) for a rollback.
+/// Their servers and terminals are left running; nothing is killed or
+/// migrated.
+fn retire_legacy_sessions(config_file: &std::path::Path, config: &Config) {
+    let retired = crate::platform::config::retired_sessions();
+    let stale = stale_session_settings(config_file);
+    if retired.is_empty() && !stale {
+        return;
+    }
+    if !retired.is_empty() {
+        tracing::warn!(
+            "terminal sessions of removed backends are no longer managed: {}. A tmux or Herdr \
+             session still running keeps running outside the gateway; terminals now use the \
+             built-in herdr-core.",
+            retired.join(", ")
+        );
+    }
+    // A socket the terminal may still have to follow is remembered outside
+    // the config before the config stops naming it.
+    for session in &config.sessions {
+        if !session.socket_path.trim().is_empty() {
+            let _ = crate::backend::herdr_core::server::session_socket(&session.socket_path);
+        }
+    }
+    let backup = config_file.with_file_name(format!(
+        "{}.before-herdr-core",
+        config_file
+            .file_name()
+            .and_then(|name| name.to_str())
+            .unwrap_or("config.json")
+    ));
+    let written = crate::platform::store::acquire_config_lock(config_file).and_then(|_lock| {
+        if !backup.exists() {
+            crate::write_secret_file(&backup, &std::fs::read(config_file)?)?;
+        }
+        crate::write_config(config_file, config)
+    });
+    if let Err(error) = written {
+        tracing::warn!("could not rewrite {}: {error:#}", config_file.display());
+    }
+}
+
+/// Whether the file's terminal sessions still carry what is no longer a
+/// setting: a `socket_path`, or the label they had before "Terminal".
+fn stale_session_settings(config_file: &std::path::Path) -> bool {
+    let Ok(raw) = std::fs::read(config_file) else {
+        return false;
+    };
+    let Ok(value) = serde_json::from_slice::<serde_json::Value>(&raw) else {
+        return false;
+    };
+    value["sessions"].as_array().is_some_and(|sessions| {
+        sessions
+            .iter()
+            .any(|session| session.get("socket_path").is_some() || session["label"] == "Herdr Core")
+    })
+}
 
 pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // Register before any owned child can start. File guards below are kept
@@ -55,10 +114,12 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     // spot and leave this gateway believing it owned a directory it had
     // already released.
     let _state_lock = state_lock::StateLock::acquire_owner(&state_dir()?)?;
+    // Before any helper starts: groups a crashed previous run left behind.
+    super::helpers::reap_recorded();
+    super::service::spawn_unit_upgrade();
     ensure_pairing_transport_key()?;
     let config_file = platform::store::config_file_path(config_path.as_deref())?;
     let config = load_config(config_path)?;
-    warn_about_missing_backend_programs(&config);
     let addr: SocketAddr = config
         .listen
         .parse()
@@ -71,6 +132,9 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
 
     // Bind successfully before starting anything on the user's behalf.
     let listener = gateway_listener::bind(addr).await?;
+    // Only a gateway that holds its state and its port rewrites the config:
+    // a start that fails leaves the file as it found it.
+    retire_legacy_sessions(&config_file, &config);
     // Per process: minted now, removed when the gateway stops.
     let _identity = if config.mcp.enabled {
         Some(crate::mcp::mint_identity()?)
@@ -136,58 +200,25 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             .ok(),
         None => None,
     };
-    // One background attempt per opted-in backend; no restart/logging loop.
-    backend_startup::spawn(&config);
+    let state_directory = state_dir()?;
+    let agent_runtime = agents::compose::build_runtime(
+        agents::compose::RuntimeSettings::from_config(&config),
+        config.agent_runtime.enabled,
+        Some(state_directory.clone()),
+    );
 
-    let agent_runtime = if config.agent_runtime.enabled {
-        agents::AgentRuntime::with_local_configs(
-            config.opencode.clone(),
-            config.deepseek.clone(),
-            config.t3.clone(),
-            crate::agents::runtime::LocalAgentConfigs {
-                codex: config.codex.clone(),
-                fx: config.fx.clone(),
-                qoder: config.qoder.clone(),
-                antigravity: config.antigravity.clone(),
-                cursor: config.cursor.clone(),
-                pi: config.pi.clone(),
-                claude: config.claude.clone(),
-            },
-            Some(state_dir()?),
-        )
-    } else {
-        agents::AgentRuntime::disabled()
-    };
-
-    agent_runtime.observe_terminal_sessions(&config.sessions);
+    agent_runtime.observe_sessions();
 
     let scrollback = Arc::new(Mutex::new(scrollback::ScrollbackStore::new(
         config.history.capture,
     )));
-    let state_directory = state_dir()?;
+    let encryption = agents::compose::StoreEncryption::from(config.store.encryption);
+    let db = agents::compose::open_store(&state_directory, encryption)?;
+    // The search index is a separate database under the same key; `open_store`
+    // above has already created the key file when the store is encrypted.
     let key = platform::store::db_key::key_for(&config.store, &state_directory)?;
-    let search = Arc::new(crate::search::SearchService::open(
-        &state_directory,
-        key.clone(),
-    ));
-    let db = platform::store::sqlite::SqliteStore::open(
-        &platform::store::store_db_path(&state_directory),
-        key,
-        platform::store::sqlite::ALL_MIGRATIONS,
-    )
-    .map_err(|err| match config.store.encryption {
-        // One sentence that names both files, so the owner knows what to restore.
-        crate::platform::config::StoreEncryption::File => anyhow::anyhow!(
-            "{err} (key file: {})",
-            platform::store::db_key::key_file(&state_directory).display()
-        ),
-        crate::platform::config::StoreEncryption::Off => err,
-    })?;
-    if config.store.encryption == crate::platform::config::StoreEncryption::File {
-        agent_runtime.persist_t3_credentials(db.clone());
-    }
-    agent_runtime.restore_native_codex_sessions(db.clone());
-    agent_runtime.persist_session_routes(db.clone()).await;
+    let search = Arc::new(crate::search::SearchService::open(&state_directory, key));
+    agents::compose::attach_opened_store(&agent_runtime, &db, encryption).await;
     let task_events = tokio::sync::broadcast::channel(crate::tasks::events::TASK_EVENT_CAPACITY).0;
     let presence = Arc::new(crate::fleet::peers::PeerPresence::default());
     let tasks = Arc::new(crate::tasks::service::TaskService::new(
@@ -199,14 +230,28 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     let peers = Arc::new(crate::fleet::peers::PeerService::new(
         Arc::new(crate::fleet::peers_sqlite::SqlitePeerStore::new(db.clone())),
         &config.fleet,
-        Some(config_file),
+        Some(config_file.clone()),
         presence,
+    ));
+    let mut self_ports = vec![addr.port()];
+    if let Some(port) = local_port {
+        if !self_ports.contains(&port) {
+            self_ports.push(port);
+        }
+    }
+    let mcp_hub = Arc::new(crate::mcp::hub::McpHub::with_self_ports(
+        config.mcp.upstreams.clone(),
+        Some(config_file),
+        self_ports,
     ));
     peers.load_names().await;
     let history =
         terminal::history_sqlite::repository(&config, db.clone(), scrollback.clone()).await;
+    let live_label = Arc::new(std::sync::RwLock::new(config.label.clone()));
     let state = AppState {
         config,
+        live_label,
+        system_op_in_flight: Arc::new(std::sync::atomic::AtomicBool::new(false)),
         pending_pairing: Arc::new(Mutex::new(None)),
         pairing_requests: Arc::new(Mutex::new(VecDeque::new())),
         push_tokens: Arc::new(Mutex::new(load_push_tokens_for_service())),
@@ -214,23 +259,30 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         assets: Arc::new(Mutex::new(AssetIndex::default())),
         scrollback,
         history,
-        agent_events: Arc::new(Mutex::new(agent_events::AgentEventLog::default())),
-        approval_events: tokio::sync::broadcast::channel(APPROVAL_EVENT_CAPACITY).0,
         activity: Arc::new(Mutex::new(HashMap::new())),
         session_liveness: Arc::new(Mutex::new(SessionLivenessCache::default())),
         agent_runtime: agent_runtime.clone(),
         ws_connections: Arc::new(agents::ws_routes::WsRegistry::default()),
+        pty_connections: Arc::new(terminal::pty_ws::PtyRegistry::default()),
         generation: crate::new_generation(),
         message_images: Arc::default(),
+        preview_cache: Arc::default(),
         mcp_tokens: Arc::new(crate::mcp::tokens_sqlite::SqliteTokenStore::new(db.clone())),
+        mcp_hub,
         fleet: Arc::default(),
         peers,
         tasks,
         task_events,
         home_overview: Default::default(),
         search,
+        #[cfg(test)]
+        system_ops: None,
         db,
     };
+    // The gateway's own herdr-core, when the configuration has one: kept
+    // running, upgraded, and rid of revoked devices' terminals.
+    #[cfg(unix)]
+    terminal::kept::supervise(state.clone());
     // A registration handed to a session agent's service outlives a switch
     // turned off; its token does not.
     crate::mcp::inject::startup_cleanup(&state.config, state.mcp_tokens.as_ref()).await;
@@ -243,32 +295,28 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
             crate::mcp::local_url(&state.config.listen),
         );
     }
-    tracing::info!(
-        "agents started from a phone or an MCP caller launch with: {}",
-        crate::agents::tasks::launch_defaults(
-            &state.config.agent_launch_args,
-            state.config.agent_trust_folders
-        )
-        .join(" | ")
-    );
-    spawn_agent_notification_watchers(state.clone());
     spawn_agent_permission_watchers(state.clone());
-    spawn_approval_watchers(state.clone());
+    spawn_pane_listing_watchers(state.clone());
     spawn_upload_gc();
     spawn_memory_watchdog();
     if state.config.mcp.enabled {
         crate::mcp::issue::spawn_sweeper(state.clone());
     }
+    // Before the reconcile and before `/mcp` serves: the tasks another
+    // computer sent that the last run left open end here, with their
+    // credentials; from now on a task's credential goes when it ends.
+    crate::mcp::session_tokens::end_after_restart(&state).await;
+    crate::mcp::session_tokens::spawn_revoker(state.clone());
     // Regardless of `mcp.enabled`: the phone's task list needs it too.
     crate::tasks::driver::spawn(state.clone());
     crate::tasks::driver::spawn_follower(state.clone());
     crate::tasks::driver::spawn_instruction_cleanup(state.clone());
     crate::tasks::notices::spawn(state.clone());
     crate::search::indexer::spawn(state.clone());
-    crate::tasks::pane_agent::warm_claude_probe(&state);
 
     let app = Router::new();
     let app = platform::routes::mount(app);
+    let app = platform::system_routes::mount(app);
     let app = connectivity::routes::mount(app);
     let app = agents::session_routes::mount(app);
     let app = agents::routes::mount(app);
@@ -278,6 +326,8 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
     let app = crate::fleet::routes::mount(app);
     let app = crate::fleet::peer_routes::mount(app);
     let app = crate::tasks::routes::mount(app);
+    let app = crate::orchestration::mount(app);
+    crate::orchestration::spawn_reconciler(state.clone());
     let app = crate::search::routes::mount(app);
     let app = if state.config.mcp.enabled {
         crate::mcp::mount(app)
@@ -308,8 +358,13 @@ pub(crate) async fn run(config_path: Option<String>) -> anyhow::Result<()> {
         state.clone(),
         encrypted_transport,
     ))
-    // Outside the encrypted transport: the local token is plaintext, from
-    // loopback only.
+    // Outside the encrypted transport: the local client token and the admin
+    // token in `pairing.json` are plaintext credentials accepted from loopback
+    // only (without proxy headers).
+    .layer(middleware::from_fn_with_state(
+        state.clone(),
+        admin_loopback_gate,
+    ))
     .layer(middleware::from_fn(super::local_client::gate))
     .layer(middleware::from_fn_with_state(
         known_hosts(&state.config),
@@ -371,6 +426,7 @@ async fn serve_until_shutdown(
     tokio::join!(
         runtime.shutdown_fx(),
         runtime.shutdown_qoder(),
+        runtime.shutdown_copilot(),
         runtime.shutdown_claude(),
         runtime.shutdown_antigravity(),
         runtime.shutdown_cursor(),
@@ -896,6 +952,8 @@ pub(crate) fn plaintext_body_limit(path: &str) -> usize {
         super::uploads::MAX_UPLOAD_BODY_BYTES
     } else if super::chunked_uploads::is_chunk_path(path) {
         super::chunked_uploads::CHUNK_BYTES
+    } else if crate::mcp::transfer::is_large_transfer_path(path) {
+        crate::mcp::transfer::MAX_TRANSFER_REQUEST_BYTES
     } else if crate::platform::config::takes_large_body(path) {
         crate::MAX_PROMPT_BODY_BYTES
     } else {
@@ -1192,7 +1250,7 @@ pub(crate) async fn decrypt_transport_request(
             "invalid request",
         )
     })?;
-    if hash_token(&payload.token) != token_hash {
+    if !crate::authority::authenticates_admin(&token_hash, &payload.token) {
         return Err(api_error(
             StatusCode::FORBIDDEN,
             "invalid_token",
@@ -1489,17 +1547,50 @@ pub(crate) async fn encrypt_transport_response(
 /// or of the listen address. A refusal says so in the log, because a name the
 /// owner reaches their own gateway by and this gateway has never been told
 /// about should be a line to read, not a mystery.
+/// The static admin token in `pairing.json` is for local loopback CLI/TUI
+/// management only. Reject it before any route runs if presented from a
+/// non-loopback peer or through reverse-proxy headers.
+pub(crate) async fn admin_loopback_gate(
+    State(state): State<AppState>,
+    request: Request<Body>,
+    next: Next,
+) -> Response {
+    if let Ok(token) = crate::platform::http::bearer_token(request.headers()) {
+        if crate::authority::authenticates_admin(&state.config.token_hash, token) {
+            let peer = request
+                .extensions()
+                .get::<axum::extract::ConnectInfo<SocketAddr>>()
+                .map(|info| info.0);
+            if !crate::mcp::auth::is_loopback(peer)
+                || crate::mcp::auth::refuse_for_proxy(request.headers())
+            {
+                return api_error(StatusCode::FORBIDDEN, "invalid_token", "invalid token")
+                    .into_response();
+            }
+        }
+    }
+    next.run(request).await
+}
+
 pub(crate) async fn known_host(
     State(known): State<Vec<String>>,
     request: Request<Body>,
     next: Next,
 ) -> Response {
-    let host = request
-        .headers()
-        .get(axum::http::header::HOST)
-        .and_then(|value| value.to_str().ok())
-        .map(str::to_owned)
-        .or_else(|| request.uri().host().map(str::to_owned));
+    let host = match request.headers().get(axum::http::header::HOST) {
+        Some(raw) => match raw.to_str() {
+            Ok(value) => Some(value.to_owned()),
+            Err(_) => {
+                return api_error(
+                    StatusCode::FORBIDDEN,
+                    "unknown_host",
+                    "this gateway does not answer to that host name",
+                )
+                .into_response();
+            }
+        },
+        None => request.uri().host().map(str::to_owned),
+    };
     if let Some(host) = host.as_deref() {
         if !host_is_known(host, &known) {
             tracing::warn!(
@@ -1537,7 +1628,7 @@ pub(crate) fn known_hosts(config: &Config) -> Vec<String> {
 pub(crate) fn host_is_known(host: &str, known: &[String]) -> bool {
     let name = host_name(host);
     if name.is_empty() {
-        return true;
+        return false;
     }
     // Rebinding needs a name. An address is not one, and a page served from an
     // address literal is same-origin with this gateway and nothing else.
@@ -3074,5 +3165,141 @@ mod transport_v2_tests {
         let body: serde_json::Value =
             serde_json::from_slice(&to_bytes(downgrade.into_body(), 8192).await.unwrap()).unwrap();
         assert_eq!(body["error"]["code"], "transport_version_required");
+    }
+
+    #[tokio::test]
+    async fn admin_loopback_gate_refuses_remote_and_proxied_admin_tokens() {
+        use axum::extract::ConnectInfo;
+        use axum::routing::get;
+        use tower::ServiceExt as _;
+
+        let state = crate::test_state("secret-admin", vec![]);
+        let app = Router::new()
+            .route("/ok", get(|| async { StatusCode::OK }))
+            .layer(middleware::from_fn_with_state(
+                state.clone(),
+                admin_loopback_gate,
+            ))
+            .with_state(state);
+
+        // 1. Direct loopback with admin token succeeds.
+        let mut ok_req = Request::builder()
+            .uri("/ok")
+            .header("authorization", "Bearer secret-admin")
+            .body(Body::empty())
+            .unwrap();
+        ok_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:41234".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.clone().oneshot(ok_req).await.unwrap().status(),
+            StatusCode::OK
+        );
+
+        // 2. Non-loopback peer with admin token is rejected with 403.
+        let mut remote_req = Request::builder()
+            .uri("/ok")
+            .header("authorization", "Bearer secret-admin")
+            .body(Body::empty())
+            .unwrap();
+        remote_req.extensions_mut().insert(ConnectInfo(
+            "100.64.0.9:41234".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.clone().oneshot(remote_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 3. Loopback peer carrying proxy header with admin token is rejected with 403.
+        let mut proxied_req = Request::builder()
+            .uri("/ok")
+            .header("authorization", "Bearer secret-admin")
+            .header("x-forwarded-for", "100.64.0.9")
+            .body(Body::empty())
+            .unwrap();
+        proxied_req.extensions_mut().insert(ConnectInfo(
+            "127.0.0.1:41234".parse::<SocketAddr>().unwrap(),
+        ));
+        assert_eq!(
+            app.clone().oneshot(proxied_req).await.unwrap().status(),
+            StatusCode::FORBIDDEN
+        );
+
+        // 4. Malformed / empty Host headers fail closed.
+        let known = known_hosts(&crate::test_config("secret"));
+        for bad in ["", ".", ":23847", "[]"] {
+            assert!(!host_is_known(bad, &known), "{bad:?} must be refused");
+        }
+    }
+
+    #[test]
+    fn validate_ws_origin_allows_native_and_same_origin_and_refuses_cross_origin() {
+        use axum::http::HeaderMap;
+
+        // No Origin header (native clients) -> allowed.
+        let native = HeaderMap::new();
+        assert!(crate::platform::http::validate_ws_origin(&native).is_ok());
+
+        // Same-origin Origin matching Host -> allowed.
+        let mut same = HeaderMap::new();
+        same.insert("host", "127.0.0.1:23847".parse().unwrap());
+        same.insert("origin", "http://127.0.0.1:23847".parse().unwrap());
+        assert!(crate::platform::http::validate_ws_origin(&same).is_ok());
+
+        // Cross-origin webpage -> refused.
+        let mut evil = HeaderMap::new();
+        evil.insert("host", "127.0.0.1:23847".parse().unwrap());
+        evil.insert("origin", "https://evil.example".parse().unwrap());
+        assert_eq!(
+            crate::platform::http::validate_ws_origin(&evil)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+
+        // Null / mismatched port Origin -> refused.
+        let mut bad_port = HeaderMap::new();
+        bad_port.insert("host", "127.0.0.1:23847".parse().unwrap());
+        bad_port.insert("origin", "http://127.0.0.1:9999".parse().unwrap());
+        assert_eq!(
+            crate::platform::http::validate_ws_origin(&bad_port)
+                .unwrap_err()
+                .0,
+            StatusCode::FORBIDDEN
+        );
+    }
+
+    /// A config still naming a terminal socket and the old "Herdr Core"
+    /// label is written back once at start without them, the file as it was
+    /// kept beside it.
+    #[test]
+    fn dead_terminal_settings_are_written_out_once_at_start() {
+        let dir = crate::test_state_dir().join(format!("rewrite-{}", uuid::Uuid::new_v4()));
+        std::fs::create_dir_all(dir.join("run")).unwrap();
+        let file = dir.join("config.json");
+        let old = serde_json::json!({
+            "server_id": "s1", "label": "mac", "listen": "127.0.0.1:23847",
+            "public_url": "", "token_hash": "abc",
+            "sessions": [{ "id": "hc", "label": "Herdr Core", "backend": "herdr-core",
+                           "socket_path": dir.join("run/hc.sock") }]
+        });
+        std::fs::write(&file, serde_json::to_vec(&old).unwrap()).unwrap();
+        let config = load_config(Some(file.to_string_lossy().into_owned())).unwrap();
+        super::retire_legacy_sessions(&file, &config);
+        let written: serde_json::Value =
+            serde_json::from_slice(&std::fs::read(&file).unwrap()).unwrap();
+        assert_eq!(
+            written["sessions"],
+            serde_json::json!([{ "id": "hc", "label": "Terminal", "backend": "herdr-core" }])
+        );
+        let backup: serde_json::Value = serde_json::from_slice(
+            &std::fs::read(dir.join("config.json.before-herdr-core")).unwrap(),
+        )
+        .unwrap();
+        assert_eq!(backup, old);
+        // Nothing left to drop: a second start leaves the file alone.
+        let before = std::fs::read(&file).unwrap();
+        super::retire_legacy_sessions(&file, &config);
+        assert_eq!(std::fs::read(&file).unwrap(), before);
     }
 }

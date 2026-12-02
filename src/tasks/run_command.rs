@@ -20,7 +20,9 @@ use crate::backend::{
     CreateTab, OutputFormat, OutputSource, PaneId, ReadPane, SendTextMode, TabId, TerminalBackend,
 };
 use crate::platform::config::SessionConfig;
-use crate::terminal::exit_marker::{command_line, find_exit_after_command, output_after_command};
+use crate::terminal::exit_marker::{
+    command_line, find_exit_after_command, output_after_command, script_line,
+};
 use crate::{terminal_backend, AppState};
 
 /// The longest a call blocks; the caller polls again after that.
@@ -39,6 +41,39 @@ const PANE_UNVERIFIED: &str = "the task's pane identity could not be verified";
 pub(crate) const ENDED_UNREPORTED: &str =
     "the command ended without reporting its exit code (its shell is back at the prompt); exit unknown";
 pub(crate) const NEVER_DISPATCHED: &str = "never dispatched";
+/// The longest line typed into the new tab as it is. Its shell may not be
+/// reading yet, so the line can land in the terminal's canonical-mode buffer,
+/// which silently drops a line longer than `MAX_CANON` (1024 bytes on macOS,
+/// 4096 on Linux): the command would never run. A longer command is staged
+/// in a file and a short line runs it.
+const TYPED_LINE_MAX: usize = 768;
+const STAGED_DIR: &str = "exec-commands";
+
+/// The line to type for `command`, staging it in [`staged_script`] when the
+/// typed line would be longer than [`TYPED_LINE_MAX`]. The file is the
+/// owner's alone and removes itself before the command runs.
+fn typed_line(command: &str, job_id: &str) -> anyhow::Result<String> {
+    let line = command_line(command, job_id);
+    if line.len() <= TYPED_LINE_MAX {
+        return Ok(line);
+    }
+    let script = staged_script(job_id)?;
+    if let Some(dir) = script.parent() {
+        crate::platform::store::ensure_secret_dir(dir)?;
+    }
+    crate::platform::store::write_secret_file(
+        &script,
+        format!("rm -f -- \"$0\"\n{command}\n").as_bytes(),
+    )
+    .context("stage the command")?;
+    Ok(script_line(&script.to_string_lossy(), job_id))
+}
+
+fn staged_script(job_id: &str) -> anyhow::Result<PathBuf> {
+    Ok(crate::platform::store::state_dir()?
+        .join(STAGED_DIR)
+        .join(format!("{job_id}.sh")))
+}
 
 pub(crate) struct RunRequest {
     pub cwd: PathBuf,
@@ -48,6 +83,12 @@ pub(crate) struct RunRequest {
     /// The requester's reference for it (another computer's create): how a
     /// create that got no answer finds its task.
     pub client_ref: Option<String>,
+    /// What the caller calls it (`exec.run` `name`): its task's `label`, the
+    /// tab's name, and how `tasks.wait`/`tasks.cancel`/`tasks.read` find it.
+    pub name: Option<String>,
+    /// Text whose appearance in the output ends the wait while the command
+    /// keeps running (`exec.run` `ready`): a server that is up.
+    pub ready: Option<String>,
 }
 
 pub(crate) struct RunHandle {
@@ -57,6 +98,8 @@ pub(crate) struct RunHandle {
     /// What the command printed so far, the last [`TAIL_BYTES`].
     pub stdout_tail: String,
     pub duration_ms: u64,
+    /// The request's `ready` text was seen in the output.
+    pub ready: bool,
 }
 
 /// Open a tab in `request.cwd` on the first reachable session, type the
@@ -81,7 +124,10 @@ async fn launch(
     let (session, backend) = reachable_session(state)
         .await
         .ok_or_else(|| anyhow!(NO_TERMINAL))?;
-    let label: String = request.command.chars().take(LABEL_CHARS).collect();
+    let label: String = match &request.name {
+        Some(name) => name.clone(),
+        None => request.command.chars().take(LABEL_CHARS).collect(),
+    };
     let tab = backend
         .create_tab(&CreateTab {
             workspace_id: None,
@@ -154,7 +200,7 @@ async fn launch(
                 seq: 0,
                 parent: by.parent,
                 origin: by.origin,
-                label: None,
+                label: request.name.clone(),
                 requester_name: by.name,
                 session_title: None,
                 mentions: Vec::new(),
@@ -175,14 +221,18 @@ async fn launch(
             return Err(error);
         }
     };
-    let line = command_line(&request.command, &task.id.0);
     let typed = async {
+        let line = typed_line(&request.command, &task.id.0)?;
         backend
             .send_text(&pane_id, &line, SendTextMode::Paste)
             .await?;
-        backend.send_keys(&pane_id, &["Enter".to_owned()]).await
+        backend.send_keys(&pane_id, &["Enter".to_owned()]).await?;
+        anyhow::Ok(())
     };
     if let Err(error) = typed.await {
+        if let Ok(script) = staged_script(&task.id.0) {
+            let _ = std::fs::remove_file(script);
+        }
         let why = format!("the command could not be typed: {error:#}");
         let failed = TaskChange {
             summary: Some(super::domain::one_line(&why, super::service::SUMMARY_CHARS)),
@@ -190,12 +240,12 @@ async fn launch(
             ..change(TaskState::Failed)
         };
         store.transition(&task.id, failed).await?;
-        return Err(anyhow!(error).context("type the command"));
+        return Err(error.context("type the command"));
     }
     let task = store
         .transition(&task.id, change(TaskState::Working))
         .await?;
-    match poll(state, store, &task, deadline).await {
+    match poll_until(state, store, &task, deadline, request.ready.as_deref()).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             // Dispatch already happened. Losing observation must not lose the
@@ -206,6 +256,7 @@ async fn launch(
                 task,
                 exit_code: None,
                 stdout_tail: String::new(),
+                ready: false,
             })
         }
     }
@@ -324,11 +375,22 @@ pub(crate) async fn poll(
     task: &Task,
     deadline: Instant,
 ) -> anyhow::Result<RunHandle> {
+    poll_until(state, store, task, deadline, None).await
+}
+
+/// [`poll`], returning early once `ready` shows in the output.
+async fn poll_until(
+    state: &AppState,
+    store: &dyn TaskStore,
+    task: &Task,
+    deadline: Instant,
+    ready: Option<&str>,
+) -> anyhow::Result<RunHandle> {
     let current = store
         .get(&task.id)
         .await?
         .ok_or_else(|| anyhow!("task not found"))?;
-    match observe(state, store, &current, deadline).await {
+    match observe(state, store, &current, deadline, ready).await {
         Ok(handle) => Ok(handle),
         Err(error) => {
             // Another observer may have persisted the result and closed the
@@ -357,6 +419,7 @@ fn recorded_result(task: Task) -> RunHandle {
         stdout_tail,
         duration_ms: task.updated_ms.saturating_sub(task.created_ms),
         task,
+        ready: false,
     }
 }
 
@@ -365,6 +428,7 @@ async fn observe(
     store: &dyn TaskStore,
     task: &Task,
     deadline: Instant,
+    ready: Option<&str>,
 ) -> anyhow::Result<RunHandle> {
     let duration_ms = || now_ms().saturating_sub(task.created_ms);
     if task.state.is_terminal() {
@@ -410,19 +474,23 @@ async fn observe(
                     }
                 }
             }
+            let ready = ready.is_some_and(|ready| stdout_tail.contains(ready));
             return Ok(RunHandle {
                 task,
                 exit_code: Some(code),
                 stdout_tail,
                 duration_ms: duration_ms(),
+                ready,
             });
         }
-        if Instant::now() + POLL_INTERVAL > deadline {
+        let up = ready.is_some_and(|ready| stdout_tail.contains(ready));
+        if up || Instant::now() + POLL_INTERVAL > deadline {
             return Ok(RunHandle {
                 task: task.clone(),
                 exit_code: None,
                 stdout_tail,
                 duration_ms: duration_ms(),
+                ready: up,
             });
         }
         tokio::time::sleep(POLL_INTERVAL).await;
@@ -450,7 +518,7 @@ pub(crate) async fn reachable_session(
 ) -> Option<(SessionConfig, Box<dyn TerminalBackend>)> {
     for session in &state.config.sessions {
         let backend = terminal_backend(session);
-        if matches!(backend.probe_reachable().await, Ok(true)) {
+        if backend.metadata().await.is_ok() {
             return Some((session.clone(), backend));
         }
     }
@@ -528,6 +596,8 @@ mod tests {
             command: command.into(),
             timeout,
             client_ref: None,
+            name: None,
+            ready: None,
         }
     }
 
@@ -558,7 +628,7 @@ mod tests {
         command: &str,
         timeout: Duration,
     ) -> (FakeHerdr, SqliteTaskStore, RunHandle) {
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
         let handle = launch(
@@ -571,6 +641,127 @@ mod tests {
         .await
         .unwrap();
         (herdr, store, handle)
+    }
+
+    /// `exec.run` on the embedded herdr-core, on a scratch server: a
+    /// command's output and exit code come back, a failing one keeps its
+    /// terminal and a succeeding one closes it, and a long one stops on
+    /// interrupt.
+    #[cfg(herdr_core_embedded)]
+    #[tokio::test]
+    async fn commands_run_on_a_real_herdr_core_terminal() {
+        use crate::terminal::backend::herdr_core::test_core::TestCore;
+        let core = TestCore::start();
+        let mut state = crate::test_support::test_state("admin", Vec::new());
+        state.config.sessions[0].socket_path = core.socket().to_string_lossy().into_owned();
+        let store = SqliteTaskStore::new(state.db.clone());
+        let backend = crate::terminal_backend(&state.config.sessions[0]);
+        let live = |pane: String| {
+            let backend = &backend;
+            async move {
+                backend
+                    .list_panes()
+                    .await
+                    .unwrap()
+                    .iter()
+                    .any(|p| p.id.as_str() == pane)
+            }
+        };
+        let pane_of = |task: &Task| match &task.binding {
+            TaskBinding::Pane { pane_id, .. } => pane_id.clone(),
+            other => panic!("{other:?}"),
+        };
+
+        let failing = launch(
+            &state,
+            &store,
+            principal(),
+            request("echo real-hc-out; exit 3", Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(failing.exit_code, Some(3), "{}", failing.stdout_tail);
+        assert!(
+            failing.stdout_tail.contains("real-hc-out"),
+            "{}",
+            failing.stdout_tail
+        );
+        assert_eq!(failing.task.state, TaskState::Failed);
+        assert!(
+            live(pane_of(&failing.task)).await,
+            "a failure keeps its terminal"
+        );
+
+        let passing = launch(
+            &state,
+            &store,
+            principal(),
+            request("echo real-hc-ok", Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(passing.exit_code, Some(0), "{}", passing.stdout_tail);
+        assert!(
+            passing.stdout_tail.contains("real-hc-ok"),
+            "{}",
+            passing.stdout_tail
+        );
+        assert_eq!(passing.task.state, TaskState::Done);
+        assert!(
+            !live(pane_of(&passing.task)).await,
+            "a success closes its terminal"
+        );
+
+        // Longer than any terminal's canonical-mode line, which dropped it
+        // unrun when typed into a shell not yet reading (macOS: 1 KiB).
+        let wide = format!(": {}; echo real-hc-wide-ok", "x".repeat(6000));
+        let wide = launch(
+            &state,
+            &store,
+            principal(),
+            request(&wide, Duration::from_secs(30)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(wide.exit_code, Some(0), "{}", wide.stdout_tail);
+        assert!(
+            wide.stdout_tail.contains("real-hc-wide-ok"),
+            "{}",
+            wide.stdout_tail
+        );
+        assert!(
+            !staged_script(&wide.task.id.0).unwrap().exists(),
+            "the staged command is removed"
+        );
+
+        let long = launch(
+            &state,
+            &store,
+            principal(),
+            request("sleep 300", Duration::from_secs(2)),
+            TaskId::new(),
+        )
+        .await
+        .unwrap();
+        assert_eq!(long.exit_code, None);
+        assert_eq!(long.task.state, TaskState::Working);
+        assert_eq!(shell_in_front(&state, &long.task).await, Some(false));
+        interrupt(&state, &long.task).await;
+        // Ctrl-C ends the command and its wrapper, so no exit marker: the
+        // shell back in front is what ends the task.
+        tokio::time::timeout(Duration::from_secs(20), async {
+            while shell_in_front(&state, &long.task).await != Some(true) {
+                tokio::time::sleep(Duration::from_millis(100)).await;
+            }
+        })
+        .await
+        .expect("the interrupted command ends");
+        assert!(settle_unreported(&state, &long.task, Some(true)).await);
+        let ended = store.get(&long.task.id).await.unwrap().unwrap();
+        assert_eq!(ended.state, TaskState::Failed);
     }
 
     #[tokio::test]
@@ -671,7 +862,7 @@ mod tests {
     #[tokio::test]
     async fn a_peer_command_finishes_after_create_returned_without_another_wait() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
         let mut by = principal();
@@ -707,7 +898,7 @@ mod tests {
     #[tokio::test]
     async fn an_observation_failure_after_dispatch_preserves_the_handle_and_recovers() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         herdr.set_panes(new_pane(100));
         herdr.set_process_shells([Some(100), None, None, None, Some(100)]);
         let state = output_state(&herdr);
@@ -771,7 +962,7 @@ mod tests {
     async fn peer_observers_release_ownership_when_the_task_ends_or_disappears() {
         for outcome in ["cancelled", "deleted", "pane gone"] {
             let echo = format!("$ {}\n", command_line("sleep 60", ID));
-            let herdr = FakeHerdr::start(vec![&echo], None);
+            let herdr = FakeHerdr::start(vec![&echo]);
             herdr.set_panes(new_pane(100));
             let state = output_state(&herdr);
             let store = SqliteTaskStore::new(state.db.clone());
@@ -830,7 +1021,7 @@ mod tests {
                 herdr
                     .enters()
                     .iter()
-                    .filter(|call| call["params"]["keys"] == json!(["enter"]))
+                    .filter(|call| call["params"]["keys"] == json!(["Enter"]))
                     .count(),
                 1
             );
@@ -843,7 +1034,7 @@ mod tests {
 
     #[tokio::test]
     async fn pane_authority_is_targeted_and_refuses_unknown_changed_or_missing_proof() {
-        let herdr = FakeHerdr::start(vec![], None);
+        let herdr = FakeHerdr::start(vec![]);
         herdr.set_panes(new_pane(100));
         let backend = terminal_backend(&herdr.session());
         let pane = PaneId::new("w1:p9");
@@ -866,7 +1057,7 @@ mod tests {
     #[tokio::test]
     async fn a_stale_command_poll_returns_the_observers_persisted_result() {
         let screens = screens("echo hi", "hi\n", 0);
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         herdr.set_panes(new_pane(100));
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
@@ -979,7 +1170,7 @@ mod tests {
     #[tokio::test]
     async fn a_pane_now_running_another_shell_is_gone() {
         let echo = format!("$ {}\n", command_line("sleep 60", ID));
-        let herdr = FakeHerdr::start(vec!["$ ", &echo], None);
+        let herdr = FakeHerdr::start(vec!["$ ", &echo]);
         herdr.set_panes(new_pane(100));
         let state = output_state(&herdr);
         let store = SqliteTaskStore::new(state.db.clone());
@@ -1034,7 +1225,7 @@ mod tests {
             (&*exited, Working, Some(true), Done, Some("exit 0\n")),
             ("$ ", Queued, Some(true), Failed, Some(NEVER_DISPATCHED)),
         ] {
-            let herdr = FakeHerdr::start(vec![screen], None);
+            let herdr = FakeHerdr::start(vec![screen]);
             let state = output_state(&herdr);
             let now = now_ms();
             let task = Task {

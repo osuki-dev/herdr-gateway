@@ -17,7 +17,6 @@ pub(super) const RU: &[(&str, &str)] = &[
     // -- push notifications --------------------------------------------------
     ("Agent", "Агент"),
     ("Approval needed", "Требуется разрешение"),
-    ("Needs your input", "Нужен ваш ответ"),
     ("Agent blocked", "Агент ожидает"),
     ("Agent done", "Агент завершил работу"),
     ("{name} is waiting for your approval.", "{name} ожидает вашего разрешения."),
@@ -26,8 +25,6 @@ pub(super) const RU: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Push-уведомления Muqun подключены."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "запрос к push-сервису Expo не выполнен"),
-    ("Herdr did not return the created pane id", "Herdr не вернул id созданной панели"),
-    ("Herdr is unavailable", "Herdr недоступен"),
     ("No terminal pane belongs to the calling process", "Ни одна панель терминала не принадлежит вызывающему процессу"),
     ("Task not found", "Задача не найдена"),
     ("Token expired", "Срок действия токена истёк"),

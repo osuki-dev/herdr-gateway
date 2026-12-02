@@ -46,11 +46,9 @@ impl AcpProvider for FxProvider {
         'a,
         crate::agents::domain::account_limits::AccountLimits,
     > {
-        Box::pin(async move {
-            let value =
-                super::native_cli::read_json(binary, &["usage", "--json"], directory, stop).await?;
-            Ok(super::native_cli::account_limits(&value))
-        })
+        Box::pin(super::native_cli::read_account_limits(
+            binary, directory, stop,
+        ))
     }
     fn safe_error_message(error: &Value) -> Option<&'static str> {
         super::client::safe_error_message(error)

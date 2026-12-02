@@ -88,8 +88,23 @@ pub(super) struct CodexState {
 #[cfg(not(test))]
 async fn ensure_shared_daemon(config: &CodexConfig) -> Result<(), AgentError> {
     let mut command = tokio::process::Command::new(config.resolve_binary()?);
+    command.args(["app-server", "daemon", "start"]);
+    // The daemon is shared with the user's own Codex CLI. Under systemd it
+    // starts in its own scope, outside the gateway unit a restart kills.
+    let placement = crate::platform::scope::Placement::detect();
+    if placement.is_scope() {
+        let unit = crate::platform::scope::launcher_unit(
+            &crate::platform::scope::agent_unit("codex"),
+            &placement,
+        )
+        .await;
+        command = tokio::process::Command::from(crate::platform::scope::detached_unit(
+            command.as_std(),
+            &unit,
+            &placement,
+        ));
+    }
     command
-        .args(["app-server", "daemon", "start"])
         .stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null())
@@ -180,7 +195,7 @@ impl CodexState {
                                 client,
                                 events,
                                 runtime.events_tx.clone(),
-                                runtime.terminal_runtime.get().cloned(),
+                                runtime.observing.get().is_some(),
                                 runtime.native_codex_sessions.get().cloned(),
                             ),
                             AgentOrigin::Adopted,
@@ -541,7 +556,10 @@ async fn start_child_with_tracking(
         failure: Mutex::new(None),
     });
     let finished = exit.clone();
+    let recorded = crate::platform::helpers::Recorded::new(child.id());
     tokio::spawn(async move {
+        // Recorded until this task has stopped and reaped the app-server.
+        let _recorded = recorded;
         let mut observations = tokio::time::interval(Duration::from_millis(25));
         let mut stop_deadline = None;
         let exited = loop {
@@ -749,7 +767,7 @@ pub(crate) mod tests {
                     client,
                     events,
                     runtime.events_tx.clone(),
-                    runtime.terminal_runtime.get().cloned(),
+                    runtime.observing.get().is_some(),
                     runtime.native_codex_sessions.get().cloned(),
                 ),
                 AgentOrigin::Spawned,
@@ -904,36 +922,6 @@ pub(crate) mod tests {
             true,
         )
         .await;
-    }
-
-    #[tokio::test]
-    async fn a_goal_without_a_delivery_runs_natively_once_the_adapter_is_attached() {
-        let mut state = crate::test_support::test_state("synthetic-admin", vec![]);
-        for kind in ["codex", "claude", "opencode"] {
-            state.config.agent_commands.insert(kind.into(), "sh".into());
-        }
-        // No adapter: Codex and Claude Code start in a pane; a session-only
-        // native agent does not, even with a terminal command configured.
-        for kind in ["codex", "claude"] {
-            assert!(
-                crate::tasks::service::runs_in_pane(&state, kind).await,
-                "{kind}"
-            );
-        }
-        assert!(!crate::tasks::service::runs_in_pane(&state, "opencode").await);
-        // With its adapter attached each runs as a native session.
-        for kind in ["codex", "claude", "opencode"] {
-            let adapter = crate::test_support::FakeAgent::new(kind);
-            state.agent_runtime.attach_for_test(adapter.manager()).await;
-            assert!(
-                !crate::tasks::service::runs_in_pane(&state, kind).await,
-                "{kind}"
-            );
-        }
-        // Other native agents never go to a pane.
-        for service in ["deepseek", "t3", "fx", "qoder", "pi"] {
-            assert!(!crate::tasks::service::runs_in_pane(&state, service).await);
-        }
     }
 
     #[cfg(target_os = "linux")]
@@ -1129,45 +1117,6 @@ pub(crate) mod tests {
         assert!(
             !runtime.codex.supervise(&runtime).await,
             "backoff must not launch anything"
-        );
-    }
-
-    #[test]
-    fn codex_feature_claims_do_not_include_file_rollback_or_optional_apis() {
-        let features = features();
-        assert!(features.streaming && features.tool_approvals && features.compaction);
-        assert!(
-            !features.skills,
-            "skills stay off until skills/list actually answers"
-        );
-        assert!(features.attachments && !features.attachments_by_path);
-        assert_eq!(features.extra["nativeImageInput"], true);
-        assert_eq!(features.extra["attachmentInputScope"], "gateway_uploads");
-        assert!(
-            !features.revert
-                && !features.staged_revert
-                && !features.worktrees
-                && !features.modes
-                && !features.background_shells
-        );
-        // Only a Gateway that holds Codex's queue may claim an inbox; older
-        // Apps ignore the flag and keep steering.
-        assert!(features.inbox);
-        assert_eq!(features.extra["sessionPagination"], true);
-        assert_eq!(
-            super::super::AGENT_PREFERENCE,
-            [
-                "codex",
-                "opencode",
-                "deepseek",
-                "t3",
-                "fx",
-                "qoder",
-                "pi",
-                "claude",
-                "antigravity",
-                "cursor"
-            ]
         );
     }
 

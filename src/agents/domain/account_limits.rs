@@ -42,6 +42,8 @@ pub struct Credits {
     pub has_credits: Option<bool>,
     pub unlimited: Option<bool>,
     pub balance: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub currency: Option<String>,
 }
 
 #[derive(Clone, Debug, Serialize)]

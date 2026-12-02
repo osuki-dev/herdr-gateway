@@ -1,7 +1,9 @@
 //! Telling a parent how its delegation ended, so it need not poll.
 //!
 //! `tasks.delegate` records where it was asked from ([`NoticeTarget`]): the
-//! agent service's session, or the pane a terminal agent runs in. When the
+//! agent service's session. (A pane target, recorded for a terminal agent
+//! by gateways that drove them, is given up: nothing is typed into panes.)
+//! When the
 //! child reaches a reported state ([`REPORTED_STATES`]) and that session is
 //! idle -- its turn over -- one plain line goes into it, as a user message
 //! would: `mini finished: <summary>`. A parent still in its turn (inside a
@@ -13,7 +15,6 @@ use std::time::Duration;
 
 use super::domain::{now_ms, NoticeTarget, Task, TaskBinding, TaskState, REPORTED_STATES};
 use super::events::TaskDomainEvent;
-use super::pane_agent::{Front, PaneJob};
 use crate::agents::domain::{AgentDomainEvent, AgentSessionStatus};
 use crate::AppState;
 
@@ -23,11 +24,10 @@ const LOOKBACK: Duration = Duration::from_secs(24 * 60 * 60);
 /// yet never keeps a newer one waiting, and one it never will is resolved
 /// at once.
 const BATCH: usize = 50;
-/// A pass also runs this often: a pane agent going idle sends no event.
+/// A pass also runs this often, so a waiting parent's line stays current.
 const SWEEP: Duration = Duration::from_secs(30);
-/// How long a pane whose agent is not in front (suspended with Ctrl-Z, say)
-/// is tried again before its result is given up: it may come back with `fg`.
-const IN_FRONT_WITHIN: Duration = Duration::from_secs(60 * 60);
+/// How long a failed send is tried again before its result is given up.
+const RETRY_WITHIN: Duration = Duration::from_secs(60 * 60);
 
 /// The longest result a line carries.
 const MAX_RESULT_CHARS: usize = 4000;
@@ -67,62 +67,187 @@ pub(crate) fn spawn(state: AppState) {
 /// One pass: tell every idle parent its child's untold state. How many were told.
 pub(crate) async fn deliver(state: &AppState) -> usize {
     let since = now_ms().saturating_sub(LOOKBACK.as_millis() as u64);
-    let pending = match state.tasks.pending_notices(since, BATCH).await {
+    let pending = match state.tasks.pending_notices_with_barrier(since, BATCH).await {
         Ok(pending) => pending,
         Err(error) => {
             tracing::debug!(%error, "notices: pending lookup failed");
             return 0;
         }
     };
-    let mut told = 0;
-    for (child, target) in pending {
-        let readiness = match parent_ended(state, &child).await {
-            Some(why) => Ready::Never(why),
-            None => ready(state, &child, &target).await,
-        };
-        match readiness {
-            Ready::NotYet => continue,
-            // The record is the Home row and the parent's own summary.
-            Ready::Never(why) => {
-                tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
-                state.tasks.told_task(&child).await;
+    let mut immediate = Vec::new();
+    let mut group_index: std::collections::HashMap<(NoticeTarget, String), usize> =
+        std::collections::HashMap::new();
+    let mut barrier_groups: Vec<(NoticeTarget, String, Vec<Task>)> = Vec::new();
+    for item in pending {
+        // A child waiting for input surfaces right away so it never deadlocks a batch.
+        if item.task.state != TaskState::Waiting {
+            if let Some(group) = item.barrier_group {
+                let key = (item.target.clone(), group.clone());
+                if let Some(&idx) = group_index.get(&key) {
+                    barrier_groups[idx].2.push(item.task);
+                } else {
+                    group_index.insert(key, barrier_groups.len());
+                    barrier_groups.push((item.target, group, vec![item.task]));
+                }
                 continue;
             }
-            Ready::Now => {}
         }
-        let line = message(state, &child).await;
-        match send(state, &child, &target, &line).await {
-            Ok(Sent::Delivered) => {
-                state.tasks.told_task(&child).await;
-                told += 1;
-            }
-            // Not in front right now: tried again on a later pass, for a while.
-            Ok(Sent::Withdrawn(why)) if recent(&child) => {
-                tracing::info!(task = %child.id.0, why, "notices: the parent is told later");
-            }
-            Ok(Sent::Withdrawn(why)) => {
-                tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
-                state.tasks.told_task(&child).await;
-            }
-            // A send that failed is tried again within the same hour, no longer.
-            Err(error) if recent(&child) => {
-                tracing::debug!(task = %child.id.0, %error, "notices: not told yet")
-            }
+        immediate.push((item.task, item.target));
+    }
+
+    let mut told = 0;
+    for (child, target) in immediate {
+        told += deliver_one(state, child, &target).await;
+    }
+    for (target, group, mut children) in barrier_groups {
+        children.sort_by_key(|t| (t.created_ms, t.seq));
+        let all_members = match state
+            .tasks
+            .barrier_group_tasks(&target, &group, since)
+            .await
+        {
+            Ok(members) => members,
             Err(error) => {
-                tracing::info!(task = %child.id.0, %error, "notices: the parent is not told");
-                state.tasks.told_task(&child).await;
+                tracing::debug!(%error, barrier_group = %group, "notices: barrier lookup failed");
+                continue;
             }
+        };
+        if all_members
+            .iter()
+            .any(|member| !REPORTED_STATES.contains(&member.state))
+        {
+            // At least one sibling in this barrier group is still running; hold
+            // until the whole batch settles so the parent wakes only once.
+            continue;
         }
+        told += deliver_barrier_group(state, &target, &group, all_members.len(), children).await;
     }
     told
 }
 
-/// How a send ended.
-enum Sent {
-    Delivered,
-    /// The pane's foreground stopped being its agent before Enter: the
-    /// pasted line was cleared, never submitted.
-    Withdrawn(&'static str),
+async fn deliver_one(state: &AppState, child: Task, target: &NoticeTarget) -> usize {
+    let readiness = match parent_ended(state, &child).await {
+        Some(why) => Ready::Never(why),
+        None => ready(state, target).await,
+    };
+    match readiness {
+        Ready::NotYet => return 0,
+        // The record is the Home row and the parent's own summary.
+        Ready::Never(why) => {
+            tracing::info!(task = %child.id.0, why, "notices: the parent is not told");
+            state.tasks.told_task(&child).await;
+            return 0;
+        }
+        Ready::Now => {}
+    }
+    let line = message(state, &child).await;
+    match send(state, target, &line).await {
+        Ok(()) => {
+            state.tasks.told_task(&child).await;
+            1
+        }
+        // A send that failed is tried again within the same hour, no longer.
+        Err(error) if recent(&child) => {
+            tracing::debug!(task = %child.id.0, %error, "notices: not told yet");
+            0
+        }
+        Err(error) => {
+            tracing::info!(task = %child.id.0, %error, "notices: the parent is not told");
+            state.tasks.told_task(&child).await;
+            0
+        }
+    }
+}
+
+async fn deliver_barrier_group(
+    state: &AppState,
+    target: &NoticeTarget,
+    group: &str,
+    total_members: usize,
+    children: Vec<Task>,
+) -> usize {
+    if children.is_empty() {
+        return 0;
+    }
+    let mut active_children = Vec::with_capacity(children.len());
+    for child in children {
+        if let Some(why) = parent_ended(state, &child).await {
+            tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
+            state.tasks.told_task(&child).await;
+        } else {
+            active_children.push(child);
+        }
+    }
+    if active_children.is_empty() {
+        return 0;
+    }
+    match ready(state, target).await {
+        Ready::NotYet => return 0,
+        Ready::Never(why) => {
+            for child in &active_children {
+                tracing::info!(task = %child.id.0, barrier_group = %group, why, "notices: the parent is not told");
+                state.tasks.told_task(child).await;
+            }
+            return 0;
+        }
+        Ready::Now => {}
+    }
+    let line = if active_children.len() == 1 {
+        message(state, &active_children[0]).await
+    } else {
+        batch_message(
+            state,
+            group,
+            total_members.max(active_children.len()),
+            &active_children,
+        )
+        .await
+    };
+    let any_recent = active_children.iter().any(recent);
+    match send(state, target, &line).await {
+        Ok(()) => {
+            let count = active_children.len();
+            for child in &active_children {
+                state.tasks.told_task(child).await;
+            }
+            count
+        }
+        Err(error) if any_recent => {
+            tracing::debug!(barrier_group = %group, %error, "notices: batch not told yet");
+            0
+        }
+        Err(error) => {
+            for child in &active_children {
+                tracing::info!(task = %child.id.0, barrier_group = %group, %error, "notices: the parent is not told");
+                state.tasks.told_task(child).await;
+            }
+            0
+        }
+    }
+}
+
+/// Consolidated single-line parent wakeup for a settled parallel `barrier_group`.
+pub(crate) async fn batch_message(
+    state: &AppState,
+    group: &str,
+    total_members: usize,
+    children: &[Task],
+) -> String {
+    let label = one_plain_line(group, 80);
+    let label = label.trim_start_matches(['/', '!', ':', ' ']);
+    let header = format!(
+        "Parallel batch \"{label}\" settled ({}/{}): ",
+        children.len(),
+        total_members
+    );
+    let per_item_budget =
+        (MAX_RESULT_CHARS.saturating_sub(header.len()) / children.len().max(1)).clamp(120, 1200);
+    let mut parts = Vec::with_capacity(children.len());
+    for (idx, child) in children.iter().enumerate() {
+        let entry = one_plain_line(&message(state, child).await, per_item_budget);
+        parts.push(format!("[{}] {}", idx + 1, entry));
+    }
+    one_plain_line(&format!("{header}{}", parts.join(" | ")), MAX_RESULT_CHARS)
 }
 
 /// Why a child's parent task will never take its result: it ended (the
@@ -141,20 +266,16 @@ enum Ready {
     Now,
     /// Its turn is not over yet.
     NotYet,
-    /// It never will be: a pane whose agent is gone (typing there would
-    /// reach a shell).
+    /// It never will be: the session is gone, or the target is a pane.
     Never(&'static str),
 }
 
-/// A session not running a turn; a pane whose own delegation's follower saw
-/// its agent stop, with that agent still alive in it.
-/// Whether `child`'s untold move is recent enough to wait for its pane's
-/// agent to come back to the front.
+/// Whether `child`'s untold move is recent enough to try a failed send again.
 fn recent(child: &Task) -> bool {
-    now_ms().saturating_sub(child.updated_ms) < IN_FRONT_WITHIN.as_millis() as u64
+    now_ms().saturating_sub(child.updated_ms) < RETRY_WITHIN.as_millis() as u64
 }
 
-async fn ready(state: &AppState, child: &Task, target: &NoticeTarget) -> Ready {
+async fn ready(state: &AppState, target: &NoticeTarget) -> Ready {
     match target {
         NoticeTarget::Session { agent_id, asid } => {
             if state.tasks.is_busy(asid) {
@@ -178,218 +299,31 @@ async fn ready(state: &AppState, child: &Task, target: &NoticeTarget) -> Ready {
                 _ => Ready::NotYet,
             }
         }
-        NoticeTarget::Pane {
-            session_id,
-            pane_id,
-        } => {
-            let Some(parent) = child.parent.as_ref() else {
-                return Ready::Never("no delegation runs in that pane");
-            };
-            let Some((pane_state, job)) = state.tasks.pane_task(parent, session_id, pane_id).await
-            else {
-                return Ready::Never("no delegation runs in that pane");
-            };
-            match pane_state {
-                TaskState::IdleUnconfirmed | TaskState::Done => {}
-                TaskState::Cancelled | TaskState::Failed => {
-                    return Ready::Never("the pane's delegation has ended")
-                }
-                _ => return Ready::NotYet,
-            }
-            let Some(job) = job else {
-                return Ready::Never("no launched agent job is recorded for that pane");
-            };
-            if terminal_session(state, session_id).is_none() {
-                return Ready::Never("the terminal session is gone");
-            }
-            match super::pane_agent::job_in_front(&job).await {
-                Front::Agent => Ready::Now,
-                Front::Gone => Ready::Never("the launched agent job is gone"),
-                Front::Other if recent(child) => Ready::NotYet,
-                Front::Other => {
-                    Ready::Never("the launched agent job has not been in front for an hour")
-                }
-            }
-        }
+        // Recorded for a terminal agent by an older gateway: nothing is
+        // typed into a pane any more.
+        NoticeTarget::Pane { .. } => Ready::Never("pane agents are no longer supported"),
     }
 }
 
-fn terminal_session<'a>(
-    state: &'a AppState,
-    session_id: &str,
-) -> Option<&'a crate::platform::config::SessionConfig> {
-    state
-        .config
-        .sessions
-        .iter()
-        .find(|session| session.id == session_id)
-}
-
-async fn send(
-    state: &AppState,
-    child: &Task,
-    target: &NoticeTarget,
-    line: &str,
-) -> anyhow::Result<Sent> {
-    match target {
-        NoticeTarget::Session { agent_id, asid } => {
-            let manager = state
-                .agent_runtime
-                .manager_for_agent(agent_id)
-                .await
-                .ok_or_else(|| anyhow::anyhow!("{agent_id} is not attached"))?;
-            manager
-                .prompts()
-                .send_prompt(
-                    &crate::agents::domain::AgentSessionId(asid.clone()),
-                    line,
-                    &[],
-                    None,
-                )
-                .await?;
-        }
-        NoticeTarget::Pane {
-            session_id,
-            pane_id,
-        } => {
-            let session = terminal_session(state, session_id)
-                .ok_or_else(|| anyhow::anyhow!("no terminal session {session_id}"))?;
-            let parent = child
-                .parent
-                .as_ref()
-                .ok_or_else(|| anyhow::anyhow!("no parent delegation"))?;
-            let job = state
-                .tasks
-                .pane_task(parent, session_id, pane_id)
-                .await
-                .and_then(|(_, job)| job)
-                .ok_or_else(|| anyhow::anyhow!("no launched agent job in that pane"))?;
-            return send_to_pane(session, pane_id, job, &without_file_mentions(line)).await;
-        }
-    }
-    Ok(Sent::Delivered)
-}
-
-/// Type `line` into the `kind` agent in `pane_id` ([`type_line`]).
-async fn send_to_pane(
-    session: &crate::platform::config::SessionConfig,
-    pane_id: &str,
-    job: PaneJob,
-    line: &str,
-) -> anyhow::Result<Sent> {
-    let typist = PaneTypist {
-        session,
-        pane: crate::terminal::backend::PaneId::new(pane_id),
-        job,
-        line,
+async fn send(state: &AppState, target: &NoticeTarget, line: &str) -> anyhow::Result<()> {
+    let NoticeTarget::Session { agent_id, asid } = target else {
+        anyhow::bail!("pane agents are no longer supported");
     };
-    type_line(&typist).await
-}
-
-/// What [`type_line`] does to a pane, one step at a time.
-trait Typist {
-    /// Whether the agent holds the terminal now.
-    fn in_front(&self) -> BoxFuture<'_, bool>;
-    /// The agent's own prompt call: a bracketed paste on tmux.
-    fn paste(&self) -> BoxFuture<'_, anyhow::Result<()>>;
-    /// Whether an Enter must follow the paste (Herdr's `agent.prompt`
-    /// submits by itself).
-    fn needs_enter(&self) -> BoxFuture<'_, bool>;
-    fn enter(&self) -> BoxFuture<'_, anyhow::Result<()>>;
-    /// Ctrl-U: the pasted line off the input again.
-    fn clear(&self) -> BoxFuture<'_, ()>;
-    /// Whether the line still sits in the agent's input box.
-    fn still_typed(&self) -> BoxFuture<'_, bool>;
-}
-
-type BoxFuture<'a, T> = std::pin::Pin<Box<dyn std::future::Future<Output = T> + Send + 'a>>;
-
-/// Paste the line once the agent holds the terminal, and look again before
-/// each Enter: once something else has it, the pasted line is cleared and
-/// Enter is never pressed.
-async fn type_line(typist: &impl Typist) -> anyhow::Result<Sent> {
-    const NOT_IN_FRONT: &str = "the pane's agent is not in its foreground";
-    if !typist.in_front().await {
-        return Ok(Sent::Withdrawn(NOT_IN_FRONT));
-    }
-    typist.paste().await?;
-    if !typist.needs_enter().await {
-        return Ok(Sent::Delivered);
-    }
-    for _ in 0..2 {
-        if !typist.in_front().await {
-            typist.clear().await;
-            return Ok(Sent::Withdrawn(NOT_IN_FRONT));
-        }
-        typist.enter().await?;
-        if !typist.still_typed().await {
-            break;
-        }
-    }
-    Ok(Sent::Delivered)
-}
-
-struct PaneTypist<'a> {
-    session: &'a crate::platform::config::SessionConfig,
-    pane: crate::terminal::backend::PaneId,
-    job: PaneJob,
-    line: &'a str,
-}
-
-impl Typist for PaneTypist<'_> {
-    fn in_front(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async move { super::pane_agent::job_in_front(&self.job).await == Front::Agent })
-    }
-    fn paste(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            crate::agents::session_routes::submit_agent_prompt(
-                self.session,
-                self.pane.as_str(),
-                self.line,
-            )
-            .await
-            .map(|_| ())
-            .map_err(|error| anyhow::anyhow!(error.message()))
-        })
-    }
-    fn needs_enter(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            let needs = crate::terminal_backend(self.session)
-                .needs_submit_keypress()
-                .await
-                .unwrap_or(true);
-            // Let the paste settle before the first look and Enter.
-            tokio::time::sleep(Duration::from_millis(500)).await;
-            needs
-        })
-    }
-    fn enter(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-        Box::pin(async move {
-            crate::terminal_backend(self.session)
-                .send_keys(&self.pane, &["Enter".to_owned()])
-                .await?;
-            Ok(())
-        })
-    }
-    fn clear(&self) -> BoxFuture<'_, ()> {
-        Box::pin(async move {
-            let _ = crate::terminal_backend(self.session)
-                .send_keys(&self.pane, &["ctrl+u".to_owned()])
-                .await;
-        })
-    }
-    fn still_typed(&self) -> BoxFuture<'_, bool> {
-        Box::pin(async move {
-            tokio::time::sleep(Duration::from_millis(700)).await;
-            let typed = crate::read_pane_visible_text(self.session, self.pane.as_str())
-                .await
-                .is_ok_and(|screen| super::pane_agent::goal_pending(&screen, self.line));
-            if typed {
-                tokio::time::sleep(Duration::from_millis(500)).await;
-            }
-            typed
-        })
-    }
+    let manager = state
+        .agent_runtime
+        .manager_for_agent(agent_id)
+        .await
+        .ok_or_else(|| anyhow::anyhow!("{agent_id} is not attached"))?;
+    manager
+        .prompts()
+        .send_prompt(
+            &crate::agents::domain::AgentSessionId(asid.clone()),
+            line,
+            &[],
+            None,
+        )
+        .await?;
+    Ok(())
 }
 
 /// `text` as one line of plain prose: escape sequences (CSI, OSC and other
@@ -433,20 +367,6 @@ pub(crate) fn one_plain_line(text: &str, max: usize) -> String {
         .collect()
 }
 
-/// `line` for an agent's typed input box: any word that starts with `@`
-/// could attach a file there (`@Makefile` as much as `@src/main.rs`), so its
-/// `@` becomes `＠`. An `@` inside a word (an email) is left alone, and the
-/// session API path never gets this: it attaches nothing.
-fn without_file_mentions(line: &str) -> String {
-    line.split(' ')
-        .map(|word| match word.strip_prefix('@') {
-            Some(rest) => format!("＠{rest}"),
-            _ => word.to_owned(),
-        })
-        .collect::<Vec<_>>()
-        .join(" ")
-}
-
 /// The line a parent is told: who, how it ended, and what it said.
 pub(crate) async fn message(state: &AppState, child: &Task) -> String {
     let who = match &child.binding {
@@ -454,7 +374,7 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         _ => format!(
             "The task \"{}\"",
             one_plain_line(
-                &super::pane_agent::title(
+                &super::marker::title(
                     child.label.as_deref(),
                     child.session_title.as_deref(),
                     &child.goal
@@ -476,10 +396,10 @@ pub(crate) async fn message(state: &AppState, child: &Task) -> String {
         }
         _ => None,
     };
-    let result = one_plain_line(
+    let (redacted_raw, _) = crate::mcp::reducer::redact_secrets(
         &answer.or_else(|| child.summary.clone()).unwrap_or_default(),
-        MAX_RESULT_CHARS,
     );
+    let result = one_plain_line(&redacted_raw, MAX_RESULT_CHARS);
     let (how, fallback) = match child.state {
         TaskState::Done => ("finished", "it is done."),
         TaskState::Waiting => ("needs an answer", "it is waiting for you."),
@@ -850,61 +770,97 @@ mod tests {
         }
     }
 
-    /// The agent left the front between the paste and Enter: the pasted line
-    /// is cleared and Enter is never pressed.
     #[tokio::test]
-    async fn a_line_pasted_before_the_agent_left_is_cleared_not_submitted() {
-        use std::sync::Mutex;
-        struct Scripted {
-            in_front: Mutex<Vec<bool>>,
-            steps: Mutex<Vec<&'static str>>,
+    async fn barrier_group_holds_until_all_siblings_settle_then_wakes_parent_once() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+
+        let first = app
+            .tasks
+            .insert_for_test(&child(TaskState::Done, Some("lint passed")))
+            .await;
+        let second = app
+            .tasks
+            .insert_for_test(&child(TaskState::Working, None))
+            .await;
+        app.tasks
+            .notify_with_barrier(&first, &parent, Some("verify-batch"))
+            .await;
+        app.tasks
+            .notify_with_barrier(&second, &parent, Some("verify-batch"))
+            .await;
+
+        // First task finished, second still working: parent must NOT be woken yet.
+        assert_eq!(deliver(&app).await, 0);
+        assert!(prompts.lock().unwrap().is_empty());
+
+        // Second task settles: parent wakes ONCE with both summaries consolidated.
+        app.tasks
+            .complete(
+                &second,
+                "tests passed",
+                crate::tasks::service::Outcome::Done,
+            )
+            .await
+            .unwrap();
+        assert_eq!(deliver(&app).await, 2);
+        {
+            let sent = prompts.lock().unwrap();
+            assert_eq!(
+                sent.len(),
+                1,
+                "expected single consolidated wakeup: {sent:?}"
+            );
+            let line = &sent[0];
+            assert!(
+                line.contains("Parallel batch \"verify-batch\" settled (2/2):"),
+                "{line}"
+            );
+            assert!(line.contains("lint passed"), "{line}");
+            assert!(line.contains("tests passed"), "{line}");
         }
-        impl Typist for Scripted {
-            fn in_front(&self) -> BoxFuture<'_, bool> {
-                let next = self.in_front.lock().unwrap().remove(0);
-                Box::pin(async move { next })
-            }
-            fn paste(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-                self.steps.lock().unwrap().push("paste");
-                Box::pin(async { Ok(()) })
-            }
-            fn needs_enter(&self) -> BoxFuture<'_, bool> {
-                Box::pin(async { true })
-            }
-            fn enter(&self) -> BoxFuture<'_, anyhow::Result<()>> {
-                self.steps.lock().unwrap().push("enter");
-                Box::pin(async { Ok(()) })
-            }
-            fn clear(&self) -> BoxFuture<'_, ()> {
-                self.steps.lock().unwrap().push("ctrl-u");
-                Box::pin(async {})
-            }
-            fn still_typed(&self) -> BoxFuture<'_, bool> {
-                Box::pin(async { false })
-            }
-        }
-        for (in_front, steps, delivered) in [
-            (vec![true, true], vec!["paste", "enter"], true),
-            (vec![true, false], vec!["paste", "ctrl-u"], false),
-            (vec![false], vec![], false),
-        ] {
-            let typist = Scripted {
-                in_front: Mutex::new(in_front),
-                steps: Mutex::new(Vec::new()),
-            };
-            let sent = type_line(&typist).await.unwrap();
-            assert_eq!(matches!(sent, Sent::Delivered), delivered);
-            assert_eq!(*typist.steps.lock().unwrap(), steps);
-        }
+
+        // Subsequent passes do not re-notify.
+        assert_eq!(deliver(&app).await, 0);
+        assert!(app.tasks.pending_notices(0, 10).await.unwrap().is_empty());
     }
 
-    #[test]
-    fn a_word_initial_at_is_defused_for_a_typed_pane() {
-        assert_eq!(
-            without_file_mentions(
-                "mini finished: see @src/main.rs and @.env, ask @alice or bob@x.org"
-            ),
-            "mini finished: see ＠src/main.rs and ＠.env, ask ＠alice or bob@x.org"
-        );
+    #[tokio::test]
+    async fn barrier_group_surfaces_waiting_child_immediately() {
+        let app = test_state("admin", vec![test_device("d1", "token")]);
+        let agent = FakeAgent::new("opencode").with_sessions(&[("ses_parent", 1)]);
+        let prompts = agent.prompts.clone();
+        app.agent_runtime.attach_for_test(agent.manager()).await;
+        let parent = NoticeTarget::Session {
+            agent_id: "opencode".into(),
+            asid: "ses_parent".into(),
+        };
+
+        let blocked = app
+            .tasks
+            .insert_for_test(&child(TaskState::Waiting, Some("need API key")))
+            .await;
+        let running = app
+            .tasks
+            .insert_for_test(&child(TaskState::Working, None))
+            .await;
+        app.tasks
+            .notify_with_barrier(&blocked, &parent, Some("deploy-batch"))
+            .await;
+        app.tasks
+            .notify_with_barrier(&running, &parent, Some("deploy-batch"))
+            .await;
+
+        // Waiting child surfaces right away so the batch never deadlocks on user input.
+        assert_eq!(deliver(&app).await, 1);
+        let sent = prompts.lock().unwrap();
+        assert_eq!(sent.len(), 1);
+        assert!(sent[0].contains("need API key"), "{sent:?}");
     }
 }

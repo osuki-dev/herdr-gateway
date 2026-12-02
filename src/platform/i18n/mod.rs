@@ -344,7 +344,7 @@ pub fn t_slots(locale: Locale, source: &str, slots: &[(&str, &str)]) -> String {
 //    `allow_always`, `deny`, `visible`, `recent`, `recent-unwrapped`,
 //    `detection`, every field name, and the route `GET /api/agents/catalog` are
 //    values a client sends back to us. Only the sentence around them moves.
-//  * **Product names stay in Latin script.** Herdr, Gateway and Expo are names,
+//  * **Product names stay in Latin script.** Gateway and Expo are names,
 //    not words. Muqun is the exception in ZH_TW, ZH_CN and JA: the app is
 //    called 牧群 there, matching the localisation already published on
 //    osuki.dev, so those three tables spell it that way instead of leaving it

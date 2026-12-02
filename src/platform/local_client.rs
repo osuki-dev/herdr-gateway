@@ -48,6 +48,50 @@ pub(crate) fn mint(port: u16) -> anyhow::Result<crate::mcp::FileRecord> {
     Ok(crate::mcp::FileRecord::keep(file))
 }
 
+/// The loopback address the gateway process `pid` published in the state
+/// directory (0600, so only this user's processes can have written it), or
+/// `None` when the record is absent, is another process's, or is not loopback.
+/// Tying it to the pid that holds `gateway.lock` is what keeps a stale record
+/// of a dead gateway from pointing a credential at whoever took its port.
+pub(crate) fn published_endpoint(state: &std::path::Path, pid: u32) -> Option<SocketAddr> {
+    let record: serde_json::Value =
+        serde_json::from_str(&std::fs::read_to_string(file_in(state)).ok()?).ok()?;
+    if record["pid"].as_u64() != Some(u64::from(pid)) {
+        return None;
+    }
+    let address: SocketAddr = record["url"]
+        .as_str()?
+        .strip_prefix("http://")?
+        .parse()
+        .ok()?;
+    address.ip().is_loopback().then_some(address)
+}
+
+/// Whether the running gateway (`pid`, when given, must be the one holding
+/// the state lock) is serving HTTP on the address it published. Asked with no
+/// credential at all: any HTTP status line is the answer, so nothing secret
+/// is sent and nothing is learned beyond "something serves there".
+pub(crate) fn is_serving(state: &std::path::Path, pid: u32) -> bool {
+    use std::io::{Read as _, Write as _};
+    let Some(address) = published_endpoint(state, pid) else {
+        return false;
+    };
+    let Ok(mut stream) =
+        std::net::TcpStream::connect_timeout(&address, std::time::Duration::from_millis(250))
+    else {
+        return false;
+    };
+    let io = Some(std::time::Duration::from_millis(500));
+    let _ = stream.set_read_timeout(io);
+    let _ = stream.set_write_timeout(io);
+    let request =
+        format!("GET /api/pair/pending HTTP/1.1\r\nHost: {address}\r\nConnection: close\r\n\r\n");
+    let mut head = [0_u8; 12];
+    stream.write_all(request.as_bytes()).is_ok()
+        && stream.read_exact(&mut head).is_ok()
+        && head.starts_with(b"HTTP/1.1 ")
+}
+
 fn set_token(token: Option<String>) {
     if let Ok(mut slot) = TOKEN.write() {
         *slot = token;

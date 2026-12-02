@@ -3,16 +3,30 @@
 ## Purpose
 
 This repository implements Muqun's local terminal gateway. It exposes one
-authenticated HTTP/SSE contract over one or more terminal backends. The
-repository, package, and binary are `muqun-gateway`. Distribution and lifecycle
-are standalone; Herdr remains a backend, not the host of a Gateway plugin.
-The retired `herdr.gateway` identifier remains only for migration compatibility.
+authenticated HTTP/SSE contract over the terminals of its built-in herdr-core
+and the agent sessions of the agent adapters. The repository, package, and
+binary are `muqun-gateway`. Distribution and lifecycle are standalone. The tmux
+and external Herdr backends are removed; the retired `herdr.gateway`
+identifier remains only for migration compatibility.
 
 ## Shape of the codebase
 
-- `src/main.rs`: composition root only -- module declarations, the legacy
-  crate-root re-exports, `AppState`, and `fn main`. Domain code lives in the
-  module tree below.
+- `src/lib.rs`: the `muqun_gateway` library and composition root -- module
+  declarations, the legacy crate-root re-exports, `AppState`, and `run_main`.
+  `src/main.rs` is a thin binary that calls `muqun_gateway::run_main`. Domain
+  code lives in the module tree below. The root `Cargo.toml` is also a
+  (single-member) workspace. The only public surface is `agents`
+  (`AgentRuntime`, the adapter config types, `domain`, `use_cases`, `manager`,
+  `ports`, `compose`), `platform::discovery`, `platform::i18n` and
+  `set_directories`; everything else is `pub(crate)`, so a host crate can embed
+  the agents plane without the HTTP server.
+- `src/agents/compose.rs`: the one place that builds the `AgentRuntime` from
+  settings (`RuntimeSettings`, `build_runtime`) and opens/attaches the shared
+  store (`open_store`, `attach_store`); the server, the `agent` command and an
+  embedding host all go through it.
+- `set_directories` (`platform/store.rs`): pins the config and state
+  directories once per process, ahead of `MUQUN_GATEWAY_*_DIR` and the
+  platform defaults, for hosts that own where their files live.
 - `src/cli/`: CLI arguments, subcommands, and dispatch.
 - `src/test_support.rs`: shared test fixtures and fakes, compiled only for
   test builds.
@@ -29,7 +43,10 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
     and capability differences. Their drivers own session children and domain
     events; other service event streams are folded under `manager/`
     (`deepseek.rs`, `t3.rs`, `codex.rs`, `pi.rs`). See `docs/fx-protocol.md` and
-    `docs/qoder-protocol.md` for their separate upstream contracts.
+    `docs/qoder-protocol.md` for their separate upstream contracts. Copilot
+    (`adapters/copilot/`) also uses this private ACP driver, behind an opt-in
+    `copilot` config block; see `docs/copilot-protocol.md` for discovery, existing
+    authentication, advertised modes and permission boundaries.
   - `manager.rs`, `runtime.rs`, `use_cases/`: agent supervision and the
     session/prompt/interaction services. `runtime/t3.rs` holds T3's config
     block, its pairing-token-to-bearer credential (persisted by
@@ -45,30 +62,53 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
     Service agents default on for Codex and OpenCode. `runtime/fx.rs` and
     `runtime/qoder.rs` default to discovering installed CLIs without starting
     ACP; explicit session operations create private children. Both retain
-    independent configuration and shutdown ownership. The master
-    `agent_runtime.enabled` switch is independent of terminal-agent dispatch.
+    independent configuration and shutdown ownership.
   - `routes.rs`: the OpenCode-style agent-session API (global and legacy paths).
     The session-to-agent routes `manager_for_session` records (which adapter
     to ask for a session) are kept in the shared store's
     `agent_session_routes` namespace across restarts, the newest 4,096; a
     route is a hint of whom to ask, never an authorisation.
-  - `session_routes.rs`: terminal-multiplexer agent orchestration -- task
-    dispatch, agent spawn, prompt delivery, approvals, and agent event history.
-  - `tasks.rs`, `agent_events.rs`, `approvals.rs`: task step logs, the agent
-    status transition ring, and approval classification.
+  - `session_routes.rs`: agent routes on terminal sessions -- a pane's drawn
+    approval menu, read and answered on demand -- and the `501
+    feature_unsupported` refusals of the removed pane-agent routes (spawn,
+    session tasks, agent get/focus/send/skill). The agent catalog, the
+    `/agents` list, the snapshot's `agents` and the legacy `agent-events`
+    digest answer empty (the `agent_events` capability is no longer declared).
+    No pane is watched for status or menus, so terminals raise no pushes.
+  - `tasks.rs`, `approvals.rs`: task step logs and approval classification.
+  - `child_usage.rs`: per parent session, the last known usage of each
+    subagent child an adapter counted in the parent's token total (store
+    namespace `child_usage`; 256 children per parent, 65,536 rows overall,
+    least recently changed dropped first). A readable child replaces its row;
+    one that is gone (a deleted OpenCode child, a missing Codex rollout, an
+    unlisted DeepSeek subagent) contributes its retained row, so a total does
+    not shrink. Rows are dropped when the parent session is deleted. DeepSeek
+    children are `session/list` items with `origin: "subagent"` and
+    `parentSessionId` (forks carry no `origin` and are not counted).
 - `src/terminal/`: terminal control plane.
   - `backend/model.rs`: backend-neutral entities, commands, errors, and the
     `TerminalBackend` port. The port is the test surface for synchronous terminal
-    use cases, including topology, terminal I/O, agents, and optional worktrees.
-  - `backend/herdr.rs`: Herdr protocol-17 socket adapter and subscription.
-  - `backend/tmux.rs`: argv-only tmux adapter and polling event source.
-  - `backend/registry.rs`: static adapter registry for construction,
-    availability checks, endpoint rendering, and setup defaults.
-  - `backend/compat.rs`: maps neutral models into the legacy Herdr-shaped API.
+    use cases (topology and terminal I/O); `test_support::FakeHerdr` is an
+    in-process implementation tests register by socket path. `BackendKind` has
+    one variant, `herdr-core`; it stays as the config and wire spelling.
+  - `backend/herdr_core/`: the built-in herdr-core backend, terminals only
+    (`mod.rs`), the gateway-owned server (`server.rs`: embedded executable,
+    private socket, start, generation check, upgrade), the framed attach with
+    its reader task (`attach.rs`, `wire.rs`). Desktop never talks to it: its
+    terminals use `/api/pty/ws` and `/api/pty/terminals*`. See "herdr-core"
+    below.
+  - `kept.rs`: kept terminals -- owner labels, the per-device cap, the
+    revoked-device sweep, the herdr-core supervisor, and
+    `GET`/`POST /api/pty/terminals`. `pty_ws.rs`: `/api/pty/ws`.
+  - `backend/compat.rs`: maps neutral models into the legacy Herdr-shaped API
+    older Apps read.
   - `routes.rs`: session/workspace/tab/pane HTTP routes, pane views
-    (output/parts/files/context/git), and the terminal SSE hub.
+    (output/parts/files/context/git), the terminal SSE hub, the pane listing
+    the scrollback store is fed from (every 1.5 s), and the native-session
+    pushes.
   - `factory.rs`: the one call site that turns a session config into a live
-    backend, including tmux wire-id translation.
+    herdr-core backend; on a build without herdr-core every terminal call
+    answers `501 terminals_unavailable`.
   - `scrollback.rs`: bounded scrollback retention and the application policy
     for observing frames and serving row-bounded reads. Callers do not assemble
     cache keys or compare output byte lengths.
@@ -90,10 +130,9 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
     SQLite migrates old prefixes and recovers verified checkpoints before fresh
     writes can overwrite them; storage stats count shapes, not segments.
     App negotiation and its 2,000-row history window fix remain deferred.
-  - `login_env.rs`: the `PATH` and `LC_CTYPE` a backend actually needs,
-    recovered from a login shell. An init system starts the gateway with neither,
-    and the tmux adapter cannot spawn tmux without the first or parse its output
-    without the second. Read at startup and written into the unit file.
+  - `login_env.rs`: the `PATH` and `LC_CTYPE` recovered from a login shell,
+    which an init system starts the gateway without. Written into the unit
+    file.
 - `src/connectivity/`: pairing identity, transports, and push.
   - `authority.rs`: pure pairing-code and credential authority; owns hashed
     device records (with their `DeviceKind`: `app`, or `gateway` for another of
@@ -118,14 +157,23 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   tasks nobody waits on and the follower that settles delegations from agent
   events as they arrive (`driver.rs`), change events for `/api/ws`, and
   `/api/tasks*` (including `POST /api/tasks`, a device opening a delegation).
-  A delegation to a terminal agent (`codex`, `claude`, ...) is started through
-  the spawn route's own `launch_agent` and bound to its pane
-  (`binding.kind == "pane"` with `agent_id`); `pane_agent.rs` maps that pane
-  agent's backend state onto the task. A delegation of either kind is `done`
-  only on an explicit signal -- the agent's `tasks.complete` MCP call, the
-  `MUQUN_TASK_DONE` marker (`pane_agent::marker`, read off the pane or
-  the session's last message by `service::turn_end`), or the device's
-  `POST /api/tasks/{id}/complete`; a stop without one is `idle_unconfirmed`.
+  Delegations go to agent sessions only (ACP and the native adapters): a
+  `delivery: "pane"`, or a terminal-only agent kind no session adapter
+  serves (one of `agents::tasks::AGENT_KINDS` or the owner's
+  `agent_commands`), is refused with `feature_unsupported` before anything is
+  recorded. An open pane delegation stored by an older gateway fails on the
+  next reconcile pass (`driver::PANE_AGENTS_REMOVED`); its agent is left
+  alone in its terminal. A delegation is `done` only on an explicit signal --
+  the agent's `tasks.complete` MCP call, the `MUQUN_TASK_DONE` marker in the
+  session's last message (`marker.rs`, read by `service::turn_end`), or the
+  device's `POST /api/tasks/{id}/complete`; a stop without one is
+  `idle_unconfirmed`. Command tasks (`exec.run`) still run in a terminal tab
+  (`run_command.rs`, `TaskBinding::Pane`); a named one (`name`, the task's
+  `label`, unique among the caller's running commands) is how agents keep a
+  server or watcher running across gateway restarts, with `ready` ending the
+  start's wait early and `tasks.wait`/`tasks.cancel`/`tasks.read(what:
+  "commands")` finding it by name (`TaskService::named_commands`). The
+  server instructions and the `fleet-and-exec` skill tell agents so.
   The goal goes to the agent alone: how to finish is the MCP server's
   `instructions` and the `tasks.complete` description, never conversation
   text. `transcript.rs` cuts the consumed marker (and the instruction older
@@ -133,7 +181,7 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   An agent that needs the user says it is blocked (`tasks.complete` with
   `outcome: blocked`, or `MUQUN_TASK_BLOCKED`): the task is `waiting`, and
   stays so through idles until the agent works on a later turn or finishes
-  (`TaskService::blocked_at`/`settle`, `pane_agent::judge`).
+  (`TaskService::blocked_at`/`settle`).
   An open task's `progress` line (what it is doing now) and the agent
   session names behind an open task's `TaskView.title` live in
   `TaskService` memory only, fed by agent events and pane polls; progress is
@@ -164,6 +212,10 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   routes except `complete`, `subscribe_tasks`, `GET /api/fleet/self`,
   its own `DELETE /api/pairings/{id}`); `require_device` refuses it with
   `peer_forbidden`. `fleet.accept_delegations` is the accept switch.
+  A linked computer's agent goal runs only on an agent with
+  `AgentPort::scoped_session_credentials` (the ACP drivers), in a session
+  with a task-session credential (`mcp/session_tokens.rs`); other agents
+  refuse it with `delegation_scope_unsupported`.
   `exec.run(machine)` uses `POST /api/tasks` with `kind: command` to run a
   short command on a peer without starting an agent. It retains a command
   mirror and returns bounded output through `tasks.wait`; the receiver
@@ -189,10 +241,17 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   `auth.rs`), the tools in `tools.rs` (which file what they start under
   the calling task through `lineage.rs`), assistant tokens (`tokens.rs`,
   `tokens_sqlite.rs`, pane-bound issue and sweep in `issue.rs`,
+  task-session credentials for sessions started for another computer's task
+  in `session_tokens.rs` -- minted per task, given only in that session's
+  ACP `mcpServers`, limited to its own `tasks.read`/`tasks.complete`
+  (`ALLOWED_TOOLS`), dead when the task ends and revoked then, on session
+  deletion and at every start, which also fails such tasks left open;
+  `task_scoped_sessions` records those sessions so the ACP driver never
+  gives one the shared credential (`AcpDriver::start_servers` fails closed),
   `/api/mcp/tokens*` in `token_routes.rs`), per-host client config in
-  `hosts.rs`, and the server handed at launch to the agents the gateway
-  starts (`inject.rs`: Claude Code's `--mcp-config`, Codex's `-c`, OpenCode's
-  runtime API; no user file is written). Off with `mcp.enabled: false`;
+  `hosts.rs`, and the server handed to the session agents the gateway
+  drives (`inject.rs`: OpenCode's runtime API and the ACP drivers' session
+  servers; no user file is written). Off with `mcp.enabled: false`;
   contract in `docs/mcp.md`. `McpConfig` denies unknown fields: a config.json
   that sets `mcp.inject_into_agents` does not load in a build from before
   it, so rolling back to such a binary means removing that key first.
@@ -218,7 +277,7 @@ The retired `herdr.gateway` identifier remains only for migration compatibility.
   - `server.rs`: HTTP startup, the middleware stack (encrypted transport,
     compression gate, security headers), and route composition via each
     domain's `mount()`.
-  - `setup.rs`: setup, backend configuration, Herdr plugin import, and the
+  - `setup.rs`: setup, Herdr plugin import, and the
     service/background lifecycle.
   - `manage.rs`: crossterm management views (overview, terminals, devices,
     settings). Settings is one row per setting (`Setting`: value, one-line
@@ -278,13 +337,26 @@ There are no nested `CONTEXT.md` files at present.
 ## Domain model and data flow
 
 The stable domain concepts are sessions, workspaces, tabs, panes, agents,
-terminal output, and backend commands. A configured session selects one
-`TerminalBackend`; multiple Herdr and tmux sessions can coexist. HTTP handlers
+terminal output, and backend commands. A configured session is a herdr-core
+`TerminalBackend` (normally one, the gateway-managed server). HTTP handlers
 authenticate a device, resolve `sessionId`, invoke the backend port, then pass
-neutral results through the compatibility mapper. Synchronous use cases do not
-branch on backend kind. `TerminalBackend::activity_stream` normalizes Herdr
-native events and tmux topology polling into the same internal vocabulary for
-SSE and push.
+neutral results through the compatibility mapper. `TerminalBackend::activity_stream`
+normalizes herdr-core events into the internal vocabulary for SSE and push.
+
+### Configs from tmux/Herdr installs
+
+`Config.sessions` is read through `config::sessions_on_load`: herdr-core
+entries are kept as written; `tmux`, Herdr (no `backend` key) and Desktop
+terminal-daemon entries are dropped and recorded (`config::retired_sessions`).
+When nothing herdr-core remains, one gateway-managed herdr-core session takes
+the first entry's id, so a client that remembered it keeps it. `run` and
+`setup` say once which sessions are no longer managed, and `run`, once it
+holds its state lock and port, writes the config back without them (the
+original kept as `config.json.before-herdr-core`); `backend` is always written so an earlier herdr-core-aware binary
+reads herdr-core. Fields that applied only to removed features
+(`autostart_backends`, `agent_launch_args`, `agent_env`, `agent_trust_folders`)
+are ignored on read and dropped on write. Live tmux/Herdr servers are never
+stopped, migrated or adopted.
 
 Two planes are implemented here: the terminal control plane
 (`TerminalBackend`) and the agents plane (`AgentPort`).
@@ -303,41 +375,6 @@ whether a credential is a paired device or the narrow local-manager identity.
 Device records persist only token hashes. File I/O stays in
 `platform/store.rs`, so credential policy is testable without HTTP or disk.
 
-### Pane-bound tasks
-
-A delegation to a terminal agent (`claude`, `codex`, ...) opened by `POST
-/api/tasks` or `tasks.delegate` is bound to a pane: `TaskService::delegate_to_pane`
-makes the pane through the spawn route's `place_agent`, binds it (`binding.kind
-== "pane"` with `agent_id` and `shell_pid`) and answers at once as `dispatching`.
-`start_terminal_agent` then starts the agent with its launch arguments and, once
-it is ready, types the goal (`type_agent_prompt`) where it could not go on
-the command line; `goal_accepted` presses Enter again if the goal sits
-unsent in the input box, and fails the task if it never leaves. `pane_agent::follow`
-(resumed by `driver.rs` after a restart) reads the pane every 2 s: an agent
-starting or working is `working`, one blocked on a menu is `waiting`, one idle
-on two polls after it was seen busy (or after 30 s) is `idle_unconfirmed`
-(polled every 12 s, backing off to 60 s while nothing changes), and a pane
-that closed or lost its agent is `failed`.
-`done` needs an explicit signal: a `MUQUN_TASK_DONE: <summary>` below the
-echo of the goal in the pane's recent output (`marker_after`), or the agent's
-`tasks.complete` call; an idle agent is never finished. A
-`MUQUN_TASK_BLOCKED: <reason>` line (or `tasks.complete` with outcome
-`blocked`) makes it `waiting` until the user's answer sets it working. Pane, launch and prompt
-delivery live in `src/agents/session_routes.rs`; the prompt wording, the marker
-and the `judge` table in `src/tasks/pane_agent.rs`.
-
-A finished delegation follows its still-live binding into another turn. A new
-user timeline item reopens an agent session; a pane must show an idle-to-busy
-boundary and retain its recorded shell and foreground job identity. Reopening
-keeps the task ID and prior summary, increments `reopen_count`, and records
-`reopened_ms`. Old completion markers are excluded from the new turn. Cancelled
-tasks and missing or reused bindings stay finished. Peer mirrors follow the
-same generation, including when a whole turn finished between observations.
-A terminal agent's first tool call can precede that observation. Its still-live
-finished assignment remains the parent for a command it starts, so child history
-and the peer-origin one-hop restriction do not depend on polling timing. A tool
-call alone does not reopen the assignment.
-
 ### Linked computers
 
 A peer is a `gateway` device on the other side: this gateway paired with it
@@ -354,6 +391,46 @@ computers the user `@`-named when opening a task (`POST /api/tasks`
 `mentions`, checked against the peer names) are stored on the task
 (`Task::mentions`) and reach the agent only through `tasks.read` of its own
 task, never through its conversation.
+
+### Agent configuration (`agent_config_v1`)
+
+`src/agents/config_routes.rs`. Owner only, on both verbs (`require_device`:
+a paired App or the local desktop; the admin token only in cleartext mode,
+where it acts as the App). A linked computer's token, an agent's MCP token
+and the admin token in encrypted mode are refused. A same-user process can
+already read the local desktop's token and `config.json`, so this adds no
+reach beyond the owner's account; a path is checked when stored, not at
+launch. Reads and writes the gateway's own `config.json`
+(the path it runs from) under `acquire_config_lock`, changing only that
+agent's block.
+
+- `GET /api/agents/config` → `{"agents":{"<kind>":{<fields>,"revision"}}}`
+  for `opencode`, `deepseek`, `t3`, `pi`, `codex`, `fx`, `qoder`, `copilot`,
+  `claude`, `antigravity`, `cursor`, every field present (unset optionals
+  `null`). Secrets (`deepseek.token`/`secret`, `t3.token`/`pairing_token`)
+  answer `true`/`false` (set or not), never their value.
+- Fields: opencode `enabled, autostart, binary`; deepseek `enabled,
+  autostart, endpoint, token, secret`; t3 `enabled, url, token,
+  pairing_token, runtime_mode`; pi `enabled, binary, session_dir, approvals,
+  idle_timeout_secs`; codex, copilot `enabled, binary`; claude `enabled,
+  binary, acp_package, idle_timeout_secs`; fx, qoder, antigravity, cursor
+  `enabled, binary, idle_timeout_secs`.
+- `PATCH /api/agents/{kind}/config`: the changed fields only, plus optional
+  `revision` from the GET; answers the stored block (same shape) with
+  `"restart_required": true`. `null` clears an optional field or secret.
+- Validation: `binary` an absolute (or `~/`) path to an existing executable
+  file, no `..`; `session_dir` an existing directory; `acp_package`
+  `[@scope/]name[@version]` in npm's name characters (nothing npm or `npx`
+  reads as an option, path or URL); `url`/`endpoint` http(s) with a host and
+  no credentials; `runtime_mode` `full-access|approval-required|auto-accept-edits|auto`;
+  `approvals` `ask|never`; `idle_timeout_secs` 60-604800; secrets 1-4096
+  characters, no whitespace. Errors: `400 invalid_field {field, message}`
+  (nothing written), `404 unknown_agent`, `409 config_changed` when
+  `revision` no longer matches the stored block (an HMAC of it, secrets
+  included, under a random per-process key: not an oracle for a secret, and
+  stale after a restart), `503 config_locked`/`config_unavailable`.
+- Every field applies when the gateway next starts: agent runtimes read their
+  block once, at start, and none reconfigures live today.
 
 ### Agent upstream contract baselines
 
@@ -398,8 +475,7 @@ a verified existing daemon connection on Unix, falling back to one private
 `codex app-server --listen stdio://` child from the existing `PATH`
 and CLI authentication/configuration; Gateway never installs or logs in for the
 owner. `codex.enabled: false` disables it; `agent_runtime.enabled: false` disables
-all service agents without changing terminal Codex routes or their permission
-flags. Primary preference is `opencode`, `deepseek`, `t3`, `codex`. Model/effort
+all service agents. Primary preference is `opencode`, `deepseek`, `t3`, `codex`. Model/effort
 selection is ephemeral Gateway-local next-turn state, pending until authoritative
 normalization confirms application; it is not a fabricated pre-turn upstream
 update. Unsupported optional features remain false. See
@@ -416,7 +492,7 @@ instruction; source/fixture evidence does not replace the required acceptance.
 - Keep backend branching in adapter construction or adapter modules, not route
   handlers and application workflows.
 - Treat backend IDs as opaque untrusted input. Validate them before forming any
-  native command. tmux must be invoked with argv, never a shell command string.
+  native command.
 - Preserve the legacy `herdr` metadata and response envelope until the app
   compatibility floor explicitly changes.
 - Setup and imports must be idempotent and preserve pairing identity. Write
@@ -424,10 +500,9 @@ instruction; source/fixture evidence does not replace the required acceptance.
 - Errors returned to clients are bounded and generic; detailed backend errors
   belong in local logs. Avoid logging bearer or admin tokens.
 - Prefer small neutral model additions over copying a use case per backend.
-- Add a shipped backend once in `backend/registry.rs`; route and Manager code
-  must not grow backend-kind presentation or construction branches.
-- Optional backend capabilities return `BackendError::Unsupported`; application
-  workflows choose a fallback without inspecting backend kind.
+- A removed feature a client may still
+  call answers `501 feature_unsupported`, the code Apps read as "not on this
+  gateway" rather than an outage to retry.
 
 ## Configuration and deployment
 
@@ -450,9 +525,8 @@ waits for the child's authenticated local manager endpoint and reports/reaps
 failed starts. Supervised actions go through the installed user unit/LaunchAgent;
 custom user systemd units must use process-only shutdown, and system units are
 left to their operator. A failed stop never starts a replacement. Gateway
-autostart registers the service; backend autostart independently opts terminal
-servers into one startup attempt. Neither removal nor gateway shutdown terminates
-terminal sessions. Disabling gateway autostart preserves whether it was running.
+autostart registers the service; herdr-core is always started by the gateway.
+Gateway shutdown never terminates terminals. Disabling gateway autostart preserves whether it was running.
 On Linux, safety and identity checks follow daemon-reload and inspect effective
 systemd properties, including drop-ins. `busctl` supplies structured argv and
 environment values that `systemctl show` renders lossily. Unpinned older units
@@ -489,40 +563,296 @@ under that key and bound to the claim's nonce (`claim_unsealed`,
 link`), the code-sealed answer is kept, but an answer in the clear from a
 gateway that said `required` of itself is refused.
 
-Agents the gateway launches for remote dispatch (`POST …/tasks`, `POST …/spawn`,
-and a terminal-agent delegation through `POST /api/tasks` or `tasks.delegate`)
-have nobody at the terminal to answer a prompt. They start with their own
-bypass flags (`codex --dangerously-bypass-approvals-and-sandbox`, with
-`-c projects=…` trusting the task directory and its checkout; `claude
---dangerously-skip-permissions`, with the directory marked trusted in
-`~/.claude.json` beforehand). Folder trust, for both, is the owner's choice:
-on by default, switched off with `"agent_trust_folders": false`, and only
-for directories strictly inside their home. The launch arguments in effect
-are logged once at startup and shown in `manage`'s Settings view. Agents
-start with these flags, replaceable per kind with `agent_launch_args`
-in `config.json` (an empty list disables them), and with `agent_env` (e.g. a
-proxy the gateway's own environment lacks) set on the pane they start in:
-tmux `-e` (3.2+ for a session, 3.0+ for a window or split), Herdr's pane
-`env`, or, when the backend cannot set a pane's environment, an `env K=V …`
-prefix on the launch line tmux types. Herdr's `agent.start` takes no env, so a
-worktree pane Herdr made itself does not get `agent_env` (the task's steps say
-so). `-e` and the prefix put values on a command line (visible in the local
-process list). `agent_env` values are never logged; `Debug` redacts them.
-On tmux, the spawn route's prompt and a terminal delegation's goal reach
-Claude Code and Codex as the launch line's last argument (`-- '<goal>'`),
-so the goal is on that command line too, quoted by `shell_word` to read
-back unchanged in sh, bash, zsh and fish; a goal with a backslash or a
-control character other than a newline, other agents, and Herdr have it
-typed once the agent is up.
-
-Delegated agents run as the gateway's OS user with the default bypass flags
-above. Folder selection is not a sandbox: `agent_launch_args` and
-`agent_trust_folders` are owner controls, not isolation from same-user processes
-or shell access.
-
 `fleet.accept_delegations` (default `true`) is whether linked computers may
 open tasks here; the phone's switch writes it (`PUT /api/fleet/settings`),
 changing only that key in `config.json`.
+
+### herdr-core
+
+herdr-core (`hc`) is built into the gateway and used only for terminals;
+agents go through ACP. Users never install it. `build.rs` embeds the release
+pinned in `herdr-core.pin` (version and per-target sha256 from
+`https://releases.herdr.dev/core/latest.json`) for the build *target*: a
+verified `vendor/herdr-core/<version>/` cache, else a verified `curl`
+download into it; `MUQUN_HERDR_CORE_ARCHIVE` names a local archive (verified)
+and `MUQUN_HERDR_CORE_BINARY` an executable (unverified, development only).
+Release and preview jobs run `scripts/fetch-herdr-core.sh <target>` on the
+host first, so `cross` containers need no network. Targets without an
+upstream build and non-Unix targets compile without it (`server::EMBEDDED`
+false): they have no terminals at all -- every terminal route answers `501
+terminals_unavailable` and nothing herdr-core is advertised; pairing and
+agent sessions work as ever.
+Bumping herdr-core is editing `herdr-core.pin` (and `PROTOCOL_GENERATION`
+when the generation moves).
+
+The gateway writes the embedded executable to
+`<state>/herdr-core/<version>/herdr-core` (directories `0700`, file `0755`,
+atomic, rewritten when missing or its hash differs) and only ever runs that
+copy: no `PATH` lookup, no runtime download. The server runs as
+`HC_SESSION=muqun` (its state is herdr-core's own
+`$XDG_STATE_HOME/herdr-core/muqun`) on `$XDG_RUNTIME_DIR/muqun-gateway/hc.sock`,
+else `<state>/herdr-core/run/hc.sock`, always: a session's `socket_path` is
+no longer a setting. One an older config carries is read and dropped on the
+next config write (`SessionConfig::socket_path` is never serialized); the
+gateway follows it only while it is positively held
+(`server::retired_state`): its directory passes the private-directory
+checks, the kernel's peer credentials of the listener (`SO_PEERCRED` on
+Linux, `LOCAL_PEERPID` and `getpeereid` on macOS) name this user and an
+executable under `<state>/herdr-core/`, and the server lists a live
+terminal. Certainly not held (non-private path, nothing listening, another
+user or executable, no live terminal) moves to the default socket for good;
+this gateway's own server there with no live terminal (`Retired::Empty`:
+only finished terminals or idle holders) is stopped first with
+`server.stop`, since herdr-core runs one core per session and state and a
+second core would refuse to start (a failed stop is logged and retried on
+the next pass). A `server start` refused with "the core listens at X" is
+handled the same way: X empty and its own, stopped and the start retried;
+X with live terminals, followed until they close; anything else, the usual
+refusal;
+an answer that cannot be read uses the default for now and asks again in
+15 s (`retired_socket_choice`), so neither a passing failure strands
+terminals nor an unidentified socket is used. The path is remembered in
+`<state>/herdr-core/retired-socket` across config writes; each outcome is
+logged once. `ensure_own` (the foreign-server refusal) identifies the
+server the same way, from peer credentials, never from a pid it reports. A
+server with live terminals is never stopped. At start, a config whose
+sessions still carry `socket_path` or the label `Herdr Core` is written back
+once without them, as for retired backends (`config.json.before-herdr-core`
+kept). A debug build takes the socket
+from `MUQUN_GATEWAY_DEBUG_TERMINAL_SOCKET` (subprocess tests). A socket
+directory that is a symlink, not this user's, or too long fails closed. Gateway-private and
+service-manager variables (`MUQUN_*`, `HERDR_*`, `HC_*`, `TMUX*`,
+`INVOCATION_ID`, ...) are removed from the server's environment, so user
+shells do not inherit them. The server gets `HC_QUIET_MS=50`, an
+undocumented knob of the pinned release, so a key press right after typing
+is not held for herdr-core's 3 s agent-delivery quiet period.
+
+`terminal::kept::supervise` always runs for a configured herdr-core session
+(it is not an `autostart_backends` entry): every 15 s it probes `hello`,
+starts the server when nothing answers, and checks it. A server of another
+protocol generation is an error and is left running. A server *older* than
+the embedded version is upgraded in place with `herdr-core update --from
+<embedded>`, herdr-core's planned restart: running programs stay in the
+holder process that owns them, so users' terminals and shells survive a
+gateway upgrade, and new terminals go to the new holder. The check runs on
+every pass because an old holder resurrects an old core from its own path if
+the new core dies. A *newer* server (the gateway was rolled back) is kept:
+herdr-core state only moves forward. Old version directories are never
+deleted, since old holders run from them. Failures are logged as errors (once
+per reason, then at warn once a minute while it lasts), retried with
+backoff from 2 s up to the 15 s pass interval, and turn the herdr-core
+capabilities off. Gateway restart or shutdown never stops herdr-core or its
+terminals: they run in herdr-core's own units (below), outside the gateway
+unit's cgroup.
+
+The backend maps terminals onto workspaces/tabs/panes through `muqun.*`
+labels. It runs no gateway-driven agents (no agent list; discovery
+`features.terminalsOnly: true`); a person can run any agent CLI by hand in
+one. Input goes
+through a `resumed` attach at the terminal's current size (an observer may
+not type), so typing never resizes; an unwatched terminal sits at
+herdr-core's headless size (200x120 unless configured), to which herdr-core
+returns it whenever its last viewer detaches. Terminals are created with
+`rm`, and closing one kills then removes it, so finished terminals do not
+accumulate. Reads are the screen plus history as plain text: no ANSI, no
+ranges (`range: None`).
+
+### Kept terminals (Desktop/App API)
+
+Capabilities, advertised only while kept terminals work (the build carries
+herdr-core, a herdr-core session is configured, and its server is up):
+`herdr_core_backend_v1`, `persistent_pty_v1`, `pty_terminals_v1` (list and
+create) and `pty_terminals_v2` (`origin`, per-terminal kill/input/output).
+`GET /api/meta` also carries `kept_terminals`, present on every gateway
+that has it (its absence means a gateway too old to say):
+`{"supported": bool, "available": bool, "reason": null|"not_configured"|"server_down"|"server_foreign"}`.
+`supported`: this build carries herdr-core. `available`: the capabilities
+above hold. `reason` when not available: `not_configured` (no herdr-core in
+this build, or no herdr-core session), `server_foreign` (the socket answers
+a herdr-core not running from the gateway's own copy, left running, see
+"herdr-core processes and cgroups"), `server_down` (anything else: not
+started or not yet checked, failed to start, failed upgrade, another
+protocol generation, a socket directory that is not private).
+
+Every route takes a paired device's credentials; a local desktop presents the
+`local-client.json` token on loopback and acts as device `local-desktop`.
+A device sees, reattaches, kills, types into, reads and counts only its own
+kept terminals (label `muqun.owner`), at most 16 live at once; another
+device's id answers exactly like an unknown one. The kept terminals of a
+device whose pairing is revoked are ended within one supervisor pass (15 s);
+`local-desktop`'s never are. Every local client (each Desktop window, its
+task runner) shares `local-desktop` and its one cap of 16, so a creator sets
+`origin` to tell its terminals apart.
+
+`origin`: 1-32 of `a-z 0-9 _ . -`, starting with a letter or digit (e.g.
+`desktop`, `task`), stored as label `muqun.origin`. Default `pty` for the
+WebSocket, `api` for `POST`. `label`: trimmed, at most 128 characters, no
+control characters; shown as the pane label. Terminal ids are local
+herdr-core addresses: `t` then digits and lower-case letters (`t7`, `t1b`);
+anything else is `terminal_not_found`.
+
+`Terminal` object:
+`{"terminal_id":"t7","session_id":"herdr-core","origin":"desktop","label":"build"|null,"cwd":"/home/u/src"|null,"title":"zsh"|null,"cols":200,"rows":120,"created_ms":1795940000000|null}`.
+
+HTTP routes (JSON bodies; errors are the usual
+`{"error":{"code","message"}}`):
+
+| Method and path | Request | Success |
+|---|---|---|
+| `GET /api/pty/terminals[?origin=O]` | -- | `200 {"terminals":[Terminal]}`, this device's live kept terminals, only origin `O` when given |
+| `POST /api/pty/terminals` | `{"cwd"?,"label"?,"origin"?,"input"?}` (unknown fields refused) | `201 Terminal` |
+| `DELETE /api/pty/terminals/{id}` | -- | `204`; the program is ended and the finished terminal removed |
+| `POST /api/pty/terminals/{id}/input` | `{"text"}` (unknown fields refused) | `204` |
+| `GET /api/pty/terminals/{id}/output[?lines=N]` | -- | `200 {"terminal_id","text"}` |
+
+- `POST`: `cwd` falls back to the home directory when absent, not a
+  directory or not acceptable; `input` is typed into the new shell once it
+  runs (`"make test\n"`; if typing fails the terminal is ended and the
+  request fails). A new terminal has herdr-core's headless size until a
+  viewer attaches.
+- `input`: `text` is typed as is, as keystrokes (no bracketed paste, no
+  added Enter: `"\r"` is Enter, `"\u0003"` ctrl+c), without resizing the
+  terminal.
+- `output`: the screen plus `N` lines of history above it (default 200, at
+  most 5000), plain text without ANSI.
+- Errors: `400 invalid_origin`, `400 invalid_label`, `404 terminal_not_found`
+  (unknown, finished, another device's, or not an address),
+  `404 herdr_core_not_configured`, `503 herdr_core_unavailable`,
+  `429 too_many_terminals` (POST), `413 text_too_large` (`input`, `text`),
+  `502 backend_error`, `401`/`426` as on every device route.
+
+`GET /api/pty/ws` (WebSocket, protocol 1). The first client frame is
+`{"t":"open","cwd"?,"cols"?,"rows"?,"px_w"?,"px_h"?,"persistent"?,"terminal_id"?,"history"?,"origin"?,"label"?}`:
+- `persistent` absent or `false`, no `terminal_id`: the ephemeral PTY,
+  unchanged (`opened` is `{"t":"opened","cwd"}`; closing ends the shell).
+  `origin`/`label` are ignored.
+- `persistent: true`: a new kept terminal at `cols`x`rows` with `origin`
+  (default `pty`) and `label`; `opened` is
+  `{"t":"opened","cwd","terminal_id":"t7","persistent":true}`.
+- `terminal_id`: reattach to one of this device's kept terminals, first
+  repainting `history` scrollback lines (default 2000 on reattach and 0 for a
+  new terminal, capped at 10000).
+- A refusal is `{"t":"error","code","message"}` then a close, never another
+  shell: `persistent_unavailable` (no herdr-core session, or its server is
+  down), `terminal_not_found`, `too_many_terminals`, `invalid_origin`,
+  `invalid_label`, `pty_spawn_failed`, `device_revoked`.
+
+Client frames after `open`: `input` / `automatic_input` `{"data":base64}`,
+`resize {"cols","rows","px_w"?,"px_h"?}` (pixel sizes reach herdr-core as a
+display fact), `focus {"focused"}`, `ping`, `close {"kill"?}`. `kill: true`
+ends the kept terminal and removes it; otherwise it is detached and keeps
+running. Server frames: `output {"data"}`, `exit {"code"}` or `{"signal"}`
+(also when the terminal ends during the attach), `pong`, and `error` with
+`herdr_core_disconnected` when herdr-core drops the stream (the terminal may
+still run and can be reattached).
+
+The pane routes (`/api/sessions/{session_id}/panes/{id}/...` with the
+listing's `session_id` and `id` = `terminal_id`) also reach herdr-core
+terminals, kept or not, but are not owner-checked, as on every backend.
+Older Apps never send `persistent` and keep getting ephemeral PTYs. To older
+Apps a herdr-core session looks like any other: its backend `kind` (session
+metadata, discovery, `activeBackend`, SSE `data.backend`) is the new string
+`herdr-core`; pane `agent` is always null and `foreground_command` is the
+real program (`bash`), so nothing names `herdr-core` as an agent.
+
+### herdr-core processes and cgroups
+
+Measured on Linux with systemd (0.1.22, isolated socket and state): herdr-core
+places its own processes in transient user units, never in the caller's
+cgroup, whether started from inside the gateway's service (`INVOCATION_ID`
+set) or from a plain shell, and also after `update --from`:
+
+| Process | Unit (`/proc/<pid>/cgroup` under `app.slice/`) |
+|---|---|
+| core (`herdr-core serve`) | `hc-serve-<hash>.service` |
+| holder (`herdr-core hold`) | `hc-hold-<hash>.service` |
+| a terminal's shell | the same `hc-hold-<hash>.service` as its holder |
+| core after `update --from` | a new `hc-serve-<hash>.service` |
+
+So gateway restarts and its `KillMode` do not reach terminals, and the
+gateway wraps none of them. When it adopts a server it logs a warning if that
+server is nevertheless in the gateway's own cgroup
+(`scope::warn_if_in_own_cgroup`).
+
+`update --from` restarts the core with the *invoking* process's environment
+(`HOME`, `XDG_STATE_HOME`, and what herdr-core's login-shell capture adds),
+and the state directory follows `XDG_STATE_HOME`: a core restarted from a
+different environment opens a different state and loses sight of the running
+terminals (they keep running in their holder). That is why the gateway
+adopts only a server running from its own copy (`server::ensure_own`: the
+server's `/proc/<pid>/exe`, or `proc_pidpath` on macOS, must be under
+`<state>/herdr-core/`), which it always started and upgrades with its own
+environment. Any other server on the socket -- e.g. a `PATH`-installed
+`herdr-core` started with another `XDG_STATE_HOME` -- is refused with an
+error naming it and left running; it has to be stopped once, the way it was
+started (`HC_SESSION=muqun HC_SOCKET=<socket> XDG_STATE_HOME=<its state>
+herdr-core server stop`, which ends the programs in its terminals), after
+which the supervisor starts the gateway's own.
+
+### Process lifetimes and the user service
+
+Processes are classed by who owns their lifetime.
+
+| Class | Examples | Linux user service | macOS LaunchAgent, Linux without systemd |
+|---|---|---|---|
+| Gateway-owned helpers | ACP adapters and their agent CLIs, Pi, private Codex app-server (each its own process group); MCP stdio servers, probes | in the unit's cgroup: stopped by the gateway's shutdown, the rest SIGKILLed when it exits; a crash kills the cgroup | the gateway's shutdown kills each helper group; after a crash the next gateway kills the recorded groups (`helpers`) |
+| Agent-started background programs | a dev server or daemon an agent's shell tool left running | in the cgroup: **gone** after a restart | in the agent's helper group: gone with it, unless the program left the group itself (`setsid`, `nohup ... &` in its own group) |
+| Terminals | herdr-core core, holders, shells, `exec.run` commands | herdr-core's `hc-serve-*` / `hc-hold-*` units: keep running | herdr-core's own process group/session: keep running |
+| Shared agent servers | DeepSeek Harness (`dsh web`), the OpenCode service, the Codex shared daemon | `muqun-agent-<name>-<hash of state dir>.scope`: keep running, adopted by the next gateway | own session (dsh `setsid`; OpenCode and Codex detach themselves): keep running, adopted |
+| Restart/update child | `POST /api/system/restart`, `/update` | `muqun-gateway-<action>-<pid>-<ms>-<n>.scope` | own session (`setsid`) |
+
+Long-lived work belongs in `exec.run`, not in an agent's background shell.
+
+**Linux unit.** `KillMode=mixed`, `TimeoutStopSec=30`: systemd sends SIGTERM to
+the gateway alone; its shutdown (`serve_until_shutdown`) stops admission and
+kills every ACP/Pi/private-Codex process group it owns (in-flight turns end
+there, as on any restart; the store is SQLite with per-transaction commits)
+and exits; systemd then SIGKILLs whatever is still in the cgroup at once. A
+shutdown that takes longer than 30 s is SIGKILLed too. Lifecycle commands
+accept any systemd `KillMode` (`mixed` from this version, `process`/`none` from
+earlier installs, `control-group`, which keeps everything that must survive
+just as safe) and refuse a value systemd does not define.
+
+`platform::scope::detached_unit` does the placement with `systemd-run --user
+--scope --collect --unit=<name>` when the gateway runs as a systemd service
+(`INVOCATION_ID`) and `systemd-run` is on `PATH`, and runs the command directly
+in a new session otherwise. A scope, not a transient service: `systemd-run`
+execs the command in place, so the gateway keeps the same pid (dsh's exit
+watch revokes its MCP token), exit status, environment (MCP credentials stay
+off command lines), working directory and log descriptors. A launcher whose
+stable scope is still active runs under a suffixed name; dsh is not started a
+second time while its scope is active (the gateway waits and logs how to stop
+it). The OpenCode and Codex launchers are wrapped only under systemd and are
+otherwise unchanged.
+
+**Upgrade.** `service install` writes the `mixed` unit, reloads, validates and
+restarts. The first self-update *to* this version is applied by the previous
+binary's updater, so the new gateway updates its own unit
+(`service::spawn_unit_upgrade`) once it is the unit's `MainPID`: while a
+lifecycle command holds the `lifecycle` lock it retries every 15 s for
+10 min; it rewrites `KillMode=process`/`none` in place (adding
+`TimeoutStopSec=30`) only when the unit validates as this installation, has
+no drop-ins, is writable and contains only directives a gateway writes, and
+otherwise logs why it left the unit alone. After writing it reloads and
+validates again and requires an effective `mixed`; if that fails it restores
+the previous file and reloads. The policy applies from the next stop. Debug
+builds can point this at a scratch unit with
+`MUQUN_GATEWAY_DEBUG_SERVICE_UNIT=<unit file>`; release builds ignore it.
+
+**Rollback.** An older binary's validators accept only `process`/`none`: with
+the `mixed` unit, its `restart`, `stop`, `update`, `service` and the App's
+restart/update refuse (the gateway itself runs). Restore the binary *and* the
+unit file (`KillMode=process`, no `TimeoutStopSec`), `systemctl --user
+daemon-reload`, restart. The database needs no restore.
+
+**macOS.** The LaunchAgent is unchanged (`AbandonProcessGroup` true,
+`ExitTimeOut` launchd's default): launchd signals only the gateway, so
+terminals, the shared agent servers and the restart/update child, each in its
+own group or session, survive any restart. Helper groups are recorded in
+`<state>/helper-groups` with their leader's start time while they run; the
+gateway's shutdown kills them, and after a crash the next gateway kills what
+is left before it starts anything, never a group whose id was recycled. The
+same applies to Linux without systemd.
 
 ## Verification
 
@@ -530,18 +860,18 @@ Run `cargo fmt --check`, `cargo test --offline`, `cargo clippy --offline --all-t
 -- -D warnings`, and `cargo build --release --offline`. CI
 (`.github/workflows/ci.yml`) runs the same formatting, clippy, test and audit
 checks on every push and pull request; the audit job is what keeps a RustSec
-advisory from landing unnoticed. The ignored Herdr and
-tmux contracts use isolated sockets and should be run when adapter behavior
-changes. Never mutate a user's active Herdr session in a test. Startup/delivery
-changes additionally require real paired App checks on an explicitly isolated
-QA session, following the trust/approval and proxy rules in `AGENTS.md`. The tmux contract test now also asserts
-that disjoint absolute ranges tile a pane exactly; it needs a real tmux
-server, so it stays behind `--ignored`.
+advisory from landing unnoticed. herdr-core tests run the embedded executable
+on a scratch socket and state directory (`herdr_core::test_core::TestCore`,
+stopped on drop) and are skipped in a build without it; `exec.run` is covered
+there end to end. Tests never resolve the user's runtime socket
+(`server::default_socket` ignores `XDG_RUNTIME_DIR` under `cfg(test)`), and
+gateway subprocess fixtures name a herdr-core socket under a plain file so no
+server is started for them. Startup/delivery changes additionally require real
+paired App checks on an explicitly isolated QA gateway, following the
+trust/approval and proxy rules in `AGENTS.md`.
 
 Important quirks:
 
-- A gateway restart is required after backend registry edits.
-- Removing a backend never terminates the corresponding terminal sessions.
 - The current Muqun data layer is multi-session capable, but its ordinary UI
   automatically selects the first session and does not yet expose a picker.
 - The historical plugin ID (`herdr.gateway`) still identifies migration paths;

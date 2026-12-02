@@ -18,6 +18,10 @@ pub(super) struct Cache {
 }
 
 impl Cache {
+    pub fn epoch(&self) -> u64 {
+        self.epoch.load(Ordering::Acquire)
+    }
+
     pub fn invalidate(&self) {
         self.epoch.fetch_add(1, Ordering::AcqRel);
     }
@@ -142,6 +146,7 @@ fn project(value: &Value) -> AccountLimits {
                 has_credits: bucket["credits"]["hasCredits"].as_bool(),
                 unlimited: bucket["credits"]["unlimited"].as_bool(),
                 balance: decimal(&bucket["credits"]["balance"]),
+                currency: None,
             });
             let individual_limit = bucket["individualLimit"]
                 .as_object()

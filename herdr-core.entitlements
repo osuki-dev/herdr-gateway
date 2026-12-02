@@ -1,0 +1,35 @@
+# Entitlements the macOS terminal service (herdr-core) keeps when release CI
+# re-signs it with Muqun's Developer ID (scripts/macos-terminal-identity.py).
+# Read with herdr-core.pin; reviewed by hand whenever the pin moves.
+#
+# Programs started in a terminal are attributed to the terminal service by
+# macOS privacy controls, and under the hardened runtime a privacy-protected
+# device or data class is denied silently -- no prompt -- unless the
+# responsible program holds its entitlement. So each line here decides what a
+# shell, an agent or any command in a Muqun terminal can ever ask for.
+#
+#   keep <entitlement>   signed into the terminal service
+#   drop <entitlement>   upstream asks for it; known, deliberately not signed
+#
+# Any other entitlement upstream carries fails the build, and the debugging
+# and code-injection entitlements always fail it.
+
+# Terminal commands drive other apps through Apple events: `osascript`, an
+# agent scripting Finder or Xcode. Each target app still needs the user's
+# Automation consent.
+keep com.apple.security.automation.apple-events
+
+# Would let DYLD_* variables inject libraries into the terminal service, the
+# process that holds the user's folder grants. Not needed by the service
+# itself; shells set their own DYLD_* variables as usual.
+drop com.apple.security.cs.allow-dyld-environment-variables
+
+# Device and personal-data access for programs run in a terminal (recording
+# audio or video, reading contacts, calendars, photos). Dropped by default:
+# such commands are denied without a prompt in Muqun terminals. Owner to
+# confirm; move a line to `keep` to allow that class to be asked for.
+drop com.apple.security.device.audio-input
+drop com.apple.security.device.camera
+drop com.apple.security.personal-information.addressbook
+drop com.apple.security.personal-information.calendars
+drop com.apple.security.personal-information.photos-library

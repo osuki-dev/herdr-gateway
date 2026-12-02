@@ -1,0 +1,14 @@
+# The herdr-core release embedded in muqun-gateway (see build.rs and
+# scripts/fetch-herdr-core.sh, the two readers of this file).
+#
+# Taken from https://releases.herdr.dev/core/latest.json. Each archive is
+# https://releases.herdr.dev/core/<version>/herdr-core-<target>.tar.gz and must
+# hash to the sha256 below. `generation` is the protocol generation that
+# release speaks; it has to match PROTOCOL_GENERATION in
+# src/terminal/backend/herdr_core/mod.rs.
+version 0.1.22
+generation 1
+linux-x86_64 3054ec3992ce80c5715d721caa9dcefa6056721d15dc113f4750afce763ba5df
+linux-aarch64 98757985245d45f8d73dd85e68b139b7f167c28488bb89edd9834c3f5a5cf4cf
+macos-x86_64 35144041969e870ddb4edcd2fd08fd26dfe5cee7d18e6b48adb276f90a48aa19
+macos-aarch64 90798daadefa8d126b90ef0bcdbe9c7dda9c6cfbf011a247065ab5da348f350e

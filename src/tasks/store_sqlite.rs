@@ -6,8 +6,8 @@ use serde::de::DeserializeOwned;
 use serde::Serialize;
 
 use super::domain::{
-    now_ms, ChildCounts, NoticeTarget, Task, TaskBinding, TaskChange, TaskEvent, TaskFilter,
-    TaskId, TaskPrincipal, TaskState, REPORTED_STATES,
+    now_ms, ChildCounts, NoticeTarget, PendingNotice, Task, TaskBinding, TaskChange, TaskEvent,
+    TaskFilter, TaskId, TaskPrincipal, TaskState, REPORTED_STATES,
 };
 use super::ports::{TaskFuture, TaskStore, TaskStoreError};
 use crate::platform::store::sqlite::{Migration, SqliteStore};
@@ -63,6 +63,9 @@ ALTER TABLE task_restricted_sessions ADD COLUMN title TEXT;
 ALTER TABLE task_restricted_sessions ADD COLUMN cwd TEXT;
 ALTER TABLE task_restricted_sessions ADD COLUMN since_ms INTEGER;
 ALTER TABLE task_restricted_sessions ADD COLUMN reason TEXT;
+", "
+ALTER TABLE task_notices ADD COLUMN barrier_group TEXT;
+CREATE INDEX task_notices_by_barrier ON task_notices(barrier_group) WHERE barrier_group IS NOT NULL;
 "],
 };
 
@@ -394,15 +397,28 @@ impl TaskStore for SqliteTaskStore {
     }
 
     fn set_notice<'a>(&'a self, id: &'a TaskId, target: &'a NoticeTarget) -> TaskFuture<'a, ()> {
-        let (id, target) = (id.0.clone(), json_text(target));
+        self.set_notice_with_barrier(id, target, None)
+    }
+
+    fn set_notice_with_barrier<'a>(
+        &'a self,
+        id: &'a TaskId,
+        target: &'a NoticeTarget,
+        barrier_group: Option<&'a str>,
+    ) -> TaskFuture<'a, ()> {
+        let (id, target, barrier_group) = (
+            id.0.clone(),
+            json_text(target),
+            barrier_group.map(str::to_owned),
+        );
         Box::pin(async move {
             let target = target?;
             self.db
                 .call(move |c| {
                     c.execute(
-                        "INSERT INTO task_notices(task_id, target) VALUES(?1, ?2) \
-                         ON CONFLICT(task_id) DO UPDATE SET target=excluded.target",
-                        params![id, target],
+                        "INSERT INTO task_notices(task_id, target, barrier_group) VALUES(?1, ?2, ?3) \
+                         ON CONFLICT(task_id) DO UPDATE SET target=excluded.target, barrier_group=excluded.barrier_group",
+                        params![id, target, barrier_group],
                     )?;
                     Ok(())
                 })
@@ -429,6 +445,21 @@ impl TaskStore for SqliteTaskStore {
         since_ms: u64,
         limit: usize,
     ) -> TaskFuture<'a, Vec<(Task, NoticeTarget)>> {
+        Box::pin(async move {
+            Ok(self
+                .pending_notices_with_barrier(since_ms, limit)
+                .await?
+                .into_iter()
+                .map(|item| (item.task, item.target))
+                .collect())
+        })
+    }
+
+    fn pending_notices_with_barrier<'a>(
+        &'a self,
+        since_ms: u64,
+        limit: usize,
+    ) -> TaskFuture<'a, Vec<PendingNotice>> {
         Box::pin(self.db.call(move |c| {
             let reported = REPORTED_STATES
                 .iter()
@@ -436,21 +467,57 @@ impl TaskStore for SqliteTaskStore {
                 .collect::<anyhow::Result<Vec<_>>>()?
                 .join(", ");
             let mut stmt = c.prepare(&format!(
-                "SELECT {TASK_COLUMNS}, target FROM tasks JOIN task_notices ON task_id = id \
+                "SELECT {TASK_COLUMNS}, target, barrier_group FROM tasks JOIN task_notices ON task_id = id \
                  WHERE state IN ({reported}) AND updated_ms >= ?1 \
                  AND (told_seq IS NULL OR told_seq != seq) \
                  ORDER BY updated_ms DESC LIMIT ?2"
             ))?;
             let rows = stmt.query_map(params![since_ms as i64, limit as i64], |r| {
-                Ok((read_row(r)?, r.get::<_, String>(22)?))
+                Ok((
+                    read_row(r)?,
+                    r.get::<_, String>(22)?,
+                    r.get::<_, Option<String>>(23)?,
+                ))
             })?;
             let mut pending = Vec::new();
             for row in rows {
-                let (task, target) = row?;
-                pending.push((task?, serde_json::from_str(&target)?));
+                let (task, target, barrier_group) = row?;
+                pending.push(PendingNotice {
+                    task: task?,
+                    target: serde_json::from_str(&target)?,
+                    barrier_group,
+                });
             }
             Ok(pending)
         }))
+    }
+
+    fn barrier_group_tasks<'a>(
+        &'a self,
+        target: &'a NoticeTarget,
+        barrier_group: &'a str,
+        since_ms: u64,
+    ) -> TaskFuture<'a, Vec<Task>> {
+        let target = json_text(target);
+        let group = barrier_group.to_owned();
+        Box::pin(async move {
+            let target = target?;
+            self.db
+                .call(move |c| {
+                    let mut stmt = c.prepare(&format!(
+                        "SELECT {TASK_COLUMNS} FROM tasks JOIN task_notices ON task_id = id \
+                         WHERE target = ?1 AND barrier_group = ?2 AND updated_ms >= ?3 \
+                         ORDER BY created_ms ASC, seq ASC"
+                    ))?;
+                    let rows = stmt.query_map(params![target, group, since_ms as i64], read_row)?;
+                    let mut tasks = Vec::new();
+                    for row in rows {
+                        tasks.push(row??);
+                    }
+                    Ok(tasks)
+                })
+                .await
+        })
     }
 
     fn mark_told<'a>(&'a self, task: &'a Task, at_ms: u64) -> TaskFuture<'a, ()> {
@@ -730,7 +797,15 @@ pub(crate) fn runtime_block(
             found.insert(session.asid.clone(), session);
         }
     }
-    let details: Vec<RestrictedSession> = found.into_values().collect();
+    // A session started with its task's own credential is never given the
+    // shared one (the ACP driver asks `session_isolated` on every start), so
+    // it does not withhold that credential from the agent's other sessions.
+    let mut details = Vec::new();
+    for session in found.into_values() {
+        if !crate::mcp::session_tokens::scoped_session(c, agent_id, &session.asid)? {
+            details.push(session);
+        }
+    }
     Ok((unrecorded || !details.is_empty()).then(|| RuntimeBlock {
         agent_id: agent_id.to_owned(),
         sessions: details.iter().map(|d| d.asid.clone()).collect(),
@@ -998,7 +1073,7 @@ mod tests {
         SqliteStore::open(
             &crate::test_state_dir().join(format!("{name}-{}.sqlite3", uuid::Uuid::new_v4())),
             None,
-            &[MIGRATION],
+            &[MIGRATION, crate::mcp::session_tokens::MIGRATION],
         )
         .unwrap()
     }
@@ -1169,6 +1244,57 @@ mod tests {
             .call(|c| runtime_registration_allowed(c, "codex"))
             .await
             .unwrap());
+    }
+
+    /// A session started for another computer's task with its own
+    /// credential never gets the shared one (the driver isolates it), so it
+    /// does not withhold that credential from the agent's other sessions --
+    /// before or after its task is purged. An isolated-but-unrecorded one
+    /// (a shared credential could reach it) still does.
+    #[tokio::test]
+    async fn a_task_session_with_its_own_credential_does_not_withhold_the_shared_one() {
+        let db = temp_store("scoped-sessions");
+        let store = SqliteTaskStore::new(db.clone());
+        for asid in ["scoped", "unscoped"] {
+            let mut remote = task("peer");
+            remote.origin = TaskOrigin::Peer;
+            remote.created_by.kind = PrincipalKind::Gateway;
+            remote.state = TaskState::Done;
+            remote.binding = TaskBinding::AgentSession {
+                agent_id: "claude".into(),
+                asid: asid.into(),
+            };
+            store.insert(&remote).await.unwrap();
+        }
+        let blocked = || async {
+            db.call(|c| runtime_block(c, "claude"))
+                .await
+                .unwrap()
+                .map(|block| block.sessions)
+        };
+        assert_eq!(blocked().await.unwrap(), ["scoped", "unscoped"]);
+        db.call(|c| {
+            c.execute(
+                "INSERT INTO task_scoped_sessions(agent_id, asid, task_id, created_ms) \
+                 VALUES('claude', 'scoped', 't', 0)",
+                [],
+            )?;
+            Ok(())
+        })
+        .await
+        .unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        store.purge_ended(now_ms() + 1).await.unwrap();
+        assert_eq!(blocked().await.unwrap(), ["unscoped"]);
+        for (asid, isolated) in [("scoped", true), ("unscoped", true), ("chat", false)] {
+            assert_eq!(
+                db.call(move |c| crate::mcp::session_tokens::session_isolated(c, "claude", asid))
+                    .await
+                    .unwrap(),
+                isolated,
+                "{asid}"
+            );
+        }
     }
 
     /// The mini's state: an OpenCode session delegated from a peer, and the

@@ -76,6 +76,15 @@ impl AcpProvider for CursorProvider {
     ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
         Box::pin(super::store::live_timeline(id, stop))
     }
+    const PREVIEW_TIMELINE: bool = true;
+    fn preview_timeline<'a>(
+        _directory: &'a str,
+        id: &'a str,
+        limit: usize,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, Vec<crate::agents::domain::TimelineItem>> {
+        Box::pin(super::store::tail_timeline(id, limit, stop))
+    }
     fn terminal_sessions<'a>(
         ids: Vec<String>,
         stop: &'a CancellationToken,
@@ -91,6 +100,13 @@ impl AcpProvider for CursorProvider {
     }
     fn safe_error_message(error: &Value) -> Option<&'static str> {
         safe_error_message(error)
+    }
+    fn account_limits<'a>(
+        _binary: &'a str,
+        _directory: &'a str,
+        stop: &'a CancellationToken,
+    ) -> AgentFuture<'a, crate::agents::domain::account_limits::AccountLimits> {
+        Box::pin(async move { Ok(super::account_limits::read_account_limits(stop, None).await) })
     }
 }
 pub type CursorDriver = AcpDriver<CursorProvider>;

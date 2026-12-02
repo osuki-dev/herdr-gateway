@@ -18,9 +18,7 @@ use serde::Deserialize;
 use serde_json::{json, Value};
 use tokio_stream::{Stream, StreamExt as _};
 
-use crate::backend::{
-    Agent, AgentStatus as BackendAgentStatus, BackendActivity, BackendError, TerminalBackend,
-};
+use crate::backend::{BackendActivity, BackendError, TerminalBackend};
 use crate::platform::assets::{
     asset_created_payload, ingest_roots, is_scannable_root, read_asset_head, session_asset_roots,
     sniff_asset_type, worktree_event_removed_root, worktree_event_root, ASSET_EVENT_MAX_AGE_MS,
@@ -37,8 +35,8 @@ use crate::{
     BackendCreateTab, BackendCreateWorkspace, BackendOutputFormat, BackendOutputSource,
     BackendPaneId, BackendReadPane, BackendSendTextMode, BackendSplitDirection, BackendSplitPane,
     BackendTabId, BackendWorkspaceId, EncryptedStreamContext, PushDetail, PushTokenRecord,
-    SessionConfig, ACTIVITY_EVENT_CAPACITY, APPROVAL_POLL_INTERVAL, APPROVAL_READ_LINES,
-    MAX_OUTPUT_LINES, MAX_SEND_KEYS, PARTS_DEFAULT_LINES, STREAM_DEVICE_RECHECK_INTERVAL,
+    SessionConfig, ACTIVITY_EVENT_CAPACITY, APPROVAL_READ_LINES, MAX_OUTPUT_LINES, MAX_SEND_KEYS,
+    PANE_LISTING_INTERVAL, PARTS_DEFAULT_LINES, STREAM_DEVICE_RECHECK_INTERVAL,
     STREAM_OUTPUT_POLL_INTERVAL, STREAM_OUTPUT_READ_TIMEOUT,
 };
 
@@ -47,7 +45,9 @@ type GatewayEventStream =
 
 /// Terminal plane routes: sessions, workspaces, tabs, panes, and their views.
 pub(crate) fn mount(router: Router<AppState>) -> Router<AppState> {
-    router
+    #[cfg(unix)]
+    let router = super::access::mount(super::kept::mount(router));
+    super::pty_ws::mount(router)
         .route("/api/sessions", get(sessions))
         .route("/api/sessions/{session_id}/events", get(events))
         .route("/api/sessions/{session_id}/snapshot", get(snapshot))
@@ -206,21 +206,15 @@ pub(crate) async fn snapshot(
     // process -- for an answer the client waits on before it can draw
     // anything. The backend is the same one either way; this only stops
     // waiting for each before starting the next.
-    //
-    // `agents` is the same list `GET .../agents` answers with, so a client
-    // prewarming from the snapshot does not have to ask twice for
-    // `instance_id` and `target`.
-    let (workspaces, tabs, panes, agents) = tokio::join!(
+    let (workspaces, tabs, panes) = tokio::join!(
         backend.list_workspaces(),
         backend.list_tabs(),
         backend.list_panes(),
-        backend_agents(session),
     );
     let workspaces = workspaces.map_err(backend_api_error)?;
     let tabs = tabs.map_err(backend_api_error)?;
     let panes = panes.map_err(backend_api_error)?;
-    let agents = agents.map_err(backend_api_error)?;
-    let answer = backend::compat::snapshot(workspaces, tabs, panes, &agents);
+    let answer = backend::compat::snapshot(workspaces, tabs, panes);
     // Hashed after `note_and_amend_panes`, never before: that call is a read
     // that also writes -- it feeds the scrollback store what it just saw and
     // then amends the answer from what the store holds. Hashing the answer it
@@ -662,17 +656,9 @@ pub(crate) async fn events(
     let asset_events = wanted
         .as_ref()
         .is_none_or(|set| set.contains("asset_created"));
-    // Approval transitions are published by the pane watcher, not by Herdr, and
-    // obey the same allow-list. A client that asked for nothing else still gets
-    // told when an agent is blocked, because that is the one thing it cannot
-    // discover by watching output go by.
-    let approval_events = wanted
-        .as_ref()
-        .is_none_or(|set| set.contains("approval_pending") || set.contains("approval_resolved"));
     let pane_events = wanted
         .as_ref()
         .is_none_or(|set| set.contains("pane_updated"));
-    let mut approvals_rx = state.approval_events.subscribe();
     let devices = state.clone();
     let assets = state.assets.clone();
     let scrollback_store = state.scrollback.clone();
@@ -772,20 +758,6 @@ pub(crate) async fn events(
                         }
                     }
                 },
-                approval = approvals_rx.recv(), if approval_events => {
-                    match approval {
-                        Ok(approval) => {
-                            let wanted_name = normalize_event_name(approval.name);
-                            if wanted.as_ref().is_none_or(|set| set.contains(&wanted_name)) {
-                                if let Some(event) = stream_event(&mut sealer, approval.name, &approval.payload) {
-                                    yield Ok(event);
-                                }
-                            }
-                        }
-                        Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                        Err(tokio::sync::broadcast::error::RecvError::Closed) => break,
-                    }
-                },
                 agent_ev = async {
                     if let Some(ref mut rx) = agent_events_rx {
                         rx.recv().await
@@ -809,211 +781,29 @@ pub(crate) async fn events(
         .into_response())
 }
 
-pub(crate) fn spawn_approval_watchers(state: AppState) {
+pub(crate) fn spawn_pane_listing_watchers(state: AppState) {
     for session in state.config.sessions.clone() {
         let state = state.clone();
         tokio::spawn(async move {
-            watch_pane_approvals(state, session).await;
+            watch_pane_listing(state, session).await;
         });
     }
 }
 
-/// Watch every agent pane in a session for a permission menu appearing or
-/// going away.
-///
-/// Herdr has no event for this -- a menu is drawn output, not a state change it
-/// reports -- so the gateway polls. Only panes Herdr says are running an agent
-/// are read, which is what keeps the poll to a handful of reads however many
-/// shells the user has open.
-pub(crate) async fn watch_pane_approvals(state: AppState, session: SessionConfig) {
-    // pane id -> fingerprint of the menu that pane is blocked on.
-    let mut pending: HashMap<String, String> = HashMap::new();
-    let mut ticker = tokio::time::interval(APPROVAL_POLL_INTERVAL);
+/// Tell the scrollback store which panes a session has, so it forgets the
+/// ones that closed and drops rows captured from a process that has since
+/// been replaced.
+pub(crate) async fn watch_pane_listing(state: AppState, session: SessionConfig) {
+    let mut ticker = tokio::time::interval(PANE_LISTING_INTERVAL);
     ticker.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
     loop {
         ticker.tick().await;
         let Ok(panes) = terminal_backend(&session).list_panes().await else {
             continue;
         };
-        // This listing is already being fetched, and it is the only place that
-        // says which panes Herdr keeps no scrollback for. Reading it here means
-        // the buffer knows what to keep before the reader ever opens the pane,
-        // and costs Herdr nothing extra.
         if let Some(mut store) = lock_scrollback(&state) {
-            // The complete listing for this session, so it can also forget
-            // the panes that have gone.
             store.observe_native_listing(&session.id, &panes);
         }
-
-        // Every agent pane's screen in one request. On a socket backend this
-        // is the same handful of reads it always was; on tmux it is one
-        // process instead of one per pane, and this poll runs every 1.5
-        // seconds for as long as the gateway is up.
-        let agent_panes: Vec<(BackendPaneId, String)> = panes
-            .iter()
-            .filter_map(|pane| {
-                let agent = pane.agent.as_deref().filter(|agent| !agent.is_empty())?;
-                Some((pane.id.clone(), agent.to_owned()))
-            })
-            .collect();
-        let ids: Vec<BackendPaneId> = agent_panes.iter().map(|(id, _)| id.clone()).collect();
-        let screens: HashMap<String, String> = terminal_backend(&session)
-            .read_visible_batch(&ids, APPROVAL_READ_LINES)
-            .await
-            .unwrap_or_default()
-            .into_iter()
-            .map(|(id, text)| (id.as_str().to_owned(), text))
-            .collect();
-
-        let mut seen: Vec<String> = Vec::new();
-        for (pane_id, agent) in &agent_panes {
-            let pane_id = pane_id.as_str();
-            let agent = agent.as_str();
-            seen.push(pane_id.to_owned());
-
-            let Some(text) = screens.get(pane_id) else {
-                continue;
-            };
-            match approvals::detect(text) {
-                Some(approval) => {
-                    if pending.get(pane_id) == Some(&approval.fingerprint) {
-                        continue;
-                    }
-                    // A different menu in the same pane is the old one resolved
-                    // and a new one asked, in that order.
-                    if let Some(previous) = pending.remove(pane_id) {
-                        publish_approval(
-                            &state,
-                            "approval.resolved",
-                            &session.id,
-                            pane_id,
-                            agent,
-                            Some(&previous),
-                            None,
-                        );
-                    }
-                    pending.insert(pane_id.to_owned(), approval.fingerprint.clone());
-                    publish_approval(
-                        &state,
-                        "approval.pending",
-                        &session.id,
-                        pane_id,
-                        agent,
-                        None,
-                        Some(&approval),
-                    );
-                    let mut notice = approval_notification(
-                        &state.config.server_id,
-                        &current_server_label(&state.config.label),
-                        &session.id,
-                        pane_id,
-                        agent,
-                        &approval,
-                    );
-                    // The question, only when the owner asked for it
-                    // (`rich_agent_pushes`). This is the one push a menu
-                    // raises: the blocked push for it is not sent.
-                    if state.config.rich_agent_pushes {
-                        notice.detail = Some(PushDetail::from_approval(&approval));
-                    }
-                    deliver_pane_notification(&state, &session, notice).await;
-                }
-                None => {
-                    if let Some(previous) = pending.remove(pane_id) {
-                        publish_approval(
-                            &state,
-                            "approval.resolved",
-                            &session.id,
-                            pane_id,
-                            agent,
-                            Some(&previous),
-                            None,
-                        );
-                    }
-                }
-            }
-        }
-
-        // A pane that closed while blocked is a resolved approval too: whatever
-        // the client was showing is no longer answerable.
-        let vanished: Vec<String> = pending
-            .keys()
-            .filter(|pane_id| !seen.contains(pane_id))
-            .cloned()
-            .collect();
-        for pane_id in vanished {
-            let previous = pending.remove(&pane_id);
-            publish_approval(
-                &state,
-                "approval.resolved",
-                &session.id,
-                &pane_id,
-                "",
-                previous.as_deref(),
-                None,
-            );
-        }
-    }
-}
-
-pub(crate) fn publish_approval(
-    state: &AppState,
-    name: &'static str,
-    session_id: &str,
-    pane_id: &str,
-    agent: &str,
-    fingerprint: Option<&str>,
-    approval: Option<&approvals::Approval>,
-) {
-    let agent = (!agent.is_empty()).then_some(agent);
-    let mut data = approval_data(session_id, pane_id, agent, approval, "menu");
-    if let (Some(object), Some(fingerprint)) = (data.as_object_mut(), fingerprint) {
-        object.insert("fingerprint".into(), json!(fingerprint));
-    }
-    // The same versioned envelope the endpoint answers with, so a client parses
-    // an event and a response with one code path.
-    let payload = content_envelope(data).to_string();
-    let _ = state.approval_events.send(ApprovalEvent { name, payload });
-}
-
-/// The push a pending approval sends, before it is put into words.
-///
-/// Content-free by construction: the title carries the server the user named,
-/// the body carries the agent's name, and the data carries ids and the option
-/// *decisions* -- never the agent's own wording, which routinely quotes a
-/// command or a path. Which language the words end up in is decided per device
-/// at delivery; see [`AgentPushNotice`].
-pub(crate) fn approval_notification(
-    server_id: &str,
-    server_label: &str,
-    session_id: &str,
-    pane_id: &str,
-    agent: &str,
-    approval: &approvals::Approval,
-) -> AgentPushNotice {
-    let mut data = serde_json::Map::new();
-    data.insert("type".into(), json!("approval.pending"));
-    data.insert("url".into(), json!(format!("/servers/{server_id}")));
-    data.insert("server_id".into(), json!(server_id));
-    data.insert("session_id".into(), json!(session_id));
-    data.insert("pane_id".into(), json!(pane_id));
-    // The notification category the client registered its approve/deny actions
-    // under, plus which of those actions this particular menu offers.
-    data.insert("categoryId".into(), json!("approval"));
-    data.insert("fingerprint".into(), json!(approval.fingerprint));
-    AgentPushNotice {
-        notice: AgentNotice::ApprovalPending,
-        server_label: server_label.trim().to_owned(),
-        session_title: None,
-        agent_name: (!agent.trim().is_empty()).then(|| agent.trim().to_owned()),
-        data,
-        // The answers travel as indices and decisions, and are worded at
-        // delivery time. `options` is set on the payload there.
-        choices: approval.push_choices(),
-        // An approval push carries the fingerprint and the decisions, which is
-        // enough to answer from the lock screen. The question itself is added
-        // by the watcher, and only when the owner asked for it.
-        detail: None,
     }
 }
 
@@ -1182,15 +972,6 @@ pub(crate) fn retire_activity_hub(state: &AppState, session_id: &str) -> bool {
         // Someone else replaced the entry; that hub owns itself now.
         None => true,
         _ => false,
-    }
-}
-
-pub(crate) fn spawn_agent_notification_watchers(state: AppState) {
-    for session in state.config.sessions.clone() {
-        let state = state.clone();
-        tokio::spawn(async move {
-            watch_agent_notifications(state, session).await;
-        });
     }
 }
 
@@ -1564,354 +1345,11 @@ async fn deliver_agent_completion(state: &AppState, asid: &str) {
     deliver_agent_notification(state, notice).await;
 }
 
-pub(crate) async fn watch_agent_notifications(state: AppState, session: SessionConfig) {
-    let (mut statuses, mut pending_inputs) = seed_agent_notifications(&session).await;
-    let mut completions = CompletionGate::default();
-    // One subscription to the session's shared hub, held for the life of the
-    // process -- which is what lets a phone that is not connected still get a
-    // push. It used to build a stream of its own, which on tmux meant this
-    // watcher polled independently of every phone that was also polling.
-    //
-    // The "only a change is news" dedup this comment used to describe went
-    // with the logging, into `FailureNotes` in the hub.
-    let mut activity = subscribe_activity(&state, &session);
-    let mut poll = tokio::time::interval(Duration::from_secs(2));
-    poll.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
-
-    loop {
-        {
-            tokio::select! {
-                _ = poll.tick() => {
-                    if let Some(events) = poll_agent_statuses(&session).await {
-                        let present: std::collections::HashSet<String> = events.iter()
-                            .filter_map(|event| event.pointer("/data/pane_id").and_then(Value::as_str))
-                            .map(str::to_owned)
-                            .collect();
-                        pending_inputs.retain_present(&events);
-                        for event in events {
-                            if let Some(notification) = observe_agent_notification(
-                                &state, &session.id, &event, &mut statuses, &mut completions,
-                            ) {
-                                deliver_pane_notification(&state, &session, notification).await;
-                            }
-                            if pending_inputs.observe(&event) {
-                                if let Some(notification) = native_input_notification(
-                                    &event, &state.config.server_id,
-                                    &current_server_label(&state.config.label), &session.id,
-                                ) {
-                                    deliver_pane_notification(&state, &session, notification).await;
-                                }
-                            }
-                        }
-                        for notification in completions.ready(&statuses, &present, Instant::now()) {
-                            deliver_pane_notification(&state, &session, notification).await;
-                        }
-                    }
-                }
-                next = activity.recv() => match next {
-                    Ok(SessionActivity::Event(event)) if event.name == "pane_agent_status_changed" => {
-                        if let Some(notification) = observe_agent_notification(
-                            &state,
-                            &session.id,
-                            &event.payload,
-                            &mut statuses,
-                            &mut completions,
-                        ) {
-                            deliver_pane_notification(&state, &session, notification).await;
-                        }
-                    }
-                    // The hub logs the failure and rebuilds the stream. This
-                    // watcher keeps its two-second poll going meanwhile, which
-                    // is what actually drives notifications on a backend whose
-                    // activity carries no agent status at all.
-                    Ok(_) => {}
-                    Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {}
-                    // The hub retired while this watcher was the last holder.
-                    // Take a new subscription, which starts it again.
-                    Err(tokio::sync::broadcast::error::RecvError::Closed) => {
-                        activity = subscribe_activity(&state, &session);
-                    }
-                }
-            }
-        }
-    }
-}
-
-pub(crate) async fn poll_agent_statuses(session: &SessionConfig) -> Option<Vec<Value>> {
-    let Ok(value) = backend_agent_list(session).await else {
-        return None;
-    };
-    Some(
-        value
-            .pointer("/result/agents")
-            .and_then(Value::as_array)
-            .into_iter()
-            .flatten()
-            .map(|agent| {
-                json!({
-                    "event": "pane.agent_status_changed",
-                    "data": agent
-                })
-            })
-            .collect(),
-    )
-}
-
+/// How long a session must stay idle before its turn counts as ended.
 pub(crate) const COMPLETION_GRACE: Duration = Duration::from_secs(30);
 
+/// The least time between two turn-end pushes for one session.
 pub(crate) const COMPLETION_COOLDOWN: Duration = Duration::from_secs(120);
-
-#[derive(Default)]
-pub(crate) struct CompletionGate {
-    pub(crate) pending: HashMap<String, (Instant, AgentPushNotice)>,
-    pub(crate) last_sent: HashMap<String, Instant>,
-}
-
-impl CompletionGate {
-    pub(crate) fn observe(
-        &mut self,
-        pane_id: &str,
-        status: &str,
-        notice: Option<AgentPushNotice>,
-        now: Instant,
-    ) -> Option<AgentPushNotice> {
-        if status != "idle" {
-            self.pending.remove(pane_id);
-        }
-        let notice = notice?;
-        if notice.notice != AgentNotice::AgentCompleted {
-            return Some(notice);
-        }
-        if status == "idle" {
-            self.pending.insert(pane_id.to_owned(), (now, notice));
-            return None;
-        }
-        if self.in_cooldown(pane_id, now) {
-            return None;
-        }
-        self.last_sent.insert(pane_id.to_owned(), now);
-        Some(notice)
-    }
-
-    pub(crate) fn ready(
-        &mut self,
-        statuses: &HashMap<String, String>,
-        present: &std::collections::HashSet<String>,
-        now: Instant,
-    ) -> Vec<AgentPushNotice> {
-        let ready: Vec<String> = self
-            .pending
-            .iter()
-            .filter(|(pane_id, (since, _))| {
-                present.contains(*pane_id)
-                    && statuses
-                        .get(*pane_id)
-                        .is_some_and(|status| status == "idle")
-                    && now.saturating_duration_since(*since) >= COMPLETION_GRACE
-            })
-            .map(|(pane_id, _)| pane_id.clone())
-            .collect();
-        let mut notices = Vec::new();
-        for pane_id in ready {
-            if let Some((_, notice)) = self.pending.remove(&pane_id) {
-                if !self.in_cooldown(&pane_id, now) {
-                    self.last_sent.insert(pane_id, now);
-                    notices.push(notice);
-                }
-            }
-        }
-        self.pending.retain(|pane_id, _| {
-            present.contains(pane_id)
-                && statuses.get(pane_id).is_some_and(|status| status == "idle")
-        });
-        notices
-    }
-
-    pub(crate) fn in_cooldown(&self, pane_id: &str, now: Instant) -> bool {
-        self.last_sent
-            .get(pane_id)
-            .is_some_and(|sent| now.saturating_duration_since(*sent) < COMPLETION_COOLDOWN)
-    }
-}
-
-pub(crate) fn observe_agent_notification(
-    state: &AppState,
-    session_id: &str,
-    event: &Value,
-    statuses: &mut HashMap<String, String>,
-    completions: &mut CompletionGate,
-) -> Option<AgentPushNotice> {
-    let data = event.get("data").unwrap_or(event);
-    let pane_id = data.get("pane_id")?.as_str()?;
-    let status = data.get("agent_status")?.as_str()?.to_ascii_lowercase();
-    let notice = absorb_agent_status_event(state, session_id, event, statuses);
-    completions.observe(pane_id, &status, notice, Instant::now())
-}
-
-/// Send a push a terminal pane raised, unless something else already says it.
-///
-/// A delegated task's native session ([`crate::tasks::TaskService::pane_mirror`])
-/// asks its approvals, questions and turn ends itself, and so does the
-/// approval watcher for a pane showing a permission menu: one event, one push.
-///
-/// A pane whose agent is a conversation the gateway holds (the runtime's
-/// terminal link) is the conversation, not "a terminal": a session driven
-/// natively pushes for itself, so the pane stays quiet; a session observed
-/// through its pane raises no native push, so the pane's notice goes out
-/// naming the conversation, and a tap opens it.
-pub(crate) async fn deliver_pane_notification(
-    state: &AppState,
-    session: &SessionConfig,
-    notice: AgentPushNotice,
-) {
-    match pane_push_route(state, session, &notice).await {
-        PanePushRoute::Covered => {}
-        PanePushRoute::Terminal => deliver_agent_notification(state, notice).await,
-        PanePushRoute::Conversation(link) => {
-            deliver_agent_notification(state, conversation_notice(state, notice, &link)).await;
-        }
-    }
-}
-
-#[derive(Debug, PartialEq)]
-enum PanePushRoute {
-    Covered,
-    Terminal,
-    Conversation(PaneConversation),
-}
-
-#[derive(Debug, PartialEq)]
-struct PaneConversation {
-    asid: String,
-    agent_id: String,
-    title: String,
-}
-
-async fn pane_push_route(
-    state: &AppState,
-    session: &SessionConfig,
-    notice: &AgentPushNotice,
-) -> PanePushRoute {
-    let Some(pane_id) = notice.data.get("pane_id").and_then(Value::as_str) else {
-        return PanePushRoute::Terminal;
-    };
-    if let Some(asid) = state.tasks.pane_mirror(&session.id, pane_id).await {
-        tracing::debug!(pane = pane_id, asid, "pane push left to its agent session");
-        return PanePushRoute::Covered;
-    }
-    // Saying the agent wants something, without saying it is a menu, is what
-    // the menu's `approval.pending` already said.
-    if matches!(
-        notice.notice,
-        AgentNotice::AgentBlocked | AgentNotice::AgentInputRequired
-    ) && read_pane_visible_text(session, pane_id)
-        .await
-        .is_ok_and(|screen| approvals::detect(&screen).is_some())
-    {
-        tracing::debug!(pane = pane_id, "pane push left to its approval push");
-        return PanePushRoute::Covered;
-    }
-    match linked_conversation(state, session, pane_id).await {
-        Some((link, true)) => {
-            tracing::debug!(
-                pane = pane_id,
-                asid = link.asid,
-                "pane push left to its session"
-            );
-            PanePushRoute::Covered
-        }
-        Some((link, false)) => PanePushRoute::Conversation(link),
-        None => PanePushRoute::Terminal,
-    }
-}
-
-/// The conversation a pane's agent is linked to by the runtime's terminal
-/// link, and whether that session pushes for itself (it is driven natively,
-/// not observed through its pane). The link must name the pane's current
-/// agent incarnation where both sides report one.
-async fn linked_conversation(
-    state: &AppState,
-    session: &SessionConfig,
-    pane_id: &str,
-) -> Option<(PaneConversation, bool)> {
-    let query = crate::agents::domain::SessionQuery {
-        parent_id: Some("null".into()),
-        limit: Some(200),
-        order: Some("desc".into()),
-        ..Default::default()
-    };
-    let current_instance = backend_agents(session)
-        .await
-        .ok()?
-        .into_iter()
-        .find(|agent| agent.pane_id.as_str() == pane_id)
-        .and_then(|agent| agent.instance_id);
-    for manager in state.agent_runtime.all_managers().await {
-        let rows = tokio::time::timeout(
-            Duration::from_secs(3),
-            manager.sessions().list_sessions(&query),
-        )
-        .await
-        .ok()
-        .and_then(Result::ok)
-        .unwrap_or_default();
-        for row in rows.into_iter().filter(|row| !row.deleted) {
-            let Some(runtime) = &row.runtime else {
-                continue;
-            };
-            let Some(link) = &runtime.terminal else {
-                continue;
-            };
-            if link.session_id != session.id
-                || link.pane_id.as_str() != pane_id
-                || current_instance
-                    .as_deref()
-                    .is_some_and(|now| now != link.instance_id.as_str())
-            {
-                continue;
-            }
-            let agent_id = manager.agent().kind().to_owned();
-            let title =
-                crate::connectivity::push::push_session_title(&row.title, &row.asid.0, &agent_id)
-                    .unwrap_or_default();
-            let observed_through_pane =
-                runtime.source == crate::agents::domain::RuntimeSource::Terminal;
-            return Some((
-                PaneConversation {
-                    asid: row.asid.0.clone(),
-                    agent_id,
-                    title,
-                },
-                !observed_through_pane,
-            ));
-        }
-    }
-    None
-}
-
-/// The pane's notice as the conversation's: the data a native push carries,
-/// so a tap opens the session instead of the terminal.
-fn conversation_notice(
-    state: &AppState,
-    mut notice: AgentPushNotice,
-    link: &PaneConversation,
-) -> AgentPushNotice {
-    let event_type = notice.data.get("type").cloned();
-    notice.data.clear();
-    if let Some(event_type) = event_type {
-        notice.data.insert("type".into(), event_type);
-    }
-    notice
-        .data
-        .insert("server_id".into(), json!(state.config.server_id));
-    notice.data.insert("agent_id".into(), json!(link.agent_id));
-    notice.data.insert("asid".into(), json!(link.asid));
-    notice.session_title = (!link.title.is_empty()).then(|| link.title.clone());
-    if let Some(name) = agents::runtime::agent_display_name(&link.agent_id) {
-        notice.agent_name = Some(name.to_owned());
-    }
-    notice
-}
 
 /// Send one notice to every registered device, each in its own language.
 ///
@@ -1948,363 +1386,10 @@ pub(crate) async fn deliver_agent_notification(state: &AppState, notice: AgentPu
     }
 }
 
-async fn seed_agent_notifications(
-    session: &SessionConfig,
-) -> (HashMap<String, String>, PendingUserInputGate) {
-    let Ok(value) = backend_agent_list(session).await else {
-        return (HashMap::new(), PendingUserInputGate::default());
-    };
-    let agents: Vec<Value> = value
-        .pointer("/result/agents")
-        .and_then(Value::as_array)
-        .into_iter()
-        .flatten()
-        .cloned()
-        .collect();
-    let statuses = agents
-        .iter()
-        .filter_map(|agent| {
-            Some((
-                agent.get("pane_id")?.as_str()?.to_owned(),
-                agent.get("agent_status")?.as_str()?.to_ascii_lowercase(),
-            ))
-        })
-        .collect();
-    let mut pending_inputs = PendingUserInputGate::default();
-    for agent in agents {
-        pending_inputs.observe(&agent);
-    }
-    (statuses, pending_inputs)
-}
-
-/// One reminder per observed false-to-true native question boundary, never
-/// per work-state change. Herdr exposes no question ID, so this is not a
-/// promise of one reminder per individual question.
-#[derive(Default)]
-struct PendingUserInputGate {
-    pending: HashMap<String, String>,
-}
-
-impl PendingUserInputGate {
-    fn observe(&mut self, event: &Value) -> bool {
-        let agent = event.get("data").unwrap_or(event);
-        let Some(instance) = agent
-            .get("instance_id")
-            .and_then(Value::as_str)
-            .filter(|id| !id.is_empty())
-        else {
-            return false;
-        };
-        let Some(pending) = agent.get("pending_user_input").and_then(Value::as_bool) else {
-            return false;
-        };
-        if pending {
-            let Some(pane) = agent.get("pane_id").and_then(Value::as_str) else {
-                return false;
-            };
-            let newly_pending = self
-                .pending
-                .insert(instance.to_owned(), pane.to_owned())
-                .is_none();
-            newly_pending
-                && matches!(
-                    agent.get("agent_status").and_then(Value::as_str),
-                    Some("working" | "idle")
-                )
-        } else {
-            self.pending.remove(instance);
-            false
-        }
-    }
-
-    fn retain_present(&mut self, events: &[Value]) {
-        let present: HashMap<&str, Option<&str>> = events
-            .iter()
-            .filter_map(|event| {
-                let agent = event.get("data").unwrap_or(event);
-                Some((
-                    agent.get("pane_id")?.as_str()?,
-                    agent
-                        .get("instance_id")
-                        .and_then(Value::as_str)
-                        .filter(|id| !id.is_empty()),
-                ))
-            })
-            .collect();
-        self.pending
-            .retain(|instance, pane| match present.get(pane.as_str()) {
-                // A present agent with temporarily unavailable identity cannot
-                // prove that the remembered instance exited or was replaced.
-                Some(None) => true,
-                Some(Some(current)) => *current == instance.as_str(),
-                None => false,
-            });
-    }
-}
-
-fn native_input_notification(
-    event: &Value,
-    server_id: &str,
-    server_label: &str,
-    session_id: &str,
-) -> Option<AgentPushNotice> {
-    let agent = event.get("data").unwrap_or(event);
-    let pane_id = agent.get("pane_id")?.as_str()?;
-    Some(AgentPushNotice {
-        notice: AgentNotice::AgentInputRequired,
-        server_label: server_label.to_owned(),
-        session_title: None,
-        agent_name: ["display_agent", "agent"].into_iter().find_map(|key| {
-            agent
-                .get(key)
-                .and_then(Value::as_str)
-                .map(str::trim)
-                .filter(|value| !value.is_empty())
-                .map(str::to_owned)
-        }),
-        data: [
-            ("type".into(), json!("agent.input_required")),
-            ("url".into(), json!(format!("/servers/{server_id}"))),
-            ("server_id".into(), json!(server_id)),
-            ("session_id".into(), json!(session_id)),
-            ("pane_id".into(), json!(pane_id)),
-            ("instance_id".into(), json!(agent.get("instance_id"))),
-        ]
-        .into_iter()
-        .collect(),
-        choices: Vec::new(),
-        detail: None,
-    })
-}
-
-pub(crate) async fn backend_agent_list(session: &SessionConfig) -> Result<Value, BackendError> {
-    Ok(backend::compat::agent_list(&backend_agents(session).await?))
-}
-
-/// Every agent the backend reports, with a status inferred for the tmux ones
-/// the backend could not name.
-///
-/// The one source for both `GET .../agents` and the `agents` array inside
-/// `GET .../snapshot`: two spellings of the same list is how the snapshot's
-/// copy came to be missing `instance_id` and `target`.
-pub(crate) async fn backend_agents(session: &SessionConfig) -> Result<Vec<Agent>, BackendError> {
-    let terminal = terminal_backend(session);
-    let mut agents = terminal.list_agents().await?;
-    // Every pane whose status the backend could not name is read at once:
-    // one read per agent, in sequence, made a snapshot with a dozen agents
-    // wait a dozen round trips.
-    let unknown: Vec<usize> = agents
-        .iter()
-        .enumerate()
-        .filter(|(_, agent)| agent.kind.is_some() && agent.status == BackendAgentStatus::Unknown)
-        .map(|(index, _)| index)
-        .collect();
-    let outputs = futures::future::join_all(unknown.iter().map(|index| {
-        let request = BackendReadPane {
-            pane_id: agents[*index].pane_id.clone(),
-            source: BackendOutputSource::Visible,
-            format: BackendOutputFormat::Text,
-            lines: APPROVAL_READ_LINES,
-            start: None,
-            end: None,
-        };
-        let terminal = &terminal;
-        async move { terminal.read_pane(&request).await }
-    }))
-    .await;
-    for (index, output) in unknown.into_iter().zip(outputs) {
-        if let Ok(output) = output {
-            let agent = &mut agents[index];
-            agent.status = infer_tmux_agent_status(agent.kind.as_deref(), &output.text);
-        }
-    }
-    Ok(agents)
-}
-
-pub(crate) fn infer_tmux_agent_status(agent: Option<&str>, visible: &str) -> backend::AgentStatus {
-    if approvals::detect(visible).is_some() {
-        return backend::AgentStatus::Blocked;
-    }
-    let Some(dictionary) = parts::dictionary_for(agent) else {
-        return backend::AgentStatus::Unknown;
-    };
-    // A live working line wins over the input prompt drawn below it: Codex
-    // keeps `› Ask Codex to do anything` on screen while it works.
-    if visible.lines().any(is_working_line) {
-        return backend::AgentStatus::Working;
-    }
-    let normalized = parts::normalize_json(visible, Some(dictionary));
-    // Claude Code shows its `esc to interrupt` footer for as long as a turn
-    // runs: without it, typed text or a finished tool row is not work.
-    if dictionary.id == "claude" {
-        let prompt = normalized
-            .iter()
-            .any(|part| part.get("type").and_then(Value::as_str) == Some("prompt"));
-        return if prompt {
-            backend::AgentStatus::Idle
-        } else {
-            backend::AgentStatus::Unknown
-        };
-    }
-    match normalized
-        .last()
-        .and_then(|part| part.get("type"))
-        .and_then(Value::as_str)
-    {
-        Some("prompt") => backend::AgentStatus::Idle,
-        Some("status") | Some("tool-block") => backend::AgentStatus::Working,
-        _ => backend::AgentStatus::Unknown,
-    }
-}
-
-/// A line an agent draws only while it works: Codex's `• Working (25s • esc
-/// to interrupt)` and `Waiting for background terminal (…)`, and the
-/// `esc to interrupt` footer Codex and Claude Code show during a turn.
-pub(crate) fn is_working_line(line: &str) -> bool {
-    let text = line.trim_start_matches(|c: char| c.is_whitespace() || "•◦".contains(c));
-    text.starts_with("Working (")
-        || text.starts_with("Waiting for background terminal (")
-        || line.contains("esc to interrupt")
-}
-
-/// One agent status change, after the bookkeeping and before anyone decides
-/// what to do about it. Two things want it: the ring, which wants every one,
-/// and the pushes, which want the two that are worth waking a phone for.
-pub(crate) struct AgentTransition {
-    pub(crate) pane_id: String,
-    /// The agent's own name, when Herdr reported one.
-    pub(crate) agent: Option<String>,
-    pub(crate) from: Option<String>,
-    pub(crate) to: String,
-}
-
-/// Read one status event and consume the transition it represents.
-///
-/// This is the only place `statuses` is written, which is what makes "exactly
-/// once per event" a property of the code rather than a rule to remember: a
-/// caller that wants both a ring entry and a push calls this once and hands the
-/// answer to both.
-pub(crate) fn agent_status_transition(
-    event: &Value,
-    statuses: &mut HashMap<String, String>,
-) -> Option<AgentTransition> {
-    let data = event.get("data").unwrap_or(event);
-    let event_type = event
-        .get("event")
-        .or_else(|| data.get("type"))
-        .and_then(Value::as_str)?;
-    if event_type != "pane.agent_status_changed" {
-        return None;
-    }
-
-    let pane_id = data.get("pane_id")?.as_str()?;
-    let status = data.get("agent_status")?.as_str()?.to_ascii_lowercase();
-    let previous = statuses.insert(pane_id.to_owned(), status.clone());
-    if previous.as_deref() == Some(status.as_str()) {
-        return None;
-    }
-    Some(AgentTransition {
-        pane_id: pane_id.to_owned(),
-        agent: ["display_agent", "agent", "title"]
-            .into_iter()
-            .find_map(|key| data.get(key).and_then(Value::as_str))
-            .map(str::trim)
-            .filter(|value| !value.is_empty())
-            .map(str::to_owned),
-        from: previous,
-        to: status,
-    })
-}
-
-/// The push one transition raises, if it raises one at all.
-///
-/// Most transitions raise none -- an agent starting to work is not news to
-/// someone who just asked it to. The two that do are the two a person is
-/// waiting on: it needs them, or it is finished. It returns an unworded
-/// [`AgentPushNotice`] rather than finished text because the same change may
-/// have to be said in two languages.
-pub(crate) fn notification_for_transition(
-    transition: &AgentTransition,
-    server_id: &str,
-    server_label: &str,
-    session_id: &str,
-) -> Option<AgentPushNotice> {
-    let pane_id = transition.pane_id.as_str();
-    let (event_type, notice) = match (transition.to.as_str(), transition.from.as_deref()) {
-        ("blocked", _) => ("agent.blocked", AgentNotice::AgentBlocked),
-        ("idle", Some("working")) | ("done" | "completed", Some("working" | "idle")) => {
-            ("agent.completed", AgentNotice::AgentCompleted)
-        }
-        _ => return None,
-    };
-    let agent_name = transition.agent.clone();
-    let mut notification_data = serde_json::Map::new();
-    notification_data.insert("type".into(), json!(event_type));
-    notification_data.insert("url".into(), json!(format!("/servers/{server_id}")));
-    notification_data.insert("server_id".into(), json!(server_id));
-    notification_data.insert("session_id".into(), json!(session_id));
-    notification_data.insert("pane_id".into(), json!(pane_id));
-
-    Some(AgentPushNotice {
-        notice,
-        server_label: server_label.trim().to_owned(),
-        session_title: None,
-        agent_name,
-        data: notification_data,
-        choices: Vec::new(),
-        // A blocked pane with a menu on it pushes its approval instead, which
-        // is where `rich_agent_pushes` puts the question.
-        detail: None,
-    })
-}
-
-/// Everything one status event causes, in one call: it is remembered, and then
-/// it may raise a push.
-///
-/// The ring records every transition and the push only ever names two of them,
-/// which is the point -- a phone that missed the doorbell can still be told
-/// that the agent worked for twenty minutes and then went idle.
-pub(crate) fn absorb_agent_status_event(
-    state: &AppState,
-    session_id: &str,
-    event: &Value,
-    statuses: &mut HashMap<String, String>,
-) -> Option<AgentPushNotice> {
-    let transition = agent_status_transition(event, statuses)?;
-    match state.agent_events.lock() {
-        Ok(mut log) => {
-            log.record(
-                session_id,
-                &transition.pane_id,
-                transition.agent.as_deref(),
-                transition.from.as_deref(),
-                &transition.to,
-                now_unix_ms(),
-            );
-        }
-        // Losing one line of a digest must not cost the push that goes with it.
-        Err(_) => tracing::warn!("agent event ring lock failed for session {session_id}"),
-    }
-    notification_for_transition(
-        &transition,
-        &state.config.server_id,
-        &current_server_label(&state.config.label),
-        session_id,
-    )
-}
-
-/// The two halves in one call, for tests that are about what a push says rather
-/// than about what the ring holds.
-#[cfg(test)]
-pub(crate) fn notification_for_agent_status_event(
-    event: &Value,
-    statuses: &mut HashMap<String, String>,
-    server_id: &str,
-    server_label: &str,
-    session_id: &str,
-) -> Option<AgentPushNotice> {
-    let transition = agent_status_transition(event, statuses)?;
-    notification_for_transition(&transition, server_id, server_label, session_id)
+/// The agent list older Apps read: always empty, since herdr-core runs no
+/// agents of its own (a person runs any agent by hand in a terminal).
+pub(crate) fn backend_agent_list() -> Value {
+    backend::compat::agent_list()
 }
 
 pub(crate) async fn create_workspace(
@@ -2860,17 +1945,6 @@ pub(crate) async fn pane_parts(
     // own working directory is the fence every workspace read is under.
     let (agent, root) = pane_agent_and_root(&session, &pane_id).await;
 
-    // Bind images before sampling terminal text, so a reused pane cannot mix
-    // the old screen with a newly reported producer conversation.
-    let codex_binding = if agent
-        .as_deref()
-        .is_some_and(|name| name.to_ascii_lowercase().contains("codex"))
-    {
-        crate::terminal::codex_images::snapshot_binding(&session, &pane_id).await
-    } else {
-        None
-    };
-
     // `recent_unwrapped` is the only source worth normalizing: the dictionaries
     // key off line starts, and it is the one source where a long line is one
     // line rather than however many the pane happens to be wide.
@@ -2923,7 +1997,7 @@ pub(crate) async fn pane_parts(
         }
         None => None,
     };
-    let mut normalized = match &native {
+    let normalized = match &native {
         Some(read) => read.parts.clone(),
         // The chat view hides the frozen bottom areas a Claude pane leaves in
         // its real history; the raw output routes still serve them. See
@@ -2933,11 +2007,6 @@ pub(crate) async fn pane_parts(
             dictionary,
         ),
     };
-
-    if native.is_none() && codex_binding.is_some() {
-        crate::terminal::codex_images::attach(&session, &pane_id, codex_binding, &mut normalized)
-            .await;
-    }
 
     // Reading a workspace's own skills and commands is blocking filesystem
     // work, so it runs off the async runtime like every other scan here.
@@ -3181,6 +2250,9 @@ pub(crate) fn git_error(err: git::GitError) -> (StatusCode, Json<Value>) {
             "git_missing",
             "git is not installed on this host",
         ),
+        git::GitError::InvalidInput(message) => {
+            api_error(StatusCode::BAD_REQUEST, "invalid_request", &message)
+        }
         git::GitError::Failed(_) => api_error(StatusCode::BAD_GATEWAY, "git_failed", "git failed"),
     }
 }
@@ -3795,13 +2867,6 @@ pub(crate) struct SendKeysBody {
     pub(crate) keys: Vec<String>,
 }
 
-/// One published approval transition, fanned out to open event streams.
-#[derive(Clone, Debug)]
-pub(crate) struct ApprovalEvent {
-    pub(crate) name: &'static str,
-    pub(crate) payload: String,
-}
-
 #[derive(Deserialize)]
 pub(crate) struct CreateWorkspaceBody {
     pub(crate) cwd: Option<String>,
@@ -3848,153 +2913,8 @@ pub(crate) struct ZoomPaneBody {
 
 #[cfg(test)]
 mod tests {
-    fn native_question_event(instance: &str, pending: Value, status: &str) -> Value {
-        json!({ "data": {
-            "instance_id": instance, "pane_id": "w1:p1", "display_agent": "Codex",
-            "pending_user_input": pending, "agent_status": status,
-        } })
-    }
-
-    #[test]
-    fn native_question_reminder_tracks_bool_boundaries_not_work_state() {
-        let mut gate = super::PendingUserInputGate::default();
-        let working = native_question_event("one", json!(true), "working");
-        assert!(gate.observe(&working));
-        assert!(!gate.observe(&working));
-        assert!(!gate.observe(&native_question_event("one", json!(true), "idle")));
-        // Opening answer controls or covering them with an approval does not
-        // end the pending ordinary question or create a second reminder.
-        assert!(!gate.observe(&native_question_event("one", json!(true), "blocked")));
-        assert!(!gate.observe(&native_question_event("one", json!(true), "unknown")));
-        assert!(!gate.observe(&native_question_event("one", Value::Null, "unknown")));
-        assert!(!gate.observe(&working));
-        assert!(!gate.observe(&native_question_event("one", json!(false), "working")));
-        assert!(gate.observe(&working));
-        assert!(gate.observe(&native_question_event("two", json!(true), "working")));
-        gate.retain_present(&[]);
-        assert!(gate.observe(&working));
-    }
-
-    #[test]
-    fn native_question_reminder_requires_identity_bool_and_ordinary_status() {
-        let mut gate = super::PendingUserInputGate::default();
-        for event in [
-            native_question_event("", json!(true), "working"),
-            native_question_event("one", json!("true"), "working"),
-            native_question_event("one", Value::Null, "working"),
-            native_question_event("one", json!(true), "blocked"),
-            native_question_event("one", json!(true), "unknown"),
-        ] {
-            assert!(!gate.observe(&event));
-        }
-        // Ineligible display states still retain the pending fact. Returning
-        // to the main composer cannot reinterpret it as a new question.
-        assert!(gate.pending.contains_key("one"));
-        let event = native_question_event("one", json!(true), "working");
-        // Startup remembers pending attention without delivering an old reminder.
-        gate.observe(&event);
-        assert!(!gate.observe(&event));
-    }
-
-    #[test]
-    fn native_question_reminder_has_no_approval_actions_or_question_content() {
-        let event = native_question_event("one", json!(true), "working");
-        let notice = super::native_input_notification(&event, "server", "Studio", "herdr").unwrap();
-        assert_eq!(notice.notice, AgentNotice::AgentInputRequired);
-        assert!(notice.choices.is_empty());
-        assert!(notice.detail.is_none());
-        let rendered = notice.render(crate::platform::i18n::Locale::En);
-        assert_eq!(rendered.title, "Needs your input · Studio");
-        assert_eq!(rendered.body, "Codex needs your input.");
-        assert_eq!(rendered.data["type"], "agent.input_required");
-        assert_eq!(rendered.data["pane_id"], "w1:p1");
-        assert_eq!(rendered.data["instance_id"], "one");
-        assert!(!rendered.data.contains_key("options"));
-    }
-
-    #[test]
-    fn native_question_reminder_retains_unknown_identity_until_confirmed_exit_or_replacement() {
-        let mut gate = super::PendingUserInputGate::default();
-        let original = native_question_event("one", json!(true), "working");
-        assert!(gate.observe(&original));
-        gate.retain_present(&[native_question_event("", Value::Null, "unknown")]);
-        assert!(!gate.observe(&original));
-        let replacement = native_question_event("two", json!(true), "working");
-        gate.retain_present(std::slice::from_ref(&replacement));
-        assert!(!gate.pending.contains_key("one"));
-        assert!(gate.observe(&replacement));
-        gate.retain_present(&[]);
-        assert!(gate.pending.is_empty());
-    }
     use crate::agents::session_routes::native_approval_data;
-    use crate::connectivity::routes::revoke_paired_device;
     use crate::*;
-
-    struct HeldHistoryRead {
-        socket: PathBuf,
-        started: tokio::sync::oneshot::Receiver<()>,
-        release: Option<tokio::sync::oneshot::Sender<()>>,
-        server: tokio::task::JoinHandle<()>,
-    }
-
-    impl HeldHistoryRead {
-        fn start() -> Self {
-            use tokio::io::{AsyncBufReadExt as _, AsyncWriteExt as _, BufReader};
-            let socket = short_test_socket("hist-fence");
-            let listener = tokio::net::UnixListener::bind(&socket).unwrap();
-            let (started_tx, started) = tokio::sync::oneshot::channel();
-            let (release, release_rx) = tokio::sync::oneshot::channel();
-            let server = tokio::spawn(async move {
-                let mut started_tx = Some(started_tx);
-                let mut release_rx = Some(release_rx);
-                let mut reads = 0;
-                while let Ok((stream, _)) = listener.accept().await {
-                    let mut reader = BufReader::new(stream);
-                    let mut line = String::new();
-                    if reader.read_line(&mut line).await.unwrap_or_default() == 0 {
-                        continue;
-                    }
-                    let request: Value = serde_json::from_str(&line).unwrap();
-                    let result = match request["method"].as_str().unwrap_or_default() {
-                        "pane.read" => {
-                            let text = match reads {
-                                0 => {
-                                    started_tx.take().unwrap().send(()).unwrap();
-                                    release_rx.take().unwrap().await.unwrap();
-                                    "A late 0\nA late 1\nA late 2\nA late 3"
-                                }
-                                1 => "B row 0\nB row 1\nB row 2\nB row 3",
-                                _ => "B row 1\nB row 2\nB row 3\nB row 4",
-                            };
-                            reads += 1;
-                            json!({ "read": { "text": text, "revision": reads } })
-                        }
-                        "pane.get" => {
-                            json!({ "pane": { "pane_id": "p", "workspace_id": "w", "tab_id": "t" } })
-                        }
-                        _ => json!({ "ok": true }),
-                    };
-                    let response = json!({ "id": request["id"], "result": result }).to_string();
-                    let mut stream = reader.into_inner();
-                    stream.write_all(response.as_bytes()).await.unwrap();
-                    stream.write_all(b"\n").await.unwrap();
-                }
-            });
-            Self {
-                socket,
-                started,
-                release: Some(release),
-                server,
-            }
-        }
-    }
-
-    impl Drop for HeldHistoryRead {
-        fn drop(&mut self) {
-            self.server.abort();
-            let _ = std::fs::remove_file(&self.socket);
-        }
-    }
 
     fn fenced_history_pane(terminal: &str) -> Value {
         json!({ "pane_id": "p", "terminal_id": terminal, "workspace_id": "w", "tab_id": "t", "width": 80, "height": 4, "scroll": { "max_offset_from_bottom": 0, "viewport_rows": 4 } })
@@ -4078,9 +2998,16 @@ mod tests {
     async fn captured_history_fences_inflight_output_parts_poll_and_enriched_reads() {
         use crate::terminal::history::{read_page, HistoryError, HistoryScope};
         for kind in ["output", "parts", "poll", "enriched"] {
-            let mut held = HeldHistoryRead::start();
+            // The first read is A's, held in flight; B's frames follow.
+            let fake = FakeHerdr::start(vec![
+                "A late 0\nA late 1\nA late 2\nA late 3",
+                "B row 0\nB row 1\nB row 2\nB row 3",
+                "B row 1\nB row 2\nB row 3\nB row 4",
+            ]);
+            let (mut started, release) = fake.hold_next_read();
+            let mut release = Some(release);
             let mut state = test_state("admin", vec![test_device("d", "token")]);
-            state.config.sessions[0].socket_path = held.socket.to_string_lossy().into_owned();
+            state.config.sessions[0].socket_path = fake.socket_path.to_string_lossy().into_owned();
             {
                 let mut store = state.scrollback.lock().unwrap();
                 store.observe("default", &fenced_history_pane("A"));
@@ -4107,7 +3034,7 @@ mod tests {
             let read_state = state.clone();
             let pending =
                 tokio::spawn(async move { read_history_test_ingestor(read_state, kind).await });
-            tokio::time::timeout(Duration::from_secs(5), &mut held.started)
+            tokio::time::timeout(Duration::from_secs(5), &mut started)
                 .await
                 .unwrap()
                 .unwrap();
@@ -4122,7 +3049,7 @@ mod tests {
                 read_page(state.history.as_ref(), scope.clone(), Some(cursor)).await,
                 Err(HistoryError::Gone)
             );
-            held.release.take().unwrap().send(()).unwrap();
+            release.take().unwrap().send(()).unwrap();
             assert_eq!(
                 pending.await.unwrap(),
                 "A late 0\nA late 1\nA late 2\nA late 3",
@@ -4391,117 +3318,6 @@ mod tests {
     /// permission menu is left to that menu's approval push; anything else a
     /// pane raises goes out.
     #[tokio::test]
-    async fn a_pane_showing_a_menu_pushes_only_its_approval() {
-        let state = test_state("admin", Vec::new());
-        let menu = include_str!("../../tests/fixtures/approval-claude-bash.txt");
-        for (screen, has_menu) in [(menu, true), ("› ready for the next task", false)] {
-            let herdr = crate::test_support::FakeHerdr::start(vec![screen], None);
-            let session = herdr.session();
-            for (notice, asks) in [
-                (AgentNotice::AgentBlocked, true),
-                (AgentNotice::AgentInputRequired, true),
-                (AgentNotice::AgentCompleted, false),
-                (AgentNotice::ApprovalPending, false),
-            ] {
-                let push = AgentPushNotice {
-                    notice,
-                    server_label: String::new(),
-                    agent_name: None,
-                    session_title: None,
-                    data: [("pane_id".to_owned(), json!("w1:p1"))]
-                        .into_iter()
-                        .collect(),
-                    choices: Vec::new(),
-                    detail: None,
-                };
-                assert_eq!(
-                    super::pane_push_route(&state, &session, &push).await
-                        == super::PanePushRoute::Covered,
-                    has_menu && asks,
-                    "{notice:?}, menu on screen: {has_menu}"
-                );
-            }
-        }
-    }
-
-    /// A pane whose agent is a conversation the gateway holds is not "a
-    /// terminal": a natively driven session pushes for itself, one observed
-    /// through its pane has its notice sent as the conversation's; a pane no
-    /// session links to keeps the terminal push.
-    #[tokio::test]
-    async fn a_pane_linked_to_a_session_pushes_as_the_conversation() {
-        use crate::agents::domain::{
-            RuntimeInteraction, RuntimeSource, RuntimeTerminal, SessionRuntime,
-        };
-        let linked = |pane: &str, source: RuntimeSource, title: &str| {
-            let mut session = crate::test_support::fake_session("ses_linked", 1);
-            session.title = title.into();
-            session.runtime = Some(SessionRuntime {
-                transcript: None,
-                source,
-                interaction: RuntimeInteraction::Terminal,
-                status: None,
-                terminal: Some(RuntimeTerminal {
-                    session_id: "herdr".into(),
-                    pane_id: pane.into(),
-                    instance_id: "inst".into(),
-                }),
-                reason: None,
-            });
-            session
-        };
-        let herdr = crate::test_support::FakeHerdr::start(vec!["› ready"], None);
-        let session = herdr.session();
-        let cases = [
-            ("w1:p1", RuntimeSource::Terminal, true),
-            ("w1:p1", RuntimeSource::Native, false),
-            ("w1:p2", RuntimeSource::Terminal, false),
-        ];
-        for (link_pane, source, rerouted) in cases {
-            let state = test_state("admin", Vec::new());
-            let mut agent = crate::test_support::FakeAgent::new("codex");
-            agent.sessions = vec![linked(link_pane, source, "Fix the login bug")];
-            state.agent_runtime.attach_for_test(agent.manager()).await;
-            let mut session = session.clone();
-            session.id = "herdr".into();
-            let push = AgentPushNotice {
-                notice: AgentNotice::AgentCompleted,
-                server_label: String::new(),
-                agent_name: None,
-                session_title: None,
-                data: [
-                    ("type".to_owned(), json!("agent.completed")),
-                    ("pane_id".to_owned(), json!("w1:p1")),
-                ]
-                .into_iter()
-                .collect(),
-                choices: Vec::new(),
-                detail: None,
-            };
-            let route = super::pane_push_route(&state, &session, &push).await;
-            let expected = match (link_pane, rerouted, source) {
-                ("w1:p1", true, _) => super::PanePushRoute::Conversation(super::PaneConversation {
-                    asid: "ses_linked".into(),
-                    agent_id: "codex".into(),
-                    title: "Fix the login bug".into(),
-                }),
-                ("w1:p1", false, _) => super::PanePushRoute::Covered,
-                _ => super::PanePushRoute::Terminal,
-            };
-            assert_eq!(route, expected, "{link_pane} {source:?}");
-            if let super::PanePushRoute::Conversation(link) = route {
-                let out = super::conversation_notice(&state, push, &link);
-                assert_eq!(out.data.get("asid"), Some(&json!("ses_linked")));
-                assert!(out.data.get("pane_id").is_none());
-                assert_eq!(out.session_title.as_deref(), Some("Fix the login bug"));
-            }
-        }
-    }
-
-    /// The defect this hub exists for: `activity_stream()` used to be built
-    /// once per subscriber, so N phones watching one tmux session meant N
-    /// independent polls -- and a tmux poll costs processes, not just sockets.
-    #[tokio::test]
     async fn many_subscribers_share_one_activity_stream() {
         let state = test_state("admin", Vec::new());
         let session = state.config.sessions[0].clone();
@@ -4535,85 +3351,6 @@ mod tests {
         assert!(
             !still_paired(&state, "phone-1"),
             "a revoked device must not keep a stream it already had"
-        );
-    }
-
-    /// End to end: a real event stream, over a live tmux so the stream has a
-    /// working backend and cannot end for any other reason, closed by the
-    /// revoke route itself.
-    ///
-    /// `to_bytes` finishes exactly when the body ends, so it is the assertion:
-    /// before this change it ran until the timeout, because nothing in the
-    /// stream ever asked again whether the device was still allowed to hold
-    /// it.
-    #[tokio::test]
-    #[ignore = "requires a tmux server"]
-    async fn revoking_a_device_closes_the_event_stream_it_already_had() {
-        use tower::ServiceExt as _;
-
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/gw-revoke-{}.sock",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        let tmux = backend::TmuxBackend::new(Some(socket.clone()));
-        let workspace = tmux
-            .create_workspace(&BackendCreateWorkspace {
-                cwd: Some(std::env::temp_dir()),
-                label: Some("gateway-revoke".into()),
-                focus: true,
-                env: None,
-            })
-            .await
-            .unwrap();
-
-        let token = "device-token";
-        let mut state = test_state("admin", vec![test_device("phone-1", token)]);
-        state.config.sessions = vec![SessionConfig {
-            id: "default".into(),
-            label: "Default".into(),
-            socket_path: socket.to_string_lossy().into_owned(),
-            backend: BackendKind::Tmux,
-        }];
-
-        let app = Router::new()
-            .route("/api/sessions/{session_id}/events", get(events))
-            .with_state(state.clone());
-        let response = app
-            .oneshot(
-                Request::builder()
-                    .uri("/api/sessions/default/events")
-                    .header(axum::http::header::AUTHORIZATION, format!("Bearer {token}"))
-                    .body(Body::empty())
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.status(), StatusCode::OK);
-
-        let revoking = tokio::spawn({
-            let state = state.clone();
-            async move {
-                tokio::time::sleep(Duration::from_millis(300)).await;
-                revoke_paired_device(
-                    State(state),
-                    Path("phone-1".to_owned()),
-                    bearer_headers(token),
-                )
-                .await
-                .expect("the revoke route should accept a paired device")
-            }
-        });
-
-        let ended = tokio::time::timeout(
-            STREAM_DEVICE_RECHECK_INTERVAL * 3,
-            axum::body::to_bytes(response.into_body(), 1 << 20),
-        )
-        .await;
-        drop(revoking.await.unwrap());
-        tmux.close_workspace(&workspace.id).await.ok();
-        assert!(
-            ended.is_ok(),
-            "the stream outlived the revocation of the device holding it"
         );
     }
 
@@ -4717,8 +3454,8 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn app_mount_zoom_is_side_effect_free_for_both_backends() {
-        for backend in [BackendKind::Herdr, BackendKind::Tmux] {
+    async fn app_mount_zoom_is_side_effect_free() {
+        for backend in [BackendKind::HerdrCore] {
             let mut state = test_state("secret", vec![test_device("device-1", "device-token")]);
             state.config.sessions[0].backend = backend;
             state.config.sessions[0].socket_path = String::from("/definitely/not/a/socket");
@@ -5023,7 +3760,7 @@ mod tests {
     #[tokio::test]
     async fn a_zero_backlog_pane_hands_back_more_than_herdr_kept() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         state.scrollback.lock().unwrap().observe(
             "default",
@@ -5056,7 +3793,7 @@ mod tests {
     #[tokio::test]
     async fn a_range_addressed_read_is_never_widened_by_local_scrollback() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         state.scrollback.lock().unwrap().observe(
             "default",
@@ -5084,7 +3821,7 @@ mod tests {
     #[tokio::test]
     async fn every_read_carries_one_generation_and_another_instance_has_another() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let generation = state.generation.to_string();
         assert!(!generation.is_empty());
@@ -5171,7 +3908,7 @@ mod tests {
     #[tokio::test]
     async fn exit_marker_lines_are_not_served_by_output_or_parts() {
         let screen = "$ sh -c 'echo hi'\nhi\n\u{1f}muqun-exit:t_1:0\u{1f}\nmuqun-exit:t_1:0\n$ ";
-        let herdr = FakeHerdr::start(vec![screen], None);
+        let herdr = FakeHerdr::start(vec![screen]);
         let state = output_state(&herdr);
 
         let text = read_output(&state, 40).await;
@@ -5229,7 +3966,7 @@ mod tests {
     #[tokio::test]
     async fn the_pane_listing_reports_what_was_kept() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         let pane = json!({ "pane_id": "wM:p1", "scroll": { "max_offset_from_bottom": 0, "viewport_rows": 4 } });
         state.scrollback.lock().unwrap().observe("default", &pane);
@@ -5251,7 +3988,7 @@ mod tests {
     #[tokio::test]
     async fn a_pane_with_scrollback_is_answered_as_herdr_answered_it() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
         state.scrollback.lock().unwrap().observe(
             "default",
@@ -5271,7 +4008,7 @@ mod tests {
     #[tokio::test]
     async fn an_unreported_pane_is_never_buffered() {
         let screens = repainting_screens();
-        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect(), None);
+        let herdr = FakeHerdr::start(screens.iter().map(String::as_str).collect());
         let state = output_state(&herdr);
 
         for _ in 0..4 {
@@ -5280,193 +4017,5 @@ mod tests {
         let served = read_output(&state, 240).await;
 
         assert_eq!(served, screens.last().unwrap().as_str());
-    }
-
-    /// A key the backend cannot deliver is the caller's mistake, said plainly:
-    /// a 400 naming the key, never the 502 that reads as a broken backend, and
-    /// nothing reaches the pane.
-    #[tokio::test]
-    async fn a_key_the_backend_cannot_send_is_a_clean_400() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let session = herdr.session();
-        for keys in [vec!["hyper+x"], vec!["enter", "home", "hyper+x"]] {
-            let keys: Vec<String> = keys.into_iter().map(str::to_owned).collect();
-            let (status, Json(body)) = send_pane_keys(&session, "w1:p1", &keys)
-                .await
-                .expect_err("refused");
-            assert_eq!(status, StatusCode::BAD_REQUEST);
-            assert_eq!(body["error"]["code"], "key_unsupported");
-        }
-        assert!(herdr.enters().is_empty(), "nothing may be typed");
-
-        // The vocabulary itself goes through, in herdr's spelling.
-        let keys: Vec<String> = ["ctrl+enter", "Shift+Enter", "escape", " "]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        send_pane_keys(&session, "w1:p1", &keys).await.unwrap();
-        assert_eq!(
-            herdr.enters()[0]["params"]["keys"],
-            json!(["ctrl+enter", "shift+enter", "esc", "space"])
-        );
-    }
-
-    /// herdr has no names for the editing block, so those keys are typed as
-    /// the bytes a keyboard sends -- and a request that mixes them with named
-    /// keys still reaches the pane in the order it was written.
-    #[tokio::test]
-    async fn herdr_types_the_editing_block_in_order_with_named_keys() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let session = herdr.session();
-        let keys: Vec<String> = ["esc", "home", "ctrl+home", "x", "pagedown", "enter"]
-            .into_iter()
-            .map(str::to_owned)
-            .collect();
-        send_pane_keys(&session, "w1:p1", &keys).await.unwrap();
-        let calls: Vec<Value> = herdr
-            .calls
-            .lock()
-            .unwrap()
-            .iter()
-            .map(|call| json!([call["method"], call["params"]]))
-            .collect();
-        assert_eq!(
-            calls,
-            [
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["esc"] }]),
-                json!(["pane.send_text", { "pane_id": "w1:p1", "text": "\x1b[1~\x1b[1;5H" }]),
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["x"] }]),
-                json!(["pane.send_text", { "pane_id": "w1:p1", "text": "\x1b[6~" }]),
-                json!(["pane.send_keys", { "pane_id": "w1:p1", "keys": ["enter"] }]),
-            ]
-        );
-    }
-
-    /// The shortcuts response says whether chords reach this pane, and the
-    /// ETag follows it. On herdr the answer is always yes.
-    #[tokio::test]
-    async fn herdr_pane_shortcuts_report_extended_keys() {
-        let herdr = FakeHerdr::start(vec![""], None);
-        let mut state = test_state("admin", vec![test_device("phone-1", "device-token")]);
-        state.config.sessions = vec![herdr.session()];
-        let response = pane_shortcuts(
-            State(state),
-            Path(("default".to_owned(), "w1:p1".to_owned())),
-            bearer_headers("device-token"),
-        )
-        .await
-        .unwrap();
-        let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-            .await
-            .unwrap();
-        let body: Value = serde_json::from_slice(&body).unwrap();
-        assert_eq!(body["keyboard"], json!({ "extended": true }));
-        assert_eq!(body["version"], shortcuts::KEYMAP_VERSION);
-        // A pane with no agent always carries the list, empty, offers no file
-        // mentions, and never says how a skill is typed.
-        assert_eq!(body["skills"], json!([]));
-        assert_eq!(body["file_mentions"], json!(false));
-        assert!(body.get("skill_prefix").is_none());
-    }
-
-    /// On tmux the answer is live pane state: off until the program in the
-    /// pane asks for extended keys (or the server is set to `always`), and the
-    /// ETag changes with it so a client's conditional re-read sees the flip.
-    #[tokio::test]
-    #[ignore = "requires a tmux server"]
-    async fn tmux_pane_shortcuts_report_whether_chords_reach_the_pane() {
-        let socket = std::path::PathBuf::from(format!(
-            "/tmp/gw-keys-{}.sock",
-            &uuid::Uuid::new_v4().simple().to_string()[..12]
-        ));
-        let tmux = backend::TmuxBackend::new(Some(socket.clone()));
-        let workspace = tmux
-            .create_workspace(&BackendCreateWorkspace {
-                cwd: Some(std::env::temp_dir()),
-                label: Some("gateway-keys".into()),
-                focus: true,
-                env: None,
-            })
-            .await
-            .unwrap();
-        let set_option = |value: &str| {
-            let status = std::process::Command::new("tmux")
-                .arg("-S")
-                .arg(&socket)
-                .args(["set-option", "-s", "extended-keys", value])
-                .status()
-                .unwrap();
-            assert!(status.success());
-        };
-        let mut state = test_state("admin", vec![test_device("phone-1", "device-token")]);
-        state.config.sessions = vec![SessionConfig {
-            id: "default".into(),
-            label: "Default".into(),
-            socket_path: socket.to_string_lossy().into_owned(),
-            backend: BackendKind::Tmux,
-        }];
-        let session = state.config.sessions[0].clone();
-        let pane = terminal_backend(&session)
-            .list_panes()
-            .await
-            .unwrap()
-            .into_iter()
-            .next()
-            .unwrap()
-            .id;
-        let read = || {
-            let state = state.clone();
-            let pane = pane.as_str().to_owned();
-            async move {
-                let response = pane_shortcuts(
-                    State(state),
-                    Path(("default".to_owned(), pane)),
-                    bearer_headers("device-token"),
-                )
-                .await
-                .unwrap();
-                let etag = response.headers()[axum::http::header::ETAG].clone();
-                let body = axum::body::to_bytes(response.into_body(), 1 << 20)
-                    .await
-                    .unwrap();
-                let body: Value = serde_json::from_slice(&body).unwrap();
-                (body["keyboard"]["extended"].clone(), etag)
-            }
-        };
-
-        set_option("off");
-        let (extended, off_etag) = read().await;
-        assert_eq!(extended, json!(false), "server without extended keys");
-
-        set_option("on");
-        let (extended, _) = read().await;
-        assert_eq!(extended, json!(false), "a shell that never asked");
-
-        set_option("always");
-        let (extended, always_etag) = read().await;
-        assert_eq!(extended, json!(true), "server set to always");
-        assert_ne!(off_etag, always_etag);
-
-        set_option("on");
-        terminal_backend(&session)
-            .send_text(&pane, "printf '\\033[>4;2m'", BackendSendTextMode::Keys)
-            .await
-            .unwrap();
-        terminal_backend(&session)
-            .send_keys(&pane, &["enter".to_owned()])
-            .await
-            .unwrap();
-        let deadline = tokio::time::Instant::now() + Duration::from_secs(10);
-        loop {
-            if read().await.0 == json!(true) {
-                break;
-            }
-            assert!(
-                tokio::time::Instant::now() < deadline,
-                "the pane never reported extended keys after asking"
-            );
-            tokio::time::sleep(Duration::from_millis(50)).await;
-        }
-        tmux.close_workspace(&workspace.id).await.ok();
     }
 }

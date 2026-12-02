@@ -16,7 +16,6 @@ pub(super) const ZH_TW: &[(&str, &str)] = &[
     // -- push notifications --------------------------------------------------
     ("Agent", "代理程式"),
     ("Approval needed", "需要核准"),
-    ("Needs your input", "需要你的輸入"),
     ("Agent blocked", "代理程式等待中"),
     ("Agent done", "代理程式已完成"),
     ("{name} is waiting for your approval.", "{name} 正在等待你的核准。"),
@@ -28,11 +27,6 @@ pub(super) const ZH_TW: &[(&str, &str)] = &[
     ),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "Expo 推播服務請求失敗"),
-    (
-        "Herdr did not return the created pane id",
-        "Herdr 沒有回傳所建立面板的 id",
-    ),
-    ("Herdr is unavailable", "無法連線到 Herdr"),
     ("No terminal pane belongs to the calling process", "沒有屬於呼叫程序的終端機面板"),
     ("Task not found", "找不到任務"),
     ("Token expired", "token 已過期"),

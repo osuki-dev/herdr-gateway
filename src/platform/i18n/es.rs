@@ -18,7 +18,6 @@ pub(super) const ES: &[(&str, &str)] = &[
     // -- push notifications --------------------------------------------------
     ("Agent", "Agente"),
     ("Approval needed", "Se necesita aprobación"),
-    ("Needs your input", "Necesita tu respuesta"),
     ("Agent blocked", "El agente está bloqueado"),
     ("Agent done", "El agente terminó"),
     ("{name} is waiting for your approval.", "{name} está esperando tu aprobación."),
@@ -30,8 +29,6 @@ pub(super) const ES: &[(&str, &str)] = &[
     ),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "La solicitud al servicio push de Expo falló"),
-    ("Herdr did not return the created pane id", "Herdr no devolvió el id del panel creado"),
-    ("Herdr is unavailable", "Herdr no está disponible"),
     ("No terminal pane belongs to the calling process", "Ningún panel de terminal pertenece al proceso que llama"),
     ("Task not found", "Tarea no encontrada"),
     ("Token expired", "Token caducado"),

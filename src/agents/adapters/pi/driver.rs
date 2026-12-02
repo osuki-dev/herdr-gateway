@@ -24,7 +24,6 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use serde_json::{json, Value};
-use tokio::io::{AsyncReadExt, AsyncSeekExt};
 use tokio::sync::broadcast;
 use tokio_util::sync::CancellationToken;
 
@@ -83,7 +82,11 @@ struct LiveSession {
     tokens: Option<TokensUsage>,
     cost: Option<f64>,
     context_usage: Option<SessionContextUsage>,
-    native_usage: bool,
+    /// Pi's own lifetime total at its last read (`get_session_stats`), and
+    /// the live message total then; live usage since moves it on.
+    native_usage: Option<(TokensUsage, TokensUsage)>,
+    /// The total of the messages this process streamed.
+    live_tokens: TokensUsage,
     compacting: bool,
     failed: bool,
     /// Bytes of the file already seen, so the tail read is cheap.
@@ -111,7 +114,8 @@ impl LiveSession {
             tokens: None,
             cost: None,
             context_usage: None,
-            native_usage: false,
+            native_usage: None,
+            live_tokens: TokensUsage::default(),
             compacting: false,
             failed: false,
             offset: 0,
@@ -177,52 +181,26 @@ impl Live {
         }) else {
             return Ok(Vec::new());
         };
-        let Ok(mut file) = sessions::open_regular(&path).await else {
+        let Ok(file) = sessions::open_regular(&path).await else {
             return Ok(Vec::new());
         };
-        if file.seek(std::io::SeekFrom::Start(offset)).await.is_err() {
-            return Ok(Vec::new());
-        }
-        let mut bytes = Vec::new();
-        if let Err(error) = file
-            .take((sessions::MAX_SESSION_BYTES + 1) as u64)
-            .read_to_end(&mut bytes)
-            .await
-        {
-            tracing::debug!(%error, "pi session tail unreadable");
-            return Ok(Vec::new());
-        }
-        if bytes.len() > sessions::MAX_SESSION_BYTES {
-            return Err(AgentError::Protocol(
-                "pi session tail exceeds byte limit".into(),
-            ));
-        }
-        if bytes
-            .split(|b| *b == b'\n')
-            .any(|line| line.len() > super::rpc::MAX_LINE_BYTES)
-        {
-            return Err(AgentError::Protocol(
-                "pi session entry exceeds record limit".into(),
-            ));
-        }
-        let Some(end) = bytes.iter().rposition(|b| *b == b'\n') else {
-            return Ok(Vec::new());
-        };
+        let file = file.into_std().await;
+        let (end, messages) =
+            tokio::task::spawn_blocking(move || super::history::appended_messages(file, offset))
+                .await
+                .map_err(|e| AgentError::Protocol(e.to_string()))?
+                .map_err(|e| AgentError::Protocol(e.to_string()))?;
         if self.with(asid, |s| {
-            if s.generation != generation {
+            if s.generation != generation || s.offset != offset {
                 return false;
             }
-            s.offset = offset + end as u64 + 1;
+            s.offset = end;
             true
         }) != Some(true)
         {
             return Ok(Vec::new());
         }
-        Ok(bytes[..end]
-            .split(|b| *b == b'\n')
-            .filter_map(|line| serde_json::from_slice::<Value>(line).ok())
-            .filter(|entry| entry.get("type").and_then(Value::as_str) == Some("message"))
-            .collect())
+        Ok(messages)
     }
 }
 
@@ -244,6 +222,11 @@ pub struct PiDriver {
     probed: Mutex<Option<(Instant, bool)>>,
     failed: std::sync::atomic::AtomicBool,
     history: Mutex<HashMap<String, HistoryCursor>>,
+    indexed_files: super::history::Histories,
+    limits_cache: super::account_limits::LimitsCache,
+    limits_epoch: std::sync::atomic::AtomicU64,
+    #[cfg(test)]
+    limits_test: Mutex<Option<super::account_limits::TestOverrides>>,
     stop: CancellationToken,
 }
 
@@ -295,7 +278,22 @@ impl PiDriver {
             probed: Mutex::new(None),
             failed: std::sync::atomic::AtomicBool::new(false),
             history: Mutex::new(HashMap::new()),
+            indexed_files: Default::default(),
+            limits_cache: tokio::sync::Mutex::new(None),
+            limits_epoch: std::sync::atomic::AtomicU64::new(0),
+            #[cfg(test)]
+            limits_test: Mutex::new(None),
             stop: CancellationToken::new(),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn set_limits_test_overrides(
+        &self,
+        overrides: super::account_limits::TestOverrides,
+    ) {
+        if let Ok(mut guard) = self.limits_test.lock() {
+            *guard = Some(overrides);
         }
     }
 
@@ -314,6 +312,16 @@ impl PiDriver {
         !self.stop.is_cancelled() && !self.failed.load(std::sync::atomic::Ordering::SeqCst)
     }
 
+    fn has_muqun_mcp(&self) -> bool {
+        self.env
+            .iter()
+            .any(|(k, v)| k == "MUQUN_MCP_URL" && !v.is_empty())
+            && self
+                .env
+                .iter()
+                .any(|(k, v)| k == "MUQUN_MCP_TOKEN" && !v.is_empty())
+    }
+
     fn ensure_open(&self) -> Result<(), AgentError> {
         if self.is_connected() {
             Ok(())
@@ -328,8 +336,12 @@ impl PiDriver {
         self.host.shutdown_all().await;
     }
 
-    pub(crate) fn has_native_usage(&self, session_id: &str) -> bool {
-        self.live.with(session_id, |s| s.native_usage) == Some(true)
+    /// The session's token total and cost as last folded (`apply`).
+    pub(crate) fn live_usage(
+        &self,
+        session_id: &str,
+    ) -> Option<(Option<TokensUsage>, Option<f64>)> {
+        self.live.with(session_id, |s| (s.tokens.clone(), s.cost))
     }
 
     /// A lost event may be an approval or terminal state. Stop the runtime
@@ -584,12 +596,8 @@ impl PiDriver {
         if !cwd.is_dir() {
             return Err(AgentError::WorkspaceMissing(file.cwd.clone()));
         }
-        let entries = self.store.read_entries(&file).await?;
-        let history_len = mapper::timeline_from_entries(&sessions::active_branch(&entries)).len();
-        let offset = tokio::fs::metadata(&file.path)
-            .await
-            .map(|m| m.len())
-            .unwrap_or(0);
+        let (_, index, offset) = self.indexed_files.open(&file.path).await?;
+        let history_len = index.len();
         let child =
             Arc::new(PiChild::spawn(&self.cmd, &self.launch(Some(file.path.clone()), &cwd)).await?);
         if let Err(error) = self.ensure_open() {
@@ -612,9 +620,7 @@ impl PiDriver {
         }
         let asid = AgentSessionId(file.id.clone());
         let mut session = LiveSession::new(&asid, Some(file.path.clone()), file.cwd, history_len);
-        session.folder = session
-            .folder
-            .with_history_usage(&sessions::active_branch(&entries));
+        session.folder = session.folder.with_history_usage(index.usage.clone());
         session.offset = offset;
         session.created_ms = file.created_ms;
         self.adopt(&asid, child.clone(), session);
@@ -720,6 +726,38 @@ impl PiDriver {
         Ok(())
     }
 
+    async fn history_page(
+        &self,
+        session_id: &str,
+        limit: usize,
+        before: Option<String>,
+        retained: Option<String>,
+    ) -> Result<(Vec<TimelineItem>, Option<String>), AgentError> {
+        let (file, index) = match self.store.find(session_id).await {
+            Ok(file) => {
+                let (file, index, _) = self.indexed_files.open(&file.path).await?;
+                (Some(file), index)
+            }
+            Err(AgentError::SessionNotFound(_)) if self.live.status(session_id).is_some() => {
+                (None, Arc::default())
+            }
+            Err(error) => return Err(error),
+        };
+        let live = self
+            .live
+            .with(session_id, |s| {
+                s.rows.retain(|r| !index.contains(&r.id));
+                s.rows.clone()
+            })
+            .unwrap_or_default();
+        let retained = retained.filter(|id| index.contains(id) || live.iter().any(|r| r.id == *id));
+        let rows =
+            tokio::task::spawn_blocking(move || index.page(file, live, before.as_deref(), limit))
+                .await
+                .map_err(|e| AgentError::Protocol(e.to_string()))??;
+        Ok((rows, retained))
+    }
+
     fn prepare_history<'a>(
         &'a self,
         session_id: &'a str,
@@ -821,7 +859,10 @@ impl PiDriver {
                 s.tokens = info.tokens.clone();
                 s.cost = info.cost;
                 s.context_usage = info.context_usage.clone();
-                s.native_usage = stats.get("tokens").is_some();
+                s.native_usage = stats
+                    .get("tokens")
+                    .and(info.tokens.clone())
+                    .map(|native| (native, s.live_tokens.clone()));
             });
         }
     }
@@ -979,9 +1020,13 @@ fn apply(session: &mut LiveSession, change: &LiveChange) {
         LiveChange::PermissionResolved(id) => session.pending.retain(|p| &p.id != id),
         LiveChange::Title(title) => session.title = Some(title.clone()),
         LiveChange::Usage { tokens, cost, .. } => {
-            if !session.native_usage {
-                session.tokens = Some(tokens.clone());
-                session.cost = *cost;
+            session.live_tokens = tokens.clone();
+            match &session.native_usage {
+                Some((native, at)) => session.tokens = Some(native.moved_on(at, tokens)),
+                None => {
+                    session.tokens = Some(tokens.clone());
+                    session.cost = *cost;
+                }
             }
         }
         LiveChange::Compaction { status, .. } => {
@@ -1253,6 +1298,30 @@ impl AgentPort for PiDriver {
         true
     }
 
+    fn account_limits(
+        &self,
+    ) -> AgentFuture<'_, crate::agents::domain::account_limits::AccountLimits> {
+        let epoch = self.limits_epoch.load(std::sync::atomic::Ordering::Relaxed);
+        Box::pin(async move {
+            #[cfg(test)]
+            let overrides = self.limits_test.lock().ok().and_then(|g| g.clone());
+            Ok(super::account_limits::read_account_limits(
+                &self.env,
+                &self.limits_cache,
+                epoch,
+                &self.stop,
+                #[cfg(test)]
+                overrides.as_ref(),
+            )
+            .await)
+        })
+    }
+
+    fn invalidate_account_limits(&self) {
+        self.limits_epoch
+            .fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+    }
+
     fn skills_listed(&self) -> bool {
         self.skills_listed
             .load(std::sync::atomic::Ordering::Relaxed)
@@ -1284,6 +1353,23 @@ impl AgentPort for PiDriver {
     fn slash_commands_listed(&self) -> bool {
         self.commands_listed
             .load(std::sync::atomic::Ordering::Relaxed)
+    }
+
+    fn adds_mcp_servers(&self) -> bool {
+        self.has_muqun_mcp()
+    }
+
+    fn mcp_server_connected<'a>(
+        &'a self,
+        name: &'a str,
+        _directory: Option<&'a str>,
+    ) -> AgentFuture<'a, bool> {
+        let connected = name == crate::mcp::hosts::SERVER_NAME && self.has_muqun_mcp();
+        Box::pin(async move { Ok(connected) })
+    }
+
+    fn takes_session_instructions(&self) -> bool {
+        false
     }
 
     /// Healthy while any child is alive: a failed probe makes the runtime
@@ -1739,32 +1825,7 @@ impl AgentPort for PiDriver {
         session_id: &'a str,
         limit: usize,
     ) -> AgentFuture<'a, Vec<TimelineItem>> {
-        Box::pin(async move {
-            let mut items = match self.store.find(session_id).await {
-                Ok(file) => {
-                    let entries = self.store.read_entries(&file).await?;
-                    mapper::timeline_from_entries(&sessions::active_branch(&entries))
-                }
-                Err(AgentError::SessionNotFound(_)) if self.live.status(session_id).is_some() => {
-                    Vec::new()
-                }
-                Err(error) => return Err(error),
-            };
-            // Rows the file already holds came from it; the rest are still
-            // streaming (or not yet re-keyed) and only the fold has them.
-            let live = self
-                .live
-                .with(session_id, |s| {
-                    s.rows
-                        .retain(|row| !items.iter().any(|item| item.id == row.id));
-                    s.rows.clone()
-                })
-                .unwrap_or_default();
-            items.extend(live);
-            items.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
-            let skip = items.len().saturating_sub(limit);
-            Ok(items.split_off(skip))
-        })
+        Box::pin(async move { Ok(self.history_page(session_id, limit, None, None).await?.0) })
     }
 
     fn prepare_timeline<'a>(
@@ -1779,14 +1840,8 @@ impl AgentPort for PiDriver {
                 .map_err(|_| AgentError::HistoryCursorLost)?
                 .get(session_id)
                 .cloned();
-            let mut items = self.get_timeline(session_id, usize::MAX).await?;
-            let retained = previous
-                .as_ref()
-                .and_then(|c| c.oldest.as_ref())
-                .filter(|id| items.iter().any(|r| &r.id == *id))
-                .cloned();
-            let start = items.len().saturating_sub(limit);
-            let tail = items.split_off(start);
+            let retained = previous.as_ref().and_then(|c| c.oldest.clone());
+            let (tail, retained) = self.history_page(session_id, limit, None, retained).await?;
             let oldest = retained.or_else(|| tail.first().map(|r| r.id.clone()));
             Ok(self.prepare_history(session_id, tail, previous, oldest))
         })
@@ -1805,17 +1860,12 @@ impl AgentPort for PiDriver {
                 .get(session_id)
                 .cloned()
                 .ok_or(AgentError::HistoryCursorLost)?;
-            let items = self.get_timeline(session_id, usize::MAX).await?;
-            let end = match &previous.oldest {
-                Some(id) => items
-                    .iter()
-                    .position(|r| &r.id == id)
-                    .ok_or(AgentError::HistoryCursorLost)?,
-                None if items.is_empty() => 0,
-                None => return Err(AgentError::HistoryCursorLost),
-            };
-            let start = end.saturating_sub(limit);
-            let page = items[start..end].to_vec();
+            let (page, _) = self
+                .history_page(session_id, limit, previous.oldest.clone(), None)
+                .await?;
+            if previous.oldest.is_none() && !page.is_empty() {
+                return Err(AgentError::HistoryCursorLost);
+            }
             let oldest = page
                 .first()
                 .map(|r| r.id.clone())
@@ -1983,6 +2033,31 @@ for raw in sys.stdin.buffer:
             PiDriver::new(cmd, store, true, idle_timeout, Vec::new()),
             dir,
         ))
+    }
+
+    /// After Pi's own lifetime total has been read, a running turn's usage
+    /// still moves it on: only what was spent since that read is added.
+    #[test]
+    fn a_running_turn_moves_the_native_total_on() {
+        let usage = |input, output, cache_read| TokensUsage {
+            input,
+            output,
+            reasoning: None,
+            cache_read: Some(cache_read),
+            cache_write: None,
+            subagents: None,
+        };
+        let mut session = LiveSession::new(&AgentSessionId::from("s"), None, "/".into(), 0);
+        let live = |tokens: TokensUsage| LiveChange::Usage {
+            tokens,
+            cost: None,
+            total_tokens: 0,
+        };
+        apply(&mut session, &live(usage(10, 1, 100)));
+        // Stats read now: the whole session so far, earlier runs included.
+        session.native_usage = Some((usage(5000, 700, 90000), session.live_tokens.clone()));
+        apply(&mut session, &live(usage(25, 4, 400)));
+        assert_eq!(session.tokens, Some(usage(5015, 703, 90300)));
     }
 
     /// Only known blank identities may retire before native persistence.
@@ -2753,6 +2828,79 @@ for raw in sys.stdin.buffer:
         assert_eq!(rows.len(), 1);
         assert_eq!(rows[0].id, "native-entry");
         driver.shutdown_and_wait().await;
+    }
+
+    #[tokio::test]
+    async fn oversized_native_records_preserve_branch_rows_tool_results_and_fork_payloads() {
+        use std::io::Write;
+        let Some((driver, dir)) = fake_driver(Duration::from_secs(60)) else {
+            return;
+        };
+        let id = uuid::Uuid::new_v4().to_string();
+        let path = dir
+            .join("sessions")
+            .join(format!("2026-10-14T06-51-18-225Z_{id}.jsonl"));
+        let stamp = "2026-10-14T06:51:18.225Z";
+        let image = "X".repeat(super::super::rpc::MAX_LINE_BYTES + 1024);
+        let rows = [
+            json!({"type":"session","id":id,"cwd":dir,"timestamp":stamp,"version":3}),
+            json!({"type":"message","id":"first","timestamp":stamp,"message":{"role":"user","timestamp":1,"content":[{"type":"text","text":"Please inspect"},{"type":"image","data":image,"mimeType":"image/png"}]}}),
+            json!({"type":"message","id":"other","parentId":"first","message":{"role":"user","timestamp":2,"content":"not on active branch"}}),
+            json!({"type":"message","id":"answer","parentId":"first","message":{"role":"assistant","timestamp":3,"content":[{"type":"text","text":"Reading"},{"type":"toolCall","id":"read-tool","name":"read","arguments":{"path":"demo.png"}}],"usage":{"input":20,"output":2,"totalTokens":22}}}),
+            json!({"type":"message","id":"entry","timestamp":stamp,"parentId":"answer","message":{"role":"toolResult","toolCallId":"read-tool","isError":false,"content":[{"type":"text","text":"Done"},{"type":"image","data":image,"mimeType":"image/png"}],"details":{"size":123}}}),
+        ];
+        let mut out = std::fs::File::create(&path).unwrap();
+        for row in &rows {
+            serde_json::to_writer(&mut out, row).unwrap();
+            writeln!(out).unwrap();
+        }
+        drop(out);
+        assert!(std::fs::metadata(&path).unwrap().len() > 16 * 1024 * 1024);
+        let mut latest = driver.prepare_timeline(&id, 1).await.unwrap();
+        assert_eq!(latest.items[0].id, "answer:1");
+        let crate::agents::domain::AgentPart::Tool(tool) = &latest.items[0].part else {
+            panic!("tool row missing")
+        };
+        assert_eq!(tool.id, "read-tool");
+        assert_eq!(tool.output, Some(json!("Done\n[Large Pi image omitted]")));
+        assert_eq!(tool.metadata, Some(json!({"size":123})));
+        assert_eq!(
+            tool.content.as_ref().unwrap()[1]["text"],
+            "[Large Pi image omitted]"
+        );
+        latest.commit.take().unwrap()().unwrap();
+        assert_eq!(
+            driver
+                .load_earlier_timeline(&id, 10)
+                .await
+                .unwrap()
+                .iter()
+                .map(|r| r.id.as_str())
+                .collect::<Vec<_>>(),
+            ["first", "answer:0"]
+        );
+        let source_digest = std::fs::read(&path).unwrap();
+        let cloned = driver.fork_session(&id, None).await.unwrap();
+        assert_eq!(std::fs::read(&path).unwrap(), source_digest);
+        let clone = driver.store.find(&cloned.asid.0).await.unwrap();
+        let copy = std::fs::read_to_string(&clone.path).unwrap();
+        let copied: Vec<Value> = copy
+            .lines()
+            .map(|l| serde_json::from_str(l).unwrap())
+            .collect();
+        assert_eq!(
+            copied[1]["message"]["content"][1]["data"].as_str().unwrap(),
+            image
+        );
+        assert_eq!(
+            copied[4]["message"]["content"][1]["data"].as_str().unwrap(),
+            image
+        );
+        assert_eq!(copied[0]["parentSession"], json!(path));
+        let lease = driver.child_for(&id).await.unwrap();
+        drop(lease);
+        driver.host.shutdown_all().await;
+        std::fs::remove_dir_all(dir).unwrap();
     }
 
     #[tokio::test]

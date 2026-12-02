@@ -228,6 +228,59 @@ pub(crate) async fn caller_session(
     }
 }
 
+/// Resolve the calling agent session id (`asid`) when unambiguous, so child
+/// sessions started via `tasks.delegate` can be grouped under their parent
+/// session in the UI even when `TokenBinding::Runtime` is shared across sessions.
+pub(crate) async fn caller_asid(
+    state: &AppState,
+    session: &AssistantSession,
+    call: &Call<'_>,
+) -> Option<String> {
+    let agent_id = match &session.binding {
+        TokenBinding::Task { task_id } => {
+            let task = super::issue::task_authority(state, task_id).await.ok()??;
+            return match task.binding {
+                TaskBinding::AgentSession { asid, .. } => Some(asid),
+                _ => None,
+            };
+        }
+        TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id } => agent_id,
+        TokenBinding::Pane { .. } => return None,
+    };
+    let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
+    let busy = state.tasks.busy_sessions();
+    if !busy.is_empty() {
+        let probes = busy.iter().map(|asid| async {
+            session_items(&manager, asid)
+                .await
+                .iter()
+                .any(|item| runs(item, call))
+        });
+        let running = join_all(probes).await;
+        let mut fits = busy
+            .into_iter()
+            .zip(running)
+            .filter_map(|(asid, ok)| ok.then_some(asid));
+        if let (Some(asid), None) = (fits.next(), fits.next()) {
+            return Some(asid);
+        }
+    }
+    // Fallback: if this agent currently has exactly one Busy session, it is
+    // unambiguously the session invoking this MCP call right now.
+    let list = manager
+        .sessions()
+        .list_sessions(&crate::agents::domain::SessionQuery::default())
+        .await
+        .ok()?;
+    let mut busy_sessions = list
+        .into_iter()
+        .filter(|s| !s.deleted && s.status == crate::agents::domain::AgentSessionStatus::Busy);
+    match (busy_sessions.next(), busy_sessions.next()) {
+        (Some(only), None) => Some(only.asid.0),
+        _ => None,
+    }
+}
+
 /// Whether `item` is `call` running right now.
 fn runs(item: &TimelineItem, call: &Call<'_>) -> bool {
     let AgentPart::Tool(part) = &item.part else {
@@ -273,7 +326,7 @@ async fn finished_parent(
     call: &Call<'_>,
 ) -> Option<TaskId> {
     let (TokenBinding::Agent { agent_id } | TokenBinding::Runtime { agent_id }) = binding else {
-        return finished_pane_parent(state, binding).await;
+        return None;
     };
     let candidates = state
         .tasks
@@ -295,40 +348,6 @@ async fn finished_parent(
     let manager = state.agent_runtime.manager_for_agent(agent_id).await?;
     manager.sessions().get_session(asid).await.ok()?;
     Some(task.id)
-}
-
-/// A terminal agent can make its first tool call before the pane observer
-/// sees the new turn. Keep that command under the same still-live assignment,
-/// including its peer-origin one-hop restriction, without treating the tool
-/// call itself as evidence that the assignment reopened.
-async fn finished_pane_parent(state: &AppState, binding: &TokenBinding) -> Option<TaskId> {
-    let TokenBinding::Pane {
-        session_id,
-        pane_id,
-    } = binding
-    else {
-        return None;
-    };
-    let tasks = state
-        .tasks
-        .open_tasks(TaskFilter {
-            pane: Some((session_id.clone(), pane_id.clone())),
-            limit: 1,
-            ..Default::default()
-        })
-        .await
-        .ok()?;
-    let task = tasks.first()?;
-    if task.kind != TaskKind::Delegation
-        || !matches!(
-            task.state,
-            crate::tasks::domain::TaskState::Done | crate::tasks::domain::TaskState::Failed
-        )
-        || !crate::tasks::pane_agent::same_live_job(task).await
-    {
-        return None;
-    }
-    Some(task.id.clone())
 }
 
 /// The open delegation `session` works on, for `tasks.complete` (`call`):
@@ -560,6 +579,7 @@ mod tests {
             attachments: None,
             image_assets: None,
             generation: None,
+            origin: None,
         }]
     }
 
@@ -1065,8 +1085,11 @@ mod tests {
     fn a_host_s_prefixed_tool_name_still_names_the_tool() {
         for name in [
             "tasks.delegate",
+            "tasks_delegate",
             "muqun_tasks_delegate",
+            "mcp_muqun_tasks_delegate",
             "mcp__muqun__tasks.delegate",
+            "mcp__muqun__tasks_delegate",
             "muqun.tasks.delegate",
         ] {
             assert!(names_tool(name, "tasks.delegate"), "{name}");
@@ -1074,5 +1097,6 @@ mod tests {
         assert!(!names_tool("muqun_tasks_wait", "tasks.delegate"));
         assert!(!names_tool("muqun_mytasks_delegate_x", "tasks.delegate"));
         assert!(names_tool("muqun_exec_run", "exec.run"));
+        assert!(names_tool("mcp_muqun_exec_run", "exec.run"));
     }
 }

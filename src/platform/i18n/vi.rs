@@ -17,7 +17,6 @@ pub(super) const VI: &[(&str, &str)] = &[
     // -- push notifications --------------------------------------------------
     ("Agent", "Tác tử"),
     ("Approval needed", "Cần chấp thuận"),
-    ("Needs your input", "Cần bạn trả lời"),
     ("Agent blocked", "Tác tử đang chờ"),
     ("Agent done", "Tác tử đã xong"),
     ("{name} is waiting for your approval.", "{name} đang chờ bạn chấp thuận."),
@@ -26,8 +25,6 @@ pub(super) const VI: &[(&str, &str)] = &[
     ("Muqun push notifications are connected.", "Thông báo đẩy của Muqun đã được kết nối."),
     // -- API error messages --------------------------------------------------
     ("Expo push service request failed", "yêu cầu tới dịch vụ thông báo đẩy của Expo thất bại"),
-    ("Herdr did not return the created pane id", "Herdr không trả về id của ngăn vừa tạo"),
-    ("Herdr is unavailable", "không kết nối được với Herdr"),
     ("No terminal pane belongs to the calling process", "Không có pane terminal nào thuộc về tiến trình đang gọi"),
     ("Task not found", "Không tìm thấy tác vụ"),
     ("Token expired", "Token đã hết hạn"),

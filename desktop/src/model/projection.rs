@@ -525,12 +525,13 @@ impl Coalesce {
 }
 
 const MAX_RECENTLY_DELETED_EPHEMERAL: usize = 128;
-const VCS_AGENT_COMMIT_MAX_DIFF_CHARS: usize = 24_000;
-const VCS_AGENT_COMMIT_MAX_PATCH_FILES: usize = 12;
-const VCS_AGENT_COMMIT_MAX_UNTRACKED_FILES: usize = 6;
-const VCS_AGENT_COMMIT_MAX_UNTRACKED_BYTES: usize = 2_048;
+const VCS_AGENT_COMMIT_MAX_DIFF_CHARS: usize = 8_000;
+const VCS_AGENT_COMMIT_MAX_PATCH_FILES: usize = 6;
+const VCS_AGENT_COMMIT_MAX_UNTRACKED_FILES: usize = 4;
+const VCS_AGENT_COMMIT_MAX_UNTRACKED_BYTES: usize = 1_200;
 const VCS_AGENT_COMMIT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
-const VCS_AGENT_COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const VCS_AGENT_COMMIT_CATALOG_TIMEOUT: Duration = Duration::from_millis(1_500);
+const VCS_AGENT_COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(150);
 const VCS_AGENT_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
 
 /// Tracks internal short-lived sessions (such as background commit-message
@@ -3011,22 +3012,30 @@ impl Core {
     ) {
         let action = if push { "commit_push" } else { "commit" }.to_string();
 
-        // Step A — Gather recent commit subjects and bounded diff context.
-        let recent_subjects: Vec<String> =
-            match tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_commits(&asid, 0, 5)).await {
-                Ok(Ok(page)) => page
-                    .items
-                    .into_iter()
-                    .map(|c| c.subject.trim().to_string())
-                    .filter(|s| !s.is_empty())
-                    .collect(),
-                _ => Vec::new(),
-            };
+        // Step A — Gather recent commit subjects, bounded diff context, and
+        // session catalog concurrently so context prep adds near-zero latency.
+        let dir_opt = (!cwd.is_empty()).then_some(cwd.as_str());
+        let (commits_res, diff_res, catalog_res) = tokio::join!(
+            tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_commits(&asid, 0, 5)),
+            self.gather_commit_diff_context(&asid, &cwd, stage_all),
+            tokio::time::timeout(
+                VCS_AGENT_COMMIT_CATALOG_TIMEOUT,
+                self.hub.catalog(&agent, Some(&asid), dir_opt),
+            ),
+        );
 
-        let diff_context = match self
-            .gather_commit_diff_context(&asid, &cwd, stage_all)
-            .await
-        {
+        let recent_subjects: Vec<String> = match commits_res {
+            Ok(Ok(page)) => page
+                .items
+                .into_iter()
+                .map(|c| c.subject.trim().to_string())
+                .filter(|s| !s.is_empty())
+                .collect(),
+            _ => Vec::new(),
+        };
+        let catalog_opt = catalog_res.ok().and_then(Result::ok);
+
+        let diff_context = match diff_res {
             Ok(Some(ctx)) => ctx,
             Ok(None) => {
                 self.inbox.push(Update::VcsActionResult {
@@ -3046,12 +3055,14 @@ impl Core {
             }
         };
 
-        // Step B — Generate commit message in an isolated ephemeral session, then delete it.
+        // Step B — Generate commit message in an isolated ephemeral session with
+        // minimal/low reasoning effort, then delete it immediately.
         let prompt =
             build_commit_message_prompt(&recent_subjects, &diff_context, stage_all, language);
+        let create_model = prepare_commit_create_model(model.as_ref(), catalog_opt.as_ref());
         let info = match self
             .hub
-            .create_with_options(&agent, Path::new(&cwd), model.as_ref(), None, false)
+            .create_with_options(&agent, Path::new(&cwd), create_model.as_ref(), None, false)
             .await
         {
             Ok(info) => info,
@@ -3068,8 +3079,22 @@ impl Core {
         self.mark_ephemeral_active(temp_asid.clone());
         self.inbox.push(Update::SessionGone(temp_asid.0.clone()));
 
+        if let Some(fast_model) = select_fast_commit_effort_model(
+            create_model.as_ref().or(info.model.as_ref()),
+            catalog_opt.as_ref(),
+        ) {
+            let _ = self.hub.switch_model(&temp_asid, &fast_model).await;
+        }
+
+        let mut events_rx = self.hub.events();
         let generated = self
-            .generate_commit_message_in_session(&temp_asid, &prompt, poll_interval, timeout)
+            .generate_commit_message_in_session(
+                &temp_asid,
+                &prompt,
+                &mut events_rx,
+                poll_interval,
+                timeout,
+            )
             .await;
 
         let _ = self.hub.delete(&temp_asid).await;
@@ -3177,20 +3202,25 @@ impl Core {
         }
 
         out.push_str("\nPatches:\n");
-        for f in target_files
-            .iter()
-            .filter(|f| !f.binary)
+        let non_binary: Vec<_> = target_files.iter().filter(|f| !f.binary).collect();
+        let has_high_signal = non_binary.iter().any(|f| !is_low_signal_diff_path(&f.path));
+        let patch_targets: Vec<_> = non_binary
+            .into_iter()
+            .filter(|f| !has_high_signal || !is_low_signal_diff_path(&f.path))
             .take(VCS_AGENT_COMMIT_MAX_PATCH_FILES)
-        {
-            if out.chars().count() >= VCS_AGENT_COMMIT_MAX_DIFF_CHARS {
-                break;
-            }
-            if let Ok(Ok(item)) = tokio::time::timeout(
+            .collect();
+        let patch_results = futures::future::join_all(patch_targets.into_iter().map(|f| {
+            tokio::time::timeout(
                 Duration::from_secs(4),
                 self.hub.vcs_file_patch(asid, &f.path, "working"),
             )
-            .await
-            {
+        }))
+        .await;
+        for res in patch_results {
+            if out.chars().count() >= VCS_AGENT_COMMIT_MAX_DIFF_CHARS {
+                break;
+            }
+            if let Ok(Ok(item)) = res {
                 if !item.patch.trim().is_empty() {
                     out.push_str(&format!("--- file: {} ---\n", item.path));
                     out.push_str(&item.patch);
@@ -3210,6 +3240,7 @@ impl Core {
         &self,
         temp_asid: &AgentSessionId,
         prompt: &str,
+        events_rx: &mut tokio::sync::broadcast::Receiver<AgentDomainEvent>,
         poll_interval: Duration,
         timeout: Duration,
     ) -> Result<String, String> {
@@ -3292,10 +3323,33 @@ impl Core {
                 }
             }
 
-            if tokio::time::Instant::now() >= deadline {
+            let now = tokio::time::Instant::now();
+            if now >= deadline {
                 return Err("Timed out waiting for commit message generation".into());
             }
-            tokio::time::sleep(poll_interval).await;
+            let sleep_dur = poll_interval.min(deadline.saturating_duration_since(now));
+            let timer = tokio::time::sleep(sleep_dur);
+            tokio::pin!(timer);
+            loop {
+                tokio::select! {
+                    _ = &mut timer => break,
+                    ev = events_rx.recv() => {
+                        match ev {
+                            Ok(
+                                AgentDomainEvent::StatusChanged { asid, .. }
+                                | AgentDomainEvent::SessionUpdated { asid, .. }
+                                | AgentDomainEvent::PermissionPending { asid, .. }
+                            ) if asid == *temp_asid => break,
+                            Ok(_) => continue,
+                            Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => break,
+                            Err(tokio::sync::broadcast::error::RecvError::Closed) => {
+                                timer.await;
+                                break;
+                            }
+                        }
+                    }
+                }
+            }
         }
     }
 
@@ -4339,6 +4393,189 @@ async fn run_local_git(cwd: &Path, args: &[&str]) -> Option<std::process::Output
         .ok()
 }
 
+fn is_low_signal_diff_path(path: &str) -> bool {
+    let normalized = path.replace('\\', "/");
+    let lower = normalized.to_ascii_lowercase();
+    let file_name = lower.rsplit('/').next().unwrap_or(&lower);
+
+    if matches!(
+        file_name,
+        "cargo.lock"
+            | "bun.lock"
+            | "bun.lockb"
+            | "pnpm-lock.yaml"
+            | "package-lock.json"
+            | "yarn.lock"
+            | "podfile.lock"
+            | "composer.lock"
+            | "gemfile.lock"
+            | "poetry.lock"
+            | "uv.lock"
+    ) {
+        return true;
+    }
+    if lower.ends_with(".min.js")
+        || lower.ends_with(".min.css")
+        || lower.ends_with(".map")
+        || lower.ends_with(".snap")
+        || lower.ends_with(".pb.go")
+        || lower.ends_with(".g.dart")
+    {
+        return true;
+    }
+    lower.starts_with("generated/")
+        || lower.contains("/generated/")
+        || lower.starts_with("__generated__/")
+        || lower.contains("/__generated__/")
+}
+
+fn strip_catalog_prefix(id: &str) -> &str {
+    id.rsplit_once('/').map_or(id, |(_, bare)| bare)
+}
+
+fn prepare_commit_create_model(
+    model: Option<&muqun_gateway::agents::ModelRef>,
+    catalog: Option<&crate::hub::CatalogView>,
+) -> Option<muqun_gateway::agents::ModelRef> {
+    let m = model?;
+    let mut model_id = m.model_id.clone();
+
+    // Cursor encodes effort inside `model_id` brackets (e.g. `foo[effort=high,fast=false]`).
+    // Switch to `effort=low` only when the catalog confirms that sibling model is enabled.
+    if m.model_id.contains('[') {
+        let mut candidate_id = m.model_id.clone();
+        for heavy in ["effort=xhigh", "effort=max", "effort=high", "effort=medium"] {
+            if candidate_id.contains(heavy) {
+                candidate_id = candidate_id.replace(heavy, "effort=low");
+                break;
+            }
+        }
+        if candidate_id != m.model_id
+            && catalog.is_some_and(|view| {
+                view.catalog.models.iter().any(|cm| {
+                    cm.enabled
+                        && (m.provider_id.is_empty() || cm.provider_id == m.provider_id)
+                        && cm.id == candidate_id
+                })
+            })
+        {
+            model_id = candidate_id;
+        }
+    }
+
+    Some(muqun_gateway::agents::ModelRef {
+        provider_id: m.provider_id.clone(),
+        model_id,
+        variant: None,
+    })
+}
+
+fn select_fast_commit_effort_model(
+    base: Option<&muqun_gateway::agents::ModelRef>,
+    catalog: Option<&crate::hub::CatalogView>,
+) -> Option<muqun_gateway::agents::ModelRef> {
+    let base = base?;
+    if base.model_id.contains('[') {
+        return None;
+    }
+
+    if let Some(view) = catalog {
+        let find_variants = |target: &muqun_gateway::agents::ModelRef| {
+            view.catalog
+                .models
+                .iter()
+                .find(|m| {
+                    m.enabled
+                        && (target.provider_id.is_empty() || m.provider_id == target.provider_id)
+                        && (m.id == target.model_id
+                            || strip_catalog_prefix(&m.id)
+                                == strip_catalog_prefix(&target.model_id))
+                })
+                .and_then(|m| m.variants.as_ref())
+                .filter(|v| !v.is_empty())
+        };
+
+        let variants = find_variants(base).or_else(|| {
+            view.catalog
+                .defaults
+                .model
+                .as_ref()
+                .filter(|def| base.provider_id.is_empty() || def.provider_id == base.provider_id)
+                .and_then(find_variants)
+        });
+
+        if let Some(vs) = variants {
+            for preferred in ["none", "minimal", "low"] {
+                if let Some(found) = vs.iter().find(|v| {
+                    v.reasoning_effort
+                        .as_deref()
+                        .is_some_and(|e| e.eq_ignore_ascii_case(preferred))
+                        || v.id.eq_ignore_ascii_case(preferred)
+                }) {
+                    return Some(muqun_gateway::agents::ModelRef {
+                        provider_id: base.provider_id.clone(),
+                        model_id: base.model_id.clone(),
+                        variant: Some(found.id.clone()),
+                    });
+                }
+            }
+            return None;
+        }
+    }
+
+    Some(muqun_gateway::agents::ModelRef {
+        provider_id: base.provider_id.clone(),
+        model_id: base.model_id.clone(),
+        variant: Some("low".into()),
+    })
+}
+
+async fn run_local_git_filtered_diff(
+    cwd: &Path,
+    base_args: &[&str],
+    name_only_args: &[&str],
+) -> Option<String> {
+    let names: Vec<String> = match run_local_git(cwd, name_only_args).await {
+        Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout)
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty())
+            .map(str::to_string)
+            .collect(),
+        _ => Vec::new(),
+    };
+    let has_high = names.iter().any(|p| !is_low_signal_diff_path(p));
+    let low_paths: Vec<String> = if has_high {
+        names
+            .into_iter()
+            .filter(|p| is_low_signal_diff_path(p))
+            .collect()
+    } else {
+        Vec::new()
+    };
+
+    if !low_paths.is_empty() && low_paths.len() <= 48 {
+        let exclude_specs: Vec<String> =
+            low_paths.iter().map(|p| format!(":(exclude){p}")).collect();
+        let mut owned_args: Vec<&str> = base_args.to_vec();
+        owned_args.push("--");
+        owned_args.push(".");
+        for spec in &exclude_specs {
+            owned_args.push(spec.as_str());
+        }
+        if let Some(out) = run_local_git(cwd, &owned_args).await {
+            if out.status.success() {
+                return Some(String::from_utf8_lossy(&out.stdout).into_owned());
+            }
+        }
+    }
+
+    let out = run_local_git(cwd, base_args).await?;
+    out.status
+        .success()
+        .then(|| String::from_utf8_lossy(&out.stdout).into_owned())
+}
+
 /// Gather bounded local git diff context directly from `cwd`.
 /// Returns `None` if local `git` could not run (caller falls back to Hub VCS APIs),
 /// `Some(Ok(None))` when there are zero target changes to commit, or `Some(Ok(Some(text)))`.
@@ -4351,12 +4588,13 @@ async fn gather_local_git_diff_context(
         if !stat_out.status.success() {
             return None;
         }
-        let diff_out = run_local_git(cwd, &["diff", "--cached", "--unified=3"]).await?;
-        if !diff_out.status.success() {
-            return None;
-        }
         let stat = String::from_utf8_lossy(&stat_out.stdout);
-        let diff = String::from_utf8_lossy(&diff_out.stdout);
+        let diff = run_local_git_filtered_diff(
+            cwd,
+            &["diff", "--cached", "--unified=1"],
+            &["diff", "--cached", "--name-only"],
+        )
+        .await?;
         if stat.trim().is_empty() && diff.trim().is_empty() {
             return Some(Ok(None));
         }
@@ -4388,20 +4626,37 @@ async fn gather_local_git_diff_context(
         return Some(Ok(None));
     }
 
-    let diff_text = match run_local_git(cwd, &["diff", "HEAD", "--unified=3"]).await {
-        Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
-        _ => {
+    let head_stat = run_local_git(cwd, &["diff", "HEAD", "--stat"])
+        .await
+        .filter(|o| o.status.success())
+        .map(|o| String::from_utf8_lossy(&o.stdout).into_owned())
+        .unwrap_or_default();
+
+    let diff_text = match run_local_git_filtered_diff(
+        cwd,
+        &["diff", "HEAD", "--unified=1"],
+        &["diff", "HEAD", "--name-only"],
+    )
+    .await
+    {
+        Some(text) => text,
+        None => {
             // Unborn HEAD (brand-new repo with 0 commits): combine staged + unstaged diffs.
             let mut combined = String::new();
-            if let Some(staged) = run_local_git(cwd, &["diff", "--cached", "--unified=3"]).await {
-                if staged.status.success() {
-                    combined.push_str(&String::from_utf8_lossy(&staged.stdout));
-                }
+            if let Some(staged) = run_local_git_filtered_diff(
+                cwd,
+                &["diff", "--cached", "--unified=1"],
+                &["diff", "--cached", "--name-only"],
+            )
+            .await
+            {
+                combined.push_str(&staged);
             }
-            if let Some(unstaged) = run_local_git(cwd, &["diff", "--unified=3"]).await {
-                if unstaged.status.success() {
-                    combined.push_str(&String::from_utf8_lossy(&unstaged.stdout));
-                }
+            if let Some(unstaged) =
+                run_local_git_filtered_diff(cwd, &["diff", "--unified=1"], &["diff", "--name-only"])
+                    .await
+            {
+                combined.push_str(&unstaged);
             }
             combined
         }
@@ -4412,6 +4667,13 @@ async fn gather_local_git_diff_context(
     out.push_str(&status);
     if !status.ends_with('\n') {
         out.push('\n');
+    }
+    if !head_stat.trim().is_empty() {
+        out.push_str("\nDiff summary:\n");
+        out.push_str(&head_stat);
+        if !head_stat.ends_with('\n') {
+            out.push('\n');
+        }
     }
     if !diff_text.trim().is_empty() {
         out.push_str("\nDiff:\n");
@@ -4430,7 +4692,7 @@ async fn gather_local_git_diff_context(
             for rel in list
                 .lines()
                 .map(str::trim)
-                .filter(|l| !l.is_empty())
+                .filter(|l| !l.is_empty() && !is_low_signal_diff_path(l))
                 .take(VCS_AGENT_COMMIT_MAX_UNTRACKED_FILES)
             {
                 let full = cwd.join(rel);
@@ -5258,6 +5520,7 @@ mod tests {
 
     struct FakeCommitHub {
         state: Mutex<FakeCommitHubState>,
+        switched_models: Mutex<Vec<(AgentSessionId, muqun_gateway::agents::ModelRef)>>,
         events: broadcast::Sender<AgentDomainEvent>,
     }
 
@@ -5266,6 +5529,7 @@ mod tests {
             let (events, _) = broadcast::channel(64);
             Arc::new(Self {
                 state: Mutex::new(state),
+                switched_models: Mutex::new(Vec::new()),
                 events,
             })
         }
@@ -5494,9 +5758,13 @@ mod tests {
         }
         fn switch_model<'a>(
             &'a self,
-            _asid: &'a AgentSessionId,
-            _model: &'a muqun_gateway::agents::ModelRef,
+            asid: &'a AgentSessionId,
+            model: &'a muqun_gateway::agents::ModelRef,
         ) -> crate::hub::HubFuture<'a, ()> {
+            self.switched_models
+                .lock()
+                .unwrap()
+                .push((asid.clone(), model.clone()));
             Box::pin(async { Ok(()) })
         }
         fn switch_mode<'a>(
@@ -5940,7 +6208,27 @@ mod tests {
         assert_eq!(st.created.len(), 1);
         assert_eq!(st.created[0].0, "codex");
         assert_eq!(st.created[0].1, PathBuf::from("/remote/repo"));
-        assert_eq!(st.created[0].2, Some(expected_model));
+        assert_eq!(
+            st.created[0].2,
+            Some(ModelRef {
+                provider_id: "openai".into(),
+                model_id: "gpt-5.4".into(),
+                variant: None,
+            }),
+            "ephemeral creation must strip heavy reasoning variant first"
+        );
+        assert_eq!(
+            *fake.switched_models.lock().unwrap(),
+            vec![(
+                id("ephem-commit-1"),
+                ModelRef {
+                    provider_id: "openai".into(),
+                    model_id: "gpt-5.4".into(),
+                    variant: Some("low".into()),
+                }
+            )],
+            "ephemeral session must downshift reasoning effort to low before prompting"
+        );
         assert_eq!(st.sent.len(), 1);
         assert_eq!(st.sent[0].0, id("ephem-commit-1"));
         assert!(st.sent[0].1.contains("feat(core): initial commit"));
@@ -6279,5 +6567,145 @@ mod tests {
         assert!(all_changes.contains("staged-change"));
         assert!(all_changes.contains("unstaged-only-change"));
         assert!(all_changes.contains("brand new untracked content"));
+    }
+
+    #[test]
+    fn fast_commit_model_selection_downshifts_reasoning_effort_across_catalog_and_cursor_shapes() {
+        use muqun_gateway::agents::{
+            AgentCatalog, CatalogDefaults, ModelInfo, ModelRef, ModelVariantInfo,
+        };
+
+        let catalog = crate::hub::CatalogView {
+            catalog: AgentCatalog {
+                models: vec![
+                    ModelInfo {
+                        id: "gpt-6.2-astra".into(),
+                        name: "GPT-6.2 Astra".into(),
+                        provider_id: "openai".into(),
+                        family: None,
+                        limit: None,
+                        variants: Some(vec![
+                            ModelVariantInfo {
+                                id: "minimal".into(),
+                                reasoning_effort: Some("minimal".into()),
+                            },
+                            ModelVariantInfo {
+                                id: "low".into(),
+                                reasoning_effort: Some("low".into()),
+                            },
+                            ModelVariantInfo {
+                                id: "xhigh".into(),
+                                reasoning_effort: Some("xhigh".into()),
+                            },
+                        ]),
+                        cost: None,
+                        enabled: true,
+                        status: None,
+                    },
+                    ModelInfo {
+                        id: "claude-opus-5-5[context=300k,effort=low,fast=false]".into(),
+                        name: "Claude Opus Low".into(),
+                        provider_id: "cursor".into(),
+                        family: None,
+                        limit: None,
+                        variants: None,
+                        cost: None,
+                        enabled: true,
+                        status: None,
+                    },
+                ],
+                defaults: CatalogDefaults::default(),
+                ..Default::default()
+            },
+        };
+
+        let heavy_codex = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-6.2-astra".into(),
+            variant: Some("xhigh".into()),
+        };
+        let created = prepare_commit_create_model(Some(&heavy_codex), Some(&catalog)).unwrap();
+        assert_eq!(created.variant, None);
+        let fast = select_fast_commit_effort_model(Some(&created), Some(&catalog)).unwrap();
+        assert_eq!(fast.variant.as_deref(), Some("minimal"));
+
+        let cursor_heavy = ModelRef {
+            provider_id: "cursor".into(),
+            model_id: "claude-opus-5-5[context=300k,effort=high,fast=false]".into(),
+            variant: None,
+        };
+        let cursor_created =
+            prepare_commit_create_model(Some(&cursor_heavy), Some(&catalog)).unwrap();
+        assert_eq!(
+            cursor_created.model_id,
+            "claude-opus-5-5[context=300k,effort=low,fast=false]"
+        );
+        assert!(select_fast_commit_effort_model(Some(&cursor_created), Some(&catalog)).is_none());
+    }
+
+    #[tokio::test]
+    async fn local_git_diff_context_excludes_generated_and_lockfile_hunks_when_source_files_changed(
+    ) {
+        let dir = tempfile::tempdir().expect("tempdir");
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::create_dir_all(dir.path().join("src/generated")).unwrap();
+        std::fs::write(dir.path().join("src/main.rs"), "fn main() {}\n").unwrap();
+        std::fs::write(
+            dir.path().join("src/generated/registry.ts"),
+            "export const REG = 1;\n",
+        )
+        .unwrap();
+        std::fs::write(dir.path().join("Cargo.lock"), "version = 3\n").unwrap();
+        run(&["add", "."]);
+        run(&["commit", "-m", "init"]);
+
+        // Modify both real source and generated/lockfile paths.
+        std::fs::write(
+            dir.path().join("src/main.rs"),
+            "fn main() { println!(\"authored-source-change\"); }\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("src/generated/registry.ts"),
+            "export const REG = \"generated-noise-hunk\";\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("Cargo.lock"),
+            "version = 3\n# lockfile-noise-hunk\n",
+        )
+        .unwrap();
+
+        let mixed = gather_local_git_diff_context(dir.path(), true)
+            .await
+            .expect("local git ran")
+            .expect("ok")
+            .expect("non-empty diff");
+        // Summary still mentions generated/lockfile paths, while unified hunks omit their noise.
+        assert!(mixed.contains("src/generated/registry.ts"));
+        assert!(mixed.contains("Cargo.lock"));
+        assert!(mixed.contains("authored-source-change"));
+        assert!(!mixed.contains("generated-noise-hunk"));
+        assert!(!mixed.contains("lockfile-noise-hunk"));
+
+        // When ONLY generated files changed, their hunks ARE included so regeneration commits stay accurate.
+        run(&["checkout", "--", "src/main.rs"]);
+        let gen_only = gather_local_git_diff_context(dir.path(), true)
+            .await
+            .expect("local git ran")
+            .expect("ok")
+            .expect("non-empty diff");
+        assert!(gen_only.contains("generated-noise-hunk"));
     }
 }

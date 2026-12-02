@@ -11,16 +11,16 @@ publish = false
 name = "muqun-desktop"
 path = "src/main.rs"
 
-# UI: Rune. `muqun-sync-20261128` carries `SplitView::sidebar_leading` on top of
-# anomalyco/rune@dd15d6a7 until it lands upstream (`on_input_paste` landed in #1921);
+# UI: Rune. `muqun-sync-20261202` carries `SplitView::sidebar_leading` on top of
+# anomalyco/rune@40eb4ae5 until it lands upstream (`on_input_paste` landed in #1921);
 # patches live in desktop/patches/rune/ for review.
 [dependencies]
 muqun-gateway = { path = ".." }
-rune = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f", features = ["tooling"] }
-rune-kit = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f", features = ["markdown"] }
+rune = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396", features = ["tooling"] }
+rune-kit = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396", features = ["markdown"] }
 # GPU effect layers (`ui/fx.rs`): glow and liquid metal at effect slots.
-rune-fx = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-rune-i18n = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
+rune-fx = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+rune-i18n = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
 wgpu = { version = "30", default-features = false, features = ["std", "parking_lot", "wgsl"] }
 anyhow = "1.0.103"
 uuid = { version = "1.29.0", features = ["v4", "serde"] }
@@ -61,7 +61,7 @@ unicode-width = "0.2"
 zbus = { version = "6.2.1", default-features = false, features = ["tokio", "proxy"] }
 
 [build-dependencies]
-rune-i18n = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f", features = ["codegen"] }
+rune-i18n = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396", features = ["codegen"] }
 
 
 [dev-dependencies]

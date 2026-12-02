@@ -143,21 +143,6 @@ pub fn wash_for(base: rune::Color, inks: &[(rune::Color, f32)], opacity: f32) ->
     (1.0 - safe / opacity).clamp(0.0, 1.0)
 }
 
-/// Keeps independent panel fills strictly below `1.0` (`254/255`, visually
-/// opaque) on Linux see-through windows so `rune`'s Wayland backdrop controller
-/// keeps `ext_background_effect_surface_v1` / `org_kde_kwin_blur` active on
-/// panel rects instead of falling back to whole-window blur across transparent
-/// `split_gap` strips.
-pub fn cap_wayland_panel_alpha(alpha: f32) -> f32 {
-    #[cfg(target_os = "linux")]
-    {
-        if crate::platform::see_through_window() {
-            return alpha.min(0.996);
-        }
-    }
-    alpha
-}
-
 impl Look {
     /// Decides whether backdrop blur fits the budget from the window's device
     /// pixels (`ui::fx::viewport_pixels`, 0 before the first frame). Glass goes
@@ -184,33 +169,28 @@ impl Look {
 
     /// Unified surface alpha across panels, cards, tiles, and drawers.
     /// Returns `1.0` under reduce transparency, the user's custom opacity when
-    /// set, or `default_alpha` otherwise (capped below `1.0` on Linux
-    /// see-through windows so Wayland keeps per-panel blur regions active).
+    /// set, or `default_alpha` otherwise.
     pub fn surface_alpha(&self, default_alpha: f32) -> f32 {
-        let raw = if !self.glass {
-            1.0
-        } else {
-            match self.opacity {
-                Some(custom) => custom.clamp(Appearance::MIN_OPACITY, 1.0),
-                None => default_alpha,
-            }
-        };
-        cap_wayland_panel_alpha(raw)
+        if !self.glass {
+            return 1.0;
+        }
+        match self.opacity {
+            Some(custom) => custom.clamp(Appearance::MIN_OPACITY, 1.0),
+            None => default_alpha,
+        }
     }
 
     /// Sidebar and secondary chrome alpha: tracks custom desktop opacity while
     /// preserving a touch more translucency than the main card (solid at 100%).
     pub fn sidebar_alpha(&self, default_alpha: f32) -> f32 {
-        let raw = if !self.glass {
-            1.0
-        } else {
-            match self.opacity {
-                Some(custom) if custom >= 0.995 => 1.0,
-                Some(custom) => (custom * 0.92).clamp(0.30, 1.0),
-                None => default_alpha,
-            }
-        };
-        cap_wayland_panel_alpha(raw)
+        if !self.glass {
+            return 1.0;
+        }
+        match self.opacity {
+            Some(custom) if custom >= 0.995 => 1.0,
+            Some(custom) => (custom * 0.92).clamp(0.30, 1.0),
+            None => default_alpha,
+        }
     }
 
     /// Marks an independent top-level panel (sidebar, main card floor, split/floating
@@ -299,7 +279,7 @@ impl Look {
     /// (denser without the blur, which then carries the frost).
     pub fn panel_fill(&self, k: &Kit) -> rune::Color {
         if !self.glass {
-            return k.c.surface_raised_base.alpha(cap_wayland_panel_alpha(1.0));
+            return k.c.surface_raised_base;
         }
         let default_tint = match (self.blur, self.dark) {
             (true, true) => 0.62,
@@ -657,21 +637,20 @@ mod tests {
         assert!(custom_look.sidebar_alpha(0.50) < 0.60);
 
         // Extreme values clamp to readable bounds.
-        let solid = cap_wayland_panel_alpha(1.0);
         ap.window_opacity = Some(0.05);
         assert_eq!(ap.custom_opacity(), Some(Appearance::MIN_OPACITY));
         ap.window_opacity = Some(1.0);
         let solid_custom = Look::of(&ap, true);
-        assert_eq!(solid_custom.surface_alpha(0.82), solid);
-        assert_eq!(solid_custom.sidebar_alpha(0.50), solid);
+        assert_eq!(solid_custom.surface_alpha(0.82), 1.0);
+        assert_eq!(solid_custom.sidebar_alpha(0.50), 1.0);
 
-        // Reduce transparency overrides custom opacity back to solid.
+        // Reduce transparency overrides custom opacity back to solid 1.0.
         ap.window_opacity = Some(0.50);
         ap.reduced_transparency = true;
         let reduced = Look::of(&ap, true);
-        assert_eq!(reduced.surface_alpha(0.82), solid);
-        assert_eq!(reduced.sidebar_alpha(0.50), solid);
-        assert_eq!(reduced.panel_fill(&Kit::neutral(true)).a, solid);
+        assert_eq!(reduced.surface_alpha(0.82), 1.0);
+        assert_eq!(reduced.sidebar_alpha(0.50), 1.0);
+        assert_eq!(reduced.panel_fill(&Kit::neutral(true)).a, 1.0);
     }
 
     #[test]

@@ -3874,97 +3874,107 @@ mod tests {
             rt.frame(1.0 / 60.0);
         }
 
-        let assert_panel_materials = |rt: &Runtime<UiState>, label: &str| {
-            let nodes = rt.elements();
-            let find = |key: &str| {
-                nodes
-                    .iter()
-                    .find(|n| n.key.as_deref() == Some(key))
-                    .unwrap_or_else(|| panic!("{label}: missing element {key}"))
-            };
-            let sidebar = find("sidebar-panel");
-            let left_tile = find("tile-s-left");
-            let right_tile = find("tile-s-right");
-            let right_panel = find("right-panel");
+        let assert_panel_materials =
+            |rt: &Runtime<UiState>, label: &str, expect_translucent: bool| {
+                let nodes = rt.elements();
+                let find = |key: &str| {
+                    nodes
+                        .iter()
+                        .find(|n| n.key.as_deref() == Some(key))
+                        .unwrap_or_else(|| panic!("{label}: missing element {key}"))
+                };
+                let sidebar = find("sidebar-panel");
+                let left_tile = find("tile-s-left");
+                let right_tile = find("tile-s-right");
+                let right_panel = find("right-panel");
 
-            let materials = rt.system_materials();
-            assert!(
-                !materials.is_empty(),
-                "{label}: system_materials must be populated on Linux Wayland"
-            );
+                let materials = rt.system_materials();
+                assert!(
+                    !materials.is_empty(),
+                    "{label}: system_materials must be populated on Linux Wayland"
+                );
 
-            let rect_matches = |a: [f32; 4], b: [f32; 4]| {
-                (a[0] - b[0]).abs() < 1.0
-                    && (a[1] - b[1]).abs() < 1.0
-                    && (a[2] - b[2]).abs() < 1.0
-                    && (a[3] - b[3]).abs() < 1.0
-            };
-            for (name, node) in [
-                ("sidebar-panel", sidebar),
-                ("tile-s-left", left_tile),
-                ("tile-s-right", right_tile),
-                ("right-panel", right_panel),
-            ] {
-                assert!(
-                    materials.iter().any(|m| rect_matches(m.rect, node.rect)),
-                    "{label}: expected MaterialDraw matching {name} rect {:?}, got {:?}",
-                    node.rect,
-                    materials.iter().map(|m| m.rect).collect::<Vec<_>>()
-                );
-                assert!(
-                    node.fill.a < 1.0,
-                    "{label}: {name} fill alpha must remain < 1.0 so Wayland blur region stays active, got {:?}",
-                    node.fill
-                );
-            }
-
-            let gaps = [
-                (
-                    "sidebar-to-left-tile",
-                    sidebar.rect[0] + sidebar.rect[2],
-                    left_tile.rect[0],
-                ),
-                (
-                    "left-tile-to-right-tile",
-                    left_tile.rect[0] + left_tile.rect[2],
-                    right_tile.rect[0],
-                ),
-                (
-                    "right-tile-to-right-panel",
-                    right_tile.rect[0] + right_tile.rect[2],
-                    right_panel.rect[0],
-                ),
-            ];
-            for (gap_name, x0, x1) in gaps {
-                assert!(
-                    x1 - x0 >= 5.0,
-                    "{label}: expected ~6pt {gap_name} gap, got {x0}..{x1}"
-                );
-                let inner_x0 = x0 + 0.5;
-                let inner_x1 = x1 - 0.5;
-                for draw in materials {
-                    let dx0 = draw.rect[0];
-                    let dx1 = draw.rect[0] + draw.rect[2];
-                    let overlaps = dx0 < inner_x1 && dx1 > inner_x0;
+                let rect_matches = |a: [f32; 4], b: [f32; 4]| {
+                    (a[0] - b[0]).abs() < 1.0
+                        && (a[1] - b[1]).abs() < 1.0
+                        && (a[2] - b[2]).abs() < 1.0
+                        && (a[3] - b[3]).abs() < 1.0
+                };
+                for (name, node) in [
+                    ("sidebar-panel", sidebar),
+                    ("tile-s-left", left_tile),
+                    ("tile-s-right", right_tile),
+                    ("right-panel", right_panel),
+                ] {
                     assert!(
+                        materials.iter().any(|m| rect_matches(m.rect, node.rect)),
+                        "{label}: expected MaterialDraw matching {name} rect {:?}, got {:?}",
+                        node.rect,
+                        materials.iter().map(|m| m.rect).collect::<Vec<_>>()
+                    );
+                    if expect_translucent {
+                        assert!(
+                        node.fill.a < 1.0,
+                        "{label}: {name} fill alpha must be < 1.0 for translucent Wayland blur, got {:?}",
+                        node.fill
+                    );
+                    } else {
+                        assert!(
+                            (node.fill.a - 1.0).abs() < 1e-4,
+                            "{label}: {name} fill alpha must be 1.0 at full opacity, got {:?}",
+                            node.fill
+                        );
+                    }
+                }
+
+                let gaps = [
+                    (
+                        "sidebar-to-left-tile",
+                        sidebar.rect[0] + sidebar.rect[2],
+                        left_tile.rect[0],
+                    ),
+                    (
+                        "left-tile-to-right-tile",
+                        left_tile.rect[0] + left_tile.rect[2],
+                        right_tile.rect[0],
+                    ),
+                    (
+                        "right-tile-to-right-panel",
+                        right_tile.rect[0] + right_tile.rect[2],
+                        right_panel.rect[0],
+                    ),
+                ];
+                for (gap_name, x0, x1) in gaps {
+                    assert!(
+                        x1 - x0 >= 5.0,
+                        "{label}: expected ~6pt {gap_name} gap, got {x0}..{x1}"
+                    );
+                    let inner_x0 = x0 + 0.5;
+                    let inner_x1 = x1 - 0.5;
+                    for draw in materials {
+                        let dx0 = draw.rect[0];
+                        let dx1 = draw.rect[0] + draw.rect[2];
+                        let overlaps = dx0 < inner_x1 && dx1 > inner_x0;
+                        assert!(
                         !overlaps,
                         "{label}: MaterialDraw {:?} overlaps {gap_name} interior strip {inner_x0}..{inner_x1}",
                         draw.rect
                     );
+                    }
                 }
-            }
-        };
+            };
 
-        assert_panel_materials(&rt, "default opacity");
+        assert_panel_materials(&rt, "default opacity", true);
 
-        // At window_opacity = 1.0, Wayland blur regions must stay active so
-        // compositors like Hyprland do not fall back to blurring the whole window.
+        // At window_opacity = 1.0, panels remain registered materials (`has_materials`
+        // stays true in Rune #2803) so `ext_background_effect_v1` stays bound with an
+        // explicit empty `wl_region` rather than falling back to whole-window blur.
         rt.state.cfg.appearance.window_opacity = Some(1.0);
         rt.invalidate();
         rt.settle_all();
         for _ in 0..8 {
             rt.frame(1.0 / 60.0);
         }
-        assert_panel_materials(&rt, "window_opacity=1.0");
+        assert_panel_materials(&rt, "window_opacity=1.0", false);
     }
 }

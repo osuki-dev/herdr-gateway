@@ -111,11 +111,12 @@ opt-level = 3
 
 # Rune platform patches, pinned with the UI framework.
 [patch.crates-io]
-wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-naga = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-winit = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-accesskit_windows = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-accesskit_atspi_common = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
-accesskit_macos = { git = "https://github.com/ryuhzk/rune", rev = "4be704393eecc9114dcda0ebf912db6ca21d400f" }
+wgpu-hal = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+naga = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+winit = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+sctk-adwaita = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+parley_engine = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+accesskit_windows = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+accesskit_atspi_common = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+accesskit_unix = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }
+accesskit_macos = { git = "https://github.com/ryuhzk/rune", rev = "1da936d54c72fe781cb03614c5bc0edf34209396" }

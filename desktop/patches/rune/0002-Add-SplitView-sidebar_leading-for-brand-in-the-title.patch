@@ -1,8 +1,8 @@
 diff --git a/crates/rune-kit/src/shell/split.rs b/crates/rune-kit/src/shell/split.rs
-index 51bce9e2..31573a48 100644
+index 046c65fa3..52742a37a 100644
 --- a/crates/rune-kit/src/shell/split.rs
 +++ b/crates/rune-kit/src/shell/split.rs
-@@ -161,6 +161,8 @@ pub struct SplitView {
+@@ -169,6 +169,8 @@ pub struct SplitView {
      sidebar: Option<Pane>,
      inspector: Option<Pane>,
      toolbar: Option<Toolbar>,
@@ -11,7 +11,7 @@ index 51bce9e2..31573a48 100644
      inset: f32,
      show_toggle: bool,
      toggle: SidebarToggle,
-@@ -180,6 +182,7 @@ impl SplitView {
+@@ -192,6 +194,7 @@ impl SplitView {
              sidebar: None,
              inspector: None,
              toolbar: None,
@@ -19,8 +19,8 @@ index 51bce9e2..31573a48 100644
              inset: 0.0,
              show_toggle: true,
              toggle: SidebarToggle::new(),
-@@ -192,6 +195,12 @@ impl SplitView {
-             reduced: false,
+@@ -208,6 +211,12 @@ impl SplitView {
+             inspector_grip_label: None,
          }
      }
 +    /// Content in the sidebar's title-bar band (a brand mark that goes Home), past the
@@ -31,8 +31,8 @@ index 51bce9e2..31573a48 100644
 +    }
      /// The leading pane. `access` finds its state in the app's; the grip and the toggle button
      /// write to it. `content` is usually a built `Sidebar`.
-     pub fn sidebar<S: 'static>(mut self, state: &PaneState, access: fn(&mut S) -> &mut PaneState, content: El) -> Self {
-@@ -377,6 +386,9 @@ impl SplitView {
+     pub fn sidebar<S: 'static>(mut self, state: &PaneState, access: impl for<'a> Fn(&'a mut S) -> &'a mut PaneState + 'static, content: El) -> Self {
+@@ -439,6 +448,9 @@ impl SplitView {
                  .center_y()
                  .window_drag()
                  .child(el().key("sidebar-titlebar-clear").w((clear - self.padding[0]).max(0.0)).motion(spring).a11y_hidden());

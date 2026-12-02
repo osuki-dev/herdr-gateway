@@ -21,7 +21,7 @@ use crate::config::{ConfigEdit, DesktopConfig, SaveTargets, SplitPaths};
 use crate::hub::{DynamicHub, HubError, SessionHub, TaskHubEvent};
 
 /// How long the typed prefix must stand still before folders are listed.
-const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(150);
+const COMPLETION_DEBOUNCE: Duration = Duration::from_millis(80);
 /// The quiet after the last keystroke before the sidebar searches message content.
 const SEARCH_DEBOUNCE: Duration = Duration::from_millis(200);
 /// How long the configuration must stand still before it is written.
@@ -4142,10 +4142,14 @@ impl Core {
                         return;
                     }
                     match self.hub.directories(&prefix).await {
-                        Ok(found) => self.inbox.push(Update::Completions {
-                            prefix,
-                            entries: found.directories,
-                        }),
+                        Ok(found) => {
+                            let dirs = found.directories.iter().map(|d| d.path.clone()).collect();
+                            self.inbox.push(Update::Completions {
+                                prefix,
+                                entries: found.directories,
+                            });
+                            self.resolve_dirs(dirs, false);
+                        }
                         Err(err) => tracing::debug!(%err, "directory completion failed"),
                     }
                 })

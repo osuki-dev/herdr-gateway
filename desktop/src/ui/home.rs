@@ -31,7 +31,7 @@ const ART_TOP: f32 = 20.0;
 /// The folder picker's width.
 const FOLDER_PICKER_W: f32 = 308.0;
 /// The most folders the folder picker lists.
-const FOLDERS_SHOWN: usize = 8;
+const FOLDERS_SHOWN: usize = 20;
 
 pub fn submit_start(s: &mut UiState) {
     if s.pending_start.is_some() {
@@ -225,8 +225,13 @@ pub(super) fn pick_agent(s: &mut UiState, id: String) {
 
 /// Take `path` as the start folder and look up what it offers.
 pub(super) fn pick_folder_path(s: &mut UiState, path: String) {
+    let resolved = if s.current_computer() == "local" {
+        muqun_gateway::agents::directories::expand_directory_param(Some(&path)).unwrap_or(path)
+    } else {
+        path
+    };
     s.start_cwd_explicit = true;
-    s.start_cwd = rune::TextEdit::new(path);
+    s.start_cwd = rune::TextEdit::new(resolved);
     s.completions.clear();
     s.start_model = None;
     s.start_mode = None;
@@ -342,40 +347,141 @@ struct FolderChoice {
     branch: Option<String>,
 }
 
-/// The folders to offer, best first: the agent's own projects, then where
-/// recent sessions ran, then folders typed so far; narrowed by `query`.
+fn is_path_folder_query(query: &str) -> bool {
+    let trimmed = query.trim();
+    trimmed.starts_with('/') || trimmed.starts_with('~')
+}
+
+fn expand_local_tilde_prefix(query: &str) -> Option<String> {
+    let home = dirs::home_dir()?;
+    let home_str = home.to_string_lossy();
+    let home_clean = home_str.trim_end_matches('/');
+    if query == "~" {
+        return Some(home_clean.to_string());
+    }
+    let rest = query.strip_prefix("~/")?;
+    Some(format!("{home_clean}/{rest}"))
+}
+
+fn descend_folder_query(is_local: bool, typed_query: &str, folder_path: &str) -> String {
+    if folder_path == "/" {
+        return "/".into();
+    }
+    let clean = folder_path.trim_end_matches('/');
+    if is_local && typed_query.trim().starts_with('~') {
+        if let Some(home) = dirs::home_dir() {
+            let home_str = home.to_string_lossy();
+            let root = home_str.trim_end_matches('/');
+            if !root.is_empty() {
+                if clean == root {
+                    return "~/".into();
+                }
+                if let Some(rel) = clean.strip_prefix(&format!("{root}/")) {
+                    return format!("~/{rel}/");
+                }
+            }
+        }
+    }
+    format!("{clean}/")
+}
+
+/// The folders to offer, best first:
+/// - For path queries (`~`, `~/…`, `/…`): live directory completions from the
+///   gateway first (whose paths already expanded `~`), supplemented by known
+///   projects matching that path prefix.
+/// - For empty or keyword queries: matching known projects and recent session
+///   folders first, followed by gateway keyword directory search hits.
 fn folder_choices(s: &UiState, query: &str) -> Vec<FolderChoice> {
-    let query = query.trim().to_lowercase();
+    let trimmed = query.trim();
+    let query_lower = trimmed.to_lowercase();
     let mut out: Vec<FolderChoice> = Vec::new();
-    let mut add = |name: String, path: String| {
+    let push_unique = |out: &mut Vec<FolderChoice>, name: String, path: String| {
         if path.is_empty() || out.iter().any(|c| c.path == path) {
             return;
         }
-        let hit = query.is_empty()
-            || name.to_lowercase().contains(&query)
-            || path.to_lowercase().contains(&query);
-        if hit {
-            let branch = s.directories.get(&path).and_then(|d| d.branch.clone());
-            out.push(FolderChoice { name, path, branch });
-        }
+        let branch = s.directories.get(&path).and_then(|d| d.branch.clone());
+        out.push(FolderChoice { name, path, branch });
     };
-    for p in s
-        .agent_projects
-        .get(&s.start_agent)
-        .into_iter()
-        .flatten()
-        .filter(|p| !p.missing)
-    {
-        add(p.name.clone(), p.canonical.clone());
-    }
-    for info in &s.sessions {
-        if let (Some(dir), Some(name)) = (info.directory.clone(), UiState::folder_name(info)) {
-            add(name, dir);
+
+    if is_path_folder_query(trimmed) {
+        for entry in &s.completions {
+            let label = if entry.name.is_empty() {
+                entry
+                    .path
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(&entry.path)
+                    .to_string()
+            } else {
+                entry.name.clone()
+            };
+            push_unique(&mut out, label, entry.path.clone());
+        }
+        let expanded_prefix = if s.current_computer() == "local" {
+            expand_local_tilde_prefix(trimmed)
+        } else {
+            None
+        };
+        let prefix_lower = expanded_prefix.as_deref().unwrap_or(trimmed).to_lowercase();
+        let matches_prefix = |path: &str| {
+            let pl = path.to_lowercase();
+            pl.starts_with(&prefix_lower) || pl.contains(&query_lower)
+        };
+        for p in s
+            .agent_projects
+            .get(&s.start_agent)
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.missing && matches_prefix(&p.canonical))
+        {
+            push_unique(&mut out, p.name.clone(), p.canonical.clone());
+        }
+        for info in &s.sessions {
+            if let (Some(dir), Some(name)) = (info.directory.clone(), UiState::folder_name(info)) {
+                if matches_prefix(&dir) {
+                    push_unique(&mut out, name, dir);
+                }
+            }
+        }
+    } else {
+        let matches_keyword = |name: &str, path: &str| {
+            query_lower.is_empty()
+                || name.to_lowercase().contains(&query_lower)
+                || path.to_lowercase().contains(&query_lower)
+        };
+        for p in s
+            .agent_projects
+            .get(&s.start_agent)
+            .into_iter()
+            .flatten()
+            .filter(|p| !p.missing && matches_keyword(&p.name, &p.canonical))
+        {
+            push_unique(&mut out, p.name.clone(), p.canonical.clone());
+        }
+        for info in &s.sessions {
+            if let (Some(dir), Some(name)) = (info.directory.clone(), UiState::folder_name(info)) {
+                if matches_keyword(&name, &dir) {
+                    push_unique(&mut out, name, dir);
+                }
+            }
+        }
+        if !query_lower.is_empty() {
+            for entry in &s.completions {
+                let label = if entry.name.is_empty() {
+                    entry
+                        .path
+                        .rsplit('/')
+                        .next()
+                        .unwrap_or(&entry.path)
+                        .to_string()
+                } else {
+                    entry.name.clone()
+                };
+                push_unique(&mut out, label, entry.path.clone());
+            }
         }
     }
-    for entry in &s.completions {
-        add(entry.name.clone(), entry.path.clone());
-    }
+
     out.truncate(FOLDERS_SHOWN);
     out
 }
@@ -383,11 +489,20 @@ fn folder_choices(s: &UiState, query: &str) -> Vec<FolderChoice> {
 fn close_folders(s: &mut UiState) {
     s.menu = None;
     s.folder_query = rune::TextEdit::new("");
+    s.completions.clear();
 }
 
 fn take_folder(s: &mut UiState, path: String) {
     close_folders(s);
     pick_folder_path(s, path);
+}
+
+fn descend_into_folder(s: &mut UiState, path: String) {
+    let next = descend_folder_query(s.current_computer() == "local", &s.folder_query.text, &path);
+    s.folder_query = rune::TextEdit::new(next.clone());
+    s.folder_query.focused = true;
+    s.completions.clear();
+    s.send(Command::CompleteDirectory { prefix: next });
 }
 
 /// The folder control in the start card's bottom row: a folder icon and
@@ -425,6 +540,7 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 s.menu = Some(OpenMenu::StartFolder);
                 s.folder_query = rune::TextEdit::new("");
                 s.folder_query.focused = true;
+                s.completions.clear();
             }
         })
         .build(k)
@@ -453,17 +569,14 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                 .on_edit(|s: &mut UiState| &mut s.folder_query)
                 .on_change(|s: &mut UiState, _: &mut Tx| {
                     let typed = s.folder_query.text.trim().to_string();
-                    if typed.starts_with('/') || typed.starts_with('~') {
-                        s.send(Command::CompleteDirectory { prefix: typed });
-                    }
+                    s.completions.clear();
+                    s.send(Command::CompleteDirectory { prefix: typed });
                 })
                 .on_submit(move |s: &mut UiState, _: &mut Tx| {
                     let typed = s.folder_query.text.trim().to_string();
-                    let path = if typed.starts_with('/') || typed.starts_with('~') {
-                        Some(typed)
-                    } else {
-                        first.clone()
-                    };
+                    let path = first
+                        .clone()
+                        .or_else(|| is_path_folder_query(&typed).then_some(typed));
                     if let Some(path) = path {
                         take_folder(s, path);
                     }
@@ -476,15 +589,19 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
         for c in choices {
             let on = c.path == cwd;
             let path = c.path.clone();
-            let mut line = row()
-                .key(format!("folder-{}", c.path))
-                .w_full()
+            let path_into = c.path.clone();
+            let mut main_target = row()
+                .key(format!("folder-pick-{}", c.path))
+                .grow(1.0)
+                .shrink()
+                .min_w(0.0)
                 .h(40.0)
-                .px(8.0)
+                .pl(8.0)
+                .pr(4.0)
                 .gap(8.0)
                 .center_y()
                 .radius(k.radius.md)
-                .role("listitem")
+                .role("button")
                 .label(c.name.clone())
                 .description(c.path.clone())
                 .focusable(true)
@@ -516,7 +633,7 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .a11y_hidden(),
                 );
             if let Some(branch) = c.branch {
-                line = line.child(
+                main_target = main_target.child(
                     row()
                         .gap(4.0)
                         .center_y()
@@ -529,13 +646,44 @@ fn folder(s: &UiState, k: &Kit, layer: &mut Vec<El>) -> El {
                         .a11y_hidden(),
                 );
             }
+            let into_btn = k
+                .interactive(
+                    row()
+                        .key(format!("folder-into-{}", c.path))
+                        .w(26.0)
+                        .h(26.0)
+                        .center()
+                        .radius(k.radius.sm)
+                        .role("button")
+                        .label(format!("Open {}", c.name))
+                        .focusable(true)
+                        .help(format!("{}/", c.path.trim_end_matches('/')))
+                        .child(
+                            super::art::directional_arrow(s, k, 12.0, 0.0, k.c.icon_muted)
+                                .a11y_hidden(),
+                        ),
+                )
+                .cursor(rune::Cursor::Pointer)
+                .on_press(move |s: &mut UiState| descend_into_folder(s, path_into.clone()));
+
+            let mut line = row()
+                .key(format!("folder-{}", c.path))
+                .w_full()
+                .pr(4.0)
+                .gap(2.0)
+                .center_y()
+                .radius(k.radius.md)
+                .role("listitem")
+                .child(
+                    k.interactive(main_target)
+                        .cursor(rune::Cursor::Pointer)
+                        .on_press(move |s: &mut UiState| take_folder(s, path.clone())),
+                )
+                .child(into_btn);
             if on {
                 line = line.fill(k.c.pressed);
             }
-            list = list.child(
-                k.interactive(line)
-                    .on_press(move |s: &mut UiState| take_folder(s, path.clone())),
-            );
+            list = list.child(line);
         }
         let start = (!cwd.is_empty()).then(|| PathBuf::from(&cwd));
         pop = pop.child(
@@ -1248,5 +1396,65 @@ mod aggregate_tests {
         while rx.try_recv().is_ok() {}
         super::submit_start(s);
         assert!(s.pending_start.is_some());
+    }
+
+    #[test]
+    fn tilde_path_completions_and_keyword_search_populate_folder_picker_and_drill_down() {
+        use muqun_gateway::agents::directories::DirectoryEntry;
+        use muqun_gateway::agents::AgentProject;
+
+        let (tx, mut rx) = crate::model::commands::channel();
+        let mut s = super::UiState::new(tx);
+        s.start_agent = "codex".into();
+        s.agent_projects.insert(
+            "codex".into(),
+            vec![AgentProject {
+                id: "p1".into(),
+                name: "maidong-ktv".into(),
+                canonical: "/srv/projects/maidong-ktv".into(),
+                vcs: None,
+                sandboxes: Vec::new(),
+                missing: false,
+            }],
+        );
+
+        // 1. Tilde path `~/` returns expanded paths (`/Users/demo/...`) from the gateway;
+        //    they must NOT be dropped for lacking literal `"~/"` and must appear first.
+        s.folder_query = rune::TextEdit::new("~/");
+        s.completions = vec![
+            DirectoryEntry {
+                name: "Work".into(),
+                path: "/Users/demo/Work".into(),
+            },
+            DirectoryEntry {
+                name: "Downloads".into(),
+                path: "/Users/demo/Downloads".into(),
+            },
+        ];
+        let path_choices = super::folder_choices(&s, &s.folder_query.text);
+        let paths: Vec<_> = path_choices.iter().map(|c| c.path.as_str()).collect();
+        assert_eq!(&paths[..2], &["/Users/demo/Work", "/Users/demo/Downloads"]);
+
+        // 2. Keyword query (`"osuki"`) combines matching projects and gateway search completions.
+        s.folder_query = rune::TextEdit::new("osuki");
+        s.completions = vec![DirectoryEntry {
+            name: "osuki".into(),
+            path: "/Users/demo/Work/osuki".into(),
+        }];
+        let kw_choices = super::folder_choices(&s, &s.folder_query.text);
+        assert_eq!(kw_choices.len(), 1);
+        assert_eq!(kw_choices[0].path, "/Users/demo/Work/osuki");
+
+        // 3. Drill-down steps into `<folder>/` and triggers `Command::CompleteDirectory`.
+        while rx.try_recv().is_ok() {}
+        super::descend_into_folder(&mut s, "/Users/demo/Work".into());
+        assert_eq!(s.folder_query.text, "/Users/demo/Work/");
+        assert!(s.completions.is_empty());
+        let sent: Vec<_> = std::iter::from_fn(|| rx.try_recv().ok()).collect();
+        assert!(sent.iter().any(|cmd| matches!(
+            cmd,
+            crate::model::commands::Command::CompleteDirectory { prefix }
+                if prefix == "/Users/demo/Work/"
+        )));
     }
 }

@@ -62,6 +62,8 @@ const VCS_GIT_OPS_CAPABILITY: &str = "vcs_git_ops_v1";
 const VCS_PRS_CAPABILITY: &str = "vcs_prs_v1";
 /// The capability `POST /api/agent-sessions/{asid}/prompt` `computer_ids` comes with.
 const COMPUTER_CONTEXT_CAPABILITY: &str = "agent_computer_context_v1";
+/// The capability `GET /api/agent-directories?query=…` keyword search comes with.
+const DIRECTORY_SEARCH_CAPABILITY: &str = "agent_directory_search_v1";
 
 /// Fill `image_assets` the HTTP routes would attach — Desktop never hits those.
 fn enrich_local_media(snapshot: &mut AgentSessionSnapshot) {
@@ -1266,15 +1268,28 @@ impl SessionHub for RemoteHub {
 
     fn directories<'a>(&'a self, prefix: &'a str) -> HubFuture<'a, Completion> {
         Box::pin(async move {
+            let trimmed = prefix.trim();
+            let is_path =
+                trimmed.is_empty() || trimmed.starts_with('/') || trimmed.starts_with('~');
+            if !is_path && !self.has_capability(DIRECTORY_SEARCH_CAPABILITY).await? {
+                if self.targets_local_machine() {
+                    return Ok(muqun_gateway::agents::directories::search(
+                        trimmed,
+                        dirs::home_dir().as_deref(),
+                    )
+                    .await);
+                }
+                return Ok(Completion::default());
+            }
+            let param = if is_path {
+                ("prefix", trimmed)
+            } else {
+                ("query", trimmed)
+            };
             let json = self
-                .call(
-                    Method::GET,
-                    &["api", "agent-directories"],
-                    &[("prefix", prefix)],
-                    None,
-                )
+                .call(Method::GET, &["api", "agent-directories"], &[param], None)
                 .await?;
-            let directories = json
+            let mut directories: Vec<DirectoryEntry> = json
                 .get("data")
                 .and_then(Value::as_array)
                 .map(|rows| {
@@ -1288,6 +1303,24 @@ impl SessionHub for RemoteHub {
                         .collect()
                 })
                 .unwrap_or_default();
+            let has_modern_envelope = json.get("home").is_some() || json.get("truncated").is_some();
+            if is_path && !has_modern_envelope && trimmed != "~" {
+                let partial = trimmed
+                    .rsplit('/')
+                    .next()
+                    .unwrap_or(trimmed)
+                    .to_ascii_lowercase();
+                let want_dot = partial.starts_with('.');
+                directories.retain(|item| {
+                    let name = if item.name.is_empty() {
+                        item.path.rsplit('/').next().unwrap_or(&item.path)
+                    } else {
+                        item.name.as_str()
+                    }
+                    .to_ascii_lowercase();
+                    (!name.starts_with('.') || want_dot) && name.starts_with(&partial)
+                });
+            }
             Ok(Completion {
                 directories,
                 truncated: json
@@ -5257,5 +5290,66 @@ mod tests {
             err.to_string(),
             "Invalid request: unknown channel 'nightly'"
         );
+    }
+
+    #[tokio::test]
+    async fn directories_routes_paths_to_prefix_and_keywords_to_query_with_legacy_narrowing() {
+        let (url, server) = spawn_http_mock(|method, path, _| async move {
+            match (method.as_str(), path.as_str()) {
+                ("GET", "/api/meta") => (
+                    200,
+                    json!({
+                        "ok": true,
+                        "gatewayVersion": "0.14.2",
+                        "capabilities": ["agent_directory_search_v1"]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/agent-directories?prefix=%7E%2FW")
+                | ("GET", "/api/agent-directories?prefix=~%2FW") => (
+                    200,
+                    // Legacy bare envelope without `home`/`truncated`: client narrows by `W`.
+                    json!({
+                        "data": [
+                            { "name": "Work", "path": "/home/ryu/Work" },
+                            { "name": "Music", "path": "/home/ryu/Music" },
+                            { "name": ".hidden", "path": "/home/ryu/.hidden" }
+                        ]
+                    })
+                    .to_string(),
+                ),
+                ("GET", "/api/agent-directories?query=osuki") => (
+                    200,
+                    json!({
+                        "data": [
+                            { "name": "osuki", "path": "/home/ryu/Work/osuki" }
+                        ],
+                        "home": "/home/ryu",
+                        "truncated": false
+                    })
+                    .to_string(),
+                ),
+                _ => (404, json!({"error": {"message": path}}).to_string()),
+            }
+        })
+        .await;
+
+        let hub = RemoteHub::for_gateway(LocalGateway {
+            url,
+            token: "tok".into(),
+            device_id: None,
+            transport_key: None,
+        })
+        .unwrap();
+
+        let path_comp = hub.directories("~/W").await.unwrap();
+        assert_eq!(path_comp.directories.len(), 1);
+        assert_eq!(path_comp.directories[0].path, "/home/ryu/Work");
+
+        let kw_comp = hub.directories("osuki").await.unwrap();
+        assert_eq!(kw_comp.directories.len(), 1);
+        assert_eq!(kw_comp.directories[0].path, "/home/ryu/Work/osuki");
+
+        server.abort();
     }
 }

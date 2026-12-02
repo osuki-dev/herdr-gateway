@@ -85,7 +85,6 @@ enum ModelLook {
 /// One fold of the row, from [`FOLDS`]: each step folds one more thing.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 struct Fold {
-    agent_icon: bool,
     model: ModelLook,
     branch_icon: bool,
     more_branch: bool,
@@ -94,7 +93,6 @@ struct Fold {
 }
 
 const FULL: Fold = Fold {
-    agent_icon: false,
     model: ModelLook::Split,
     branch_icon: false,
     more_branch: false,
@@ -105,8 +103,7 @@ const FULL: Fold = Fold {
 /// The steps, in the order the row gives them up: words before meaning;
 /// the permission icon is the last to leave, after the agent, which the pane's
 /// header names anyway.
-const FOLDS: [fn(&mut Fold); 9] = [
-    |f| f.agent_icon = true,
+const FOLDS: [fn(&mut Fold); 8] = [
     |f| f.model = ModelLook::Joined,
     |f| f.branch_icon = true,
     |f| f.model = ModelLook::Name,
@@ -368,14 +365,7 @@ impl Controls {
         let btn_font = k.ty.small_medium;
         let mut items: Vec<f32> = Vec::new();
         if !f.more_agent {
-            items.push(if f.agent_icon {
-                ICON_PILL
-            } else {
-                10.0 + super::composer::AGENT_ICON
-                    + 6.0
-                    + text_w(&self.agent_name, k.ty.small_medium)
-                    + 10.0
-            });
+            items.push(ICON_PILL);
         }
         if let Some(m) = &self.model {
             let reload_only = m.models.is_empty() && m.variants.is_empty();
@@ -523,31 +513,41 @@ fn pill_button(
     e
 }
 
-fn agent_chip(c: &Controls, k: &Kit, f: Fold) -> El {
+fn agent_chip(c: &Controls, k: &Kit) -> El {
+    if c.busy {
+        let brand = super::agents::color(&c.agent_id, c.dark);
+        let label = format!("{} · {}", c.agent_name, c.tr("Working"));
+        return row()
+            .key("agent")
+            .role("status")
+            .label(label.clone())
+            .help(label)
+            .w(ICON_PILL)
+            .min_w(ICON_PILL)
+            .h(32.0)
+            .radius(k.radius.lg)
+            .fill(brand.alpha(0.14))
+            .border(1.0, brand.alpha(0.32))
+            .center()
+            .child(super::agents::working_mark(
+                &c.agent_id,
+                super::composer::AGENT_ICON,
+                k,
+            ));
+    }
     let mark = super::agents::mark(&c.agent_id, super::composer::AGENT_ICON, c.dark).a11y_hidden();
-    let chip = row()
+    row()
         .key("agent")
         .role("image")
         .label(c.agent_name.clone())
-        .center_y()
+        .help(c.agent_name.clone())
+        .w(ICON_PILL)
+        .min_w(ICON_PILL)
         .h(32.0)
         .radius(k.radius.lg)
         .fill(k.c.layer_01.alpha(0.55))
-        .child(mark);
-    if f.agent_icon {
-        return chip
-            .w(ICON_PILL)
-            .min_w(ICON_PILL)
-            .radius(k.radius.lg)
-            .center()
-            .help(c.agent_name.clone());
-    }
-    chip.gap(6.0).px(10.0).child(
-        text(c.agent_name.clone())
-            .font(k.ty.small_medium)
-            .color(k.c.text_muted)
-            .a11y_hidden(),
-    )
+        .center()
+        .child(mark)
 }
 
 fn reload_model(k: &Kit, c: &Controls, label: String) -> El {
@@ -942,7 +942,7 @@ fn build(
         .shrink()
         .clip_soft(0.0);
     if !f.more_agent {
-        line = line.child(agent_chip(c, k, f));
+        line = line.child(agent_chip(c, k));
     }
     line = model_chips(s, c, catalog, k, layer, f, line);
     if !f.more_branch {

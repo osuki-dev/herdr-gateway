@@ -588,7 +588,6 @@ enum Row<'a> {
     Group(&'a str, usize, usize),
     /// A prompt just sent, before its own row arrives (`echo.rs`).
     Echo(&'a super::echo::Echo),
-    Working,
 }
 
 fn row_at<'a>(s: &'a UiState, asid: &str, i: usize) -> Option<Row<'a>> {
@@ -601,16 +600,16 @@ fn row_at<'a>(s: &'a UiState, asid: &str, i: usize) -> Option<Row<'a>> {
         Some(Block::Group { start, end }) => {
             tl.block_key(i - 1).map(|key| Row::Group(key, *start, *end))
         }
-        None => match s.timeline_echoes(asid).nth(i - 1 - tl.blocks.len()) {
-            Some(echo) => Some(Row::Echo(echo)),
-            None => Some(Row::Working),
-        },
+        None => s
+            .timeline_echoes(asid)
+            .nth(i - 1 - tl.blocks.len())
+            .map(Row::Echo),
     }
 }
 
 fn row_count(s: &UiState, asid: &str) -> usize {
     let n = s.timelines.get(asid).map_or(0, |t| t.blocks.len());
-    1 + n + s.timeline_echoes(asid).count() + usize::from(s.session_busy(asid))
+    1 + n + s.timeline_echoes(asid).count()
 }
 
 /// One session's timeline: a virtualised list that only builds the rows
@@ -683,7 +682,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                     Some(Row::Group(key, ..)) => Cow::Borrowed(key),
                     Some(Row::Top) => Cow::Borrowed("tl-top"),
                     Some(Row::Echo(echo)) => Cow::Owned(format!("echo-{}", echo.token)),
-                    _ => Cow::Borrowed("tl-working"),
+                    None => Cow::Borrowed("tl-empty"),
                 }
             },
             move |s: &UiState, i| {
@@ -717,7 +716,7 @@ pub fn session_view(s: &UiState, k: &Kit, asid: &str) -> El {
                         }
                     }
                     Some(Row::Echo(echo)) => super::echo::view(&cx, echo),
-                    Some(Row::Working) | None => working_row(&cx),
+                    None => el().key("tl-empty"),
                 };
                 // Rows space themselves with padding: virtual rows take no gaps.
                 let full_width = s.has_multiple_visible_tiles();
@@ -1038,17 +1037,6 @@ fn top_row(cx: &Tcx) -> El {
         );
     }
     line
-}
-
-fn working_row(cx: &Tcx) -> El {
-    let agent_id =
-        cx.s.session_by_id(cx.asid)
-            .map(|i| i.agent_id.as_str())
-            .filter(|id| !id.is_empty())
-            .unwrap_or(cx.s.start_agent.as_str());
-    row().key("tl-working").center_y().py(4.0).child(
-        super::agents::working_mark(agent_id, super::composer::AGENT_ICON, cx.k).key("work-spin"),
-    )
 }
 
 /// Copy message text and fork from here: small icon buttons on a raised chip,
@@ -2085,8 +2073,8 @@ mod tests {
     }
 
     #[test]
-    fn busy_timeline_renders_animated_agent_logo_without_working_text() {
-        use muqun_gateway::agents::{AgentSessionInfo, TimelineRole};
+    fn busy_session_animates_bottom_left_composer_agent_icon_without_timeline_working_row() {
+        use muqun_gateway::agents::{AgentSessionInfo, AgentSessionStatus, TimelineRole};
         use rune::{Env, Runtime};
 
         let (tx, _rx) = crate::model::commands::channel();
@@ -2109,7 +2097,7 @@ mod tests {
         s.splash = None;
         s.apply_updates(vec![crate::model::inbox::Update::Snapshot(Box::new(
             muqun_gateway::agents::ports::AgentSessionSnapshot {
-                info,
+                info: info.clone(),
                 timeline: vec![user_msg],
                 permissions: vec![],
                 forms: vec![],
@@ -2124,19 +2112,66 @@ mod tests {
 
         let nodes = rt.elements();
         assert!(
-            nodes.iter().any(|e| e.key.as_deref() == Some("tl-working")),
-            "expected tl-working row while session is busy"
+            !nodes.iter().any(|e| e.key.as_deref() == Some("tl-working")),
+            "no working row should be rendered above the composer"
+        );
+        let agent_pill = nodes
+            .iter()
+            .find(|e| e.key.as_deref() == Some("agent"))
+            .expect("expected bottom-left composer agent pill");
+        assert!(
+            (agent_pill.rect[2] - 32.0).abs() < 1.0,
+            "agent pill should be icon-only (32pt wide), got {:?}",
+            agent_pill.rect
         );
         assert!(
             nodes
                 .iter()
                 .any(|e| e.key.as_deref() == Some("agent-work-mark-antigravity")),
-            "expected session's own animated agent brand mark in tl-working"
+            "expected bottom-left composer agent icon to animate while session is busy"
+        );
+        let overlaps_pill = |rect: [f32; 4], pill: [f32; 4]| {
+            rect[0] < pill[0] + pill[2]
+                && rect[0] + rect[2] > pill[0]
+                && rect[1] < pill[1] + pill[3]
+                && rect[1] + rect[3] > pill[1]
+        };
+        assert!(
+            !nodes
+                .iter()
+                .any(|e| e.text.is_some() && overlaps_pill(e.rect, agent_pill.rect)),
+            "agent name text should not be rendered inside the bottom-left agent pill"
+        );
+
+        // Once the session goes idle, the bottom-left agent icon stops animating.
+        let mut idle_info = info;
+        idle_info.status = AgentSessionStatus::Idle;
+        rt.state.sessions[0] = idle_info;
+        rt.invalidate();
+        rt.settle_all();
+        rt.frame(1.0 / 60.0);
+
+        let idle_nodes = rt.elements();
+        let idle_pill = idle_nodes
+            .iter()
+            .find(|e| e.key.as_deref() == Some("agent"))
+            .expect("expected bottom-left composer agent pill when idle");
+        assert!(
+            (idle_pill.rect[2] - 32.0).abs() < 1.0,
+            "idle agent pill should remain icon-only (32pt wide), got {:?}",
+            idle_pill.rect
         );
         assert!(
-            !nodes.iter().any(|e| e.text.as_deref() == Some("Working…")
-                || e.text.as_deref() == Some("Working...")),
-            "Working… text must not be rendered next to the agent logo animation"
+            !idle_nodes
+                .iter()
+                .any(|e| e.key.as_deref() == Some("agent-work-mark-antigravity")),
+            "idle session must show static agent icon rather than working animation"
+        );
+        assert!(
+            !idle_nodes
+                .iter()
+                .any(|e| e.text.is_some() && overlaps_pill(e.rect, idle_pill.rect)),
+            "idle session must also omit agent name text inside the bottom-left agent pill"
         );
     }
 }

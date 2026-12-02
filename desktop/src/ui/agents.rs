@@ -126,7 +126,7 @@ pub fn mark(id: &str, size: f32, dark: bool) -> El {
 pub fn working_mark(id: &str, size: f32, k: &rune_kit::Kit) -> El {
     let brand = color(id, k.dark);
     let face = mark_icon(id);
-    let inset = (size * 0.22).round().max(2.0);
+    let inset = (size * 0.25).round().max(3.0);
     let box_size = size + 2.0 * inset;
     let glow = rune::el()
         .absolute(0.0, 0.0)
@@ -135,15 +135,15 @@ pub fn working_mark(id: &str, size: f32, k: &rune_kit::Kit) -> El {
             [0.5, 0.5],
             box_size * 0.5,
             [
-                (0.0, brand.alpha(0.32)),
-                (0.58, brand.alpha(0.14)),
+                (0.0, brand.alpha(0.42)),
+                (0.58, brand.alpha(0.18)),
                 (1.0, brand.alpha(0.0)),
             ],
         )
         .cycle(rune::Cycle {
-            period: 1.5,
+            period: 1.35,
             phase: 0.0,
-            stops: &[(0.0, 0.20), (0.5, 1.0), (1.0, 0.20)],
+            stops: &[(0.0, 0.15), (0.5, 1.0), (1.0, 0.15)],
             still: 0.55,
             fps: 15.0,
         })
@@ -153,24 +153,24 @@ pub fn working_mark(id: &str, size: f32, k: &rune_kit::Kit) -> El {
         .absolute(inset, inset)
         .color(brand)
         .cycle(rune::Cycle {
-            period: 1.5,
+            period: 1.35,
             phase: 0.0,
-            stops: &[(0.0, 0.45), (0.5, 1.0), (1.0, 0.45)],
+            stops: &[(0.0, 0.32), (0.5, 1.0), (1.0, 0.32)],
             still: 1.0,
             fps: 15.0,
         })
         .a11y_hidden();
     let crest = icon(face, size)
         .absolute(inset, inset)
-        .color(brand.mix(k.c.white, 0.40))
+        .color(brand.mix(k.c.white, 0.48))
         .cycle(rune::Cycle {
-            period: 1.5,
+            period: 1.35,
             phase: 0.0,
             stops: &[
                 (0.0, 0.0),
-                (0.24, 0.0),
-                (0.5, 0.85),
-                (0.76, 0.0),
+                (0.22, 0.0),
+                (0.5, 0.90),
+                (0.78, 0.0),
                 (1.0, 0.0),
             ],
             still: 0.0,

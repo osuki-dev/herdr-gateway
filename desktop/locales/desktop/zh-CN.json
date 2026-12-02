@@ -562,6 +562,7 @@
   "Initialize Git in Terminal": "在终端中初始化 Git",
   "Commit": "提交",
   "Commit & Push": "提交并推送",
+  "Committing…": "正在提交…",
   "Commit message": "提交说明",
   "Commit message cannot be empty": "提交说明不能为空",
   "Commit message…": "提交说明…",

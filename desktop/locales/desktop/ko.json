@@ -554,6 +554,7 @@
   "Find in terminal": "터미널에서 찾기",
   "Commit": "커밋",
   "Commit & Push": "커밋 및 푸시",
+  "Committing…": "커밋 중…",
   "Commit message": "커밋 메시지",
   "Commit message cannot be empty": "커밋 메시지를 입력하세요",
   "Commit message…": "커밋 메시지…",

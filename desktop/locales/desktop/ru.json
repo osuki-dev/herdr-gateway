@@ -554,6 +554,7 @@
   "Find in terminal": "Поиск в терминале",
   "Commit": "Создать коммит",
   "Commit & Push": "Коммит и отправка",
+  "Committing…": "Создание коммита…",
   "Commit message": "Сообщение коммита",
   "Commit message cannot be empty": "Сообщение коммита не может быть пустым",
   "Commit message…": "Сообщение коммита…",

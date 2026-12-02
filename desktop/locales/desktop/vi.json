@@ -554,6 +554,7 @@
   "Find in terminal": "Tìm trong terminal",
   "Commit": "Tạo commit",
   "Commit & Push": "Commit và đẩy",
+  "Committing…": "Đang tạo commit…",
   "Commit message": "Thông điệp commit",
   "Commit message cannot be empty": "Thông điệp commit không được trống",
   "Commit message…": "Thông điệp commit…",

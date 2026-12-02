@@ -188,8 +188,18 @@ struct Entry {
 #[derive(Default)]
 pub struct Fleet {
     entries: Mutex<HashMap<String, Entry>>,
+    ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
 }
 impl Fleet {
+    pub(super) fn with_ephemeral(
+        ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
+    ) -> Self {
+        Self {
+            entries: Mutex::new(HashMap::new()),
+            ephemeral,
+        }
+    }
+
     pub fn insert(
         &self,
         computer: String,
@@ -205,7 +215,12 @@ impl Fleet {
                 p.transport_key.clone(),
             ))
         });
-        let task = tokio::spawn(watch(computer.clone(), hub.clone(), inbox));
+        let task = tokio::spawn(watch(
+            computer.clone(),
+            hub.clone(),
+            inbox,
+            self.ephemeral.clone(),
+        ));
         let previous = self.entries.lock().unwrap().insert(
             computer,
             Entry {
@@ -248,7 +263,12 @@ impl Fleet {
             }
         };
         for (id, hub) in targets {
-            tokio::spawn(fetch_and_publish_sessions(id, hub, inbox.clone()));
+            tokio::spawn(fetch_and_publish_sessions(
+                id,
+                hub,
+                inbox.clone(),
+                self.ephemeral.clone(),
+            ));
         }
     }
     pub async fn maintain(self: Arc<Self>, config: Arc<ConfigStore>, inbox: Arc<Inbox>) {
@@ -313,7 +333,12 @@ impl Fleet {
                     if let Some(old) = entries.remove(id) {
                         old.task.abort();
                     }
-                    let task = tokio::spawn(watch(id.clone(), hub.clone(), inbox.clone()));
+                    let task = tokio::spawn(watch(
+                        id.clone(),
+                        hub.clone(),
+                        inbox.clone(),
+                        self.ephemeral.clone(),
+                    ));
                     entries.insert(
                         id.clone(),
                         Entry {
@@ -412,13 +437,27 @@ async fn fetch_computer_sessions(hub: Arc<dyn SessionHub>) -> Option<Vec<AgentSe
     }
 }
 
-async fn fetch_and_publish_sessions(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
-    if let Some(sessions) = fetch_computer_sessions(hub).await {
+async fn fetch_and_publish_sessions(
+    computer: String,
+    hub: Arc<dyn SessionHub>,
+    inbox: Arc<Inbox>,
+    ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
+) {
+    if let Some(mut sessions) = fetch_computer_sessions(hub).await {
+        {
+            let hidden = ephemeral.lock().unwrap();
+            sessions.retain(|s| !hidden.contains(&s.asid));
+        }
         inbox.push(Update::FleetSessions { computer, sessions });
     }
 }
 
-async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
+async fn watch(
+    computer: String,
+    hub: Arc<dyn SessionHub>,
+    inbox: Arc<Inbox>,
+    ephemeral: Arc<Mutex<super::projection::EphemeralSessions>>,
+) {
     let mut events = hub.events();
     let mut ledger = Ledger::default();
     let (tx, mut snapshots) = tokio::sync::mpsc::channel(8);
@@ -433,6 +472,7 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
         computer.clone(),
         hub.clone(),
         inbox.clone(),
+        ephemeral.clone(),
     ));
     let mut last_read = Instant::now();
     let mut last_sessions_read = Instant::now();
@@ -445,6 +485,9 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
         tokio::select! {
             event = events.recv() => match event {
                 Ok(event) => {
+                    if ephemeral.lock().unwrap().contains(event.asid()) {
+                        continue;
+                    }
                     if let AgentDomainEvent::Resync { reason, .. } = &event {
                         resync = true;
                         sessions_dirty = true;
@@ -477,7 +520,11 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
             },
             Some(result) = snapshots.recv() => {
                 if result.epoch != epoch { continue; }
-                if let Some(batch) = result.snapshots {
+                if let Some(mut batch) = result.snapshots {
+                    {
+                        let hidden = ephemeral.lock().unwrap();
+                        batch.retain(|s| !hidden.contains(&s.info.asid));
+                    }
                     unsupported_reported = false;
                     let raised = ledger.batch(&computer, batch, &result.before_read);
                     ledger.publish(&computer, raised, &inbox);
@@ -499,6 +546,7 @@ async fn watch(computer: String, hub: Arc<dyn SessionHub>, inbox: Arc<Inbox>) {
                         computer.clone(),
                         hub.clone(),
                         inbox.clone(),
+                        ephemeral.clone(),
                     ));
                 }
                 let raised: Vec<_> = ledger.gate.finished(Instant::now()).into_iter().map(|asid| Attention { asid, kind: AttentionKind::Finished }).collect();

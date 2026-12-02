@@ -554,6 +554,7 @@
   "Find in terminal": "Rechercher dans le terminal",
   "Commit": "Créer un commit",
   "Commit & Push": "Commit et envoi",
+  "Committing…": "Création du commit…",
   "Commit message": "Message de commit",
   "Commit message cannot be empty": "Le message de commit ne peut pas être vide",
   "Commit message…": "Message de commit…",

@@ -293,6 +293,18 @@ pub enum Command {
         push: bool,
         mode: String,
     },
+    /// Generate a commit message via an ephemeral session of the session's agent,
+    /// destroy the ephemeral session, and commit (plus optional push) deterministically.
+    VcsAgentCommit {
+        asid: AgentSessionId,
+        agent: String,
+        cwd: String,
+        model: Option<muqun_gateway::agents::ModelRef>,
+        stage_all: bool,
+        push: bool,
+        mode: String,
+        language: crate::config::Language,
+    },
     /// Fetch, pull, or push the session's repository.
     VcsSync {
         asid: AgentSessionId,

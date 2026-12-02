@@ -524,6 +524,47 @@ impl Coalesce {
     }
 }
 
+const MAX_RECENTLY_DELETED_EPHEMERAL: usize = 128;
+const VCS_AGENT_COMMIT_MAX_DIFF_CHARS: usize = 24_000;
+const VCS_AGENT_COMMIT_MAX_PATCH_FILES: usize = 12;
+const VCS_AGENT_COMMIT_MAX_UNTRACKED_FILES: usize = 6;
+const VCS_AGENT_COMMIT_MAX_UNTRACKED_BYTES: usize = 2_048;
+const VCS_AGENT_COMMIT_GIT_TIMEOUT: Duration = Duration::from_secs(10);
+const VCS_AGENT_COMMIT_POLL_INTERVAL: Duration = Duration::from_millis(250);
+const VCS_AGENT_COMMIT_TIMEOUT: Duration = Duration::from_secs(60);
+
+/// Tracks internal short-lived sessions (such as background commit-message
+/// generation) that must never surface in the sidebar, attention ledger, or
+/// session event streams, including late events after deletion.
+#[derive(Default)]
+pub(super) struct EphemeralSessions {
+    active: std::collections::HashSet<AgentSessionId>,
+    recently_deleted: std::collections::VecDeque<AgentSessionId>,
+    recently_deleted_set: std::collections::HashSet<AgentSessionId>,
+}
+
+impl EphemeralSessions {
+    pub(super) fn mark_active(&mut self, asid: AgentSessionId) {
+        self.active.insert(asid);
+    }
+
+    pub(super) fn mark_deleted(&mut self, asid: &AgentSessionId) {
+        self.active.remove(asid);
+        if self.recently_deleted_set.insert(asid.clone()) {
+            self.recently_deleted.push_back(asid.clone());
+            while self.recently_deleted.len() > MAX_RECENTLY_DELETED_EPHEMERAL {
+                if let Some(evicted) = self.recently_deleted.pop_front() {
+                    self.recently_deleted_set.remove(&evicted);
+                }
+            }
+        }
+    }
+
+    pub(super) fn contains(&self, asid: &AgentSessionId) -> bool {
+        self.active.contains(asid) || self.recently_deleted_set.contains(asid)
+    }
+}
+
 /// Mutable read/view bookkeeping belongs to one connection generation.
 /// In-flight work may retain an old state, but cannot write the next connection's state.
 #[derive(Default)]
@@ -562,6 +603,7 @@ struct Core {
     connection: Mutex<crate::hub::ConnectionContext>,
     local_hub: Option<Arc<dyn SessionHub>>,
     fleet: Arc<super::fleet_attention::Fleet>,
+    ephemeral_sessions: Arc<Mutex<EphemeralSessions>>,
     connection_generation: AtomicU64,
     connected: std::sync::atomic::AtomicBool,
     subscriptions: Mutex<Vec<tokio::task::AbortHandle>>,
@@ -592,7 +634,10 @@ pub fn spawn(
         other => other.to_string(),
     };
     let connection = hub.connection(computer, 0);
-    let fleet = Arc::new(super::fleet_attention::Fleet::default());
+    let ephemeral_sessions = Arc::new(Mutex::new(EphemeralSessions::default()));
+    let fleet = Arc::new(super::fleet_attention::Fleet::with_ephemeral(
+        ephemeral_sessions.clone(),
+    ));
     fleet.insert(
         if initial_connected {
             connection.computer.clone()
@@ -618,6 +663,7 @@ pub fn spawn(
     }
     let core = Arc::new(Core {
         fleet,
+        ephemeral_sessions,
         local_hub: (connection.computer == "local" || !initial_connected)
             .then(|| connection.hub.clone()),
         connection: Mutex::new(connection),
@@ -644,6 +690,18 @@ pub fn spawn(
 }
 
 impl Core {
+    fn is_ephemeral(&self, asid: &AgentSessionId) -> bool {
+        self.ephemeral_sessions.lock().unwrap().contains(asid)
+    }
+
+    fn mark_ephemeral_active(&self, asid: AgentSessionId) {
+        self.ephemeral_sessions.lock().unwrap().mark_active(asid);
+    }
+
+    fn mark_ephemeral_deleted(&self, asid: &AgentSessionId) {
+        self.ephemeral_sessions.lock().unwrap().mark_deleted(asid);
+    }
+
     fn state(&self) -> Arc<ConnectionState> {
         let state = self.state.lock().unwrap();
         match crate::hub::connection_origin() {
@@ -830,6 +888,17 @@ impl Core {
                         error: "Computer is not connected".into(),
                     },
                 ));
+            }
+            if let Command::VcsAgentCommit { asid, push, .. } = &command {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0.clone(),
+                    action: if *push {
+                        "commit_push".into()
+                    } else {
+                        "commit".into()
+                    },
+                    result: Err("Computer is not connected".into()),
+                });
             }
             return;
         }
@@ -1382,6 +1451,19 @@ impl Core {
                     self.load_vcs_overview(asid.clone(), mode).await;
                     crate::hub::spawn_connected(self.clone().diff(asid));
                 }
+            }
+            Command::VcsAgentCommit {
+                asid,
+                agent,
+                cwd,
+                model,
+                stage_all,
+                push,
+                mode,
+                language,
+            } => {
+                self.vcs_agent_commit(asid, agent, cwd, model, stage_all, push, mode, language)
+                    .await;
             }
             Command::VcsSync { asid, action, mode } => {
                 let res = self
@@ -2781,10 +2863,13 @@ impl Core {
     /// the panel as it was.
     async fn descendants(self: Arc<Self>, asid: AgentSessionId) {
         match tokio::time::timeout(LIST_TIMEOUT, self.hub.descendants(&asid)).await {
-            Ok(Ok(sessions)) => self.inbox.push(Update::Descendants {
-                asid: asid.0,
-                sessions,
-            }),
+            Ok(Ok(mut sessions)) => {
+                sessions.retain(|s| !self.is_ephemeral(&s.asid));
+                self.inbox.push(Update::Descendants {
+                    asid: asid.0,
+                    sessions,
+                });
+            }
             Ok(Err(err)) => tracing::debug!(asid = %asid.0, %err, "descendants unavailable"),
             Err(_) => tracing::debug!(asid = %asid.0, "descendants timed out"),
         }
@@ -2883,6 +2968,337 @@ impl Core {
         });
     }
 
+    #[allow(clippy::too_many_arguments)]
+    async fn vcs_agent_commit(
+        self: Arc<Self>,
+        asid: AgentSessionId,
+        agent: String,
+        cwd: String,
+        model: Option<muqun_gateway::agents::ModelRef>,
+        stage_all: bool,
+        push: bool,
+        mode: String,
+        language: crate::config::Language,
+    ) {
+        self.vcs_agent_commit_with_timing(
+            asid,
+            agent,
+            cwd,
+            model,
+            stage_all,
+            push,
+            mode,
+            language,
+            VCS_AGENT_COMMIT_POLL_INTERVAL,
+            VCS_AGENT_COMMIT_TIMEOUT,
+        )
+        .await;
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    async fn vcs_agent_commit_with_timing(
+        self: Arc<Self>,
+        asid: AgentSessionId,
+        agent: String,
+        cwd: String,
+        model: Option<muqun_gateway::agents::ModelRef>,
+        stage_all: bool,
+        push: bool,
+        mode: String,
+        language: crate::config::Language,
+        poll_interval: Duration,
+        timeout: Duration,
+    ) {
+        let action = if push { "commit_push" } else { "commit" }.to_string();
+
+        // Step A — Gather recent commit subjects and bounded diff context.
+        let recent_subjects: Vec<String> =
+            match tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_commits(&asid, 0, 5)).await {
+                Ok(Ok(page)) => page
+                    .items
+                    .into_iter()
+                    .map(|c| c.subject.trim().to_string())
+                    .filter(|s| !s.is_empty())
+                    .collect(),
+                _ => Vec::new(),
+            };
+
+        let diff_context = match self
+            .gather_commit_diff_context(&asid, &cwd, stage_all)
+            .await
+        {
+            Ok(Some(ctx)) => ctx,
+            Ok(None) => {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0,
+                    action,
+                    result: Err("No changes to commit".into()),
+                });
+                return;
+            }
+            Err(err) => {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0,
+                    action,
+                    result: Err(err),
+                });
+                return;
+            }
+        };
+
+        // Step B — Generate commit message in an isolated ephemeral session, then delete it.
+        let prompt =
+            build_commit_message_prompt(&recent_subjects, &diff_context, stage_all, language);
+        let info = match self
+            .hub
+            .create_with_options(&agent, Path::new(&cwd), model.as_ref(), None, false)
+            .await
+        {
+            Ok(info) => info,
+            Err(err) => {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0,
+                    action,
+                    result: Err(format!("Failed to start commit message session: {err}")),
+                });
+                return;
+            }
+        };
+        let temp_asid = info.asid.clone();
+        self.mark_ephemeral_active(temp_asid.clone());
+        self.inbox.push(Update::SessionGone(temp_asid.0.clone()));
+
+        let generated = self
+            .generate_commit_message_in_session(&temp_asid, &prompt, poll_interval, timeout)
+            .await;
+
+        let _ = self.hub.delete(&temp_asid).await;
+        self.mark_ephemeral_deleted(&temp_asid);
+        self.inbox.push(Update::SessionGone(temp_asid.0.clone()));
+
+        let commit_message = match generated {
+            Ok(msg) => msg,
+            Err(err) => {
+                self.inbox.push(Update::VcsActionResult {
+                    asid: asid.0,
+                    action,
+                    result: Err(err),
+                });
+                return;
+            }
+        };
+
+        // Step C — Execute deterministic VCS commit (+ optional push) and refresh panel.
+        let mut res = self
+            .hub
+            .vcs_commit(&asid, &commit_message, stage_all)
+            .await
+            .map_err(|e| e.to_string());
+        let committed = res.is_ok();
+        if committed && push {
+            res = match (res, self.hub.vcs_sync(&asid, "push").await) {
+                (Ok(summary), Ok(_)) => Ok(format!("{summary} · Pushed")),
+                (Ok(summary), Err(err)) => Err(format!("{summary}, but push failed: {err}")),
+                (Err(e), _) => Err(e),
+            };
+        }
+        self.inbox.push(Update::VcsActionResult {
+            asid: asid.0.clone(),
+            action,
+            result: res,
+        });
+        if committed {
+            self.load_vcs_overview(asid.clone(), mode).await;
+            crate::hub::spawn_connected(self.clone().diff(asid.clone()));
+            let commits_res =
+                tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_commits(&asid, 0, 20))
+                    .await
+                    .map_err(|_| "Git commit history timed out".to_string())
+                    .and_then(|r| r.map_err(|e| e.to_string()));
+            self.inbox.push(Update::VcsCommitsLoaded {
+                asid: asid.0,
+                append: false,
+                result: commits_res,
+            });
+        }
+    }
+
+    async fn gather_commit_diff_context(
+        &self,
+        asid: &AgentSessionId,
+        cwd: &str,
+        stage_all: bool,
+    ) -> Result<Option<String>, String> {
+        let cwd_path = Path::new(cwd);
+        if crate::hub::is_local_connection() && !cwd.is_empty() && cwd_path.is_dir() {
+            if let Some(local) = gather_local_git_diff_context(cwd_path, stage_all).await {
+                return local;
+            }
+        }
+        self.gather_hub_commit_diff_context(asid, stage_all).await
+    }
+
+    async fn gather_hub_commit_diff_context(
+        &self,
+        asid: &AgentSessionId,
+        stage_all: bool,
+    ) -> Result<Option<String>, String> {
+        let changed = tokio::time::timeout(LIST_TIMEOUT, self.hub.vcs_files(asid, "working"))
+            .await
+            .map_err(|_| "Git file list timed out".to_string())?
+            .map_err(|e| e.to_string())?;
+        let target_files: Vec<_> = changed
+            .files
+            .into_iter()
+            .filter(|f| stage_all || f.staged)
+            .collect();
+        if target_files.is_empty() {
+            return Ok(None);
+        }
+
+        let mut out = String::new();
+        out.push_str("Changed files:\n");
+        for f in &target_files {
+            let tag = if !f.status.is_empty() {
+                f.status.as_str()
+            } else if f.staged {
+                "M"
+            } else {
+                "?"
+            };
+            out.push_str(&format!("- [{tag}] {}", f.path));
+            if let (Some(a), Some(r)) = (f.added, f.removed) {
+                out.push_str(&format!(" (+{a}/-{r})"));
+            }
+            if f.binary {
+                out.push_str(" (binary)");
+            }
+            out.push('\n');
+        }
+
+        out.push_str("\nPatches:\n");
+        for f in target_files
+            .iter()
+            .filter(|f| !f.binary)
+            .take(VCS_AGENT_COMMIT_MAX_PATCH_FILES)
+        {
+            if out.chars().count() >= VCS_AGENT_COMMIT_MAX_DIFF_CHARS {
+                break;
+            }
+            if let Ok(Ok(item)) = tokio::time::timeout(
+                Duration::from_secs(4),
+                self.hub.vcs_file_patch(asid, &f.path, "working"),
+            )
+            .await
+            {
+                if !item.patch.trim().is_empty() {
+                    out.push_str(&format!("--- file: {} ---\n", item.path));
+                    out.push_str(&item.patch);
+                    if !item.patch.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+            }
+        }
+        Ok(Some(truncate_diff_chars(
+            &out,
+            VCS_AGENT_COMMIT_MAX_DIFF_CHARS,
+        )))
+    }
+
+    async fn generate_commit_message_in_session(
+        &self,
+        temp_asid: &AgentSessionId,
+        prompt: &str,
+        poll_interval: Duration,
+        timeout: Duration,
+    ) -> Result<String, String> {
+        use muqun_gateway::agents::{AgentSessionStatus, PermissionDecision};
+
+        self.hub
+            .send(temp_asid, prompt, &[], None)
+            .await
+            .map_err(|e| format!("Failed to request commit message: {e}"))?;
+
+        let deadline = tokio::time::Instant::now() + timeout;
+        let mut saw_active = false;
+        let mut idle_empty_polls = 0u8;
+
+        loop {
+            match self.hub.snapshot(temp_asid).await {
+                Ok(snap) => {
+                    for perm in &snap.permissions {
+                        let _ = self
+                            .hub
+                            .reply_permission(temp_asid, &perm.id, PermissionDecision::Deny)
+                            .await;
+                    }
+                    let assistant_text = extract_assistant_commit_text(&snap.timeline);
+                    match snap.info.status {
+                        AgentSessionStatus::Busy | AgentSessionStatus::Retry => {
+                            saw_active = true;
+                            idle_empty_polls = 0;
+                        }
+                        AgentSessionStatus::Idle => {
+                            if let Some(raw) = assistant_text {
+                                return sanitize_commit_message(&raw);
+                            }
+                            if snap.info.deleted {
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                            if saw_active {
+                                idle_empty_polls = idle_empty_polls.saturating_add(1);
+                                if idle_empty_polls >= 4 {
+                                    return Err(
+                                        "Agent finished without returning a commit message".into(),
+                                    );
+                                }
+                            }
+                        }
+                        AgentSessionStatus::Failed => {
+                            if let Some(raw) = assistant_text {
+                                if let Ok(msg) = sanitize_commit_message(&raw) {
+                                    return Ok(msg);
+                                }
+                            }
+                            let detail = snap
+                                .info
+                                .error
+                                .as_ref()
+                                .map(|e| e.message.as_str())
+                                .filter(|m| !m.is_empty())
+                                .unwrap_or("agent failed");
+                            return Err(format!("Commit message generation failed: {detail}"));
+                        }
+                        AgentSessionStatus::Interrupted => {
+                            return Err("Commit message generation was interrupted".into());
+                        }
+                        AgentSessionStatus::Unknown => {
+                            if snap.info.deleted {
+                                if let Some(raw) = assistant_text {
+                                    return sanitize_commit_message(&raw);
+                                }
+                                return Err("Commit message session ended unexpectedly".into());
+                            }
+                        }
+                    }
+                }
+                Err(err) => {
+                    tracing::debug!(
+                        asid = %temp_asid.0,
+                        %err,
+                        "ephemeral commit session snapshot poll failed"
+                    );
+                }
+            }
+
+            if tokio::time::Instant::now() >= deadline {
+                return Err("Timed out waiting for commit message generation".into());
+            }
+            tokio::time::sleep(poll_interval).await;
+        }
+    }
+
     /// Kick off one `list_sessions` per agent, briefly staggered so a cold
     /// attach storm does not spike the first frames.
     async fn spawn_lists(self: &Arc<Self>, agents: Vec<String>) {
@@ -2908,7 +3324,8 @@ impl Core {
             )
             .await
             {
-                Ok(Ok(sessions)) => {
+                Ok(Ok(mut sessions)) => {
+                    sessions.retain(|s| !self.is_ephemeral(&s.asid));
                     tracing::info!(agent, count = sessions.len(), "sessions listed");
                     let dirs = sessions
                         .iter()
@@ -3070,7 +3487,7 @@ impl Core {
     /// A session's snapshot to the view, and its waiting prompts to the
     /// composer (the view keeps no inbox).
     fn push_snapshot(&self, mut snapshot: muqun_gateway::agents::ports::AgentSessionSnapshot) {
-        if !self.connection_is_current() {
+        if !self.connection_is_current() || self.is_ephemeral(&snapshot.info.asid) {
             return;
         }
         self.ready_rows(&mut snapshot.timeline);
@@ -3438,10 +3855,16 @@ impl Core {
         loop {
             match events.recv().await {
                 Ok(AgentDomainEvent::Resync { asid, reason }) => {
+                    if self.is_ephemeral(&asid) {
+                        continue;
+                    }
                     tracing::info!(asid = %asid.0, %reason, "resync requested");
                     self.resync(Some(&asid)).await;
                 }
                 Ok(event) => {
+                    if self.is_ephemeral(event.asid()) {
+                        continue;
+                    }
                     let active = self.state().active.lock().unwrap().clone();
                     let watched = self.state().watched.lock().unwrap().clone();
                     match &event {
@@ -3886,6 +4309,267 @@ impl Core {
     }
 }
 
+fn truncate_diff_chars(s: &str, max_chars: usize) -> String {
+    let mut chars = s.char_indices();
+    if let Some((byte_idx, _)) = chars.nth(max_chars) {
+        let mut out = s[..byte_idx].to_string();
+        out.push_str("\n...[diff truncated]");
+        out
+    } else {
+        s.to_string()
+    }
+}
+
+async fn run_local_git(cwd: &Path, args: &[&str]) -> Option<std::process::Output> {
+    let mut cmd = tokio::process::Command::new("git");
+    cmd.arg("-C")
+        .arg(cwd)
+        .args(args)
+        .stdin(std::process::Stdio::null())
+        .stdout(std::process::Stdio::piped())
+        .stderr(std::process::Stdio::piped())
+        .kill_on_drop(true);
+    #[cfg(windows)]
+    {
+        cmd.creation_flags(0x0800_0000);
+    }
+    tokio::time::timeout(VCS_AGENT_COMMIT_GIT_TIMEOUT, cmd.output())
+        .await
+        .ok()?
+        .ok()
+}
+
+/// Gather bounded local git diff context directly from `cwd`.
+/// Returns `None` if local `git` could not run (caller falls back to Hub VCS APIs),
+/// `Some(Ok(None))` when there are zero target changes to commit, or `Some(Ok(Some(text)))`.
+async fn gather_local_git_diff_context(
+    cwd: &Path,
+    stage_all: bool,
+) -> Option<Result<Option<String>, String>> {
+    if !stage_all {
+        let stat_out = run_local_git(cwd, &["diff", "--cached", "--stat"]).await?;
+        if !stat_out.status.success() {
+            return None;
+        }
+        let diff_out = run_local_git(cwd, &["diff", "--cached", "--unified=3"]).await?;
+        if !diff_out.status.success() {
+            return None;
+        }
+        let stat = String::from_utf8_lossy(&stat_out.stdout);
+        let diff = String::from_utf8_lossy(&diff_out.stdout);
+        if stat.trim().is_empty() && diff.trim().is_empty() {
+            return Some(Ok(None));
+        }
+        let mut out = String::new();
+        if !stat.trim().is_empty() {
+            out.push_str("Staged summary:\n");
+            out.push_str(&stat);
+            if !stat.ends_with('\n') {
+                out.push('\n');
+            }
+            out.push('\n');
+        }
+        if !diff.trim().is_empty() {
+            out.push_str("Staged diff:\n");
+            out.push_str(&diff);
+        }
+        return Some(Ok(Some(truncate_diff_chars(
+            &out,
+            VCS_AGENT_COMMIT_MAX_DIFF_CHARS,
+        ))));
+    }
+
+    let status_out = run_local_git(cwd, &["status", "--short"]).await?;
+    if !status_out.status.success() {
+        return None;
+    }
+    let status = String::from_utf8_lossy(&status_out.stdout);
+    if status.trim().is_empty() {
+        return Some(Ok(None));
+    }
+
+    let diff_text = match run_local_git(cwd, &["diff", "HEAD", "--unified=3"]).await {
+        Some(out) if out.status.success() => String::from_utf8_lossy(&out.stdout).into_owned(),
+        _ => {
+            // Unborn HEAD (brand-new repo with 0 commits): combine staged + unstaged diffs.
+            let mut combined = String::new();
+            if let Some(staged) = run_local_git(cwd, &["diff", "--cached", "--unified=3"]).await {
+                if staged.status.success() {
+                    combined.push_str(&String::from_utf8_lossy(&staged.stdout));
+                }
+            }
+            if let Some(unstaged) = run_local_git(cwd, &["diff", "--unified=3"]).await {
+                if unstaged.status.success() {
+                    combined.push_str(&String::from_utf8_lossy(&unstaged.stdout));
+                }
+            }
+            combined
+        }
+    };
+
+    let mut out = String::new();
+    out.push_str("Working tree status:\n");
+    out.push_str(&status);
+    if !status.ends_with('\n') {
+        out.push('\n');
+    }
+    if !diff_text.trim().is_empty() {
+        out.push_str("\nDiff:\n");
+        out.push_str(&diff_text);
+        if !diff_text.ends_with('\n') {
+            out.push('\n');
+        }
+    }
+
+    if let Some(untracked_out) =
+        run_local_git(cwd, &["ls-files", "--others", "--exclude-standard"]).await
+    {
+        if untracked_out.status.success() {
+            let mut untracked_section = String::new();
+            let list = String::from_utf8_lossy(&untracked_out.stdout);
+            for rel in list
+                .lines()
+                .map(str::trim)
+                .filter(|l| !l.is_empty())
+                .take(VCS_AGENT_COMMIT_MAX_UNTRACKED_FILES)
+            {
+                let full = cwd.join(rel);
+                if let Ok(bytes) = tokio::fs::read(&full).await {
+                    let slice = &bytes[..bytes.len().min(VCS_AGENT_COMMIT_MAX_UNTRACKED_BYTES)];
+                    if slice.contains(&0) {
+                        continue;
+                    }
+                    let preview = String::from_utf8_lossy(slice);
+                    if !preview.trim().is_empty() {
+                        untracked_section
+                            .push_str(&format!("--- /dev/null\n+++ b/{rel}\n{preview}"));
+                        if !preview.ends_with('\n') {
+                            untracked_section.push('\n');
+                        }
+                        if bytes.len() > VCS_AGENT_COMMIT_MAX_UNTRACKED_BYTES {
+                            untracked_section.push_str("...[file preview truncated]\n");
+                        }
+                    }
+                }
+            }
+            if !untracked_section.is_empty() {
+                out.push_str("\nUntracked file previews:\n");
+                out.push_str(&untracked_section);
+            }
+        }
+    }
+
+    Some(Ok(Some(truncate_diff_chars(
+        &out,
+        VCS_AGENT_COMMIT_MAX_DIFF_CHARS,
+    ))))
+}
+
+fn build_commit_message_prompt(
+    recent_subjects: &[String],
+    diff_context: &str,
+    stage_all: bool,
+    language: crate::config::Language,
+) -> String {
+    let mut prompt = String::new();
+    prompt.push_str(
+        "Generate a concise, accurate Git commit message for the changes below, matching the style and conventions of the recent commits in this repository.\n\n",
+    );
+    prompt.push_str(
+        "IMPORTANT: Do NOT run any shell commands, do NOT call any tools, do NOT modify any files, and do NOT wrap your response in markdown code fences (```) or quotes. Output ONLY the raw commit message text (a single-line subject <= 72 chars, plus an optional blank line and short bullet body only if multiple distinct changes require it).\n\n",
+    );
+    if stage_all {
+        prompt.push_str("Scope: all current working-tree changes.\n");
+    } else {
+        prompt.push_str("Scope: staged changes only.\n");
+    }
+    if !recent_subjects.is_empty() {
+        prompt.push_str("\nRecent commits in this repository:\n");
+        for subject in recent_subjects {
+            prompt.push_str("- ");
+            prompt.push_str(subject);
+            prompt.push('\n');
+        }
+    } else {
+        let fallback_lang = match language {
+            crate::config::Language::ZhCn => "Chinese (Simplified) or English",
+            crate::config::Language::ZhTw => "Chinese (Traditional) or English",
+            _ => "English",
+        };
+        prompt.push_str(&format!(
+            "\nNo recent commits exist yet; write the message in concise {fallback_lang}.\n"
+        ));
+    }
+    prompt.push_str("\nChanges:\n");
+    prompt.push_str(diff_context);
+    prompt
+}
+
+fn extract_assistant_commit_text(
+    timeline: &[muqun_gateway::agents::TimelineItem],
+) -> Option<String> {
+    use muqun_gateway::agents::{AgentPart, TimelineRole};
+
+    let mut ordered: Vec<&muqun_gateway::agents::TimelineItem> = timeline
+        .iter()
+        .filter(|item| item.role == TimelineRole::Assistant)
+        .collect();
+    ordered.sort_by(|a, b| a.sort_key().cmp(&b.sort_key()));
+
+    let mut groups: Vec<(String, String)> = Vec::new();
+    for item in ordered {
+        if let AgentPart::Text { text } = &item.part {
+            if let Some((last_id, buf)) = groups.last_mut() {
+                if *last_id == item.message_id {
+                    buf.push_str(text);
+                    continue;
+                }
+            }
+            groups.push((item.message_id.clone(), text.clone()));
+        }
+    }
+    groups
+        .into_iter()
+        .rev()
+        .map(|(_, buf)| buf)
+        .find(|buf| !buf.trim().is_empty())
+}
+
+fn sanitize_commit_message(raw: &str) -> Result<String, String> {
+    let normalized = raw.replace("\r\n", "\n").replace('\r', "\n");
+    let mut text = normalized.trim().to_string();
+
+    // Strip outer markdown code fences (e.g. ```gitcommit\n...\n``` or ```...```).
+    if text.starts_with("```") {
+        let after_open = &text[3..];
+        if let Some(first_nl) = after_open.find('\n') {
+            let body = &after_open[first_nl + 1..];
+            let trimmed_end = body.trim_end();
+            if let Some(stripped) = trimmed_end.strip_suffix("```") {
+                text = stripped.trim().to_string();
+            }
+        } else if let Some(stripped) = after_open.strip_suffix("```") {
+            text = stripped.trim().to_string();
+        }
+    }
+
+    // Strip matching outer quotes/backticks on a single-line response.
+    if !text.contains('\n') && text.len() >= 2 {
+        for delim in ['"', '\'', '`'] {
+            if text.starts_with(delim) && text.ends_with(delim) {
+                text = text[1..text.len() - 1].trim().to_string();
+                break;
+            }
+        }
+    }
+
+    let cleaned = text.trim().to_string();
+    if cleaned.is_empty() {
+        return Err("Agent returned an empty commit message".into());
+    }
+    Ok(cleaned)
+}
+
 #[cfg(test)]
 mod file_lookup_tests;
 
@@ -3907,10 +4591,14 @@ mod tests {
         })
         .unwrap();
         let hub = DynamicHub::new(backend);
+        let ephemeral_sessions = Arc::new(Mutex::new(EphemeralSessions::default()));
         Arc::new(Core {
             connection: Mutex::new(hub.connection("local".into(), 0)),
             local_hub: None,
-            fleet: Arc::new(super::super::fleet_attention::Fleet::default()),
+            fleet: Arc::new(super::super::fleet_attention::Fleet::with_ephemeral(
+                ephemeral_sessions.clone(),
+            )),
+            ephemeral_sessions,
             connection_generation: AtomicU64::new(0),
             connected: std::sync::atomic::AtomicBool::new(true),
             subscriptions: Mutex::new(Vec::new()),
@@ -4445,5 +5133,1151 @@ mod tests {
                 && insp.generation.as_deref() == Some("gen-new")
         )));
         server.abort();
+    }
+
+    #[test]
+    fn sanitize_commit_message_strips_fences_quotes_and_rejects_empty() {
+        assert_eq!(
+            sanitize_commit_message("  feat(git): background commit  \r\n").unwrap(),
+            "feat(git): background commit"
+        );
+        assert_eq!(
+            sanitize_commit_message("```gitcommit\r\nfix(ui): keep draft intact\r\n\r\n- avoid touching composer\r\n```").unwrap(),
+            "fix(ui): keep draft intact\n\n- avoid touching composer"
+        );
+        assert_eq!(
+            sanitize_commit_message("```\nchore: bump deps\n```").unwrap(),
+            "chore: bump deps"
+        );
+        assert_eq!(
+            sanitize_commit_message("`docs: update readme`").unwrap(),
+            "docs: update readme"
+        );
+        assert_eq!(
+            sanitize_commit_message("\"refactor: simplify loop\"").unwrap(),
+            "refactor: simplify loop"
+        );
+        assert!(sanitize_commit_message("   \n\t  ").is_err());
+        assert!(sanitize_commit_message("```\n   \n```").is_err());
+    }
+
+    #[test]
+    fn extract_assistant_commit_text_picks_last_non_empty_assistant_message() {
+        use muqun_gateway::agents::{AgentPart, TimelineItem, TimelineRole};
+
+        let item =
+            |id: &str, msg: &str, role: TimelineRole, part: AgentPart, ordinal: u64| TimelineItem {
+                id: id.into(),
+                message_id: msg.into(),
+                role,
+                part,
+                seq: 1,
+                updated_ms: 1,
+                ordinal,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            };
+        let timeline = vec![
+            item(
+                "u1",
+                "m1",
+                TimelineRole::User,
+                AgentPart::Text {
+                    text: "Generate commit message".into(),
+                },
+                0,
+            ),
+            item(
+                "a1-r",
+                "m2",
+                TimelineRole::Assistant,
+                AgentPart::Reasoning {
+                    text: "thinking".into(),
+                    duration_ms: None,
+                },
+                0,
+            ),
+            item(
+                "a1-t",
+                "m2",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "Let me check...".into(),
+                },
+                1,
+            ),
+            item(
+                "a2-p2",
+                "m3",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "commit flow".into(),
+                },
+                2,
+            ),
+            item(
+                "a2-p1",
+                "m3",
+                TimelineRole::Assistant,
+                AgentPart::Text {
+                    text: "feat(git): background ".into(),
+                },
+                1,
+            ),
+        ];
+        assert_eq!(
+            extract_assistant_commit_text(&timeline).as_deref(),
+            Some("feat(git): background commit flow")
+        );
+    }
+
+    struct FakeCommitHubState {
+        created: Vec<(
+            String,
+            PathBuf,
+            Option<muqun_gateway::agents::ModelRef>,
+            Option<String>,
+            bool,
+        )>,
+        sent: Vec<(AgentSessionId, String)>,
+        denied_permissions: Vec<(AgentSessionId, String)>,
+        deleted: Vec<AgentSessionId>,
+        committed: Vec<(AgentSessionId, String, bool)>,
+        synced: Vec<(AgentSessionId, String)>,
+        snapshot_calls: usize,
+        files: crate::hub::GitChangedFiles,
+        patches: HashMap<String, muqun_gateway::agents::ports::FileDiffItem>,
+        recent_commits: crate::hub::GitCommitsPage,
+        snapshots: Vec<muqun_gateway::agents::ports::AgentSessionSnapshot>,
+        commit_result: Result<String, String>,
+        push_result: Result<String, String>,
+        listed_sessions: Vec<muqun_gateway::agents::AgentSessionInfo>,
+    }
+
+    struct FakeCommitHub {
+        state: Mutex<FakeCommitHubState>,
+        events: broadcast::Sender<AgentDomainEvent>,
+    }
+
+    impl FakeCommitHub {
+        fn new(state: FakeCommitHubState) -> Arc<Self> {
+            let (events, _) = broadcast::channel(64);
+            Arc::new(Self {
+                state: Mutex::new(state),
+                events,
+            })
+        }
+    }
+
+    fn fake_session_info(
+        asid: &str,
+        agent: &str,
+        status: AgentSessionStatus,
+    ) -> muqun_gateway::agents::AgentSessionInfo {
+        muqun_gateway::agents::AgentSessionInfo {
+            asid: id(asid),
+            agent_id: agent.into(),
+            backend_session_id: String::new(),
+            title: String::new(),
+            mode: None,
+            model: None,
+            status,
+            runtime: None,
+            context_usage: None,
+            git_info: None,
+            agent_name: None,
+            agent_role: None,
+            directory: None,
+            cost: None,
+            tokens: None,
+            limit: None,
+            parent_id: None,
+            project_id: None,
+            outcome: None,
+            error: None,
+            revert: None,
+            fork: None,
+            time_idle: None,
+            time_viewed: None,
+            deleted: false,
+            updated_ms: 1,
+        }
+    }
+
+    impl SessionHub for FakeCommitHub {
+        fn mode(&self) -> crate::hub::HubMode {
+            crate::hub::HubMode::LocalGateway
+        }
+        fn agents(
+            &self,
+        ) -> crate::hub::HubFuture<'_, Vec<muqun_gateway::platform::discovery::AgentDiscoveryInfo>>
+        {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn attached(&self) -> crate::hub::HubFuture<'_, Vec<String>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn sessions<'a>(
+            &'a self,
+            _agent: &'a str,
+            _query: SessionQuery,
+        ) -> crate::hub::HubFuture<'a, Vec<muqun_gateway::agents::AgentSessionInfo>> {
+            let list = self.state.lock().unwrap().listed_sessions.clone();
+            Box::pin(async move { Ok(list) })
+        }
+        fn projects<'a>(
+            &'a self,
+            _agent: &'a str,
+        ) -> crate::hub::HubFuture<'a, Vec<muqun_gateway::agents::AgentProject>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn directories<'a>(
+            &'a self,
+            _prefix: &'a str,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::directories::Completion> {
+            Box::pin(async {
+                Ok(muqun_gateway::agents::directories::Completion {
+                    directories: Vec::new(),
+                    truncated: false,
+                })
+            })
+        }
+        fn create<'a>(
+            &'a self,
+            agent: &'a str,
+            cwd: &'a Path,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::AgentSessionInfo> {
+            self.create_with_options(agent, cwd, None, None, false)
+        }
+        fn create_with_options<'a>(
+            &'a self,
+            agent: &'a str,
+            cwd: &'a Path,
+            model: Option<&'a muqun_gateway::agents::ModelRef>,
+            mode: Option<&'a str>,
+            auto_approve: bool,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::AgentSessionInfo> {
+            let mut st = self.state.lock().unwrap();
+            st.created.push((
+                agent.to_string(),
+                cwd.to_path_buf(),
+                model.cloned(),
+                mode.map(str::to_string),
+                auto_approve,
+            ));
+            let mut info = fake_session_info("ephem-commit-1", agent, AgentSessionStatus::Idle);
+            info.model = model.cloned();
+            info.directory = Some(cwd.display().to_string());
+            Box::pin(async move { Ok(info) })
+        }
+        fn open<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::ports::AgentSessionSnapshot> {
+            self.snapshot(asid)
+        }
+        fn peek<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, Option<muqun_gateway::agents::ports::AgentSessionSnapshot>>
+        {
+            Box::pin(async { Ok(None) })
+        }
+        fn snapshot<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::ports::AgentSessionSnapshot> {
+            let mut st = self.state.lock().unwrap();
+            let idx = st.snapshot_calls;
+            st.snapshot_calls += 1;
+            let snap = if st.snapshots.is_empty() {
+                muqun_gateway::agents::ports::AgentSessionSnapshot {
+                    info: fake_session_info(&asid.0, "codex", AgentSessionStatus::Idle),
+                    timeline: Vec::new(),
+                    permissions: Vec::new(),
+                    forms: Vec::new(),
+                    inbox: Vec::new(),
+                    seq: 1,
+                }
+            } else {
+                st.snapshots[idx.min(st.snapshots.len() - 1)].clone()
+            };
+            Box::pin(async move { Ok(snap) })
+        }
+        fn earlier<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, Vec<muqun_gateway::agents::TimelineItem>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn prompt<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            text: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            self.send(asid, text, &[], None)
+        }
+        fn interrupt<'a>(&'a self, _asid: &'a AgentSessionId) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn reply_permission<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            request_id: &'a str,
+            decision: muqun_gateway::agents::PermissionDecision,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            if matches!(decision, muqun_gateway::agents::PermissionDecision::Deny) {
+                self.state
+                    .lock()
+                    .unwrap()
+                    .denied_permissions
+                    .push((asid.clone(), request_id.to_string()));
+            }
+            Box::pin(async { Ok(()) })
+        }
+        fn reply_form<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _form_id: &'a str,
+            _answers: serde_json::Value,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn send<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            text: &'a str,
+            _attachments: &'a [String],
+            _delivery: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            self.state
+                .lock()
+                .unwrap()
+                .sent
+                .push((asid.clone(), text.to_string()));
+            Box::pin(async { Ok(()) })
+        }
+        fn find_files<'a>(
+            &'a self,
+            _agent: &'a str,
+            _directory: &'a str,
+            _query: &'a str,
+            _limit: usize,
+        ) -> crate::hub::HubFuture<'a, Vec<serde_json::Value>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn catalog<'a>(
+            &'a self,
+            _agent: &'a str,
+            _asid: Option<&'a AgentSessionId>,
+            _directory: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, crate::hub::CatalogView> {
+            Box::pin(async { Err(HubError::Agent(AgentError::Unsupported("catalog".into()))) })
+        }
+        fn run_command<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _name: &'a str,
+            _arguments: &'a str,
+            _delivery: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, serde_json::Value> {
+            Box::pin(async { Ok(serde_json::Value::Null) })
+        }
+        fn activate_skill<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _skill: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn switch_model<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _model: &'a muqun_gateway::agents::ModelRef,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn switch_mode<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _mode: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn auto_approve<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, bool> {
+            Box::pin(async { Ok(false) })
+        }
+        fn set_auto_approve<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            enabled: bool,
+        ) -> crate::hub::HubFuture<'a, bool> {
+            Box::pin(async move { Ok(enabled) })
+        }
+        fn rename<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _title: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn delete<'a>(&'a self, asid: &'a AgentSessionId) -> crate::hub::HubFuture<'a, ()> {
+            self.state.lock().unwrap().deleted.push(asid.clone());
+            Box::pin(async { Ok(()) })
+        }
+        fn fork<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            _message_id: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::AgentSessionInfo> {
+            let info = fake_session_info(&asid.0, "codex", AgentSessionStatus::Idle);
+            Box::pin(async move { Ok(info) })
+        }
+        fn inbox_cancel<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _item: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn inbox_delivery<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _item: &'a str,
+            _delivery: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn store_attachment<'a>(
+            &'a self,
+            _name: &'a str,
+            _bytes: Vec<u8>,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::platform::StoredUpload> {
+            Box::pin(async { Err(HubError::Agent(AgentError::Unsupported("upload".into()))) })
+        }
+        fn vcs_diff<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, Vec<muqun_gateway::agents::ports::FileDiffItem>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn vcs_overview<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, crate::hub::GitRepoOverview> {
+            Box::pin(async {
+                Ok(crate::hub::GitRepoOverview {
+                    is_repo: true,
+                    branch: Some("main".into()),
+                    ..Default::default()
+                })
+            })
+        }
+        fn vcs_files<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _mode: &'a str,
+        ) -> crate::hub::HubFuture<'a, crate::hub::GitChangedFiles> {
+            let files = self.state.lock().unwrap().files.clone();
+            Box::pin(async move { Ok(files) })
+        }
+        fn vcs_file_patch<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            path: &'a str,
+            _mode: &'a str,
+        ) -> crate::hub::HubFuture<'a, muqun_gateway::agents::ports::FileDiffItem> {
+            let item = self
+                .state
+                .lock()
+                .unwrap()
+                .patches
+                .get(path)
+                .cloned()
+                .unwrap_or(muqun_gateway::agents::ports::FileDiffItem {
+                    path: path.to_string(),
+                    additions: 0,
+                    deletions: 0,
+                    patch: String::new(),
+                });
+            Box::pin(async move { Ok(item) })
+        }
+        fn vcs_commit<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            message: &'a str,
+            stage_all: bool,
+        ) -> crate::hub::HubFuture<'a, String> {
+            let mut st = self.state.lock().unwrap();
+            st.committed
+                .push((asid.clone(), message.to_string(), stage_all));
+            let res = st.commit_result.clone();
+            Box::pin(async move { res.map_err(|e| HubError::Agent(AgentError::RequestFailed(e))) })
+        }
+        fn vcs_sync<'a>(
+            &'a self,
+            asid: &'a AgentSessionId,
+            action: &'a str,
+        ) -> crate::hub::HubFuture<'a, String> {
+            let mut st = self.state.lock().unwrap();
+            st.synced.push((asid.clone(), action.to_string()));
+            let res = st.push_result.clone();
+            Box::pin(async move { res.map_err(|e| HubError::Agent(AgentError::RequestFailed(e))) })
+        }
+        fn vcs_commits<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _offset: usize,
+            _limit: usize,
+        ) -> crate::hub::HubFuture<'a, crate::hub::GitCommitsPage> {
+            let page = self.state.lock().unwrap().recent_commits.clone();
+            Box::pin(async move { Ok(page) })
+        }
+        fn view<'a>(&'a self, _asid: &'a AgentSessionId) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn stage_revert<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _message_id: &'a str,
+            _files: bool,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn commit_revert<'a>(&'a self, _asid: &'a AgentSessionId) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn clear_revert<'a>(&'a self, _asid: &'a AgentSessionId) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn compact<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _delivery: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn descendants<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, Vec<muqun_gateway::agents::AgentSessionInfo>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn list_saved_permissions<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, Vec<crate::hub::SavedPermission>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn forget_saved_permission<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _id: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_shells<'a>(
+            &'a self,
+            _agent: &'a str,
+            _directory: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, Vec<crate::hub::ShellRow>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn kill_shell<'a>(
+            &'a self,
+            _agent: &'a str,
+            _id: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn background_session<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn list_worktrees<'a>(
+            &'a self,
+            _agent: &'a str,
+            _directory: &'a str,
+        ) -> crate::hub::HubFuture<'a, Vec<crate::hub::WorktreeRow>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn remove_worktree<'a>(
+            &'a self,
+            _agent: &'a str,
+            _project: &'a str,
+            _worktree: &'a str,
+            _force: bool,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn refresh_worktrees<'a>(
+            &'a self,
+            _agent: &'a str,
+            _directory: &'a str,
+        ) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn timeline_after<'a>(
+            &'a self,
+            _asid: &'a AgentSessionId,
+            _after: u64,
+        ) -> crate::hub::HubFuture<'a, crate::hub::TimelineCatchUp> {
+            Box::pin(async {
+                Ok(crate::hub::TimelineCatchUp {
+                    items: Vec::new(),
+                    latest_seq: 0,
+                    resync: false,
+                })
+            })
+        }
+        fn list_tasks<'a>(
+            &'a self,
+            _root: Option<&'a str>,
+            _state: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, Vec<crate::hub::TaskRow>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn create_task<'a>(
+            &'a self,
+            _goal: &'a str,
+            _agent_id: Option<&'a str>,
+            _cwd: Option<&'a str>,
+            _peer_server_id: Option<&'a str>,
+        ) -> crate::hub::HubFuture<'a, crate::hub::TaskRow> {
+            Box::pin(async {
+                Err(HubError::Agent(AgentError::Unsupported(
+                    "create_task".into(),
+                )))
+            })
+        }
+        fn cancel_task<'a>(&'a self, _id: &'a str) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn complete_task<'a>(&'a self, _id: &'a str) -> crate::hub::HubFuture<'a, ()> {
+            Box::pin(async { Ok(()) })
+        }
+        fn task_defaults(&self) -> crate::hub::HubFuture<'_, crate::hub::TaskDefaults> {
+            Box::pin(async { Ok(crate::hub::TaskDefaults::default()) })
+        }
+        fn list_peers(&self) -> crate::hub::HubFuture<'_, Vec<crate::hub::PeerMention>> {
+            Box::pin(async { Ok(Vec::new()) })
+        }
+        fn events(&self) -> broadcast::Receiver<AgentDomainEvent> {
+            self.events.subscribe()
+        }
+    }
+
+    fn core_with_fake_hub(fake: Arc<FakeCommitHub>) -> Arc<Core> {
+        let hub = DynamicHub::new(fake);
+        let ephemeral_sessions = Arc::new(Mutex::new(EphemeralSessions::default()));
+        Arc::new(Core {
+            connection: Mutex::new(hub.connection("remote-box".into(), 0)),
+            local_hub: None,
+            fleet: Arc::new(super::super::fleet_attention::Fleet::with_ephemeral(
+                ephemeral_sessions.clone(),
+            )),
+            ephemeral_sessions,
+            connection_generation: AtomicU64::new(0),
+            connected: std::sync::atomic::AtomicBool::new(true),
+            subscriptions: Mutex::new(Vec::new()),
+            hub,
+            inbox: Arc::new(Inbox::new()),
+            config: ConfigStore::new(PathBuf::new(), DesktopConfig::default()),
+            state: Mutex::new((0, Arc::new(ConnectionState::default()))),
+            completions: watch::channel(None).0,
+            edits: watch::channel(0).0,
+            remote_poll_epochs: Mutex::new(HashMap::new()),
+        })
+    }
+
+    #[tokio::test]
+    async fn vcs_agent_commit_generates_in_ephemeral_session_deletes_and_pushes() {
+        use muqun_gateway::agents::ports::{AgentSessionSnapshot, FileDiffItem};
+        use muqun_gateway::agents::{
+            AgentPart, ModelRef, PermissionRequest, TimelineItem, TimelineRole,
+        };
+
+        let mut patches = HashMap::new();
+        patches.insert(
+            "src/lib.rs".into(),
+            FileDiffItem {
+                path: "src/lib.rs".into(),
+                additions: 2,
+                deletions: 1,
+                patch: "@@ -1 +1,2 @@\n-old\n+new\n+more\n".into(),
+            },
+        );
+        let snap1 = AgentSessionSnapshot {
+            info: fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Busy),
+            timeline: Vec::new(),
+            permissions: vec![PermissionRequest {
+                id: "perm-1".into(),
+                asid: id("ephem-commit-1"),
+                action: "run".into(),
+                resources: vec!["git status".into()],
+                save: vec![],
+                prompt: "Allow bash?".into(),
+                tool: Some("bash".into()),
+                source_message_id: None,
+                source_tool_call_id: None,
+                metadata: None,
+                message: None,
+                options: vec![],
+            }],
+            forms: Vec::new(),
+            inbox: Vec::new(),
+            seq: 1,
+        };
+        let snap2 = AgentSessionSnapshot {
+            info: fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Idle),
+            timeline: vec![TimelineItem {
+                id: "t1".into(),
+                message_id: "m1".into(),
+                role: TimelineRole::Assistant,
+                part: AgentPart::Text {
+                    text: "```gitcommit\nfeat(core): update library output\n```".into(),
+                },
+                seq: 2,
+                updated_ms: 2,
+                ordinal: 0,
+                attachments: None,
+                image_assets: None,
+                generation: None,
+                origin: None,
+            }],
+            permissions: Vec::new(),
+            forms: Vec::new(),
+            inbox: Vec::new(),
+            seq: 2,
+        };
+        let fake = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles {
+                mode: "working".into(),
+                is_repo: true,
+                truncated: false,
+                files: vec![
+                    crate::hub::GitChangedFile {
+                        path: "src/lib.rs".into(),
+                        old_path: None,
+                        status: "M".into(),
+                        staged: true,
+                        unstaged: false,
+                        binary: false,
+                        added: Some(2),
+                        removed: Some(1),
+                    },
+                    crate::hub::GitChangedFile {
+                        path: "README.md".into(),
+                        old_path: None,
+                        status: "M".into(),
+                        staged: false,
+                        unstaged: true,
+                        binary: false,
+                        added: Some(1),
+                        removed: Some(0),
+                    },
+                ],
+            },
+            patches,
+            recent_commits: crate::hub::GitCommitsPage {
+                items: vec![crate::hub::GitCommitRow {
+                    hash: "1111111".into(),
+                    short_hash: "1111111".into(),
+                    subject: "feat(core): initial commit".into(),
+                    author: "dev".into(),
+                    timestamp_ms: 1,
+                }],
+                offset: 0,
+                next_offset: None,
+                has_more: false,
+            },
+            snapshots: vec![snap1, snap2],
+            commit_result: Ok("Committed 2222222".into()),
+            push_result: Ok("Pushed".into()),
+            listed_sessions: vec![
+                fake_session_info("user-ses-1", "codex", AgentSessionStatus::Idle),
+                fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Idle),
+            ],
+        });
+        let core = core_with_fake_hub(fake.clone());
+        let expected_model = ModelRef {
+            provider_id: "openai".into(),
+            model_id: "gpt-5.4".into(),
+            variant: Some("high".into()),
+        };
+
+        let ctx = core.connection.lock().unwrap().clone();
+        ctx.clone()
+            .scope(core.clone().vcs_agent_commit_with_timing(
+                id("user-ses-1"),
+                "codex".into(),
+                "/remote/repo".into(),
+                Some(expected_model.clone()),
+                false, // staged only!
+                true,  // commit & push
+                "working".into(),
+                crate::config::Language::En,
+                Duration::from_millis(5),
+                Duration::from_secs(2),
+            ))
+            .await;
+
+        let st = fake.state.lock().unwrap();
+        assert_eq!(st.created.len(), 1);
+        assert_eq!(st.created[0].0, "codex");
+        assert_eq!(st.created[0].1, PathBuf::from("/remote/repo"));
+        assert_eq!(st.created[0].2, Some(expected_model));
+        assert_eq!(st.sent.len(), 1);
+        assert_eq!(st.sent[0].0, id("ephem-commit-1"));
+        assert!(st.sent[0].1.contains("feat(core): initial commit"));
+        assert!(st.sent[0].1.contains("src/lib.rs"));
+        assert!(
+            !st.sent[0].1.contains("README.md"),
+            "staged-only commit must exclude unstaged files from prompt"
+        );
+        assert_eq!(
+            st.denied_permissions,
+            vec![(id("ephem-commit-1"), "perm-1".to_string())]
+        );
+        assert_eq!(st.deleted, vec![id("ephem-commit-1")]);
+        assert_eq!(
+            st.committed,
+            vec![(
+                id("user-ses-1"),
+                "feat(core): update library output".to_string(),
+                false
+            )]
+        );
+        assert_eq!(st.synced, vec![(id("user-ses-1"), "push".to_string())]);
+        drop(st);
+
+        // Ephemeral session stays hidden in list_sessions even after delete!
+        ctx.scope(core.clone().list_sessions("codex".into())).await;
+        let updates: Vec<Update> = core
+            .inbox
+            .take()
+            .into_iter()
+            .flat_map(|u| match u {
+                Update::Computer { updates, .. } => updates,
+                other => vec![other],
+            })
+            .collect();
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            Update::VcsActionResult {
+                asid,
+                action,
+                result: Ok(msg),
+            } if asid == "user-ses-1"
+                && action == "commit_push"
+                && msg == "Committed 2222222 · Pushed"
+        )));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            Update::VcsOverviewLoaded { asid, .. } if asid == "user-ses-1"
+        )));
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            Update::VcsCommitsLoaded { asid, append: false, result: Ok(_) } if asid == "user-ses-1"
+        )));
+        let listed = updates
+            .iter()
+            .find_map(|u| match u {
+                Update::AgentSessions { sessions, .. } => Some(sessions),
+                _ => None,
+            })
+            .expect("AgentSessions update");
+        assert_eq!(listed.len(), 1);
+        assert_eq!(listed[0].asid, id("user-ses-1"));
+    }
+
+    #[tokio::test]
+    async fn vcs_agent_commit_always_deletes_ephemeral_session_on_generation_or_commit_failure() {
+        use muqun_gateway::agents::ports::AgentSessionSnapshot;
+        use muqun_gateway::agents::{AgentErrorInfo, AgentPart, TimelineItem, TimelineRole};
+
+        // Case 1: generation fails -> delete MUST still run, vcs_commit MUST NOT run.
+        let mut failed_info =
+            fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Failed);
+        failed_info.error = Some(AgentErrorInfo {
+            name: "RateLimit".into(),
+            message: "quota exceeded".into(),
+            status: Some(429),
+            retry_after_ms: None,
+        });
+        let fake_gen_fail = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles {
+                mode: "working".into(),
+                is_repo: true,
+                truncated: false,
+                files: vec![crate::hub::GitChangedFile {
+                    path: "a.rs".into(),
+                    old_path: None,
+                    status: "M".into(),
+                    staged: false,
+                    unstaged: true,
+                    binary: false,
+                    added: Some(1),
+                    removed: Some(0),
+                }],
+            },
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: vec![AgentSessionSnapshot {
+                info: failed_info,
+                timeline: Vec::new(),
+                permissions: Vec::new(),
+                forms: Vec::new(),
+                inbox: Vec::new(),
+                seq: 1,
+            }],
+            commit_result: Ok("unused".into()),
+            push_result: Ok("unused".into()),
+            listed_sessions: Vec::new(),
+        });
+        let core1 = core_with_fake_hub(fake_gen_fail.clone());
+        let ctx1 = core1.connection.lock().unwrap().clone();
+        ctx1.scope(core1.clone().vcs_agent_commit_with_timing(
+            id("user-ses-1"),
+            "codex".into(),
+            "/remote/repo".into(),
+            None,
+            true,
+            false,
+            "working".into(),
+            crate::config::Language::En,
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+        ))
+        .await;
+        {
+            let st = fake_gen_fail.state.lock().unwrap();
+            assert_eq!(st.deleted, vec![id("ephem-commit-1")]);
+            assert!(st.committed.is_empty());
+        }
+
+        // Case 2: commit fails -> delete STILL ran before commit, error surfaced cleanly.
+        let fake_commit_fail = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles {
+                mode: "working".into(),
+                is_repo: true,
+                truncated: false,
+                files: vec![crate::hub::GitChangedFile {
+                    path: "a.rs".into(),
+                    old_path: None,
+                    status: "M".into(),
+                    staged: true,
+                    unstaged: false,
+                    binary: false,
+                    added: Some(1),
+                    removed: Some(0),
+                }],
+            },
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: vec![AgentSessionSnapshot {
+                info: fake_session_info("ephem-commit-1", "codex", AgentSessionStatus::Idle),
+                timeline: vec![TimelineItem {
+                    id: "t1".into(),
+                    message_id: "m1".into(),
+                    role: TimelineRole::Assistant,
+                    part: AgentPart::Text {
+                        text: "fix: handle edge case".into(),
+                    },
+                    seq: 1,
+                    updated_ms: 1,
+                    ordinal: 0,
+                    attachments: None,
+                    image_assets: None,
+                    generation: None,
+                    origin: None,
+                }],
+                permissions: Vec::new(),
+                forms: Vec::new(),
+                inbox: Vec::new(),
+                seq: 1,
+            }],
+            commit_result: Err("pre-commit hook rejected".into()),
+            push_result: Ok("unused".into()),
+            listed_sessions: Vec::new(),
+        });
+        let core2 = core_with_fake_hub(fake_commit_fail.clone());
+        let ctx2 = core2.connection.lock().unwrap().clone();
+        ctx2.scope(core2.clone().vcs_agent_commit_with_timing(
+            id("user-ses-1"),
+            "codex".into(),
+            "/remote/repo".into(),
+            None,
+            false,
+            true,
+            "working".into(),
+            crate::config::Language::En,
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+        ))
+        .await;
+        {
+            let st = fake_commit_fail.state.lock().unwrap();
+            assert_eq!(st.deleted, vec![id("ephem-commit-1")]);
+            assert_eq!(st.committed.len(), 1);
+            assert!(st.synced.is_empty());
+        }
+        let updates: Vec<Update> = core2
+            .inbox
+            .take()
+            .into_iter()
+            .flat_map(|u| match u {
+                Update::Computer { updates, .. } => updates,
+                other => vec![other],
+            })
+            .collect();
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            Update::VcsActionResult {
+                asid,
+                action,
+                result: Err(err),
+            } if asid == "user-ses-1"
+                && action == "commit_push"
+                && err.contains("pre-commit hook rejected")
+        )));
+    }
+
+    #[tokio::test]
+    async fn vcs_agent_commit_returns_early_without_spawning_when_no_changes() {
+        let fake = FakeCommitHub::new(FakeCommitHubState {
+            created: Vec::new(),
+            sent: Vec::new(),
+            denied_permissions: Vec::new(),
+            deleted: Vec::new(),
+            committed: Vec::new(),
+            synced: Vec::new(),
+            snapshot_calls: 0,
+            files: crate::hub::GitChangedFiles {
+                mode: "working".into(),
+                is_repo: true,
+                truncated: false,
+                files: Vec::new(),
+            },
+            patches: HashMap::new(),
+            recent_commits: crate::hub::GitCommitsPage::default(),
+            snapshots: Vec::new(),
+            commit_result: Ok("unused".into()),
+            push_result: Ok("unused".into()),
+            listed_sessions: Vec::new(),
+        });
+        let core = core_with_fake_hub(fake.clone());
+        let ctx = core.connection.lock().unwrap().clone();
+        ctx.scope(core.clone().vcs_agent_commit_with_timing(
+            id("user-ses-1"),
+            "codex".into(),
+            "/remote/repo".into(),
+            None,
+            true,
+            false,
+            "working".into(),
+            crate::config::Language::En,
+            Duration::from_millis(5),
+            Duration::from_secs(2),
+        ))
+        .await;
+        assert!(fake.state.lock().unwrap().created.is_empty());
+        let updates: Vec<Update> = core
+            .inbox
+            .take()
+            .into_iter()
+            .flat_map(|u| match u {
+                Update::Computer { updates, .. } => updates,
+                other => vec![other],
+            })
+            .collect();
+        assert!(updates.iter().any(|u| matches!(
+            u,
+            Update::VcsActionResult {
+                asid,
+                action,
+                result: Err(err),
+            } if asid == "user-ses-1" && action == "commit" && err == "No changes to commit"
+        )));
+    }
+
+    #[tokio::test]
+    async fn local_git_diff_context_isolates_staged_hunks_on_partially_staged_file() {
+        let dir = tempfile::tempdir().unwrap();
+        let run = |args: &[&str]| {
+            let status = std::process::Command::new("git")
+                .arg("-C")
+                .arg(dir.path())
+                .args(args)
+                .status()
+                .expect("run git");
+            assert!(status.success(), "git {args:?} failed");
+        };
+        run(&["init"]);
+        run(&["config", "user.email", "test@example.com"]);
+        run(&["config", "user.name", "Test"]);
+        std::fs::write(dir.path().join("demo.txt"), "line1\nline2\n").unwrap();
+        run(&["add", "demo.txt"]);
+        run(&["commit", "-m", "init"]);
+
+        // Stage one change, then add an unstaged change to the same file (MM) + an untracked file.
+        std::fs::write(dir.path().join("demo.txt"), "line1\nstaged-change\n").unwrap();
+        run(&["add", "demo.txt"]);
+        std::fs::write(
+            dir.path().join("demo.txt"),
+            "line1\nstaged-change\nunstaged-only-change\n",
+        )
+        .unwrap();
+        std::fs::write(
+            dir.path().join("new_note.txt"),
+            "brand new untracked content\n",
+        )
+        .unwrap();
+
+        let staged_only = gather_local_git_diff_context(dir.path(), false)
+            .await
+            .expect("local git ran")
+            .expect("ok")
+            .expect("non-empty staged diff");
+        assert!(staged_only.contains("staged-change"));
+        assert!(!staged_only.contains("unstaged-only-change"));
+        assert!(!staged_only.contains("new_note.txt"));
+
+        let all_changes = gather_local_git_diff_context(dir.path(), true)
+            .await
+            .expect("local git ran")
+            .expect("ok")
+            .expect("non-empty working diff");
+        assert!(all_changes.contains("staged-change"));
+        assert!(all_changes.contains("unstaged-only-change"));
+        assert!(all_changes.contains("brand new untracked content"));
     }
 }

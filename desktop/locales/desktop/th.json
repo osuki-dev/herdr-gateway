@@ -554,6 +554,7 @@
   "Find in terminal": "ค้นหาในเทอร์มินัล",
   "Commit": "คอมมิต",
   "Commit & Push": "คอมมิตและพุช",
+  "Committing…": "กำลังคอมมิต…",
   "Commit message": "ข้อความคอมมิต",
   "Commit message cannot be empty": "ข้อความคอมมิตต้องไม่ว่าง",
   "Commit message…": "ข้อความคอมมิต…",

@@ -3510,6 +3510,99 @@ mod tests {
     }
 
     #[test]
+    fn split_tiles_keep_headers_unclipped_at_window_top_across_split_gaps() {
+        use muqun_gateway::agents::AgentSessionInfo;
+        use rune::{Env, Runtime};
+
+        for gap in [1.0_f32, 8.0_f32] {
+            let (tx, _rx) = crate::model::commands::channel();
+            let mut s = UiState::new(tx);
+            let s1: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+                "asid": "s-left",
+                "agent_id": "codex",
+                "title": "Left session",
+                "status": "idle",
+                "updated_ms": 1000u64,
+            }))
+            .unwrap();
+            let s2: AgentSessionInfo = serde_json::from_value(serde_json::json!({
+                "asid": "s-right",
+                "agent_id": "claude",
+                "title": "Right session",
+                "status": "idle",
+                "updated_ms": 2000u64,
+            }))
+            .unwrap();
+            s.sessions = vec![s1, s2];
+            s.open_session("s-left");
+            s.open_in_tile("s-right");
+            s.mode = crate::ui::Mode::Session;
+            s.splash = None;
+            s.cfg.appearance.split_gap = Some(gap);
+
+            let mut rt = Runtime::new(s, crate::ui::view, (1400.0, 900.0), Env::new(true, 1.0));
+            for _ in 0..10 {
+                rt.frame(1.0 / 60.0);
+            }
+            let nodes = rt.elements();
+
+            let tiles = nodes
+                .iter()
+                .find(|n| n.key.as_deref() == Some("tiles"))
+                .expect("tiles container rendered");
+            assert!(
+                tiles.rect[1].abs() < 0.5 && tiles.visible[1].abs() < 0.5,
+                "gap={gap}: tiles must sit unclipped at window top: rect={:?}, visible={:?}",
+                tiles.rect,
+                tiles.visible
+            );
+
+            let heads: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.key.as_deref() == Some("tile-head"))
+                .collect();
+            assert_eq!(
+                heads.len(),
+                2,
+                "gap={gap}: both split tiles must render tile-head"
+            );
+            for head in heads {
+                assert!(
+                    head.rect[1].abs() < 0.5
+                        && (head.rect[3] - rune_kit::shell::TOOLBAR_HEIGHT).abs() < 0.5,
+                    "gap={gap}: tile-head rect must span y=0..TOOLBAR_HEIGHT: {:?}",
+                    head.rect
+                );
+                assert!(
+                    head.visible[1].abs() < 0.5
+                        && (head.visible[3] - rune_kit::shell::TOOLBAR_HEIGHT).abs() < 0.5,
+                    "gap={gap}: tile-head must not be clipped by main at TOOLBAR_HEIGHT: rect={:?}, visible={:?}",
+                    head.rect,
+                    head.visible
+                );
+            }
+
+            let titles: Vec<_> = nodes
+                .iter()
+                .filter(|n| n.key.as_deref() == Some("tile-title"))
+                .collect();
+            assert_eq!(
+                titles.len(),
+                2,
+                "gap={gap}: both split tile titles must render"
+            );
+            for title in titles {
+                assert!(
+                    title.visible[3] > 0.5 && title.visible[1] < rune_kit::shell::TOOLBAR_HEIGHT,
+                    "gap={gap}: tile-title must remain visible inside the top header: rect={:?}, visible={:?}",
+                    title.rect,
+                    title.visible
+                );
+            }
+        }
+    }
+
+    #[test]
     fn split_tile_composer_keeps_queued_messages_and_exact_height_on_blur_and_refocus() {
         use crate::model::compose::{InboxItem, QueuedFile, StagedFile};
         use muqun_gateway::agents::AgentSessionInfo;

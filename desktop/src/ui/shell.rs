@@ -52,6 +52,19 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
         0.0
     };
     let right_open_any = right_w > 0.5;
+    let tiled = s.mode == Mode::Session && s.in_split();
+    let has_session_toolbar =
+        s.mode == Mode::Session && !s.in_split() && s.active_plugin_page.is_none();
+    let main_inner_edges = [false, right_open_any, false, s.sidebar.is_open()];
+    let (main_radii, _) = docked_panel_corners(
+        main_inner_edges,
+        pane_gap,
+        if s.active_plugin_page.is_some() {
+            0.0
+        } else {
+            k.radius.lg
+        },
+    );
 
     let page = if let Some(pid) = s.active_plugin_page.as_deref() {
         let ctx = crate::plugin::PluginViewContext {
@@ -135,7 +148,11 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
                     .get("mao")
                     .and_then(|p| crate::plugin::window::render(p.as_ref(), &ctx, layer))
                     .unwrap_or_else(|| super::orchestration::page_view(s, k, layer));
-                super::card_stage("mao", content.fill(k.c.bg_base))
+                let mut surface = content.fill(k.c.bg_base);
+                if pane_gap > 1.0 {
+                    surface = surface.clip_corners(main_radii);
+                }
+                super::card_stage("mao", surface)
             }
             Mode::Settings => {
                 let ctx = crate::plugin::PluginViewContext {
@@ -153,30 +170,14 @@ pub fn view(s: &UiState, cx: &mut Cx<UiState>, k: &Kit, layer: &mut Vec<El>) -> 
             }
         }
     };
-    let tiled = s.mode == Mode::Session && s.in_split();
-    let has_session_toolbar =
-        s.mode == Mode::Session && !s.in_split() && s.active_plugin_page.is_none();
-    let main_inner_edges = [false, right_open_any, false, s.sidebar.is_open()];
-    let (main_radii, _) = docked_panel_corners(
-        main_inner_edges,
-        pane_gap,
-        if s.active_plugin_page.is_some() {
-            0.0
-        } else {
-            k.radius.lg
-        },
-    );
-    let main_clip = if has_session_toolbar {
-        [0.0, 0.0, main_radii[2], main_radii[3]]
-    } else {
-        main_radii
-    };
-    let main = col()
-        .key("main")
-        .w_full()
-        .h_full()
-        .min_h(0.0)
-        .clip_corners(main_clip);
+    let mut main = col().key("main").w_full().h_full().min_h(0.0);
+    // Only single-session mode stays inside `y = TOOLBAR_HEIGHT..window_h`.
+    // Every other mode lifts by `-TOOLBAR_HEIGHT` to `y = 0` and clips its own
+    // full-height bounds; clipping `"main"` there would slice off the top
+    // `TOOLBAR_HEIGHT` band (including every split tile's header).
+    if has_session_toolbar && pane_gap > 1.0 {
+        main = main.clip_corners([0.0, 0.0, main_radii[2], main_radii[3]]);
+    }
     // Pages cross-fade and lift a little as the mode changes.
     let page_key = match s.active_plugin_page.as_deref() {
         Some(pid) => format!("page-plugin-{pid}"),

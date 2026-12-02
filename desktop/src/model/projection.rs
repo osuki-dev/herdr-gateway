@@ -5499,14 +5499,16 @@ mod tests {
         );
     }
 
+    type CreatedSessionCall = (
+        String,
+        PathBuf,
+        Option<muqun_gateway::agents::ModelRef>,
+        Option<String>,
+        bool,
+    );
+
     struct FakeCommitHubState {
-        created: Vec<(
-            String,
-            PathBuf,
-            Option<muqun_gateway::agents::ModelRef>,
-            Option<String>,
-            bool,
-        )>,
+        created: Vec<CreatedSessionCall>,
         sent: Vec<(AgentSessionId, String)>,
         denied_permissions: Vec<(AgentSessionId, String)>,
         deleted: Vec<AgentSessionId>,
@@ -6208,54 +6210,55 @@ mod tests {
             ))
             .await;
 
-        let st = fake.state.lock().unwrap();
-        assert_eq!(st.created.len(), 1);
-        assert_eq!(st.created[0].0, "codex");
-        assert_eq!(st.created[0].1, PathBuf::from("/remote/repo"));
-        assert_eq!(
-            st.created[0].2,
-            Some(ModelRef {
-                provider_id: "openai".into(),
-                model_id: "gpt-5.4".into(),
-                variant: None,
-            }),
-            "ephemeral creation must strip heavy reasoning variant first"
-        );
-        assert_eq!(
-            *fake.switched_models.lock().unwrap(),
-            vec![(
-                id("ephem-commit-1"),
-                ModelRef {
+        {
+            let st = fake.state.lock().unwrap();
+            assert_eq!(st.created.len(), 1);
+            assert_eq!(st.created[0].0, "codex");
+            assert_eq!(st.created[0].1, PathBuf::from("/remote/repo"));
+            assert_eq!(
+                st.created[0].2,
+                Some(ModelRef {
                     provider_id: "openai".into(),
                     model_id: "gpt-5.4".into(),
-                    variant: Some("low".into()),
-                }
-            )],
-            "ephemeral session must downshift reasoning effort to low before prompting"
-        );
-        assert_eq!(st.sent.len(), 1);
-        assert_eq!(st.sent[0].0, id("ephem-commit-1"));
-        assert!(st.sent[0].1.contains("feat(core): initial commit"));
-        assert!(st.sent[0].1.contains("src/lib.rs"));
-        assert!(
-            !st.sent[0].1.contains("README.md"),
-            "staged-only commit must exclude unstaged files from prompt"
-        );
-        assert_eq!(
-            st.denied_permissions,
-            vec![(id("ephem-commit-1"), "perm-1".to_string())]
-        );
-        assert_eq!(st.deleted, vec![id("ephem-commit-1")]);
-        assert_eq!(
-            st.committed,
-            vec![(
-                id("user-ses-1"),
-                "feat(core): update library output".to_string(),
-                false
-            )]
-        );
-        assert_eq!(st.synced, vec![(id("user-ses-1"), "push".to_string())]);
-        drop(st);
+                    variant: None,
+                }),
+                "ephemeral creation must strip heavy reasoning variant first"
+            );
+            assert_eq!(
+                *fake.switched_models.lock().unwrap(),
+                vec![(
+                    id("ephem-commit-1"),
+                    ModelRef {
+                        provider_id: "openai".into(),
+                        model_id: "gpt-5.4".into(),
+                        variant: Some("low".into()),
+                    }
+                )],
+                "ephemeral session must downshift reasoning effort to low before prompting"
+            );
+            assert_eq!(st.sent.len(), 1);
+            assert_eq!(st.sent[0].0, id("ephem-commit-1"));
+            assert!(st.sent[0].1.contains("feat(core): initial commit"));
+            assert!(st.sent[0].1.contains("src/lib.rs"));
+            assert!(
+                !st.sent[0].1.contains("README.md"),
+                "staged-only commit must exclude unstaged files from prompt"
+            );
+            assert_eq!(
+                st.denied_permissions,
+                vec![(id("ephem-commit-1"), "perm-1".to_string())]
+            );
+            assert_eq!(st.deleted, vec![id("ephem-commit-1")]);
+            assert_eq!(
+                st.committed,
+                vec![(
+                    id("user-ses-1"),
+                    "feat(core): update library output".to_string(),
+                    false
+                )]
+            );
+            assert_eq!(st.synced, vec![(id("user-ses-1"), "push".to_string())]);
+        }
 
         // Ephemeral session stays hidden in list_sessions even after delete!
         ctx.scope(core.clone().list_sessions("codex".into())).await;

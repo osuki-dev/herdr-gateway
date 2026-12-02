@@ -151,6 +151,14 @@ pub fn see_through_window() -> bool {
     cfg!(any(target_os = "linux", target_os = "macos"))
 }
 
+/// Whether each top-level panel registers its own native backdrop-blur material
+/// region so transparent `split_gap` strips stay unblurred. Enabled on Linux
+/// Wayland (`ext_background_effect_v1` / `org_kde_kwin_blur`); off on macOS so
+/// custom theme panel fills are not replaced by `NSVisualEffectView`.
+pub fn uses_per_panel_blur_material() -> bool {
+    cfg!(target_os = "linux") && see_through_window()
+}
+
 /// The external runtimes Desktop manages itself: Bun, for plugins. (Its
 /// terminals run in Muqun Gateway, which carries its own.)
 pub fn plugin_runtimes() -> Vec<muqun_gateway::platform::runtimes::RuntimeStatus> {

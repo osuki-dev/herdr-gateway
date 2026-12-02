@@ -13,7 +13,11 @@
 
 Notes below about the terminal daemon describe earlier previews; that daemon no longer exists.
 
-
+- **Rune `40eb4ae5` sync, background Git Commit & Push, folder autocomplete & keyword search, Shepherd orchestration UI, and Wayland/split-pane polish**:
+  - **Synced Rune UI engine to `anomalyco/rune@40eb4ae5`** (`ryuhzk/rune@1da936d5`), scoping Linux Wayland backdrop blur to individual panels (`sidebar`, `card-floor`, `tile`, `right-panel`) so see-through `split_gap` strips stay sharp and unblurred with clean rounded corners and unclipped top split-tile headers.
+  - **Background ephemeral-session Git `Commit` & `Commit & Push`**: Clicking `Commit` or `Commit & Push` in the Git panel now generates a convention-matching commit message in a hidden ephemeral session (automatically downshifted to minimal/low reasoning effort with compact source-focused diff context), destroys the temporary session immediately, and commits/pushes deterministically without touching the active conversation or composer draft.
+  - **Home folder picker path autocomplete, keyword search, and subfolder drill-down**: Typing `~`, `~/…`, or `/…` surfaces live Gateway directory completions without filtering out expanded `~` paths; typing keywords queries Gateway directory search (`?query=`); and each folder row includes a `›` drill-down button to step into subfolders alongside Git branch badges.
+  - **Icon-only composer agent chip with live busy animation, terminal grid sync, and sidebar/tool-group polish**: Replaced the timeline `Working…` row with an animated agent brand mark directly inside the compact icon-only composer agent button; synchronized terminal grid dimensions across restore, tab creation, and PTY handshakes; kept sidebar session order steady when hovering split tiles with theme-accent text highlighting; enabled universal file/image attachments across all agents; kept image/file tool calls folded inside collapsed tool groups; and added Shepherd dual-pool controls, 1-click code audit, quota-switch banners, and Markdown Shepherd summaries.
 - **Rune `dd15d6a7` sync, local Gateway Control Panel, Pick Session redesign, Question UX & Paste, Unified SVG Icon Catalog, and Button/Corner Consistency**:
   - **Synced Rune UI engine to `anomalyco/rune@dd15d6a7`** (`ryuhzk/rune@4be7043`, dropping the upstreamed `on_input_paste` patch `#1921` and picking up off-thread GPU pipeline prewarming, tray/menu improvements, and layout/focus fixes).
 

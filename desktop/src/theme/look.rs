@@ -201,11 +201,8 @@ impl Look {
     /// OS windows. Scoped to Linux so macOS keeps custom theme fills instead of
     /// replacing them with `NSVisualEffectView`.
     pub fn window_panel_material(&self, e: El) -> El {
-        #[cfg(target_os = "linux")]
-        {
-            if crate::platform::see_through_window() {
-                return e.system_material(rune::SystemMaterial::Popover);
-            }
+        if crate::platform::uses_per_panel_blur_material() {
+            return e.system_material(rune::SystemMaterial::Popover);
         }
         e
     }

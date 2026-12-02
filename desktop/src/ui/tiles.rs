@@ -3836,9 +3836,11 @@ mod tests {
         );
     }
 
-    #[cfg(target_os = "linux")]
     #[test]
     fn wayland_panel_materials_cover_only_panels_and_exclude_split_gaps_even_at_full_opacity() {
+        if !crate::platform::uses_per_panel_blur_material() {
+            return;
+        }
         use muqun_gateway::agents::AgentSessionInfo;
         use rune::{Env, Runtime};
 

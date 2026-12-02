@@ -603,9 +603,20 @@ impl PeerClient {
 
     /// `GET /api/tasks/{id}`.
     pub(crate) async fn read_task(&self, id: &str) -> Result<RemoteTask, PeerError> {
+        self.read_task_detail(id).await.map(|(task, _)| task)
+    }
+
+    /// `GET /api/tasks/{id}`, returning the task view and any live `stdout_tail`
+    /// the peer attached (e.g. a running resident command).
+    pub(crate) async fn read_task_detail(
+        &self,
+        id: &str,
+    ) -> Result<(RemoteTask, Option<String>), PeerError> {
         let path = format!("/api/tasks/{}", path_segment(id)?);
         let answer = self.json(Method::GET, &path, None).await?;
-        remote(answer["task"].clone())
+        let task = remote(answer["task"].clone())?;
+        let stdout_tail = answer["stdout_tail"].as_str().map(str::to_owned);
+        Ok((task, stdout_tail))
     }
 
     /// `POST /api/tasks/{id}/cancel`: the task as the cancel left it.

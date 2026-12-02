@@ -30,6 +30,7 @@ type CachedMetadata = (std::time::Instant, (Value, Value));
 
 pub(crate) const GATEWAY_API_VERSION: &str = "1.9.0";
 pub(crate) const GATEWAY_API_MAJOR: u64 = 1;
+pub(crate) const REMOTE_NAMED_COMMANDS_CAPABILITY: &str = "remote_named_commands_v1";
 
 /// What this gateway *build* can do, independent of which terminal it is
 /// attached to. Every entry here is announced unconditionally: the endpoint
@@ -75,6 +76,7 @@ pub(crate) const API_CAPABILITIES: &[&str] = &[
     crate::mcp::hub::CAPABILITY,
     crate::mcp::transfer::TRANSFER_CAPABILITY,
     crate::mcp::transfer::GIT_SYNC_CAPABILITY,
+    REMOTE_NAMED_COMMANDS_CAPABILITY,
     "agent_models",
     "agent_permissions",
     "agent_sessions",

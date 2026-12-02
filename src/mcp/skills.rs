@@ -62,9 +62,10 @@ Use this playbook before launching commands or sub-tasks on this computer or lin
 
 ## 4. Keep long-running processes in a Terminal
 - Anything that must keep running -- a dev server, a file watcher, a daemon, a long build -- goes through `exec.run` with a `name`, never into the background of your own shell tool (`&`, `nohup`, a backgrounded tool call). Muqun Gateway stops those when it restarts or updates; an `exec.run` Terminal keeps running.
+- This works on both this computer and linked computers (`machine: \"<peer>\"`): pass `name`, `ready`, and `machine` to start a resident command remotely and track it in `Tasks` and `tasks.read(what: \"commands\")`.
 - Rule of thumb: if you would not wait for it to exit, give it a `name` and a `ready` text.
-- Start: `exec.run(cwd: \"~/app\", command: \"npm run dev\", name: \"web\", ready: \"Local:\", timeout_s: 45)` returns as soon as the output shows `Local:` (`ready: true`), or after `timeout_s` with `ready: false`; either way the server keeps running.
-- Find it again, in this or a later session: `tasks.read(what: \"commands\")`. Read its latest output: `tasks.wait(name: \"web\", timeout_s: 1)`. Stop it: `tasks.cancel(name: \"web\")` (Ctrl-C).
+- Start: `exec.run(cwd: \"~/app\", command: \"npm run dev\", name: \"web\", ready: \"Local:\", timeout_s: 45)` (optionally with `machine: \"mini\"`) returns as soon as the output shows `Local:` (`ready: true`), or after `timeout_s` with `ready: false`; either way the server keeps running.
+- Find it again, in this or a later session: `tasks.read(what: \"commands\")` (each entry includes its `machine`). Read its latest output: `tasks.wait(name: \"web\", timeout_s: 1)`. Stop it: `tasks.cancel(name: \"web\")` (Ctrl-C).
 - Starting a name that is still running is refused with `name_in_use` and its `task_id`: read or stop that one instead of starting a second. Nothing restarts a command that exits; check it and start it again yourself.
 ",
     },
@@ -111,7 +112,7 @@ Follow these rules whenever a task spans multiple linked computers.
 
 ## 1. Check mentions and target machine
 - Call `tasks.read()` (without `task_id`) to see if your current session is working on a Muqun task and which linked computers the user named (`mentions`).
-- Pass `machine` (peer name or ID from `fleet.describe`) on `exec.run`, `tasks.delegate`, `files.present`, `files.transfer`, or `git.sync`.
+- Pass `machine` (peer name or ID from `fleet.describe`) on `exec.run` (including resident commands with `name` and `ready`, which appear in `Tasks` and `tasks.read(what: \"commands\")`), `tasks.delegate`, `files.present`, `files.transfer`, or `git.sync`.
 
 ## 2. Handle uncertain network responses safely
 - If `tasks.delegate(machine=...)` returns a `note` saying the peer did not answer in time, **do not delegate again**: wait on or read the returned `task_id` while the mirror reconciles.

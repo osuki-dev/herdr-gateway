@@ -650,7 +650,7 @@ pub(crate) fn fake_terminal(socket_path: &str) -> Option<Box<dyn TerminalBackend
 
 #[derive(Default)]
 struct FakeTerminalState {
-    screens: Vec<String>,
+    screens: Mutex<Vec<String>>,
     reads: Mutex<usize>,
     calls: Arc<Mutex<Vec<Value>>>,
     panes: Arc<Mutex<Option<Value>>>,
@@ -685,7 +685,7 @@ pub(crate) struct FakeHerdr {
 impl FakeHerdr {
     pub(crate) fn start(screens: Vec<&str>) -> Self {
         let state = Arc::new(FakeTerminalState {
-            screens: screens.into_iter().map(str::to_owned).collect(),
+            screens: Mutex::new(screens.into_iter().map(str::to_owned).collect()),
             ..Default::default()
         });
         // Under root-owned /tmp: should a session outlive its fake, herdr-core
@@ -735,6 +735,12 @@ impl FakeHerdr {
     /// Answer `list_panes` (and the shell proofs) from `panes` from now on.
     pub(crate) fn set_panes(&self, panes: Value) {
         *self.panes.lock().unwrap() = Some(panes);
+    }
+
+    /// Replace the scripted screens and reset the read cursor.
+    pub(crate) fn set_screens(&self, screens: Vec<&str>) {
+        *self.state.screens.lock().unwrap() = screens.into_iter().map(str::to_owned).collect();
+        *self.state.reads.lock().unwrap() = 0;
     }
 
     pub(crate) fn session(&self) -> SessionConfig {
@@ -896,13 +902,13 @@ impl TerminalBackend for FakeTerminalBackend {
         );
         let held = self.0.held_read.lock().unwrap().take();
         let mut reads = self.0.reads.lock().unwrap();
-        let screen = self
-            .0
-            .screens
+        let screens = self.0.screens.lock().unwrap();
+        let screen = screens
             .get(*reads)
-            .or_else(|| self.0.screens.last())
+            .or_else(|| screens.last())
             .cloned()
             .unwrap_or_default();
+        drop(screens);
         *reads += 1;
         let revision = *reads as u64;
         Box::pin(async move {

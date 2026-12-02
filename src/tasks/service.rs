@@ -367,6 +367,8 @@ pub(crate) enum TaskError {
     LineageUnresolved,
     /// A shared provider cannot isolate credentials for restricted work.
     DelegationScopeUnsupported,
+    /// The linked computer's Gateway lacks the required capability.
+    FeatureUnsupported(String),
     /// The linked computer refused the task with its own error code.
     PeerRefused {
         machine: String,
@@ -437,6 +439,7 @@ impl std::fmt::Display for TaskError {
                 f,
                 "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer"
             ),
+            Self::FeatureUnsupported(why) => write!(f, "{why}"),
             Self::PeerRefused { machine, code } => write!(f, "{machine} refused the task ({code})"),
             Self::AgentUnavailable(agent) => write!(f, "agent '{agent}' is not available"),
             Self::PaneAgentsUnsupported(agent) => write!(
@@ -1943,17 +1946,19 @@ impl TaskService {
             // so (`peer_reachable: false`); the agent decides (§10.14).
             TaskBinding::Peer { .. } if self.peer_quiet(&task) => self.present(&task).await,
             // A command on another computer: its tail and exit code come
-            // from there once it has ended.
+            // from there once it has ended, or live for a named resident command.
             TaskBinding::Peer { .. } if task.kind == TaskKind::Command => {
-                let view = self.wait_published(&task.id, deadline).await?;
+                let mut view = self.wait_published(&task.id, deadline).await?;
                 let mut stdout_tail = None;
-                let mut view = view;
-                if view.state.is_terminal() {
+                if view.state.is_terminal() || task.label.is_some() {
                     if let Some(now) = self.task(&task.id).await.ok().flatten() {
                         if let Some((code, tail)) =
                             crate::fleet::mirror::command_result(state, &now).await
                         {
                             stdout_tail = Some(tail);
+                            if let Some(updated) = self.task(&task.id).await.ok().flatten() {
+                                view = self.present(&updated).await;
+                            }
                             view.exit_code = view.exit_code.or(code);
                         }
                     }
@@ -2463,6 +2468,7 @@ impl TaskService {
     /// `machine`): a command task in that computer's ledger, mirrored here
     /// under the caller's task, waited for up to `timeout` in all. One hop
     /// only, as for a delegation.
+    #[allow(clippy::too_many_arguments)]
     pub(crate) async fn run_on(
         &self,
         state: &AppState,
@@ -2471,6 +2477,8 @@ impl TaskService {
         command: String,
         cwd: Option<String>,
         timeout: Duration,
+        name: Option<String>,
+        ready: Option<String>,
     ) -> Result<crate::fleet::mirror::RemoteRun, TaskError> {
         let Some(peer) = state.peers.resolve(machine).await else {
             let known = state.peers.names();
@@ -2481,9 +2489,17 @@ impl TaskService {
         };
         self.allow_forwarding(&by, &peer.name).await?;
         let owner = by.by.clone();
+        let wait_for_ready = ready.is_some();
         let started = Instant::now();
         let mut run =
-            crate::fleet::mirror::run_command(state, by, peer, command, cwd, timeout).await?;
+            crate::fleet::mirror::run_command(state, by, peer, command, cwd, timeout, name, ready)
+                .await?;
+        if wait_for_ready {
+            if run.task.state.is_terminal() && run.exit_code.is_none() {
+                run.exit_code = run.task.exit_code;
+            }
+            return Ok(run);
+        }
         let left = timeout.saturating_sub(started.elapsed());
         if !run.task.state.is_terminal() && left >= MIN_WAIT {
             let id = TaskId(run.task.task_id.clone());

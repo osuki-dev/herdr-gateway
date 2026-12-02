@@ -184,12 +184,14 @@ pub(crate) struct RemoteRun {
     pub task: TaskView,
     pub exit_code: Option<i32>,
     pub stdout_tail: Option<String>,
+    pub ready: bool,
 }
 
 /// Run `command` on `peer` as a command task of its own ledger -- a
 /// visible pane there, no agent session -- and keep a command mirror of it
 /// here, under the caller's task, moved as a delegation's mirror is. A peer
 /// that cannot take it leaves a failed mirror and says why.
+#[allow(clippy::too_many_arguments)]
 pub(crate) async fn run_command(
     state: &AppState,
     by: Requested,
@@ -197,6 +199,8 @@ pub(crate) async fn run_command(
     command: String,
     cwd: Option<String>,
     timeout: Duration,
+    command_name: Option<String>,
+    ready: Option<String>,
 ) -> Result<RemoteRun, TaskError> {
     let name = peer.name.clone();
     let Some(peer) = state.peers.checked(state, peer).await else {
@@ -204,6 +208,26 @@ pub(crate) async fn run_command(
     };
     if !state.peers.reachable(&peer, now_ms()) {
         return Err(TaskError::MachineUnreachable(name));
+    }
+    if command_name.is_some() || ready.is_some() {
+        let client = PeerClient::for_peer(&peer)
+            .map_err(|_| TaskError::MachineUnreachable(peer.name.clone()))?;
+        let caps = match client.capabilities().await {
+            Ok(caps) => caps,
+            Err(error) => return Err(refusal(state, &peer, error).await),
+        };
+        if !caps
+            .names
+            .iter()
+            .any(|cap| cap == crate::platform::metadata::REMOTE_NAMED_COMMANDS_CAPABILITY)
+        {
+            return Err(TaskError::FeatureUnsupported(format!(
+                "{}'s Muqun Gateway does not support remote name/ready commands (missing capability {}); upgrade the Muqun Gateway on {} and try again.",
+                peer.name,
+                crate::platform::metadata::REMOTE_NAMED_COMMANDS_CAPABILITY,
+                peer.name
+            )));
+        }
     }
     let now = now_ms();
     let client_ref = uuid::Uuid::new_v4().simple().to_string();
@@ -224,7 +248,7 @@ pub(crate) async fn run_command(
             seq: 0,
             parent: by.parent,
             origin: by.origin,
-            label: None,
+            label: command_name.clone(),
             requester_name: by.name,
             session_title: None,
             mentions: Vec::new(),
@@ -234,14 +258,25 @@ pub(crate) async fn run_command(
             reopen_count: 0,
         })
         .await?;
+    let max_peer_wait = if ready.is_some() {
+        crate::mcp::tools::MAX_WAIT_S
+    } else {
+        PEER_COMMAND_WAIT_S
+    };
     let mut body = json!({
         "kind": "command",
         "command": command,
         "client_ref": client_ref,
-        "timeout_s": timeout.as_secs().clamp(1, PEER_COMMAND_WAIT_S),
+        "timeout_s": timeout.as_secs().clamp(1, max_peer_wait),
     });
     if let Some(cwd) = &cwd {
         body["cwd"] = json!(cwd);
+    }
+    if let Some(command_name) = &command_name {
+        body["name"] = json!(command_name);
+    }
+    if let Some(ready) = &ready {
+        body["ready"] = json!(ready);
     }
     let created = match PeerClient::for_peer(&peer) {
         Ok(client) => client.create_command(&body).await,
@@ -294,12 +329,15 @@ pub(crate) async fn run_command(
             .and_then(|code| code.as_i64())
             .and_then(|code| i32::try_from(code).ok()),
         stdout_tail: field("stdout_tail").and_then(|tail| tail.as_str().map(str::to_owned)),
+        ready: field("ready")
+            .and_then(|ready| ready.as_bool())
+            .unwrap_or(false),
     })
 }
 
-/// A finished command mirror's output tail and exit code, as the command
-/// task over there recorded them (`exit <code>` then the tail). `None` when
-/// that computer cannot be read.
+/// A command mirror's live or finished output tail and exit code, as the
+/// command task over there reports them. `None` when that computer cannot be
+/// read.
 pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Option<i32>, String)> {
     let TaskBinding::Peer {
         peer_id,
@@ -310,15 +348,23 @@ pub(crate) async fn command_result(state: &AppState, task: &Task) -> Option<(Opt
         return None;
     };
     let peer = state.peers.get(peer_id).await?;
-    let there = PeerClient::for_peer(&peer)
+    let (there, live_tail) = PeerClient::for_peer(&peer)
         .ok()?
-        .read_task(remote_task_id)
+        .read_task_detail(remote_task_id)
         .await
         .ok()?;
-    let summary = there.summary.unwrap_or_default();
-    let tail = match summary.split_once('\n') {
-        Some((first, rest)) if first.starts_with("exit ") => rest.to_owned(),
-        _ => String::new(),
+    if there.state.is_terminal() {
+        apply(state, task, &there).await;
+    }
+    let tail = match live_tail {
+        Some(tail) => tail,
+        None => {
+            let summary = there.summary.unwrap_or_default();
+            match summary.split_once('\n') {
+                Some((first, rest)) if first.starts_with("exit ") => rest.to_owned(),
+                _ => String::new(),
+            }
+        }
     };
     Some((there.exit_code, tail))
 }

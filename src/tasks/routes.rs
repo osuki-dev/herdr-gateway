@@ -80,6 +80,9 @@ fn failed(error: TaskError) -> (StatusCode, Json<Value>) {
         TaskError::InvalidRequest(why) => {
             api_error(StatusCode::BAD_REQUEST, "invalid_request", &why)
         }
+        TaskError::FeatureUnsupported(why) => {
+            api_error(StatusCode::NOT_IMPLEMENTED, "feature_unsupported", &why)
+        }
         error => {
             tracing::warn!(%error, "task request failed");
             api_error(
@@ -186,6 +189,12 @@ struct CreateBody {
     /// handle (1..=45, default 30).
     #[serde(default)]
     timeout_s: Option<u64>,
+    /// Optional command name for resident commands (`exec.run` `name`).
+    #[serde(default)]
+    name: Option<String>,
+    /// Optional readiness marker (`exec.run` `ready`).
+    #[serde(default)]
+    ready: Option<String>,
     /// `"session"`: open the task on the named agent's native session
     /// adapter, bound to an agent session; `"pane"`: start the agent in a
     /// terminal pane. Absent: as the agent kind decides, exactly as before.
@@ -550,6 +559,26 @@ async fn create_command(
         ));
     }
     if body
+        .name
+        .as_deref()
+        .is_some_and(|name| !crate::mcp::tools::valid_command_name(name))
+    {
+        return Err(refused(
+            "invalid_request",
+            "name must be 1-64 letters, digits, '.', '_' or '-'",
+        ));
+    }
+    if body
+        .ready
+        .as_deref()
+        .is_some_and(|ready| ready.is_empty() || ready.len() > crate::mcp::tools::MAX_READY_BYTES)
+    {
+        return Err(refused(
+            "invalid_request",
+            "ready must be non-empty text of at most 256 bytes",
+        ));
+    }
+    if body
         .client_ref
         .as_deref()
         .is_some_and(|reference| !crate::valid_install_id(reference))
@@ -568,17 +597,37 @@ async fn create_command(
             ));
         }
     }
+    let principal = caller_principal(&caller);
+    if let Some(ref name) = body.name {
+        let found = state
+            .tasks
+            .named_commands(&principal, Some(name))
+            .await
+            .map_err(|error| failed(error.into()))?;
+        if let Some(running) = found.first().filter(|task| !task.state.is_terminal()) {
+            return Err((
+                StatusCode::CONFLICT,
+                Json(json!({
+                    "error": {
+                        "code": "name_in_use",
+                        "message": format!("A command named {name} is still running."),
+                        "task_id": running.id.0,
+                    }
+                })),
+            ));
+        }
+    }
     let request = crate::tasks::run_command::RunRequest {
         cwd: cwd.into(),
         command,
         timeout: crate::mcp::tools::wait_slice(body.timeout_s),
         client_ref: body.client_ref,
-        name: None,
-        ready: None,
+        name: body.name.clone(),
+        ready: body.ready.clone(),
     };
     let by = Requested {
         forwarding: crate::tasks::domain::ForwardingContext::Unknown,
-        by: caller_principal(&caller),
+        by: principal,
         origin: if peer {
             TaskOrigin::Peer
         } else {
@@ -597,6 +646,7 @@ async fn create_command(
     answer["exit_code"] = json!(handle.exit_code);
     answer["stdout_tail"] = json!(handle.stdout_tail);
     answer["duration_ms"] = json!(handle.duration_ms);
+    answer["ready"] = json!(handle.ready);
     if let TaskBinding::Pane { pane_id, .. } = &handle.task.binding {
         answer["pane_id"] = json!(pane_id);
     }
@@ -665,11 +715,22 @@ async fn read(
     Path(id): Path<String>,
 ) -> ApiResult<Json<Value>> {
     let by = caller_principal(&require_device_or_peer(&state, &headers)?);
-    let (task, events) = state
-        .tasks
-        .history(&by, &TaskId(id))
-        .await
-        .map_err(failed)?;
+    let task_id = TaskId(id);
+    let (task, events) = state.tasks.history(&by, &task_id).await.map_err(failed)?;
+    if let Ok(Some(raw)) = state.tasks.task(&task_id).await {
+        if raw.kind == crate::tasks::domain::TaskKind::Command
+            && matches!(raw.binding, TaskBinding::Pane { .. })
+            && !raw.state.is_terminal()
+        {
+            if let Ok(handle) = state.tasks.poll_once(&state, &raw).await {
+                return Ok(Json(json!({
+                    "task": state.tasks.present(&handle.task).await,
+                    "events": events,
+                    "stdout_tail": handle.stdout_tail,
+                })));
+            }
+        }
+    }
     Ok(Json(json!({ "task": task, "events": events })))
 }
 

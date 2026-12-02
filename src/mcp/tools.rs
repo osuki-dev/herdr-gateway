@@ -195,6 +195,7 @@ fn task_error(error: TaskError) -> CallToolResult {
             "delegation_scope_unsupported",
             "This agent gives all its sessions one shared tool credential, so it cannot take work from another computer. Nothing was started.",
         ),
+        TaskError::FeatureUnsupported(why) => fail("feature_unsupported", &why),
         // A linked computer said the agent there cannot take this
         // computer's work (or it runs a gateway that cannot at all).
         TaskError::PeerRefused { machine, code } if code == "delegation_scope_unsupported" => fail(
@@ -444,19 +445,19 @@ pub(crate) struct ExecRunArgs {
     /// The computer to run on: "self" (default), or the name of a linked computer from fleet.describe (e.g. "mini"). The command runs in a Terminal there; no agent is started.
     #[serde(default)]
     pub machine: Option<String>,
-    /// This computer only. A name for a long-running command (a dev server, a watcher): 1-64 of letters, digits, "." "_" "-". tasks.wait, tasks.cancel and tasks.read(what: "commands") find it by this name, in this or a later session. A second exec.run with a name that is still running is refused (name_in_use) with its task_id.
+    /// A name for a long-running command (a dev server, a watcher) on this computer or a linked machine: 1-64 of letters, digits, "." "_" "-". tasks.wait, tasks.cancel and tasks.read(what: "commands") find it by this name, in this or a later session. A second exec.run with a name that is still running is refused (name_in_use) with its task_id.
     #[serde(default)]
     pub name: Option<String>,
-    /// This computer only. Return as soon as the output contains this text (e.g. "Listening on", "ready in"); the command keeps running. The answer says ready: true, or false if timeout_s passed first.
+    /// Return as soon as the output contains this text (e.g. "Listening on", "ready in"); the command keeps running on this computer or the linked machine. The answer says ready: true, or false if timeout_s passed first.
     #[serde(default)]
     pub ready: Option<String>,
 }
 
 /// The longest `ready` text.
-const MAX_READY_BYTES: usize = 256;
+pub(crate) const MAX_READY_BYTES: usize = 256;
 
 /// Whether `name` is a command name `exec.run` takes.
-fn valid_command_name(name: &str) -> bool {
+pub(crate) fn valid_command_name(name: &str) -> bool {
     (1..=64).contains(&name.len())
         && name
             .bytes()
@@ -1145,26 +1146,23 @@ impl MuqunMcp {
         Parameters(args): Parameters<ExecRunArgs>,
     ) -> Result<CallToolResult, ErrorData> {
         let (command, cwd) = (args.command.clone(), args.cwd.clone());
-        let config = &self.state.config;
-        let peers = self.state.peers.selectors();
-        if !is_self(
-            args.machine.as_deref(),
-            &config.server_id,
-            &config.label,
-            &peers,
-        ) {
-            if args.name.is_some() || args.ready.is_some() {
-                return Ok(invalid(
-                    "name and ready apply to commands on this computer only",
-                ));
-            }
-            return self.exec_run_on(args).await;
+        if args
+            .name
+            .as_deref()
+            .is_some_and(|name| !valid_command_name(name))
+        {
+            return Ok(invalid(
+                "name must be 1-64 letters, digits, '.', '_' or '-'",
+            ));
         }
-        let request = match args.request() {
-            Ok(request) => request,
-            Err(refused) => return Ok(refused),
-        };
-        if let Some(name) = request.name.as_deref() {
+        if args
+            .ready
+            .as_deref()
+            .is_some_and(|ready| ready.is_empty() || ready.len() > MAX_READY_BYTES)
+        {
+            return Ok(invalid("ready must be non-empty text of at most 256 bytes"));
+        }
+        if let Some(name) = args.name.as_deref() {
             match self
                 .state
                 .tasks
@@ -1188,6 +1186,20 @@ impl MuqunMcp {
                 Err(error) => return Ok(task_error(TaskError::from(error))),
             }
         }
+        let config = &self.state.config;
+        let peers = self.state.peers.selectors();
+        if !is_self(
+            args.machine.as_deref(),
+            &config.server_id,
+            &config.label,
+            &peers,
+        ) {
+            return self.exec_run_on(args).await;
+        }
+        let request = match args.request() {
+            Ok(request) => request,
+            Err(refused) => return Ok(refused),
+        };
         let call = lineage::Call {
             tool: "exec.run",
             args: vec![("command", &command), ("cwd", &cwd)],
@@ -1212,6 +1224,8 @@ impl MuqunMcp {
         if args.cwd.is_empty() || args.cwd.len() > 4096 {
             return Ok(invalid("cwd must be a directory path"));
         }
+        let requested_name = args.name.clone();
+        let requested_ready = args.ready.is_some();
         let machine = args.machine.clone().unwrap_or_default();
         let call = lineage::Call {
             tool: "exec.run",
@@ -1236,6 +1250,8 @@ impl MuqunMcp {
                 args.command,
                 Some(args.cwd),
                 wait_slice(args.timeout_s),
+                args.name,
+                args.ready,
             )
             .await;
         let run = match run {
@@ -1265,6 +1281,12 @@ impl MuqunMcp {
             "task_id": run.task.task_id, "state":run.task.state,
             "exit_code":run.exit_code, "stdout_tail":stdout_tail, "machine":machine,
         });
+        if let Some(name) = run.task.label.as_ref().or(requested_name.as_ref()) {
+            result["name"] = json!(name);
+            result["ready"] = json!(run.ready);
+        } else if requested_ready {
+            result["ready"] = json!(run.ready);
+        }
         if let Some(ref reduced) = reduced {
             if !reduced.key_errors.is_empty() {
                 result["key_errors"] = json!(reduced.key_errors);
@@ -1709,10 +1731,15 @@ impl MuqunMcp {
                     let commands: Vec<Value> = found
                         .iter()
                         .map(|task| {
+                            let machine = match &task.binding {
+                                TaskBinding::Peer { peer_name, .. } => peer_name.as_str(),
+                                _ => self.state.config.label.as_str(),
+                            };
                             json!({
                                 "name": task.label,
                                 "task_id": task.id.0,
                                 "state": task.state,
+                                "machine": machine,
                                 "command": task.goal,
                                 "cwd": task.cwd,
                                 "exit_code": task.exit_code,
@@ -3610,5 +3637,282 @@ for line in sys.stdin:
         assert_ne!(second["task_id"].as_str().unwrap(), first_id);
         assert_eq!(second["binding"]["kind"], "agent_session");
         assert_eq!(second["binding"]["asid"], ASID);
+    }
+
+    #[tokio::test]
+    async fn remote_named_server_e2ee_lifecycle_and_capability_gate() {
+        use crate::fleet::peers::Peer;
+        use crate::tasks::domain::{TaskKind, TaskState};
+        use crate::test_support::{
+            named, peer_router, required_test_state, sealed, serve, test_peer_device, FakeHerdr,
+        };
+
+        // 1. Set up linked peer "mini" with transport_encryption: required (E2EE v2) and a FakeHerdr terminal.
+        let mini_herdr = FakeHerdr::start(vec!["booting...\n", "booting...\nREADY-ON-MINI\n"]);
+        let peer_device = sealed(test_peer_device("dev-osk", "peer-tok-e2ee"));
+        let transport_key = peer_device.transport_key.clone();
+        let mut mini_state = named(
+            required_test_state("mini-admin", vec![peer_device]),
+            "srv-mini",
+            "mini",
+        );
+        mini_state.config.sessions = vec![mini_herdr.session()];
+        let mini_url = serve(peer_router(mini_state.clone())).await;
+
+        let osk_state = named(test_state("osk-admin", Vec::new()), "srv-osk", "osk");
+        let mini_peer = Peer {
+            peer_id: "peer-mini".into(),
+            server_id: "srv-mini".into(),
+            name: "mini".into(),
+            url: mini_url,
+            token: "peer-tok-e2ee".into(),
+            device_id: "dev-osk".into(),
+            transport_key,
+            transport_min_version: crate::transport::VERSION_V2,
+            added_ms: 0,
+            last_seen_ms: Some(crate::tasks::domain::now_ms()),
+            capabilities: vec![],
+            manifest: None,
+            unauthorized: false,
+        };
+        osk_state.peers.store_for_test(mini_peer).await;
+
+        let token = |id: &str| AssistantSession {
+            token_id: id.into(),
+            binding: TokenBinding::Runtime {
+                agent_id: "claude".into(),
+            },
+            label: "claude (native sessions)".into(),
+            expires_ms: None,
+        };
+        let mcp = MuqunMcp::new(osk_state.clone(), token("first"));
+
+        // Start a resident command on linked peer "mini" with name + ready.
+        let (error, _, started) = answer(
+            mcp.exec_run(Parameters(ExecRunArgs {
+                cwd: "~".into(),
+                command: "npm run dev".into(),
+                timeout_s: Some(10),
+                machine: Some("mini".into()),
+                name: Some("remote-web".into()),
+                ready: Some("READY-ON-MINI".into()),
+            }))
+            .await,
+        );
+        assert!(!error, "{started}");
+        assert_eq!(started["ready"], true, "{started}");
+        assert_eq!(started["state"], "working", "{started}");
+        assert_eq!(started["machine"], "mini", "{started}");
+        assert_eq!(started["name"], "remote-web", "{started}");
+        let task_id = started["task_id"].as_str().unwrap().to_owned();
+
+        // Both osk's and mini's task lists show the active Command task with label/title "remote-web".
+        let osk_tasks = osk_state.tasks.list_for(None, None, 20).await.unwrap();
+        let osk_entry = osk_tasks
+            .iter()
+            .find(|t| t.task_id == task_id)
+            .expect("osk mirror task listed");
+        assert_eq!(osk_entry.kind, TaskKind::Command);
+        assert_eq!(osk_entry.state, TaskState::Working);
+        assert_eq!(osk_entry.label.as_deref(), Some("remote-web"));
+        assert_eq!(osk_entry.title, "remote-web");
+
+        let mini_tasks = mini_state.tasks.list_for(None, None, 20).await.unwrap();
+        let mini_entry = mini_tasks
+            .iter()
+            .find(|t| t.label.as_deref() == Some("remote-web"))
+            .expect("mini command task listed");
+        assert_eq!(mini_entry.kind, TaskKind::Command);
+        assert_eq!(mini_entry.state, TaskState::Working);
+        assert_eq!(mini_entry.title, "remote-web");
+        let mini_task_id = mini_entry.task_id.clone();
+
+        // 2. Starting a second exec.run with the same name while running is refused with name_in_use + task_id.
+        let later = MuqunMcp::new(osk_state.clone(), token("second"));
+        let (error, _, duplicate) = answer(
+            later
+                .exec_run(Parameters(ExecRunArgs {
+                    cwd: "~".into(),
+                    command: "npm run dev".into(),
+                    timeout_s: Some(10),
+                    machine: Some("mini".into()),
+                    name: Some("remote-web".into()),
+                    ready: Some("READY-ON-MINI".into()),
+                }))
+                .await,
+        );
+        assert!(error, "{duplicate}");
+        assert_eq!(duplicate["error"], "name_in_use", "{duplicate}");
+        assert_eq!(duplicate["task_id"], task_id, "{duplicate}");
+
+        // 3. tasks.read(what: "commands") lists "remote-web" with machine: "mini" and state: "working".
+        let (error, _, listed) = answer(
+            later
+                .tasks_read(Parameters(ReadArgs {
+                    task_id: None,
+                    what: What::Commands,
+                    cursor: None,
+                }))
+                .await,
+        );
+        assert!(!error, "{listed}");
+        let cmd = listed["commands"]
+            .as_array()
+            .unwrap()
+            .iter()
+            .find(|c| c["name"] == "remote-web")
+            .expect("remote-web in tasks.read(what: commands)");
+        assert_eq!(cmd["task_id"], task_id, "{cmd}");
+        assert_eq!(cmd["machine"], "mini", "{cmd}");
+        assert_eq!(cmd["state"], "working", "{cmd}");
+
+        // 4. Emit new output into mini's FakeHerdr pane and read it live via tasks.wait(name, timeout_s: 1).
+        mini_herdr.set_screens(vec![
+            "booting...\nREADY-ON-MINI\nlive-output-from-mini-9876\n",
+        ]);
+        let (error, _, peek) = answer(
+            later
+                .tasks_wait(Parameters(WaitArgs {
+                    name: Some("remote-web".into()),
+                    task_id: None,
+                    task_ids: None,
+                    wait_for: None,
+                    timeout_s: Some(1),
+                }))
+                .await,
+        );
+        assert!(!error, "{peek}");
+        assert_eq!(peek["state"], "working", "{peek}");
+        assert!(
+            peek["stdout_tail"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("live-output-from-mini-9876"),
+            "{peek}"
+        );
+
+        // 5. tasks.cancel(name: "remote-web") sends ctrl+c to mini's pane and cancels both tasks.
+        let (error, _, cancelled) = answer(
+            later
+                .tasks_cancel(Parameters(CancelArgs {
+                    task_id: String::new(),
+                    name: Some("remote-web".into()),
+                }))
+                .await,
+        );
+        assert!(!error, "{cancelled}");
+        assert_eq!(cancelled["state"], "cancelled", "{cancelled}");
+        let ctrl_c_sent = mini_herdr.enters().iter().any(|call| {
+            call["params"]["keys"]
+                .as_array()
+                .is_some_and(|keys| keys.iter().any(|k| k == "ctrl+c"))
+        });
+        assert!(
+            ctrl_c_sent,
+            "expected ctrl+c on mini pane: {:?}",
+            mini_herdr.enters()
+        );
+
+        let osk_after = osk_state
+            .tasks
+            .task(&TaskId(task_id.clone()))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(osk_after.state, TaskState::Cancelled);
+        let mini_after = mini_state
+            .tasks
+            .task(&TaskId(mini_task_id))
+            .await
+            .unwrap()
+            .unwrap();
+        assert_eq!(mini_after.state, TaskState::Cancelled);
+
+        // Starting "remote-web" again on mini is now allowed.
+        let (error, _, restarted) = answer(
+            later
+                .exec_run(Parameters(ExecRunArgs {
+                    cwd: "~".into(),
+                    command: "npm run dev".into(),
+                    timeout_s: Some(10),
+                    machine: Some("mini".into()),
+                    name: Some("remote-web".into()),
+                    ready: Some("READY-ON-MINI".into()),
+                }))
+                .await,
+        );
+        assert!(!error, "{restarted}");
+        assert_eq!(restarted["ready"], true, "{restarted}");
+        assert_eq!(restarted["state"], "working", "{restarted}");
+        assert_ne!(restarted["task_id"].as_str().unwrap(), task_id);
+
+        // 6. Older peer lacking remote_named_commands_v1 returns feature_unsupported without creating a mirror task.
+        let legacy_router = axum::Router::new()
+            .route(
+                "/api/capabilities",
+                axum::routing::get(|| async {
+                    axum::Json(json!({
+                        "capabilities": ["agent_mcp"],
+                        "transport_versions": [1, 2],
+                    }))
+                }),
+            )
+            .route(
+                "/api/tasks",
+                axum::routing::get(|| async { axum::Json(json!({ "tasks": [] })) }),
+            );
+        let legacy_peer = Peer {
+            peer_id: "peer-legacy".into(),
+            server_id: "srv-legacy".into(),
+            name: "legacy".into(),
+            url: serve(legacy_router).await,
+            token: "legacy-tok".into(),
+            device_id: "dev-osk".into(),
+            transport_key: None,
+            transport_min_version: 1,
+            added_ms: 0,
+            last_seen_ms: Some(crate::tasks::domain::now_ms()),
+            capabilities: vec![],
+            manifest: None,
+            unauthorized: false,
+        };
+        osk_state.peers.store_for_test(legacy_peer).await;
+        let tasks_before = osk_state
+            .tasks
+            .list_for(None, None, 50)
+            .await
+            .unwrap()
+            .len();
+        let (error, _, unsupported) = answer(
+            later
+                .exec_run(Parameters(ExecRunArgs {
+                    cwd: "~".into(),
+                    command: "npm run dev".into(),
+                    timeout_s: Some(10),
+                    machine: Some("legacy".into()),
+                    name: Some("legacy-web".into()),
+                    ready: Some("READY".into()),
+                }))
+                .await,
+        );
+        assert!(error, "{unsupported}");
+        assert_eq!(unsupported["error"], "feature_unsupported", "{unsupported}");
+        assert!(
+            unsupported["message"]
+                .as_str()
+                .unwrap_or_default()
+                .contains("upgrade"),
+            "{unsupported}"
+        );
+        let tasks_after = osk_state
+            .tasks
+            .list_for(None, None, 50)
+            .await
+            .unwrap()
+            .len();
+        assert_eq!(
+            tasks_before, tasks_after,
+            "feature_unsupported must fail before recording a mirror task"
+        );
     }
 }

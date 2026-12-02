@@ -749,6 +749,7 @@ fn session_children_block(
     let is_active_computer = computer == s.current_computer();
     let language = s.cfg.general.language;
     let look = s.look();
+    let [accent, _, _] = look.highlight_colors(k);
     let now = now_ms();
     let mut list = rune::col()
         .key(format!("session-children-list-{computer}-{root_asid}"))
@@ -761,18 +762,15 @@ fn session_children_block(
         let cid = child.asid.0.clone();
         let activity = s.activity_on(computer, child);
         let selected = is_active_computer && s.selected.as_deref() == Some(cid.as_str());
-        let in_tile = is_active_computer && s.in_split() && s.tile_of(&cid).is_some();
         let role = child_role_label(s, child, language);
-        let right_meta = if in_tile {
-            super::copy::tr(language, "split")
-        } else if matches!(activity, Activity::Working | Activity::NeedsYou) {
+        let right_meta = if matches!(activity, Activity::Working | Activity::NeedsYou) {
             role
         } else {
             format!("{role} · {}", ago(child.updated_ms, now, language))
         };
         let comp = computer.to_string();
         let cid_click = cid.clone();
-        let mut item = rune::row()
+        let item = rune::row()
             .key(if is_active_computer {
                 format!("session-child-{cid}")
             } else {
@@ -796,11 +794,7 @@ fn session_children_block(
             .child(
                 rune::text(title_of(child))
                     .font(k.ty.small)
-                    .color(if selected {
-                        k.c.text_base
-                    } else {
-                        k.c.text_muted
-                    })
+                    .color(if selected { accent } else { k.c.text_muted })
                     .truncate()
                     .grow(1.0)
                     .min_w(0.0),
@@ -815,13 +809,7 @@ fn session_children_block(
                     })
                     .truncate(),
             );
-        if selected {
-            item = item
-                .fill(k.c.layer_01.alpha(0.75))
-                .border(1.0, k.c.border_weak);
-        } else {
-            item = k.interactive(item);
-        }
+        let item = k.interactive(item);
         list = list.child(item.on_press_tx(move |s: &mut UiState, tx: &mut Tx| {
             let mods = tx.mods();
             if mods.ctrl || mods.cmd || mods.alt || mods.shift {
@@ -873,7 +861,6 @@ fn session_row(
         activity = super::Activity::Working;
     }
     let pinned = s.cfg.general.pinned.iter().any(|p| p == asid);
-    let in_tile = is_active_computer && s.in_split() && s.tile_of(asid).is_some();
     let when = ago(info.updated_ms, now_ms(), s.cfg.general.language);
     let flat = !s.sidebar_all_sessions && s.search.text.trim().is_empty();
     let directory = info
@@ -894,6 +881,12 @@ fn session_row(
         subtitle_parts.push(dir);
     }
     let subtitle = subtitle_parts.join(" · ");
+    let row_is_selected = is_active_computer
+        && if expanded && s.search.text.trim().is_empty() {
+            s.mode == super::Mode::Session && s.selected.as_deref() == Some(asid)
+        } else {
+            super::search::row_selected(s, asid)
+        };
     let mut row = SidebarRow::new(format!(
         "{}{}",
         if pinned { "★ " } else { "" },
@@ -905,13 +898,11 @@ fn session_row(
     .subtitle(subtitle)
     .subtitle_color(k.c.text_muted.alpha(0.72))
     .detail(when)
-    .selected(is_active_computer && super::search::row_selected(s, asid));
-    if in_tile {
-        row = row.detail(super::copy::tr(s.cfg.general.language, "split"));
-    }
+    .selected(row_is_selected);
     let id = asid.to_string();
     let comp = computer.to_string();
-    if is_active_computer && s.rename_asid.as_deref() == Some(asid) {
+    let renaming = is_active_computer && s.rename_asid.as_deref() == Some(asid);
+    if renaming {
         row = row.renaming(
             &s.rename_edit,
             |s: &mut UiState| &mut s.rename_edit,
@@ -976,6 +967,12 @@ fn session_row(
     } else {
         row = row.trailing(session_menu(s, k, layer, computer, asid));
     }
+    let [accent, _, _] = look.highlight_colors(k);
+    let mut row_k = k.clone();
+    if row_is_selected && !renaming {
+        row_k.c.text_base = accent;
+        row_k.c.pressed = rune::Color::TRANSPARENT;
+    }
     let (menu_key, rename_id, rename_comp) =
         (format!("{computer}:{asid}"), id.clone(), comp.clone());
     // Ctrl-, Cmd-, Alt-, or Shift-click opens the session beside the current one.
@@ -989,7 +986,7 @@ fn session_row(
         tx.focus("draft", false);
     })
     .on_double_click(move |s: &mut UiState, _: &mut Tx| start_rename(s, &rename_comp, &rename_id))
-    .build(k)
+    .build(&row_k)
     .key(if is_active_computer {
         format!("session-{asid}")
     } else {
@@ -2082,5 +2079,157 @@ mod tests {
         assert!(!s.is_session_group_expanded("local", "root-lead", true));
         s.toggle_session_group("local", "root-lead", false);
         assert!(s.is_session_group_expanded("local", "root-lead", false));
+    }
+
+    #[test]
+    fn selected_sidebar_sessions_use_accent_text_without_background_or_split_label() {
+        use crate::ui::orchestration::{MaoRun, MaoSubtaskView};
+        use rune::{Env, Runtime};
+
+        let (tx, _rx) = crate::model::commands::channel();
+        let mut s = UiState::new(tx);
+        s.cfg.current_computer = "local".into();
+        s.splash = None;
+        let now = now_ms();
+
+        let mut parent = session("root-lead", now);
+        parent.title = "Parent Lead".into();
+        let mut child = session("worker-1", now - 1);
+        child.agent_id = "opencode".into();
+        child.title = "Child Worker".into();
+        child.status = muqun_gateway::agents::AgentSessionStatus::Busy;
+
+        s.sessions = vec![parent, child];
+        s.orchestration.runs.push(MaoRun {
+            id: "run-1".into(),
+            coder_asid: "root-lead".into(),
+            subtasks: vec![MaoSubtaskView {
+                task_id: "t-worker-1".into(),
+                asid: Some("worker-1".into()),
+                ..MaoSubtaskView::default()
+            }],
+            ..MaoRun::default()
+        });
+        s.open_session("root-lead");
+        s.open_in_tile("worker-1");
+        s.focus_tile(0);
+        s.mode = Mode::Session;
+
+        let mut rt = Runtime::new(s, crate::ui::view, (1400.0, 900.0), Env::new(true, 1.0));
+        for _ in 0..10 {
+            rt.frame(1.0 / 60.0);
+        }
+
+        let mut kit = crate::theme::apply::palette(crate::ui::ColorScheme::Dark)
+            .map_or_else(|| Kit::neutral(true), |p| p.kit());
+        crate::theme::look::tune_kit(&mut kit, &rt.state.cfg.appearance);
+        let [accent, _, _] = rt.state.look().highlight_colors(&kit);
+        let muted = kit.c.text_muted;
+        let approx_color = |a: rune::Color, b: rune::Color| {
+            (a.r - b.r).abs() < 1e-3
+                && (a.g - b.g).abs() < 1e-3
+                && (a.b - b.b).abs() < 1e-3
+                && (a.a - b.a).abs() < 1e-3
+        };
+
+        let inspect_sidebar = |rt: &Runtime<UiState>| {
+            let nodes = rt.elements();
+            // No sidebar node should carry a "split" label.
+            let sidebar_idx = nodes
+                .iter()
+                .position(|n| n.key.as_deref() == Some("sidebar-frame"))
+                .expect("sidebar rendered");
+            let is_descendant = |mut idx: usize, ancestor: usize| {
+                while let Some(p) = nodes[idx].parent {
+                    if p == ancestor {
+                        return true;
+                    }
+                    idx = p;
+                }
+                false
+            };
+            assert!(
+                !nodes.iter().enumerate().any(|(i, n)| {
+                    is_descendant(i, sidebar_idx) && n.text.as_deref() == Some("split")
+                }),
+                "sidebar rows must never render a 'split' detail label"
+            );
+
+            let parent_idx = nodes
+                .iter()
+                .position(|n| n.key.as_deref() == Some("session-root-lead"))
+                .expect("parent row rendered");
+            let child_idx = nodes
+                .iter()
+                .position(|n| n.key.as_deref() == Some("session-child-worker-1"))
+                .expect("expanded child row rendered");
+
+            let parent_label_color = nodes
+                .iter()
+                .enumerate()
+                .find(|(i, n)| {
+                    is_descendant(*i, parent_idx) && n.text.as_deref() == Some("Parent Lead")
+                })
+                .and_then(|(_, n)| n.text_color)
+                .expect("parent title text");
+            let child_label_color = nodes
+                .iter()
+                .enumerate()
+                .find(|(i, n)| {
+                    is_descendant(*i, child_idx) && n.text.as_deref() == Some("Child Worker")
+                })
+                .and_then(|(_, n)| n.text_color)
+                .expect("child title text");
+
+            (
+                nodes[parent_idx].fill,
+                parent_label_color,
+                nodes[child_idx].fill,
+                child_label_color,
+            )
+        };
+
+        // Parent tile focused: parent title uses accent with transparent fill; child is muted with transparent fill.
+        let (p_fill, p_color, c_fill, c_color) = inspect_sidebar(&rt);
+        assert!(
+            p_fill.a < 1e-3,
+            "parent row fill must be transparent: {p_fill:?}"
+        );
+        assert!(
+            c_fill.a < 1e-3,
+            "child row fill must be transparent: {c_fill:?}"
+        );
+        assert!(
+            approx_color(p_color, accent),
+            "focused parent title must use accent: got {p_color:?}, expected {accent:?}"
+        );
+        assert!(
+            approx_color(c_color, muted),
+            "unfocused child title must use muted: got {c_color:?}, expected {muted:?}"
+        );
+
+        // Child tile focused (while expanded): only child title uses accent; parent returns to muted; neither has fill.
+        rt.state.focus_tile(1);
+        rt.invalidate();
+        for _ in 0..60 {
+            rt.frame(1.0 / 60.0);
+        }
+        let (p_fill, p_color, c_fill, c_color) = inspect_sidebar(&rt);
+        assert!(
+            p_fill.a < 1e-3,
+            "parent row fill must stay transparent: {p_fill:?}"
+        );
+        assert!(
+            c_fill.a < 1e-3,
+            "child row fill must stay transparent: {c_fill:?}"
+        );
+        assert!(
+            approx_color(p_color, muted),
+            "parent title must return to muted when expanded child is focused: got {p_color:?}, expected {muted:?}"
+        );
+        assert!(
+            approx_color(c_color, accent),
+            "focused child title must use accent: got {c_color:?}, expected {accent:?}"
+        );
     }
 }

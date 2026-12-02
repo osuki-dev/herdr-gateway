@@ -764,8 +764,7 @@ pub fn titles_shown(s: &UiState) -> bool {
 
 /// Whether the open session's row in the sidebar wears the selection: the
 /// keyboard's row wins while it is on one; otherwise only the currently
-/// focused session is highlighted (other open split panes carry the `split`
-/// detail label instead of competing selection pills).
+/// focused session's root row is highlighted.
 pub fn row_selected(s: &UiState, asid: &str) -> bool {
     match &s.content.cursor {
         Some(Cursor::Session(at)) if !s.search.text.trim().is_empty() => at == asid,
